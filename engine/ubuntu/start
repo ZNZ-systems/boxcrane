@@ -1,0 +1,67 @@
+#!/bin/bash
+# Runs inside the Ubuntu machine. Only the public half of the per-Mac key
+# enters this VM. All SSH server state lives on the /run tmpfs.
+set -euo pipefail
+name=$1
+hostname "$name"
+ln -s /proc/self/fd /dev/fd
+ln -s /proc/self/fd/0 /dev/stdin
+ln -s /proc/self/fd/1 /dev/stdout
+ln -s /proc/self/fd/2 /dev/stderr
+printf '127.0.0.1 localhost\n127.0.1.1 %s\n' "$name" >/etc/hosts
+chmod 755 /run
+tr -d -- "-\n" </proc/sys/kernel/random/uuid >/etc/machine-id
+mkdir -p /run/sshd /run/boxcrane
+printf '%s\n' "$2" > /run/boxcrane/authorized_keys
+chmod 644 /run/boxcrane/authorized_keys
+ssh-keygen -q -t ed25519 -N '' -f /run/boxcrane/host
+cat >/run/boxcrane/sshd_config <<'CONFIG'
+ListenAddress 127.0.0.1
+Port 22
+HostKey /run/boxcrane/host
+AuthorizedKeysFile /run/boxcrane/authorized_keys
+PidFile /run/boxcrane/sshd.pid
+AllowUsers agent
+AuthenticationMethods publickey
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+AllowAgentForwarding no
+X11Forwarding no
+GatewayPorts no
+UsePAM yes
+PrintMotd no
+Subsystem sftp internal-sftp
+CONFIG
+/usr/sbin/sshd -D -e -f /run/boxcrane/sshd_config </dev/null >/dev/null 2>/var/log/boxcrane-ssh.log &
+sshd=$!
+if [[ $3 == docker ]]; then
+  dockerd </dev/null > /var/log/boxcrane-docker.log 2>&1 &
+  docker_pid=$!
+  for i in {1..150}; do
+    if docker info >/dev/null 2>&1; then break; fi
+    kill -0 "$docker_pid" || { tail /var/log/boxcrane-docker.log >&2; exit 1; }
+    sleep 0.1
+  done
+  docker info >/dev/null
+fi
+for i in {1..50}; do
+  [[ -e /run/boxcrane/sshd.pid ]] && break
+  sleep .05
+done
+if ! kill -0 "$sshd"; then tail /var/log/boxcrane-ssh.log >&2; exit 1; fi
+cat /run/boxcrane/host.pub
+while [[ ! -e /run/boxcrane/stop ]]; do
+  kill -0 "$sshd"
+  sleep .5
+done
+kill "$sshd" 2>/dev/null || true
+if [[ -n ${docker_pid:-} ]]; then
+  kill "$docker_pid" 2>/dev/null || true
+  wait "$docker_pid" || true
+fi
+# Give processes time to finish writing before the disk is remounted.
+pkill -TERM -u agent || true
+sleep .3
+pkill -KILL -u agent || true
+sync

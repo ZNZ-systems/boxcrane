@@ -16,7 +16,20 @@ A terminal app for Apple's [`container`](https://github.com/apple/container), in
 
 </div>
 
-**[Try the native Linux VM preview](engine/README.md)** on Apple silicon. Boot an Alpine shell, save and clone a disk, or serve a project on localhost. This source build runs independently of Apple's container service. The release below still uses it.
+**[Run coding agents in Ubuntu on your Mac](engine/workspaces.md)** · Source preview for Apple silicon
+
+Give each agent a Linux working tree, run Docker Compose and fork a running workspace for a second approach. Review the result as a Git patch. The Blood engine runs independently of Apple's container service. The Homebrew release below still uses it.
+
+```sh
+# After the one-time setup, from a Git checkout
+bx start dev --docker
+bx import dev .
+bx agent dev
+# Back on the Mac after detaching with Ctrl-B, D
+bx diff dev
+```
+
+For a disposable Alpine shell, see [the lightweight VM guide](engine/README.md).
 
 ## Install
 

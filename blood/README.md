@@ -17,6 +17,7 @@ For the native VM preview on Apple silicon, run [engine/setup.sh](../engine/READ
 
 | Part | State |
 | --- | --- |
+| [`machine`](../engine/workspaces.md) | persistent Ubuntu VMs, SSH, Codex, Git import and patch export, live disk forks, optional Docker in Linux |
 | `vm` | native Alpine shell, persistent disks, clones, pipes, read-only shares, NAT and local TCP forwarding |
 | `status`, `ps`, `logs`, `wait`, `diagnose`, `guide` | done |
 | `sandbox` and all nine of its commands | done |

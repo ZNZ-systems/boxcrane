@@ -1,0 +1,89 @@
+namespace engine
+
+/// Only a committed snapshot crosses the boundary. Neither a private Git
+/// remote nor untracked Mac files belong in the new workspace.
+const SEND: str = """
+set -eo pipefail
+/usr/bin/git -C "$$1" archive --format=tar HEAD | /usr/bin/ssh -F "$$2" "$$3" "$$4"
+"""
+
+const IMPORT: str = """
+set -eu
+if test -e project || test -L project; then
+  echo 'A project already exists. Choose a fresh machine.' >&2
+  exit 1
+fi
+stage=$$(mktemp -d .import.XXXXXXXX)
+trap 'rm -rf -- "$$stage"' EXIT
+tar -xf - --no-same-owner -C "$$stage"
+(
+  cd "$$stage"
+  git init -q -b main
+  git config user.email agent@localhost
+  git config user.name 'Boxcrane Agent'
+  git add -f --all
+  git commit --allow-empty -qm 'Imported snapshot'
+  git tag boxcrane-base
+)
+mv -Tn -- "$$stage" project
+test ! -d "$$stage"
+echo 'Imported HEAD into ~/project'
+"""
+
+/// Use a temporary Git index so inspecting a patch never stages agent files.
+/// Include commits, uncommitted edits, deletions and new non-ignored files.
+const PATCH: str = """
+set -eu
+cd project
+stage=$$(mktemp -d)
+trap 'rm -rf -- "$$stage"' EXIT
+export GIT_INDEX_FILE="$$stage/index"
+git read-tree HEAD
+git add --all
+git diff --cached --binary --no-ext-diff --no-textconv boxcrane-base
+"""
+
+priv fn tunnel(spec: str) -> str fails { Failure } {
+    let ports = spec.split(":")
+    if ports.len() == 2 {
+        let local = std.num.parse_u64(ports[0]) ?? 0
+        let remote = std.num.parse_u64(ports[1]) ?? 0
+        if local > 0 && local <= 65535 && remote > 0 && remote <= 65535 {
+            return "127.0.0.1:$local:127.0.0.1:$remote"
+        }
+    }
+    fail Failure { message: "use machine forward NAME HOST_PORT:GUEST_PORT" }
+}
+
+pub fn ssh_exec(dir: str, name: str, args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.ProcSys } fails { Failure } {
+    let config = "$dir/ssh_config"
+    let argv: Vec<str> = ["/usr/bin/ssh", "-F", config.clone()]
+    let action = args[1].clone()
+    if action == "import" && args.len() == 4 {
+        argv = ["/bin/bash", "-c", SEND, "boxcrane", args[3].clone(), config, name.clone(), IMPORT]
+    } else if action == "forward" && args.len() == 4 {
+        argv = ["/usr/bin/ssh", "-F", config, "-N", "-o", "ExitOnForwardFailure=yes", "-L", tunnel(args[3])?, name.clone()]
+    } else if (action == "agent" || action == "shell") && args.len() == 3 {
+        argv.push("-tt")
+        argv.push(name.clone())
+        if action == "agent" {
+            argv.push("cd project || { echo 'Import a Git project first with machine import $name DIR' >&2; exit 1; }; exec tmux new-session -A -s agent codex")
+        } else {
+            argv.push("if test -d project; then cd project || exit 1; fi; exec tmux new-session -A -s shell")
+        }
+    } else if action == "exec" || action == "run" {
+        if args.len() < 5 || args[3] != "--" { fail Failure { message: "use machine $action NAME -- COMMAND" } }
+        argv.push(name.clone())
+        let line = if action == "run" { "cd project && exec" } else { "exec" }
+        for i in 4..args.len() { line.push(" '${args[i].replace("'", "'\\''")}'") }
+        argv.push(line)
+    } else if (action == "diff" || action == "ssh") && args.len() == 3 {
+        argv.push(name.clone())
+        if action == "diff" { argv.push(PATCH.clone()) }
+    } else {
+        fail Failure { message: "see boxcrane machine --help" }
+    }
+    let program = argv[0].clone()
+    let _ = try std.sys.exec_replace(program, argv, std.sys.Env.snapshot())
+    fail Failure { message: "cannot start the workspace client" }
+}

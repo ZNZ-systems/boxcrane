@@ -37,3 +37,4 @@ blood pkg fetch >/dev/null
 (cd host && blood build engine.main -o "$out/boxcrane-vm")
 codesign --sign - --force --entitlements host/engine.entitlements "$out/boxcrane-vm"
 codesign --verify "$out/boxcrane-vm"
+cp ubuntu/start "$out/ubuntu-start"

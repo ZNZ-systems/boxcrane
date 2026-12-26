@@ -1,5 +1,7 @@
 # Linux on Apple silicon
 
+For a persistent Ubuntu environment with SSH, tmux, Codex, Git project import, live forks and Docker Compose, see [Run coding agents on Apple silicon](workspaces.md).
+
 `boxcrane vm` opens an Alpine Linux shell on your Mac. Type `exit` to throw the VM away. Use `--name` to keep its disk. The Blood host uses macOS Virtualization.framework directly. The Blood guest runs as PID 1. Neither setup nor runtime needs Docker or Apple's `container`.
 
 This is a source preview. The released Boxcrane app and its Homebrew formula do not include this command. The container dashboard, Compose, MCP and sandbox commands still use Apple's CLI.
@@ -63,6 +65,6 @@ On an M6 running macOS 27.2, the median elapsed time of 20 successive `engine/ou
 
 ## Scope
 
-The preview boots Alpine as root. It has no OCI registry or image-layer support, Docker API, detached VM service, live terminal resizing or graphical desktop. The guest is experimental. Use trusted workloads and keep important data backed up.
+The lightweight `vm` command boots Alpine as root. It has no OCI registry or image-layer support, Docker API, detached VM service, live terminal resizing or graphical desktop. The separate `machine` command runs detached Ubuntu guests with optional Docker Engine. The guest is experimental. Use trusted workloads and keep important data backed up.
 
 The [Apple container](https://github.com/apple/container) and [containerization](https://github.com/apple/containerization) projects informed the design. Host, guest and transport code live in `host/`, `guest/` and `wire/` respectively.
