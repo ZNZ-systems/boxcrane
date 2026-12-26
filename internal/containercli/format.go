@@ -11,31 +11,21 @@ import (
 )
 
 func (s SystemStatus) DetailLines(usage SystemDiskUsage, versions []SystemVersion) []string {
-	lines := []string{
-		"System",
-		"  Status:      " + emptyDash(s.Status),
-		"  API server:  " + emptyDash(s.APIServerAppName),
-		"  API build:   " + emptyDash(s.APIServerBuild),
-		"  API commit:  " + emptyDash(shortDigest(s.APIServerCommit)),
-		"  API version: " + emptyDash(s.APIServerVersion),
-		"  App root:    " + emptyDash(s.AppRoot),
-		"  Install:     " + emptyDash(s.InstallRoot),
-	}
+	lines := []string{"System"}
 	if s.HostOS != "" {
-		lines = append(lines, fmt.Sprintf("  Host:        macOS %s, %s, %d CPUs", s.HostOS, s.HostArchitecture, s.HostCPUs))
+		lines = append(lines, fmt.Sprintf("  Host: macOS %s, %s, %d CPUs", s.HostOS, s.HostArchitecture, s.HostCPUs))
 	}
 	lines = append(lines,
-		"",
-		"Disk usage",
+		"  App root: "+emptyDash(s.AppRoot),
+		"  Install root: "+emptyDash(s.InstallRoot),
 	)
-	lines = append(lines, usage.DetailLines()...)
-	if len(versions) > 0 {
-		lines = append(lines, "", "Versions")
-		for _, version := range versions {
-			lines = append(lines, version.DetailLine())
-		}
+	for _, version := range versions {
+		lines = append(lines, version.DetailLine())
 	}
-	return lines
+	if len(versions) == 0 && s.APIServerVersion != "" {
+		lines = append(lines, "  "+emptyDash(s.APIServerAppName)+": "+s.APIServerVersion)
+	}
+	return append(append(lines, "", "Disk"), usage.DetailLines()...)
 }
 
 func (d SystemDNSDomain) Display() string {
@@ -75,20 +65,32 @@ func (u SystemDiskUsage) TotalSize() string {
 	return FormatBytes(u.Containers.SizeInBytes + u.Images.SizeInBytes + u.Volumes.SizeInBytes)
 }
 
+// Total is the disk space used by containers, images and volumes together.
+func (u SystemDiskUsage) Total() int64 {
+	return u.Containers.SizeInBytes + u.Images.SizeInBytes + u.Volumes.SizeInBytes
+}
+
 func (u SystemDiskUsage) TotalReclaimable() string {
 	return FormatBytes(u.Containers.Reclaimable + u.Images.Reclaimable + u.Volumes.Reclaimable)
 }
 
 func diskUsageLine(name string, category DiskUsageCategory) string {
-	return fmt.Sprintf("%s: %d total, %d active, %s used, %s reclaimable", name, category.Total, category.Active, FormatBytes(category.SizeInBytes), FormatBytes(category.Reclaimable))
+	line := fmt.Sprintf("%s: %s", name, FormatBytes(category.SizeInBytes))
+	if category.Reclaimable > 0 {
+		line += ", " + FormatBytes(category.Reclaimable) + " can be freed"
+	}
+	return line
 }
 
 func (v SystemVersion) DetailLine() string {
-	name := emptyDash(v.AppName)
-	version := emptyDash(v.Version)
-	build := emptyDash(v.BuildType)
-	commit := emptyDash(shortDigest(v.Commit))
-	return fmt.Sprintf("  %s: %s (%s, %s)", name, version, build, commit)
+	line := fmt.Sprintf("  %s: %s", emptyDash(v.AppName), emptyDash(v.Version))
+	if v.BuildType != "" && v.BuildType != "release" {
+		line += " " + v.BuildType
+	}
+	if commit := shortDigest(v.Commit); commit != "" && commit != "unspecified" {
+		line += " (" + commit + ")"
+	}
+	return line
 }
 
 func (c Container) Name() string {
@@ -177,6 +179,24 @@ func (c Container) CreatedAgo(now time.Time) string {
 
 func (c Container) StartedAgo(now time.Time) string {
 	return relativeTime(c.Status.StartedDate, now)
+}
+
+// Uptime is how long the container has been running, in its largest unit.
+func (c Container) Uptime(now time.Time) string {
+	started, err := time.Parse(time.RFC3339Nano, c.Status.StartedDate)
+	if err != nil {
+		return "–"
+	}
+	switch d := max(now.Sub(started), 0); {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd", int(d.Hours()/24))
+	}
 }
 
 func (c Container) DetailLines(now time.Time) []string {

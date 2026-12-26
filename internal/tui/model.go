@@ -10,9 +10,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 
-	"github.com/pzep1/lazycontainer/internal/appmeta"
 	"github.com/pzep1/lazycontainer/internal/compose"
 	"github.com/pzep1/lazycontainer/internal/containercli"
 )
@@ -112,10 +110,6 @@ const (
 	tabConfig mainTab = iota
 	tabLogs
 	tabStats
-	tabEnv
-	tabPorts
-	tabMounts
-	tabHealth
 	tabTop
 	tabInspect
 )
@@ -206,7 +200,7 @@ type Options struct {
 	// Appearance and behaviour (from config gui/logs/refreshIntervalMs).
 	ScreenMode      string
 	SidePanelWidth  float64
-	BorderStyle     string
+	Theme           string
 	ActiveColor     string
 	SelectedBgColor string
 	LogsTail        int
@@ -286,6 +280,7 @@ type Model struct {
 
 	busy        string
 	statusLine  string
+	statusAt    time.Time
 	err         error
 	lastUpdated time.Time
 	confirm     *pendingConfirm
@@ -297,6 +292,8 @@ type Model struct {
 	statsInFlight   int
 	statsAt         time.Time
 	loaded          bool // the first snapshot has arrived
+	colorSlots      map[string]int
+	reveal          bool // show secret values in the environment
 	refreshInterval time.Duration
 	customCommands  []CustomCommand
 	configPath      string
@@ -339,7 +336,7 @@ type configEditedMsg struct {
 	err  error
 }
 
-const maxStatHistorySamples = 120
+const maxStatHistorySamples = 300
 
 type statHistorySample struct {
 	at time.Time
@@ -350,21 +347,26 @@ type statHistorySample struct {
 	// CPU%/throughput only exists once two samples can be differenced.
 	cpuPercent  float64
 	hasCPU      bool
-	networkRate float64 // bytes/sec
+	receiveRate float64 // bytes/sec
+	sendRate    float64
 	hasNetwork  bool
-	blockRate   float64 // bytes/sec
+	readRate    float64 // bytes/sec
+	writeRate   float64
 	hasBlock    bool
 
 	// memoryBytes is an instantaneous gauge in the raw stat, used as-is.
 	memoryBytes float64
+	memoryLimit float64
 	hasMemory   bool
 
 	// Raw cumulative counters retained so the next sample can difference them.
 	cpuTimeUsec  float64
 	hasCPUTime   bool
-	networkTotal float64
+	receiveTotal float64
+	sendTotal    float64
 	hasNetTotal  bool
-	blockTotal   float64
+	readTotal    float64
+	writeTotal   float64
 	hasBlkTotal  bool
 }
 
@@ -378,7 +380,7 @@ func NewWithOptions(client Client, opts Options) Model {
 	if strings.TrimSpace(opts.StartupWarning) != "" {
 		statusLine = strings.TrimSpace(opts.StartupWarning)
 	}
-	applyTheme(opts.BorderStyle, opts.ActiveColor, opts.SelectedBgColor)
+	applyTheme(opts.Theme, opts.ActiveColor, opts.SelectedBgColor)
 	refresh := defaultRefreshInterval
 	if opts.RefreshInterval > 0 {
 		refresh = opts.RefreshInterval
@@ -428,7 +430,7 @@ func normalizeIgnore(patterns []string) []string {
 // the config file is edited in-session.
 func (m *Model) applyReloadedOptions(opts Options) {
 	m.customCommands = append([]CustomCommand(nil), opts.CustomCommands...)
-	applyTheme(opts.BorderStyle, opts.ActiveColor, opts.SelectedBgColor)
+	applyTheme(opts.Theme, opts.ActiveColor, opts.SelectedBgColor)
 	m.screenMode = parseScreenMode(opts.ScreenMode)
 	m.sidePanelWidth = opts.SidePanelWidth
 	m.logsTail = opts.LogsTail
@@ -454,7 +456,21 @@ func (m Model) Init() tea.Cmd {
 	return tea.Batch(m.refreshCmd(), m.autoRefreshCmd(), m.statsCmd(), statsTickCmd())
 }
 
+// Update handles one message. The status line is timed here, in one place, so any
+// handler can set it and trust it to fade.
 func (m Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
+	updated, cmd := m.update(message)
+	next, ok := updated.(Model)
+	if !ok {
+		return updated, cmd
+	}
+	if next.statusLine != m.statusLine {
+		next.statusAt = time.Now()
+	}
+	return next, cmd
+}
+
+func (m Model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := message.(type) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
@@ -677,11 +693,11 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case ";":
 		return m.startCustomCommandPrompt()
 	case "tab", "right":
-		m.goToResource((m.active + 1) % resourceCount)
+		m.stepSection(1)
 		cmd := m.ensureMainPanelCmd()
 		return m, cmd
 	case "shift+tab", "left", "h":
-		m.goToResource((m.active - 1 + resourceCount) % resourceCount)
+		m.stepSection(-1)
 		cmd := m.ensureMainPanelCmd()
 		return m, cmd
 	case "1", "2", "3", "4", "5", "6", "7", "8", "9":
@@ -715,6 +731,9 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, m.autoRefreshCmd()
 		}
 		m.statusLine = "live updates paused"
+		return m, nil
+	case "v":
+		m.reveal = !m.reveal
 		return m, nil
 	case "o":
 		return m.openConfigSelected()
@@ -1310,7 +1329,17 @@ func (m *Model) goToResource(kind resourceKind) {
 	m.active = kind
 	m.clampCursors()
 	m.resetPanel()
-	m.statusLine = "selected " + resourceLabel(kind)
+}
+
+// stepSection moves to the next or previous section as drawn, top to bottom.
+func (m *Model) stepSection(delta int) {
+	order := m.buildSidebar(40, 100).order
+	for i, kind := range order {
+		if kind == m.active {
+			m.goToResource(order[(i+delta+len(order))%len(order)])
+			return
+		}
+	}
 }
 
 func (m *Model) moveSelection(delta int) {
@@ -1432,353 +1461,6 @@ func clamp(value int, min int, max int) int {
 		return max
 	}
 	return value
-}
-
-func (m Model) View() string {
-	if m.width == 0 || m.height == 0 {
-		return appmeta.Name
-	}
-	if m.height < 8 || m.width < 60 {
-		return appmeta.Name + " needs a terminal of at least 60x8"
-	}
-	if m.showHelp {
-		return m.renderHelpOverlay()
-	}
-	screen := m.renderScreen()
-	switch {
-	case m.menu != nil:
-		return m.renderMenuOverlay(screen)
-	case m.bulkMenu != nil:
-		return m.renderBulkMenuOverlay(screen)
-	case m.prompt != promptNone:
-		return m.renderPrompt(screen)
-	}
-	return screen
-}
-
-// renderScreen draws the main two-pane screen without any popup.
-func (m Model) renderScreen() string {
-	top := m.renderTopBar()
-	footer := m.renderFooter()
-	overview := m.renderOverview()
-	overviewHeight := 0
-	if overview != "" {
-		overviewHeight = lipgloss.Height(overview)
-	}
-	bodyHeight := m.height - lipgloss.Height(top) - lipgloss.Height(footer) - overviewHeight
-	if bodyHeight < 1 {
-		bodyHeight = 1
-	}
-
-	sidebarWidth := m.sidebarWidth()
-	panelWidth := m.width - sidebarWidth
-
-	panel := m.renderPanel(panelWidth, bodyHeight)
-	var body string
-	if sidebarWidth <= 0 {
-		body = panel
-	} else {
-		sidebar := m.renderSidebar(sidebarWidth, bodyHeight)
-		body = lipgloss.JoinHorizontal(lipgloss.Top, sidebar, panel)
-	}
-
-	parts := []string{top}
-	if overview != "" {
-		parts = append(parts, overview)
-	}
-	parts = append(parts, body, footer)
-	return lipgloss.JoinVertical(lipgloss.Left, parts...)
-}
-
-// fleetStats aggregates the latest per-container samples into a fleet mean CPU%
-// and total memory in use. n is how many containers contributed a sample.
-func (m Model) fleetStats() (cpuMean float64, memTotal float64, n int) {
-	var cpuSum float64
-	now := effectiveNow(m.lastUpdated)
-	for _, st := range m.stats {
-		var sample statHistorySample
-		var ok bool
-		if id := statIdentifier(st); id != "" {
-			sample, ok = m.latestStatSample(id)
-		}
-		if !ok {
-			sample, ok = statHistorySampleFromStat(st, now)
-		}
-		if !ok {
-			continue
-		}
-		if sample.hasCPU {
-			cpuSum += sample.cpuPercent
-		}
-		if sample.hasMemory {
-			memTotal += sample.memoryBytes
-		}
-		n++
-	}
-	if n > 0 {
-		cpuMean = cpuSum / float64(n)
-	}
-	return cpuMean, memTotal, n
-}
-
-// renderOverview draws the pinned, read-only fleet summary strip shown between
-// the top bar and the body. It returns "" when the terminal is too short or an
-// overlay is open, so callers can omit the row and reclaim its height.
-func (m Model) renderOverview() string {
-	if m.width < 60 || m.height < 18 || m.showHelp {
-		return ""
-	}
-	running := m.runningCount()
-	segs := []string{
-		fmt.Sprintf("%d ctr (%d up)", len(m.containers), running),
-		fmt.Sprintf("%d img", len(m.images)),
-	}
-	if cpuMean, memTotal, n := m.fleetStats(); n > 0 {
-		segs = append(segs, fmt.Sprintf("cpu %5.1f%%", cpuMean), "mem "+containercli.FormatBytes(int64(memTotal)))
-	}
-	segs = append(segs, "disk "+m.systemUsage.TotalSize()+" / "+m.systemUsage.TotalReclaimable()+" reclaim")
-	if state := m.builder.State(); state != "" {
-		segs = append(segs, "builder "+state)
-	}
-	line := "FLEET  " + strings.Join(segs, " · ")
-	return overviewStyle.Width(m.width).Render(truncate(line, m.width-2))
-}
-
-// applyTheme overrides panel borders and accent colours from config. It mutates
-// package-level styles and is invoked once at startup.
-func applyTheme(border string, activeColor string, selectedBg string) {
-	if b, ok := borderForName(border); ok {
-		panelStyle = panelStyle.Border(b)
-		activePanelStyle = panelStyle.BorderForeground(colorActive)
-		popupStyle = popupStyle.Border(b)
-	}
-	if strings.TrimSpace(activeColor) != "" {
-		colorActive = lipgloss.Color(activeColor)
-		activePanelStyle = activePanelStyle.BorderForeground(colorActive)
-		tabActiveStyle = tabActiveStyle.Foreground(colorActive)
-		sidebarBarStyle = sidebarBarStyle.Foreground(colorActive)
-		sidebarActiveStyle = sidebarActiveStyle.Foreground(colorActive)
-		keyHintStyle = keyHintStyle.Foreground(colorActive)
-		popupStyle = popupStyle.BorderForeground(colorActive)
-	}
-	if strings.TrimSpace(selectedBg) != "" {
-		selectedStyle = selectedStyle.Background(lipgloss.Color(selectedBg))
-	}
-}
-
-func borderForName(name string) (lipgloss.Border, bool) {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "rounded":
-		return lipgloss.RoundedBorder(), true
-	case "single", "normal":
-		return lipgloss.NormalBorder(), true
-	case "double":
-		return lipgloss.DoubleBorder(), true
-	case "hidden", "none":
-		return lipgloss.HiddenBorder(), true
-	}
-	return lipgloss.Border{}, false
-}
-
-var (
-	colorText   = lipgloss.Color("252")
-	colorMuted  = lipgloss.Color("244")
-	colorPanel  = lipgloss.Color("238")
-	colorActive = lipgloss.Color("39")
-	colorGreen  = lipgloss.Color("42")
-	colorRed    = lipgloss.Color("203")
-	colorYellow = lipgloss.Color("214")
-
-	topStyle = lipgloss.NewStyle().
-			Foreground(colorText).
-			Bold(true).
-			Padding(0, 1)
-	footerStyle = lipgloss.NewStyle().
-			Foreground(colorMuted).
-			Padding(0, 1)
-	overviewStyle = lipgloss.NewStyle().
-			Foreground(colorText).
-			Background(lipgloss.Color("236")).
-			Padding(0, 1)
-	panelStyle = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(colorPanel).
-			Padding(0, 1)
-	activePanelStyle = panelStyle.Copy().
-				BorderForeground(colorActive)
-	selectedStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("230")).
-			Background(lipgloss.Color("57")).
-			Bold(true)
-	// cursorRestStyle marks the selected row of an UNfocused section: bold but
-	// without the bright background, so each panel shows its current item
-	// without competing with the focused panel's highlight.
-	cursorRestStyle = lipgloss.NewStyle().Foreground(colorText).Bold(true)
-	mutedStyle      = lipgloss.NewStyle().Foreground(colorMuted)
-	errorStyle      = lipgloss.NewStyle().Foreground(colorRed)
-
-	runningStyle = lipgloss.NewStyle().Foreground(colorGreen)
-	stoppedStyle = lipgloss.NewStyle().Foreground(colorYellow)
-
-	tabActiveStyle = lipgloss.NewStyle().Foreground(colorActive).Bold(true).Underline(true)
-
-	// Sidebar section headers (lazydocker-style stacked panels). The focused
-	// section gets an accent bar and a bold accent title; the rest are muted.
-	sidebarBarStyle    = lipgloss.NewStyle().Foreground(colorActive).Bold(true)
-	sidebarActiveStyle = lipgloss.NewStyle().Foreground(colorActive).Bold(true)
-	sidebarHeaderStyle = lipgloss.NewStyle().Foreground(colorText).Bold(true)
-	keyHintStyle       = lipgloss.NewStyle().Foreground(colorActive).Bold(true)
-	topNameStyle       = lipgloss.NewStyle().Foreground(colorActive).Bold(true)
-
-	cursorStyle   = lipgloss.NewStyle().Reverse(true)
-	backdropStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
-	popupStyle    = lipgloss.NewStyle().
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(colorActive).
-			Padding(0, 1)
-)
-
-// statusDot returns a colored ● reflecting a resource/service state.
-func statusDot(state string) string {
-	switch strings.ToLower(strings.TrimSpace(state)) {
-	case "running", "ready", "active":
-		return runningStyle.Render("●")
-	case "stopped", "exited", "not running", "inactive", "down":
-		return errorStyle.Render("●")
-	case "", "unknown":
-		return mutedStyle.Render("●")
-	default:
-		return stoppedStyle.Render("●")
-	}
-}
-
-func (m Model) renderTopBar() string {
-	status := m.system.Status
-	if status == "" {
-		status = "unknown"
-	}
-	left := topNameStyle.Render(appmeta.Name) + "  " + statusDot(status) + " " + mutedStyle.Render(status)
-	leftWidth := len(appmeta.Name) + 2 + 1 + 1 + len(status)
-	if m.busy != "" {
-		left += mutedStyle.Render("  ·  ") + stoppedStyle.Render(m.busy)
-		leftWidth += 5 + len(m.busy)
-	}
-	right, rightWidth := "", 0
-	if !m.lastUpdated.IsZero() {
-		text := "updated " + m.lastUpdated.Format("15:04:05")
-		right, rightWidth = mutedStyle.Render(text), len(text)
-	}
-	inner := m.width - 2
-	gap := inner - leftWidth - rightWidth
-	if gap < 1 {
-		gap, right = 1, ""
-	}
-	return topStyle.Width(m.width).Render(left + strings.Repeat(" ", gap) + right)
-}
-
-func (m Model) renderFooter() string {
-	if m.confirm != nil {
-		line := stoppedStyle.Render(m.confirm.label) + mutedStyle.Render("  ") + keyHints([][2]string{{"y/enter", "confirm"}, {"n/esc", "cancel"}})
-		return footerStyle.Width(m.width).Render(truncate(line, m.width-2))
-	}
-	if m.filtering {
-		line := keyHintStyle.Render("/") + " " + m.filterInput.view(m.width/2) + "  " + keyHints([][2]string{{"enter", "apply"}, {"esc", "cancel"}, {"ctrl+u", "clear"}})
-		return footerStyle.Width(m.width).Render(truncate(line, m.width-2))
-	}
-
-	status := m.statusLine
-	if status == "" {
-		status = "ready"
-	}
-	if activeFilter(m.filter) != "" {
-		status = status + " · filter: " + truncate(m.filter, 18)
-	}
-	status = status + " · " + m.autoRefreshLabel()
-
-	inner := m.width - 2
-	// Reserve a stable slot for the status text so the hint strip doesn't
-	// reflow every time a routine message ("refreshed" → "loaded images")
-	// changes length. Short messages all share the reserved width, keeping the
-	// hints anchored; only an unusually long message (a guard or error) is
-	// allowed to eat into the hint space, dropping the lowest-priority hints.
-	const statusReserve = 30
-	statusFootprint := len(status)
-	if statusFootprint < statusReserve {
-		statusFootprint = statusReserve
-	}
-	hints, hintsWidth := fitKeyHints(m.footerKeyHints(), inner-statusFootprint-1)
-	statusText := truncate(status, inner-hintsWidth-1)
-	statusStyled := mutedStyle.Render(statusText)
-	if m.err != nil {
-		statusStyled = errorStyle.Render(statusText)
-	}
-	gap := inner - len(statusText) - hintsWidth
-	if gap < 1 {
-		gap = 1
-	}
-	return footerStyle.Width(m.width).Render(statusStyled + strings.Repeat(" ", gap) + hints)
-}
-
-// footerKeyHints returns the key/label pairs shown at the bottom-right. The
-// always-available globals come first so they survive when space is tight; the
-// focused resource's primary actions follow.
-func (m Model) footerKeyHints() [][2]string {
-	pairs := [][2]string{{"space", "menu"}, {"?", "help"}, {"q", "quit"}}
-	switch m.active {
-	case resourceContainers:
-		pairs = append(pairs, [2]string{"s", "start"}, [2]string{"x", "stop"}, [2]string{"l", "logs"}, [2]string{"e", "shell"})
-	case resourceServices:
-		pairs = append(pairs, [2]string{"u", "up"}, [2]string{"d", "down"}, [2]string{"R", "recreate"}, [2]string{"l", "logs"})
-	case resourceImages:
-		pairs = append(pairs, [2]string{"a", "pull"}, [2]string{"R", "run"}, [2]string{"b", "build"})
-	case resourceVolumes, resourceNetworks:
-		pairs = append(pairs, [2]string{"C", "create"}, [2]string{"d", "delete"})
-	case resourceMachines:
-		pairs = append(pairs, [2]string{"M", "new"}, [2]string{"e", "shell"}, [2]string{"S", "default"})
-	case resourceRegistries:
-		pairs = append(pairs, [2]string{"g", "login"}, [2]string{"d", "logout"})
-	case resourceBuilder, resourceSystem:
-		pairs = append(pairs, [2]string{"s", "start"}, [2]string{"x", "stop"})
-	}
-	return pairs
-}
-
-// keyHints renders "key label · key label …" with accented keys and muted
-// labels.
-func keyHints(pairs [][2]string) string {
-	segments := make([]string, 0, len(pairs))
-	for _, p := range pairs {
-		segments = append(segments, keyHintStyle.Render(p[0])+" "+mutedStyle.Render(p[1]))
-	}
-	return strings.Join(segments, mutedStyle.Render(" · "))
-}
-
-// fitKeyHints renders as many leading pairs as fit in maxWidth and returns the
-// rendered string with its visible width.
-func fitKeyHints(pairs [][2]string, maxWidth int) (string, int) {
-	if maxWidth <= 0 {
-		return "", 0
-	}
-	width, kept := 0, 0
-	for i, p := range pairs {
-		add := len(p[0]) + 1 + len(p[1])
-		if i > 0 {
-			add += 3 // " · "
-		}
-		if width+add > maxWidth {
-			break
-		}
-		width += add
-		kept++
-	}
-	return keyHints(pairs[:kept]), width
-}
-
-func (m Model) autoRefreshLabel() string {
-	if m.autoRefresh {
-		return "u auto:on "
-	}
-	return "u auto:off"
 }
 
 func (m Model) customCommandChoices() string {
@@ -1939,57 +1621,6 @@ func customCommandPlaceholders() []struct {
 		{"{registry}", "registry"},
 		{"{resource}", "resource"},
 	}
-}
-
-func (m Model) renderPanel(width int, height int) string {
-	style := panelStyle.Width(width - 2).Height(height - 2)
-	title, body := m.panelContent()
-	contentWidth := width - 4
-	textHeight := panelTextHeight(height)
-
-	header := m.renderPanelHeader(title, contentWidth)
-	lines := []string{header, ""}
-	renderedBody := renderTextWindow(body, contentWidth, textHeight, &m.panelOffset)
-	lines = append(lines, renderedBody...)
-	return style.Render(strings.Join(lines, "\n"))
-}
-
-// renderPanelHeader renders the main-panel tab strip, or the output title when
-// transient command output is displayed.
-func (m Model) renderPanelHeader(title string, width int) string {
-	if m.bufferKind == bufOutput {
-		return truncate(title, width)
-	}
-	tabs := m.activeTabs()
-	active := m.activeMainTab()
-	segments := make([]string, 0, len(tabs)+1)
-	used := 0
-	for i, t := range tabs {
-		label := t.label()
-		extra := len(label)
-		if i > 0 {
-			extra++
-		}
-		if i > 0 && used+extra > width {
-			segments = append(segments, "…")
-			break
-		}
-		used += extra
-		if t == active {
-			segments = append(segments, tabActiveStyle.Render(label))
-		} else {
-			segments = append(segments, mutedStyle.Render(label))
-		}
-	}
-	return strings.Join(segments, " ")
-}
-
-func (m Model) panelContent() (string, string) {
-	if m.bufferKind == bufOutput {
-		return m.panelTitle, m.panelBody
-	}
-	now := effectiveNow(m.lastUpdated)
-	return m.tabContent(now)
 }
 
 // minDerivationInterval is the smallest sample gap that yields a meaningful
@@ -2157,54 +1788,11 @@ func (m Model) isIgnored(fields ...string) bool {
 	return false
 }
 
-func (m Model) panelPageSize() int {
-	return panelTextHeight(m.height - 2)
-}
-
-func (m *Model) clampPanelOffset() {
-	maxOffset := m.maxPanelOffset()
-	if m.panelOffset < 0 {
-		m.panelOffset = 0
-	}
-	if m.panelOffset > maxOffset {
-		m.panelOffset = maxOffset
-	}
-}
-
-func (m Model) maxPanelOffset() int {
-	_, body := m.panelContent()
-	lineCount := len(strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n"))
-	maxOffset := lineCount - m.panelPageSize()
-	if maxOffset < 0 {
-		return 0
-	}
-	return maxOffset
-}
-
-func panelTextHeight(panelHeight int) int {
-	height := panelHeight - 6
-	if height < 1 {
-		return 1
-	}
-	return height
-}
-
 func effectiveNow(value time.Time) time.Time {
 	if value.IsZero() {
 		return time.Now()
 	}
 	return value
-}
-
-func colorState(line string, state string) string {
-	switch state {
-	case "running":
-		return runningStyle.Render(line)
-	case "stopped", "exited":
-		return stoppedStyle.Render(line)
-	default:
-		return line
-	}
 }
 
 func emptyDash(value string) string {

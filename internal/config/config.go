@@ -31,13 +31,14 @@ type Command struct {
 type GUI struct {
 	SidePanelWidth float64 `json:"sidePanelWidth"`
 	ScreenMode     string  `json:"screenMode"`
-	Border         string  `json:"border"`
+	Border         string  `json:"border"` // accepted from older configs; the layout has no borders
 	Theme          Theme   `json:"theme"`
 }
 
 // Theme holds colour overrides (256-colour codes or names understood by the
 // terminal profile).
 type Theme struct {
+	Name                string `json:"name"`
 	ActiveBorderColor   string `json:"activeBorderColor"`
 	SelectedLineBgColor string `json:"selectedLineBgColor"`
 }

@@ -189,6 +189,14 @@ func (m Model) handleSnapshot(msg snapshotMsg) (tea.Model, tea.Cmd) {
 	m.loaded = true
 	m.system = msg.system
 	m.containers = msg.containers
+	names := make([]string, len(msg.containers))
+	for i, c := range msg.containers {
+		names[i] = c.Name()
+	}
+	if m.colorSlots == nil {
+		m.colorSlots = map[string]int{}
+	}
+	assignColors(m.colorSlots, names)
 	m.images = msg.images
 	m.volumes = msg.volumes
 	m.networks = msg.networks

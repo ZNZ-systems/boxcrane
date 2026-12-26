@@ -4,96 +4,115 @@ import (
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 
 	"github.com/pzep1/lazycontainer/internal/appmeta"
 )
 
-// helpLines returns the grouped keybinding reference shown in the help overlay.
-func helpLines() []string {
-	groups := []struct {
-		title string
-		keys  [][2]string
-	}{
-		{"Global", [][2]string{
-			{"tab / shift+tab", "switch resource pane"},
-			{"←/→ or h", "previous / next resource pane"},
-			{"1-9", "jump to resource pane"},
-			{"[ / ]", "previous / next main-panel tab"},
-			{"+ / _", "cycle screen mode (normal/half/fullscreen)"},
-			{"/", "filter list"},
-			{"esc", "clear filter / close output"},
-			{":", "run ad-hoc container command"},
-			{";", "run named custom command"},
-			{"o", "open config in editor"},
-			{"r", "refresh"},
-			{"u", "toggle auto-refresh"},
-			{"space", "open actions menu"},
-			{"B", "open bulk actions menu"},
-			{"?", "toggle this help"},
-			{"q / ctrl+c", "quit"},
+type helpGroup struct {
+	title string
+	keys  [][2]string
+}
+
+func helpGroups() []helpGroup {
+	return []helpGroup{
+		{"Getting around", [][2]string{
+			{"↑ ↓", "move"},
+			{"tab", "next section, shift+tab goes back"},
+			{"1-9", "jump to a section"},
+			{"[ ]", "previous, next tab"},
+			{"pgup pgdn", "scroll"},
+			{"home end", "top, bottom. end follows logs again"},
+			{"+ _", "more or less room for the right side"},
+			{"/", "filter"},
+			{"esc", "clear the filter, close output"},
 		}},
-		{"Navigation & panel", [][2]string{
-			{"up/k down/j", "move selection"},
-			{"pgup/pgdn", "scroll panel"},
-			{"home / end", "top / bottom (end re-enables log autoscroll)"},
-			{"mouse", "click tabs/rows, wheel to scroll"},
-		}},
-		{"Main-panel tabs", [][2]string{
-			{"i / enter", "Inspect tab"},
-			{"l", "Logs tab (live stream)"},
-			{"f", "follow logs full-screen"},
-			{"ctrl+b", "VM boot logs (containers, machines)"},
+		{"Everywhere", [][2]string{
+			{"space", "actions for the selection"},
+			{"B", "actions for all of them at once"},
+			{":", "run any container command"},
+			{";", "run one of your own commands"},
+			{"r", "refresh now"},
+			{"u", "pause or resume live updates"},
+			{"o", "open the config file"},
+			{"q", "quit"},
 		}},
 		{"Containers", [][2]string{
-			{"s x ctrl+r K", "start / stop / restart / kill"},
-			{"e X", "exec shell / run command"},
-			{"c E", "copy files / export filesystem"},
-			{"w", "open first port in browser"},
-			{"d p B", "delete / prune stopped / bulk actions"},
+			{"s x", "start, stop"},
+			{"ctrl+r", "restart"},
+			{"K", "kill"},
+			{"l", "logs"},
+			{"f", "logs, full screen"},
+			{"ctrl+b", "boot logs of its virtual machine"},
+			{"e", "open a shell"},
+			{"X", "run one command"},
+			{"w", "open its first port in the browser"},
+			{"c", "copy files in or out"},
+			{"E", "export its filesystem"},
+			{"v", "show or hide secret values"},
+			{"d p", "delete, prune stopped"},
 		}},
-		{"Services (compose)", [][2]string{
-			{"u U", "up service / up whole project"},
-			{"d D", "down service / down whole project"},
-			{"R", "recreate service (down + up)"},
-			{"s x ctrl+r", "start / stop / restart its container"},
-			{"l e i", "logs / shell / inspect its container"},
+		{"Services", [][2]string{
+			{"u U", "up one, up all"},
+			{"d D", "down one, down all"},
+			{"R", "recreate"},
 		}},
 		{"Images", [][2]string{
-			{"a b", "pull / build"},
-			{"R N", "run / create container"},
-			{"t P", "tag / push"},
-			{"O L", "save / load archive"},
-			{"d p", "delete / prune unused"},
+			{"R", "run"},
+			{"N", "create without starting"},
+			{"a", "pull"},
+			{"b", "build"},
+			{"t P", "tag, push"},
+			{"O L", "save to, load from a file"},
+			{"d p", "delete, prune unused"},
 		}},
-		{"Volumes & networks", [][2]string{
-			{"C", "create volume / network"},
-			{"d p", "delete / prune unused"},
+		{"Volumes and networks", [][2]string{
+			{"C", "create"},
+			{"d p", "delete, prune unused"},
 		}},
 		{"Machines", [][2]string{
-			{"M m S", "create / configure / set default"},
-			{"l e", "logs / shell"},
-			{"x d", "stop / delete"},
+			{"M m", "create, configure"},
+			{"S", "set as default"},
+			{"e l", "shell, logs"},
+			{"x d", "stop, delete"},
 		}},
-		{"Registries", [][2]string{
-			{"g d", "log in / log out"},
-		}},
-		{"Builder & system", [][2]string{
-			{"s x", "start / stop"},
-			{"d", "delete builder"},
-			{"l f", "system logs / follow"},
+		{"Registries, builder, system", [][2]string{
+			{"g d", "log in, log out"},
+			{"s x", "start, stop"},
 		}},
 	}
+}
 
-	var lines []string
-	for _, group := range groups {
-		if len(lines) > 0 {
-			lines = append(lines, "")
+// helpBlock is one group as lines: a bright title, then keys and what they do.
+func helpBlock(group helpGroup, width int) []string {
+	const keyWidth = 12
+	lines := []string{strongStyle.Render(group.title)}
+	for _, kv := range group.keys {
+		lines = append(lines, truncate(textStyle.Render(padRight(kv[0], keyWidth))+mutedStyle.Render(kv[1]), width))
+	}
+	return append(lines, "")
+}
+
+// helpLines flows the groups into as many columns as fit, always adding to the
+// shortest one.
+func helpLines(width int) []string {
+	const gap = 4
+	count := clamp((width+gap)/(44+gap), 1, 3)
+	columnWidth := (width - gap*(count-1)) / count
+	columns := make([][]string, count)
+	for _, group := range helpGroups() {
+		shortest := 0
+		for i := range columns {
+			if len(columns[i]) < len(columns[shortest]) {
+				shortest = i
+			}
 		}
-		lines = append(lines, tabActiveStyle.Render(group.title))
-		for _, kv := range group.keys {
-			lines = append(lines, "  "+padRight(kv[0], 18)+kv[1])
-		}
+		columns[shortest] = append(columns[shortest], helpBlock(group, columnWidth)...)
+	}
+	lines := columns[0]
+	used := columnWidth
+	for _, column := range columns[1:] {
+		lines = sideBySide(lines, column, used, gap)
+		used += gap + columnWidth
 	}
 	return lines
 }
@@ -113,7 +132,7 @@ func (m Model) handleHelpKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "down", "j":
-		m.helpOffset++
+		m.helpOffset = min(m.helpOffset+1, m.maxHelpOffset())
 		return m, nil
 	case "pgup":
 		m.helpOffset -= 10
@@ -122,7 +141,7 @@ func (m Model) handleHelpKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "pgdown":
-		m.helpOffset += 10
+		m.helpOffset = min(m.helpOffset+10, m.maxHelpOffset())
 		return m, nil
 	case "home":
 		m.helpOffset = 0
@@ -131,20 +150,27 @@ func (m Model) handleHelpKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) renderHelpOverlay() string {
-	top := topStyle.Width(m.width).Render(appmeta.Name + " help — keybindings")
-	footer := footerStyle.Width(m.width).Render("↑/↓ scroll · ? or esc to close")
-	bodyHeight := m.height - lipgloss.Height(top) - lipgloss.Height(footer)
-	if bodyHeight < 1 {
-		bodyHeight = 1
+func (m Model) renderHelp() string {
+	l, ok := m.layout()
+	if !ok {
+		return ""
 	}
-	contentWidth := m.width - 4
-	textHeight := bodyHeight - 2
-	if textHeight < 1 {
-		textHeight = 1
+	width := m.width - 2*l.padX
+	margin := strings.Repeat(" ", l.padX)
+	rows := make([]string, m.height)
+	rows[l.headerY] = margin + brandStyle.Render(appmeta.Name) + "  " + mutedStyle.Render("keys")
+	offset := m.helpOffset
+	for i, line := range windowLines(helpLines(width), width, l.bodyH, &offset) {
+		rows[l.bodyY+i] = margin + line
 	}
-	body := strings.Join(helpLines(), "\n")
-	rendered := renderTextWindow(body, contentWidth, textHeight, &m.helpOffset)
-	box := panelStyle.Width(m.width - 2).Height(bodyHeight - 2).Render(strings.Join(rendered, "\n"))
-	return lipgloss.JoinVertical(lipgloss.Left, top, box, footer)
+	rows[l.footerY] = margin + keyHints([][2]string{{"↑/↓", "scroll"}, {"esc", "close"}})
+	return strings.Join(rows, "\n")
+}
+
+func (m Model) maxHelpOffset() int {
+	l, ok := m.layout()
+	if !ok {
+		return 0
+	}
+	return max(len(helpLines(m.width-2*l.padX))-l.bodyH, 0)
 }

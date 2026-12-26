@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os/exec"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -531,10 +532,10 @@ func TestModelLoadsSnapshotIntoView(t *testing.T) {
 	if !strings.Contains(view, "db") {
 		t.Fatalf("view did not include container:\n%s", view)
 	}
-	if !strings.Contains(view, "Containers (1)") {
+	if !strings.Contains(view, "Containers  1") {
 		t.Fatalf("view did not include container count:\n%s", view)
 	}
-	if !strings.Contains(view, "Builder (running)") || !strings.Contains(view, "Volumes (1)") || !strings.Contains(view, "Networks (1)") || !strings.Contains(view, "Machines (1)") || !strings.Contains(view, "Registries (1)") || !strings.Contains(view, "System (running)") {
+	if !strings.Contains(view, "Builder") || !strings.Contains(view, "Volumes  1") || !strings.Contains(view, "Networks  1") || !strings.Contains(view, "Machines  1") || !strings.Contains(view, "Registries  1") || !strings.Contains(view, "System") {
 		t.Fatalf("view did not include secondary resource counts:\n%s", view)
 	}
 }
@@ -551,14 +552,10 @@ func TestMouseClickSelectsVisibleContainerRow(t *testing.T) {
 		},
 	})
 	state := updated.(Model)
-	layout, ok := state.viewLayout()
-	if !ok {
-		t.Fatalf("expected test layout")
-	}
-
+	x, y := sidebarPoint(t, state, resourceContainers, 1)
 	updated, cmd := state.Update(tea.MouseMsg{
-		X:      layout.sidebarContentX + 2,
-		Y:      layout.listFirstRowY + 1,
+		X:      x,
+		Y:      y,
 		Button: tea.MouseButtonLeft,
 		Action: tea.MouseActionPress,
 	})
@@ -569,7 +566,7 @@ func TestMouseClickSelectsVisibleContainerRow(t *testing.T) {
 	if state.containerCursor != 1 {
 		t.Fatalf("container cursor mismatch: %d", state.containerCursor)
 	}
-	if !strings.Contains(state.View(), "ID:       api") {
+	if !strings.Contains(state.View(), "nginx:latest") {
 		t.Fatalf("view did not show clicked container details:\n%s", state.View())
 	}
 }
@@ -595,7 +592,7 @@ func TestMouseClickSelectsResourceTab(t *testing.T) {
 	if state.active != resourceNetworks {
 		t.Fatalf("active resource mismatch: %v", state.active)
 	}
-	if !strings.Contains(state.View(), "Name:       default") {
+	if !strings.Contains(squash(state.View()), "Name default") {
 		t.Fatalf("view did not show clicked tab details:\n%s", state.View())
 	}
 }
@@ -614,7 +611,7 @@ func TestNumberKeyFocusesResourceSection(t *testing.T) {
 	if state.active != resourceVolumes {
 		t.Fatalf("active resource mismatch: got %v want volumes", state.active)
 	}
-	if !strings.Contains(state.View(), "▌ Volumes") {
+	if !strings.Contains(squash(state.View()), "Driver local") {
 		t.Fatalf("view did not focus volumes section:\n%s", state.View())
 	}
 }
@@ -626,7 +623,7 @@ func TestCompactSidebarShowsListAtShortHeight(t *testing.T) {
 	updated, _ = updated.Update(msg)
 
 	view := updated.View()
-	for _, want := range []string{"▌ Containers", "db"} {
+	for _, want := range []string{"Containers", "db"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("view did not include %q at short height:\n%s", want, view)
 		}
@@ -644,14 +641,14 @@ func TestMouseWheelScrollsPanel(t *testing.T) {
 		lines[idx] = fmt.Sprintf("line %02d", idx)
 	}
 	state.panelBody = strings.Join(lines, "\n")
-	layout, ok := state.viewLayout()
+	layout, ok := state.layout()
 	if !ok {
 		t.Fatalf("expected test layout")
 	}
 
 	updated, cmd := state.Update(tea.MouseMsg{
-		X:      layout.panelX + 2,
-		Y:      layout.bodyTop + 2,
+		X:      layout.mainX + 2,
+		Y:      layout.textY,
 		Button: tea.MouseButtonWheelDown,
 		Action: tea.MouseActionPress,
 	})
@@ -695,8 +692,8 @@ func TestContainerDetailsShowMetricSummary(t *testing.T) {
 		}},
 	})
 
-	view := withTab(updated.(Model), resourceContainers, tabStats).View()
-	for _, want := range []string{"Stats", "CPU time: 1.2s", "Memory:", "[#---------------]", "Network:", "PIDs:     3"} {
+	view := squash(withTab(updated.(Model), resourceContainers, tabStats).View())
+	for _, want := range []string{"Stats", "45 MB of 1.0 GB", "received 1.2 MB", "written 2.1 MB", "processes 3"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("view did not include %q:\n%s", want, view)
 		}
@@ -723,7 +720,7 @@ func TestContainerListShowsMetricSummary(t *testing.T) {
 	})
 
 	view := updated.View()
-	for _, want := range []string{"state / cpu / mem", "12.3% cpu", "4.4% mem"} {
+	for _, want := range []string{"12%", "45 MB"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("view did not include %q:\n%s", want, view)
 		}
@@ -766,8 +763,8 @@ func TestContainerDetailsShowMetricHistory(t *testing.T) {
 		}},
 	})
 
-	view := withTab(updated.(Model), resourceContainers, tabStats).View()
-	for _, want := range []string{"CPU %", "cur 80.0%", "max 100.0%", "Memory", "█", "Current"} {
+	view := squash(withTab(updated.(Model), resourceContainers, tabStats).View())
+	for _, want := range []string{"cpu 80.0%", "memory 60 MB", "network", "█"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("view did not include %q:\n%s", want, view)
 		}
@@ -812,7 +809,7 @@ func TestDerivesLiveCPUPercentFromCumulativeUsec(t *testing.T) {
 
 	// The container list row shows the derived live percentage, not raw usec.
 	listView := updated.View()
-	for _, want := range []string{"30.0% cpu", "50.0% mem"} {
+	for _, want := range []string{"30%", "50 MB"} {
 		if !strings.Contains(listView, want) {
 			t.Fatalf("list view did not include derived %q:\n%s", want, listView)
 		}
@@ -823,8 +820,8 @@ func TestDerivesLiveCPUPercentFromCumulativeUsec(t *testing.T) {
 
 	// The Stats tab renders CPU%, Network, and Block IO graphs plus a live
 	// "Current" CPU summary line.
-	statsView := withTab(updated.(Model), resourceContainers, tabStats).View()
-	for _, want := range []string{"CPU %", "cur 30.0%", "Network", "Block IO", "Current", "CPU:"} {
+	statsView := squash(withTab(updated.(Model), resourceContainers, tabStats).View())
+	for _, want := range []string{"cpu 30.0%", "network ↓ 195 KB/s", "disk read 98 KB/s"} {
 		if !strings.Contains(statsView, want) {
 			t.Fatalf("stats view did not include %q:\n%s", want, statsView)
 		}
@@ -868,8 +865,8 @@ func TestSystemPaneShowsDNSAndProperties(t *testing.T) {
 	updated, _ = updated.Update(model.refreshCmd()().(snapshotMsg))
 
 	// Jump to the System pane and read its detail.
-	view := switchToResource(t, updated, resourceSystem).View()
-	for _, want := range []string{"DNS domains", "myapp.test", "Properties", "build.rosetta: true"} {
+	view := squash(switchToResource(t, updated, resourceSystem).View())
+	for _, want := range []string{"DNS domains", "myapp.test", "Settings", "build.rosetta true"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("system detail did not include %q:\n%s", want, view)
 		}
@@ -888,7 +885,7 @@ func TestIgnoreListHidesMatchingResources(t *testing.T) {
 	})
 
 	state := updated.(Model)
-	if got := state.activeVisibleCount(); got != 1 {
+	if got := state.visibleCount(state.active); got != 1 {
 		t.Fatalf("expected ignore to hide 1 of 2 containers, visible=%d", got)
 	}
 	view := state.View()
@@ -1161,7 +1158,7 @@ func TestEnvTabShowsContainerEnvironment(t *testing.T) {
 		system:     containercli.SystemStatus{Status: "running"},
 		containers: []containercli.Container{c},
 	})
-	view := withTab(updated.(Model), resourceContainers, tabEnv).View()
+	view := withTab(updated.(Model), resourceContainers, tabConfig).View()
 	for _, want := range []string{"PATH=/usr/bin", "FOO=bar"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("env tab missing %q:\n%s", want, view)
@@ -1351,8 +1348,8 @@ func TestBuilderPaneShowsStatusAndLifecycleActions(t *testing.T) {
 	updated, _ = updated.Update(msg)
 	updated = switchToBuilder(t, updated)
 
-	view := updated.View()
-	for _, want := range []string{"Builder (running)", "buildkit", "running", "CPUs:    4", "Memory:  4.0 GB"} {
+	view := squash(updated.View())
+	for _, want := range []string{"Builder", "buildkit", "running", "CPUs 4", "Memory 4.0 GB"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("view did not include %q:\n%s", want, view)
 		}
@@ -1407,8 +1404,8 @@ func TestSystemPaneShowsDiagnosticsLogsAndLifecycleActions(t *testing.T) {
 	updated, _ = updated.Update(msg)
 	updated = switchToSystem(t, updated)
 
-	view := updated.View()
-	for _, want := range []string{"System (running)", "running", "Disk usage", "Containers: 9 total", "Versions", "container: 1.0.0"} {
+	view := squash(updated.View())
+	for _, want := range []string{"System ● running", "Disk", "Containers 6.1 GB, 5.4 GB can be freed", "container 1.0.0"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("view did not include %q:\n%s", want, view)
 		}
@@ -1574,7 +1571,7 @@ func TestFilterNarrowsContainersAndActionsUseVisibleSelection(t *testing.T) {
 	updated, _ = updated.Update(tea.KeyMsg{Type: tea.KeyEnter})
 
 	view := updated.View()
-	if !strings.Contains(view, "Containers (1/2)") {
+	if !strings.Contains(view, "Containers  1 of 2") {
 		t.Fatalf("view did not show filtered container count:\n%s", view)
 	}
 	if strings.Contains(view, "api-service") {
@@ -1615,7 +1612,7 @@ func TestEscapeClearsFilter(t *testing.T) {
 	updated, _ = updated.Update(tea.KeyMsg{Type: tea.KeyEsc})
 
 	view := updated.View()
-	if strings.Contains(view, "Containers (1/2)") {
+	if strings.Contains(view, "Containers  1 of 2") {
 		t.Fatalf("filter count remained after escape:\n%s", view)
 	}
 	if !strings.Contains(view, "api-service") || !strings.Contains(view, "db") {
@@ -2148,7 +2145,7 @@ func TestMachinePaneShowsAndActionsUseSelectedMachine(t *testing.T) {
 	updated = switchToMachines(t, updated)
 
 	view := updated.View()
-	if !strings.Contains(view, "Machines (1)") {
+	if !strings.Contains(view, "Machines  1") {
 		t.Fatalf("view did not include machine count:\n%s", view)
 	}
 	if !strings.Contains(view, "dev-machine") || !strings.Contains(view, "running") {
@@ -2215,7 +2212,7 @@ func TestRegistryPaneShowsAndLogoutUsesSelectedRegistry(t *testing.T) {
 	updated = switchToRegistries(t, updated)
 
 	view := updated.View()
-	if !strings.Contains(view, "Registries (1)") {
+	if !strings.Contains(view, "Registries  1") {
 		t.Fatalf("view did not include registry count:\n%s", view)
 	}
 	if !strings.Contains(view, "ghcr.io") || !strings.Contains(view, "alice") {
@@ -2226,7 +2223,7 @@ func TestRegistryPaneShowsAndLogoutUsesSelectedRegistry(t *testing.T) {
 	if cmd != nil {
 		t.Fatalf("expected registry inspect to use local details")
 	}
-	if !strings.Contains(updated.View(), "Registry login") {
+	if !strings.Contains(squash(updated.View()), "Username alice") {
 		t.Fatalf("view did not show registry details:\n%s", updated.View())
 	}
 
@@ -2891,6 +2888,11 @@ func switchToSystem(t *testing.T, model tea.Model) tea.Model {
 	return switchToResource(t, model, resourceSystem)
 }
 
+// squash collapses runs of spaces so assertions check content, not padding.
+func squash(view string) string {
+	return regexp.MustCompile(` +`).ReplaceAllString(view, " ")
+}
+
 // switchToResource tabs forward until the target pane is focused, so tests stay
 // correct regardless of pane ordering.
 func switchToResource(t *testing.T, model tea.Model, kind resourceKind) tea.Model {
@@ -2930,15 +2932,27 @@ func drainStream(t *testing.T, model tea.Model, cmd tea.Cmd) tea.Model {
 
 func tabClickPoint(t *testing.T, model Model, target resourceKind) (int, int) {
 	t.Helper()
-	layout, ok := model.viewLayout()
-	if !ok {
-		t.Fatalf("expected test layout")
+	index := -1
+	if sectionFor(target).single {
+		index = 0
 	}
-	row, ok := layout.sidebar.headerRow[target]
+	return sidebarPoint(t, model, target, index)
+}
+
+// sidebarPoint finds where a section heading (index -1) or row is drawn.
+func sidebarPoint(t *testing.T, model Model, kind resourceKind, index int) (int, int) {
+	t.Helper()
+	l, ok := model.layout()
 	if !ok {
-		t.Fatalf("resource section not found: %v", target)
+		t.Fatal("no layout")
 	}
-	return layout.sidebarContentX + 1, layout.sidebarContentY + row
+	for y, hit := range l.side.hits {
+		if hit.ok && hit.kind == kind && (hit.index == index || sectionFor(kind).count(model) == 0) {
+			return l.sideX + 2, l.bodyY + y
+		}
+	}
+	t.Fatalf("%s row %d is not on screen", resourceLabel(kind), index)
+	return 0, 0
 }
 
 func testContainer(id string, image string) containercli.Container {

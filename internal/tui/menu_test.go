@@ -149,7 +149,7 @@ func TestOpenInBrowserUsesFirstPublishedPort(t *testing.T) {
 
 func TestHelpOverlayOpensScrollsAndCloses(t *testing.T) {
 	model := New(&fakeClient{})
-	updated, _ := model.Update(tea.WindowSizeMsg{Width: 120, Height: 28})
+	updated, _ := model.Update(tea.WindowSizeMsg{Width: 70, Height: 28})
 
 	updated, _ = updated.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
 	state := updated.(Model)
@@ -157,7 +157,7 @@ func TestHelpOverlayOpensScrollsAndCloses(t *testing.T) {
 		t.Fatalf("expected help open")
 	}
 	view := state.View()
-	for _, want := range []string{"keybindings", "Global", "Navigation"} {
+	for _, want := range []string{"Getting around", "Everywhere", "actions for the selection"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("help overlay missing %q:\n%s", want, view)
 		}

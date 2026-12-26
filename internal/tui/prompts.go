@@ -591,7 +591,7 @@ func expandHome(path string) string {
 func (m Model) renderPrompt(base string) string {
 	spec := m.promptSpec()
 	width := clamp(m.width*2/3, 56, 96)
-	inner := clamp(width, 24, m.width-4) - 4
+	inner := m.popupInner(width)
 	lines := []string{
 		mutedStyle.Render(truncate(spec.hint, inner)),
 		"",
@@ -602,7 +602,7 @@ func (m Model) renderPrompt(base string) string {
 		lines = append(lines, stoppedStyle.Render(truncate(m.promptNote, inner)), "")
 	} else if len(spec.examples) > 0 {
 		for _, example := range spec.examples {
-			lines = append(lines, mutedStyle.Render(truncate("  "+example, inner)))
+			lines = append(lines, faintStyle.Render(truncate("  "+example, inner)))
 		}
 		lines = append(lines, "")
 	}

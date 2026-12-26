@@ -3,7 +3,6 @@ package tui
 import (
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -39,16 +38,27 @@ func dimScreen(screen string) string {
 	return strings.Join(lines, "\n")
 }
 
-// popup renders a titled box centred over the dimmed main screen.
+// popup renders a titled panel over the dimmed main screen. It is a filled block
+// with room around the text; the fill is the only thing marking its edge.
 func (m Model) popup(base string, title string, lines []string, width int) string {
+	const padX, padY = 3, 1
 	width = clamp(width, 24, m.width-4)
-	maxLines := m.height - 6
-	if maxLines > 0 && len(lines) > maxLines {
-		lines = lines[:maxLines]
+	inner := width - 2*padX
+	if room := m.height - 2*padY - 4; room > 0 && len(lines) > room {
+		lines = lines[:room]
 	}
-	content := append([]string{tabActiveStyle.Render(truncate(title, width-4)), ""}, lines...)
-	box := popupStyle.Width(width - 2).Render(strings.Join(content, "\n"))
-	x := (m.width - lipgloss.Width(box)) / 2
-	y := (m.height - lipgloss.Height(box)) / 3
-	return placeOverlay(dimScreen(base), box, max(x, 0), max(y, 0))
+	content := append([]string{"", strongStyle.Render(truncate(title, inner)), ""}, lines...)
+	content = append(content, "")
+	margin := strings.Repeat(" ", padX)
+	for i, line := range content {
+		content[i] = onSurface(margin+truncate(line, inner), width)
+	}
+	x := (m.width - width) / 2
+	y := (m.height - len(content)) / 3
+	return placeOverlay(dimScreen(base), strings.Join(content, "\n"), max(x, 0), max(y, 0))
+}
+
+// popupInner is the text width inside a popup of the given width.
+func (m Model) popupInner(width int) int {
+	return clamp(width, 24, m.width-4) - 6
 }
