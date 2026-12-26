@@ -73,5 +73,10 @@ func timeLeft(label ops.SandboxLabel, now time.Time) string {
 	if err != nil {
 		return ""
 	}
-	return shortDuration(max(expires.Sub(now), 0).Round(time.Second))
+	left := max(expires.Sub(now), 0)
+	if left > time.Minute {
+		// Labels carry whole seconds, so rounding down would show 29m for 30.
+		return shortDuration(left.Round(time.Minute))
+	}
+	return shortDuration(left.Round(time.Second))
 }
