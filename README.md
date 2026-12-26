@@ -8,24 +8,24 @@
 
 </div>
 
-## Git clean + pnpm install ran 5.4× faster on the same Mac
+## Git clean + pnpm install ran 6.4× faster on the same Mac
 
-Cleaning and reinstalling dependencies across 35 framework projects took **45.21 seconds on macOS** and **8.37 seconds in Boxcrane**. We used the same M6 Mac and SSD for both tests, with a warm pnpm store.
+Cleaning and reinstalling dependencies across 35 framework projects took **45.21 seconds on macOS** and **7.10 seconds in Boxcrane**. We used the same M6 Mac and SSD for both tests, with a warm pnpm store.
 
-[![Median time across seven runs. Boxcrane on M6 took 8.37 seconds, Ubuntu on Ryzen AI Max+ 395 took 11.10 seconds and macOS on M6 took 45.21 seconds. Lower is better.](benchmarks/git-pnpm/cycle.svg)](benchmarks/git-pnpm/README.md)
+[![Median time across seven runs. Boxcrane on M6 took 7.10 seconds, Ubuntu on Ryzen AI Max+ 395 took 11.10 seconds and macOS on M6 took 45.21 seconds. Lower is better.](benchmarks/git-pnpm/cycle.svg)](benchmarks/git-pnpm/README.md)
 
-Most of the savings came from deleting files. `git clean` took **25.15 s on macOS** and **1.37 s in Boxcrane**. The Ubuntu VM kept the checkout and pnpm store together on its ext4 disk.
+Most of the savings came from deleting files. `git clean` took **25.15 s on macOS** and **1.14 s in Boxcrane** (**22.1× faster**). The Ubuntu VM ran Boxcrane’s 16 KB-page Apple silicon Linux kernel and kept the checkout and pnpm store together on its ext4 disk.
 
 <details>
 <summary>See the timings and reproduce the test</summary>
 
 | System | Git clean | Warm pnpm install | Full cycle |
 | --- | ---: | ---: | ---: |
-| Boxcrane · M6 · Ubuntu arm64 | 1.37 s | 7.01 s | **8.37 s** |
+| Boxcrane · M6 · Ubuntu arm64 | 1.14 s | 5.96 s | **7.10 s** |
 | Ryzen AI Max+ 395 · Ubuntu x86-64 | 2.86 s | 8.25 s | **11.10 s** |
 | Native macOS · M6 · APFS | 25.15 s | 20.16 s | **45.21 s** |
 
-These are the medians of seven runs of [NullVoxPopuli’s benchmark](https://github.com/NullVoxPopuli/disk-perf-git-and-pnpm/tree/076ac40da88dbdc37b3a5a8901934b5e7f67b223). We added the two phases within each run before taking the median. The Boxcrane VM used 8 vCPUs and 12 GiB of the Mac’s 24 GiB. The 5.4× result applies to this warm dependency workflow. VM startup and the first download are excluded.
+These are the medians of seven runs of [NullVoxPopuli’s benchmark](https://github.com/NullVoxPopuli/disk-perf-git-and-pnpm/tree/076ac40da88dbdc37b3a5a8901934b5e7f67b223). We added the two phases within each run before taking the median. The Boxcrane VM used 12 vCPUs and 12 GiB of the Mac’s 24 GiB (matching macOS’s 12 cores; with 8 vCPUs it took **7.22 s**). The 6.4× result applies to this warm dependency workflow. VM startup and the first download are excluded.
 
 [All 21 runs (CSV)](benchmarks/git-pnpm/results.csv) · [Hardware, method and reproduction script](benchmarks/git-pnpm/README.md)
 

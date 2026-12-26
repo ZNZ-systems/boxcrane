@@ -34,4 +34,5 @@ cp ubuntu/network ubuntu/lease ubuntu/provision "$stage/opt/boxcrane/"
   "${mkfs%/*}/e2fsck" -fn ubuntu.img
   mv ubuntu.img "$out/ubuntu.img"
 )
+./kernel.sh
 echo 'Ready. Run engine/out/boxcrane machine start dev'

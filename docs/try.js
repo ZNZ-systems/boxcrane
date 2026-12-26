@@ -88,7 +88,7 @@
       note.textContent = 'It could not be loaded. Check your connection and try again.';
     }).then(function () {
       open.disabled = false;
-      open.textContent = 'Try the dashboard';
+      open.textContent = 'Try it here';
     });
   }
 

@@ -16,10 +16,14 @@ stage="$(mktemp -d "$out/setup.XXXXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 source ./fetch.sh
 
-kernel_hash=98a1005f8cc395e99b85775b9dce2b239190520b102bf549f4225104dcd7f511
-if [[ ! -f "$out/kernel" ]] || [[ "$(shasum -a 256 < "$out/kernel" | cut -d' ' -f1)" != "$kernel_hash" ]]; then
+kernel_hash=dece388830720fe8bddb41552fff5f486240aeece5acc0aebc1812761e3e3f66
+custom_hash=""
+[[ -f "$out/cache/kernel-16k.sha256" ]] && custom_hash="$(cat "$out/cache/kernel-16k.sha256")"
+current_hash=""
+[[ -f "$out/kernel" ]] && current_hash="$(shasum -a 256 < "$out/kernel" | cut -d' ' -f1)"
+if [[ -z "$current_hash" ]] || [[ "$current_hash" != "$kernel_hash" && ( -z "$custom_hash" || "$current_hash" != "$custom_hash" ) ]]; then
   fetch kata.tar.zst https://github.com/kata-containers/kata-containers/releases/download/4.3.1/kata-static-4.3.1-arm64.tar.zst 2c5bf7cde334ad5307d482f45cceda496f91c9b6b96f5278c47f4f4eac1bbae6
-  tar -xOf "$out/cache/kata.tar.zst" ./opt/kata/share/kata-containers/vmlinux-6.18.56-208-debug > "$stage/kernel"
+  tar -xOf "$out/cache/kata.tar.zst" ./opt/kata/share/kata-containers/vmlinux-6.18.56-208 > "$stage/kernel"
   [[ "$(shasum -a 256 < "$stage/kernel" | cut -d' ' -f1)" == "$kernel_hash" ]]
   mv "$stage/kernel" "$out/kernel"
 fi

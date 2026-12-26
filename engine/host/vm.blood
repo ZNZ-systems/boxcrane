@@ -11,6 +11,9 @@ pub shareable extern service Mac {
     @objc_class("NSURL") fn c_url() -> objc.ObjcClass
     @objc_class("NSArray") fn c_array() -> objc.ObjcClass
     @objc_class("NSFileHandle") fn c_handle() -> objc.ObjcClass
+    @objc_class("NSProcessInfo") fn c_proc_info() -> objc.ObjcClass
+    @objc("processInfo") fn proc_info(c: objc.ObjcClass) -> Obj
+    @objc("beginActivityWithOptions:reason:") fn begin_activity(p: Obj, options: u64, reason: Obj) -> Obj
     @objc_class("VZLinuxBootLoader") fn c_loader() -> objc.ObjcClass
     @objc_class("VZVirtualMachineConfiguration") fn c_config() -> objc.ObjcClass
     @objc_class("VZVirtioConsoleDeviceSerialPortConfiguration") fn c_port() -> objc.ObjcClass
@@ -66,6 +69,8 @@ pub shareable extern service Mac {
     @objc_block("repeatable") fn on_connection(f: (Option<Obj>, Option<Obj>) -> ()) -> objc.ObjcBlock<fn(Option<Obj>, Option<Obj>) -> ()>
     @objc_block("once") fn once(f: () -> ()) -> objc.OnceBlock<fn() -> ()>
     fn queue(name: std.ffi.CStr, attributes: Option<Obj>) -> Obj = "dispatch_queue_create";
+    fn queue_attr_qos(attr: Option<Obj>, qos_class: u32, rel_prio: i32) -> Obj = "dispatch_queue_attr_make_with_qos_class";
+    fn set_qos(qos_class: u32, rel_prio: i32) -> i32 = "pthread_set_qos_class_self_np";
     fn sync(q: Obj, b: objc.OnceBlock<fn() -> ()>) = "dispatch_sync";
 
     fn poll(@ptr mut fds: [u64], count: u32, ms: i32) -> i32 = "poll";
@@ -115,9 +120,12 @@ const PORT: u32 = 1024
 
 /// Boots a VM and answers the socket to the program inside it.
 pub fn boot(m: Machine) -> i32 needs { wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
+    // Keep detached workspaces at interactive priority so macOS does not demote vCPUs.
+    let _ = Mac.set_qos(0x21, 0)
+    let _ = Mac.begin_activity(Mac.proc_info(Mac.c_proc_info()), 0x0000_00FF_00EF_FFFF, ns("boxcrane vm"))
     let loader = Mac.loader(Mac.alloc(Mac.c_loader()), Mac.url(Mac.c_url(), ns(m.kernel)))
     Mac.set_ramdisk(loader, Mac.url(Mac.c_url(), ns(m.ramdisk)))
-    Mac.set_command_line(loader, ns("console=hvc0 quiet loglevel=1 panic=1 rdinit=/init"))
+    Mac.set_command_line(loader, ns("console=hvc0 quiet loglevel=1 panic=1 rdinit=/init audit=0 selinux=0 rcupdate.rcu_expedited=1"))
 
     // The console: the guest writes one letter there once it listens.
     let ends: [i32; 2] = [0, 0]
@@ -129,8 +137,9 @@ pub fn boot(m: Machine) -> i32 needs { wire.Sockets, Mac, objc.BlockRuntime, std
         Mac.alloc(Mac.c_port_attachment()), Mac.handle(Mac.alloc(Mac.c_handle()), silence[0]), Mac.handle(Mac.alloc(Mac.c_handle()), ends[1]),
     ))
 
-    // Only disposable clones may ignore guest flushes.
-    let .Some(image) = Mac.image(Mac.alloc(Mac.c_image()), Mac.url(Mac.c_url(), ns(m.disk)), false, 2, if m.save { 1 } else { 3 }, .None) else {
+    // Persistent disks use fsync (2) so guest barriers sync to the drive without
+    // APFS F_FULLFSYNC stalls; disposable clones ignore guest flushes (3).
+    let .Some(image) = Mac.image(Mac.alloc(Mac.c_image()), Mac.url(Mac.c_url(), ns(m.disk)), false, 2, if m.save { 2 } else { 3 }, .None) else {
         fail Failure { message: "cannot use the disk ${m.disk}" }
     }
 
@@ -155,7 +164,7 @@ pub fn boot(m: Machine) -> i32 needs { wire.Sockets, Mac, objc.BlockRuntime, std
         Mac.set_network(config, list(net))
     }
     if !Mac.validate(config, .None) { fail Failure { message: "invalid VM configuration, check RAM, CPU count and boot files" } }
-    let queue = Mac.queue(c"boxcrane.vm", .None)
+    let queue = Mac.queue(c"boxcrane.vm", .Some(Mac.queue_attr_qos(.None, 0x21, 0)))
     let vm = Mac.vm(Mac.alloc(Mac.c_vm()), config, queue)
     let console = ends[1]
     let go = Mac.once() { start_on_queue(vm, console) }
