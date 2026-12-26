@@ -1,0 +1,215 @@
+/// The program: what this process was started for, and the layers that reach the
+/// real world.
+namespace boxcrane
+
+/// One of our environment variables, also under its earlier name. The one that
+/// turns off recording must not stop working because of a new name.
+priv fn setting(name: str) -> str needs { std.sys.Env } {
+    for prefix in ["BOXCRANE_", "LAZYCONTAINER_"] {
+        let value = (std.sys.Env.var("$prefix$name") ?? "").trim()
+        if !value.is_empty() { return value.clone() }
+    }
+    ""
+}
+
+/// Guesses which agent is asking, so that its sandboxes carry its name.
+priv fn owner() -> str needs { std.sys.Env } {
+    let chosen = setting("OWNER")
+    if !chosen.is_empty() { return chosen }
+    for (variable, name) in [("CLAUDECODE", "claude-code"), ("CODEX_SANDBOX", "codex"), ("CURSOR_AGENT", "cursor"), ("GEMINI_CLI", "gemini-cli")] {
+        if !(std.sys.Env.var(variable) ?? "").is_empty() { return name.clone() }
+    }
+    std.sys.Env.var("USER") ?? ""
+}
+
+const ON_SIGNAL: u64 = 1
+const ON_INPUT: u64 = 2
+const ON_DONE: u64 = 3
+
+/// Runs a command that has something to clean up. Ctrl-C and a polite request to
+/// stop end it early, and it still cleans up.
+priv fn guarded(args: Vec<str>, who: Person) -> u8
+    needs { Cli, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals, std.sys.Poll, Account, Journal, Reach, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
+    defer std.sys.Signals.close(move signals) ?? ()
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: ON_SIGNAL }, std.sys.Interest.of(.Readable))?
+    }
+    let waker = poll.waker(std.sys.Token { raw: ON_DONE })?
+    defer std.sys.Waker.release(move waker)
+    let desk = Shared.new_mutex<Desk>(Desk {})
+    defer Shared.release_mutex(move desk)
+    let seq = desk.with_mutex { mut d => d.open(Slip { seq: 0 }) }
+    let ready: Vec<std.sys.PollEvent> = []
+    scope {
+        let job = fork {
+            defer waker.wake()
+            provide { Halt.On(desk.share(), seq) } { run(args, who)? }
+        }
+        loop {
+            ready.clear()
+            // Without a way to wait, the job itself is still joined below.
+            if (try std.sys.Poll.wait(mut poll, mut ready, .None)).is_err() { break }
+            let done = false
+            for event in ready {
+                if event.token.raw == ON_DONE { done = true }
+                if event.token.raw == ON_SIGNAL {
+                    let _ = try std.sys.Signals.try_recv(signals)
+                    desk.with_mutex { mut d => for s in mut d.slips { s.halted = true } }
+                }
+            }
+            if done { break }
+        }
+        std.tasks.Task.join(move job)?
+    }
+}
+
+/// Standard input, read a line at a time.
+pub struct Inbox {
+    poll: std.sys.Poller
+    buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Where in the buffer the next line starts, and how far it was searched.
+    from: u64 = 0
+    seen: u64 = 0
+    ended: bool = false
+}
+
+priv fn Inbox.line(mut i: Inbox) -> Option<str> {
+    while i.seen < i.buffer.len() {
+        if i.buffer.view_of()[i.seen] == '\n' {
+            let line = std.sys.decode_utf8_lossy(i.buffer.view_of()[i.from..i.seen].to_vec())
+            i.seen += 1
+            i.from = i.seen
+            if i.from == i.buffer.len() {
+                i.buffer.clear()
+                i.from = 0
+                i.seen = 0
+            }
+            return .Some(line)
+        }
+        i.seen += 1
+    }
+    if !i.ended || i.from == i.buffer.len() { return .None }
+    let rest = std.sys.decode_utf8_lossy(i.buffer.view_of()[i.from..i.buffer.len()].to_vec())
+    i.from = i.buffer.len()
+    .Some(rest)
+}
+
+/// Lines of standard input, until it ends or a signal asks this process to stop.
+pub layer Lines.Stdin(move inbox: Shared<Mutex<Inbox>>): Lines needs { std.sys.Stdio, std.sys.Poll } {
+    fn next() -> Option<str> {
+        inbox.with_mutex { mut i =>
+            let ready: Vec<std.sys.PollEvent> = []
+            loop {
+                if i.line() is .Some(line) { break .Some(line) }
+                if i.ended { break .None }
+                ready.clear()
+                if (try std.sys.Poll.wait(mut i.poll, mut ready, .None)).is_err() { break .None }
+                let stop = false
+                let input = false
+                for event in ready {
+                    if event.token.raw == ON_SIGNAL { stop = true }
+                    if event.token.raw == ON_INPUT { input = true }
+                }
+                if stop { break .None }
+                if input && (std.sys.Stdio.read_in_max(mut i.buffer, 65_536) ?? 0) == 0 { i.ended = true }
+            }
+        }
+    }
+}
+
+priv fn run_mcp(args: Vec<str>, who: Person) -> u8
+    needs { Cli, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals, std.sys.Poll, Account, Journal, Reach, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
+    let known: Vec<Flag> = [
+        Flag { name: "json", help: "answer in JSON" },
+        Flag { name: "read-only", help: "offer only tools that change nothing" },
+        Flag { name: "sandbox-only", help: "offer only the sandbox tools" },
+    ]
+    let given = read_options(args, known, "mcp")?
+    if given.help {
+        say(help_text("mcp", "[--read-only | --sandbox-only]", known))?
+        return 0
+    }
+    if !given.arguments.is_empty() { fail invalid("unexpected argument \"${given.arguments[0]}\"") }
+    if who.in_tty {
+        std.sys.Stdio.eprintln("This speaks MCP on standard input, for an agent to start. To add it to Claude Code:\n\n  claude mcp add boxcrane -- boxcrane mcp")
+        return 0
+    }
+    let poll = std.sys.Poll.open()?
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
+    defer std.sys.Signals.close(move signals) ?? ()
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: ON_SIGNAL }, std.sys.Interest.of(.Readable))?
+    }
+    std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: ON_INPUT }, std.sys.Interest.of(.Readable))?
+    let inbox = Shared.new_mutex<Inbox>(Inbox { poll: move poll })
+    let offer = Offer {
+        version: VERSION, read_only: given.on("read-only"), sandbox_only: given.on("sandbox-only"),
+        owner: who.owner.clone(), keep_owner: who.keep_owner,
+    }
+    provide { Lines.Stdin(move inbox), Wire.Stdout(Shared.new_mutex<u64>(0)) } { serve(offer) }
+    0
+}
+
+/// Whether a command makes or changes something that must not be left half done.
+priv fn needs_guard(args: Vec<str>) -> bool {
+    args[0] == "wait" || args[0] == "sandbox" && args.len() > 1 && (args[1] == "run" || args[1] == "create" || args[1] == "exec" || args[1] == "shell")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, Cli.Live, Reach.Live } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--demo" {
+            return provide { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } { open(demo_fleet()) }
+        }
+        if !args.is_empty() && (args[0] == "--version" || args[0] == "-v") {
+            std.sys.Stdio.write_out("boxcrane $VERSION\n") ?? ()
+            return 0
+        }
+        if !args.is_empty() && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+            std.sys.Stdio.write_out(usage()) ?? ()
+            return 0
+        }
+        // --json may also come before the command.
+        if args.len() > 1 && args[0].starts_with("-") {
+            let option = args[0].clone()
+            args[0] = args[1].clone()
+            args[1] = option
+        }
+        let who = Person {
+            owner: owner(), keep_owner: !setting("OWNER").is_empty(),
+            in_tty: std.sys.Stdio.is_tty(0), out_tty: std.sys.Stdio.is_tty(1),
+        }
+        let home = std.sys.Env.var("HOME") ?? ""
+        let journal = if setting("NO_ACTIVITY").is_empty() { "${settings_folder(home)}/activity.jsonl" } else { "" }
+        provide { Journal.File(move journal), Account.Live(move home) } {
+            try {
+                if args.is_empty() {
+                    let found = provide { Halt.Never } { list()? }
+                    provide { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } { open(Fleet { containers: found }) }
+                } else if args[0] == "mcp" {
+                    run_mcp(args.slice(1, args.len()), who)?
+                } else if needs_guard(args) {
+                    guarded(args, who)?
+                } else {
+                    provide { Halt.Never } { run(args, who)? }
+                }
+            } catch {
+                Failure { code, message, hint } => report(Failure { code, message, hint }, wants_json(args)),
+                std.sys.IoError { .. } => report(failed("this process cannot wait for signals"), wants_json(args)),
+            }
+        }
+    }
+}
+
+priv fn report(f: Failure, json: bool) -> u8 needs { std.sys.Stdio } {
+    if json {
+        std.sys.Stdio.eprintln("{\"error\":${std.json.encode(f)}}")
+    } else {
+        std.sys.Stdio.eprintln("boxcrane: ${f.message}")
+        if !f.hint.is_empty() { std.sys.Stdio.eprintln(f.hint) }
+    }
+    f.exit()
+}

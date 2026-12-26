@@ -1,0 +1,158 @@
+namespace boxcrane
+
+bundle Quiet = { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, Account.Fake, Reach.Fake, Journal.Off, std.tasks.Tasks.Deterministic }
+
+priv fn world(w: World) -> Shared<Mutex<World>> { Shared.new_mutex<World>(w.clone()) }
+priv fn web() -> FakeContainer { FakeContainer { name: "web", port: 80 } }
+
+test "a sandbox lives, runs a command and is deleted" {
+    let w = world(World { containers: [web()], exec: Ran { code: 3, out: "hi\n" } })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        let made = create_sandbox(SandboxRequest { purpose: "two\n  words", offline: true }, "tester")?
+        assert made.name.starts_with("sbx-") && made.address == "10.0.0.2" && made.workdir == "/"
+        let label = sandboxes()?[0].sandbox ?? SandboxLabel {}
+        assert label.owner == "tester" && label.purpose == "two words"
+        let result = exec_sandbox(ExecRequest { name: made.name.clone(), script: "x" }, "tester")?
+        assert result.exit_code == 3 && result.stdout == "hi\n" && result.timed_out is .None
+        delete_sandbox(made.name)?
+        assert [c.name.clone() for c in list()?] == ["web"]
+    }
+}
+
+test "sandbox commands refuse other containers" {
+    let w = world(World { containers: [web()] })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        assert (try delete_sandbox("web")) is .Err(f) && f.code == "not_a_sandbox"
+        assert (try exec_sandbox(ExecRequest { name: "web", script: "x" }, "")) is .Err(f) && f.code == "not_a_sandbox"
+        assert (try write_file("web", "/x", .Text("y"))) is .Err(f) && f.code == "not_a_sandbox"
+        assert (try snapshot_sandbox("web", "")) is .Err(f) && f.code == "not_a_sandbox"
+        assert (try delete_sandbox("nope")) is .Err(f) && f.code == "not_found" && f.hint == "Containers: web"
+    }
+    w.with_mutex { mut x => assert x.called("delete") + x.called("exec") + x.called("commit") == 0 }
+}
+
+test "requests that cannot be right never reach the CLI" {
+    let w = world(World {})
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        let bad: Vec<SandboxRequest> = [
+            SandboxRequest { ttl_ms: 10 }, SandboxRequest { ttl_ms: DAY_MS + 1 }, SandboxRequest { name: "Bad Name" },
+            SandboxRequest { env: ["X"] }, SandboxRequest { env: ["=X"] }, SandboxRequest { mounts: ["/nope"] },
+        ]
+        for request in bad { assert (try create_sandbox(request, "")) is .Err(f) && f.code == "invalid" }
+        assert (try run_sandbox(SandboxRequest {}, ExecRequest {}, "")) is .Err(f) && f.code == "invalid"
+        assert (try run_sandbox(SandboxRequest {}, ExecRequest { script: "a", command: ["b"] }, "")) is .Err(f) && f.code == "invalid"
+    }
+    w.with_mutex { mut x => assert x.called("run") == 0 }
+}
+
+test "a one-off sandbox goes, whatever happens to its command" {
+    for halted in [false, true] {
+        let w = world(World { slow_exec: true })
+        defer Shared.release_mutex(move w)
+        let clean = provide { Quiet, Cli.Fake(w.share()) } {
+            if halted {
+                provide { Halt.Asked } { (try run_sandbox(SandboxRequest {}, ExecRequest { script: "x" }, "")) is .Err(f) && f.message == "cancelled" }
+            } else {
+                provide { Halt.Never } { run_sandbox(SandboxRequest {}, ExecRequest { script: "x" }, "")?.timed_out is .Some(_) }
+            }
+        }
+        assert clean
+        w.with_mutex { mut x => assert x.containers.is_empty() }
+    }
+}
+
+test "giving up while the VM boots leaves nothing" {
+    let w = world(World { slow_run: true })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Asked, Cli.Fake(w.share()) } { assert (try create_sandbox(SandboxRequest {}, "")).is_err() }
+    w.with_mutex { mut x => assert x.called("run") == 1 && x.containers.is_empty() }
+}
+
+test "a command that runs out of time is stopped inside the VM too" {
+    let w = world(World { slow_exec: true })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        let made = create_sandbox(SandboxRequest {}, "")?
+        let result = exec_sandbox(ExecRequest { name: made.name.clone(), script: "sleep 99" }, "")?
+        assert result.exit_code == 124 && result.timed_out is .Some(_)
+    }
+    w.with_mutex { mut x => assert x.called("exec") == 2 && x.calls[x.calls.len() - 1].contains("BOXCRANE_RUN=") }
+}
+
+test "sandboxes past their time are removed from outside" {
+    let late = FakeContainer { name: "late" }
+    late.labels.insert(LABEL_SANDBOX.clone(), "true")
+    late.labels.insert(LABEL_EXPIRES.clone(), "1969-12-31T23:00:00Z")
+    let w = world(World { containers: [web(), late] })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } { assert list()?.len() == 1 }
+    w.with_mutex { mut x => assert x.called("delete --force late") == 1 && x.called("delete") == 1 }
+}
+
+test "deleting mine leaves others" {
+    let w = world(World { containers: [web()] })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        create_sandbox(SandboxRequest { name: "a" }, "me")?
+        create_sandbox(SandboxRequest { name: "b" }, "you")?
+        assert delete_sandboxes("me")? == ["a"]
+        assert delete_sandboxes("")? == ["b"]
+        assert list()?.len() == 1
+    }
+}
+
+test "a snapshot never replaces an image" {
+    let w = world(World { images: ["taken"] })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        create_sandbox(SandboxRequest { name: "a" }, "")?
+        assert (try snapshot_sandbox("a", "taken")) is .Err(f) && f.code == "invalid"
+        assert snapshot_sandbox("a", "free")? == "free"
+        assert snapshot_sandbox("a", "")?.starts_with("sandbox/a:")
+    }
+    w.with_mutex { mut x => assert x.called("commit") == 2 }
+}
+
+@target(os: "macos")
+test "the home folder is protected whatever it is called" {
+    provide { std.sys.Host, Account.Live("/tmp") } {
+        for path in ["/", "/Users", "/tmp", "/private"] { assert protected(path) }
+        assert protected(Account.home())
+        assert !protected("/usr/bin")
+        assert protected("/there/is/nothing/here")
+    }
+}
+
+@target(os: "macos")
+test "mounts are made absolute, and never the home folder" {
+    provide { std.sys.Host, Account.Fake } {
+        let good = resolve_mounts(["/usr/bin:ro", "/usr/lib:/lib"])?
+        assert good.list == ["/usr/bin:/workspace:ro", "/usr/lib:/lib"] && good.workdir == "/workspace"
+        for spec in ["/", "/Users", "/Users:/x:ro", "/usr/../Users"] {
+            assert (try resolve_mounts([spec.clone()])) is .Err(f) && f.message.starts_with("refusing to mount")
+        }
+        for spec in ["/nope", "~", "/usr:relative"] { assert (try resolve_mounts([spec.clone()])) is .Err(f) && f.code == "invalid" }
+        assert (try resolve_mounts(["/usr/bin", "/usr/lib"])) is .Err(f) && f.hint == "Write it as host:guest"
+    }
+}
+
+test "endless output stays small and keeps both ends" {
+    let c = Clip { limit: 100 }
+    c.add("start ")
+    for _ in 0..50_000 { c.add("äöü middle ") }
+    c.add(" end")
+    assert c.tail.len() < 10_000
+    let text = c.text()
+    assert text.starts_with("start ") && text.ends_with(" end") && text.contains("bytes left out") && !text.contains("\u{FFFD}")
+    let short = Clip { limit: 100 }
+    short.add("all of it")
+    assert short.text() == "all of it" && !short.cut()
+}
+
+test "one line" {
+    assert one_line("  a \n\t b  ", 10) == "a b"
+    assert one_line("äbcdef", 3) == "äbc"
+}

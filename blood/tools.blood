@@ -1,0 +1,325 @@
+/// What the MCP server offers: the tools, their arguments and what each one does.
+namespace boxcrane
+
+/// One tool. `input` is its JSON schema.
+pub struct Tool {
+    pub name: str
+    pub title: str
+    pub description: str
+    pub input: str
+    pub read_only: bool = false
+    /// Acts on sandboxes only.
+    pub sandbox: bool = false
+}
+
+pub fn quote(text: str) -> str { std.json.encode(text) }
+
+priv fn prop(name: str, kind: str, description: str) -> str {
+    "${quote(name)}:{\"type\":\"$kind\",\"description\":${quote(description)}}"
+}
+priv fn text(name: str, description: str) -> str { prop(name, "string", description) }
+priv fn flag(name: str, description: str) -> str { prop(name, "boolean", description) }
+priv fn number(name: str, description: str) -> str {
+    "${quote(name)}:{\"type\":\"integer\",\"minimum\":0,\"description\":${quote(description)}}"
+}
+priv fn texts(name: str, description: str) -> str {
+    "${quote(name)}:{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":${quote(description)}}"
+}
+
+priv fn object(props: Vec<str>, required: Vec<str> = []) -> str {
+    let must = if required.is_empty() { "" } else { ",\"required\":${std.json.encode(required)}" }
+    "{\"type\":\"object\",\"properties\":{${std.text.join(props, ",")}},\"additionalProperties\":false$must}"
+}
+
+priv fn sandbox_props() -> Vec<str> {
+    [
+        text("image", "Image to start from. Default $DEFAULT_IMAGE. Pick one with the tools you need, such as python:3.13-slim or node:22"),
+        texts("mounts", "Folders to share, as absolute HOST[:GUEST][:ro]. The first goes to /workspace, which is also where commands start. Changes there are real changes on the Mac unless you add :ro"),
+        texts("env", "Environment variables as KEY=VALUE"),
+        number("cpus", "Number of CPUs"),
+        text("memory", "Memory limit, such as 2G"),
+        flag("offline", "Cut off all networking. Use it for code you do not trust"),
+        text("purpose", "A few words on what this is for. The person at the Mac sees it"),
+    ]
+}
+
+priv fn exec_props() -> Vec<str> {
+    [
+        text("script", "Shell script to run with sh -c. Use this for pipes, && and redirects"),
+        texts("command", "Or a program and its arguments, run without a shell"),
+        text("stdin", "Text to send to standard input"),
+        number("timeoutSeconds", "Stop the command after this long. Default 120"),
+    ]
+}
+
+priv fn both(move first: Vec<str>, move second: Vec<str>) -> Vec<str> {
+    first.append_move(move second)
+    first
+}
+
+pub fn tools() -> Vec<Tool> {
+    [
+        Tool {
+            name: "fleet_status", title: "Fleet status", read_only: true, input: object([]),
+            description: "Every container with its state, address, ports, CPU and memory, plus disk use. Takes about two seconds.",
+        },
+        Tool {
+            name: "container_logs", title: "Container logs", read_only: true,
+            description: "The last lines a container printed, optionally only those matching a pattern.",
+            input: object([
+                text("name", "Container name"),
+                number("tail", "How many lines to read from the end. Default 100"),
+                text("grep", "Keep only lines matching this regular expression"),
+                flag("boot", "Read the VM's boot log instead"),
+            ], ["name"]),
+        },
+        Tool {
+            name: "container_diagnose", title: "Diagnose a container", read_only: true,
+            description: "Find out why a container misbehaves. Checks its state, errors in its output, memory, and whether anything answers on its ports, and suggests fixes.",
+            input: object([text("name", "Container name")], ["name"]),
+        },
+        Tool {
+            name: "container_wait", title: "Wait for a container", read_only: true,
+            description: "Block until one condition holds: a state, an open port, an HTTP path that answers, or a log line. Use it instead of sleeping.",
+            input: object([
+                text("name", "Container name"),
+                "\"state\":{\"type\":\"string\",\"enum\":[\"running\",\"stopped\"],\"description\":\"Wait for this state\"}",
+                number("port", "Wait until this container port accepts connections"),
+                text("http", "Wait until this path answers with a status below 500, such as /health"),
+                text("log", "Wait for a log line matching this regular expression"),
+                number("timeoutSeconds", "Give up after this long. Default 60"),
+            ], ["name"]),
+        },
+        Tool {
+            name: "container_control", title: "Start, stop or restart",
+            description: "Start, stop or restart an existing container. This affects containers the person made, so do it only when asked to.",
+            input: object([
+                text("name", "Container name"),
+                "\"action\":{\"type\":\"string\",\"enum\":[\"start\",\"stop\",\"restart\"]}",
+            ], ["name", "action"]),
+        },
+        Tool {
+            name: "sandbox_run", title: "Run once in a fresh sandbox", sandbox: true,
+            description: "Run one command in a new Linux VM and delete the VM afterwards. The quickest way to run code safely. Needs script or command.",
+            input: object(both(exec_props(), sandbox_props())),
+        },
+        Tool {
+            name: "sandbox_create", title: "Create a sandbox", sandbox: true,
+            description: "Start a Linux VM that stays up for several commands. It boots in about half a second once the image is on this Mac, and deletes itself when it expires.",
+            input: object(both(sandbox_props(), [
+                text("name", "Name to use instead of a generated one"),
+                number("ttlMinutes", "Delete it after this many minutes. Default 60, at most 1440"),
+            ])),
+        },
+        Tool {
+            name: "sandbox_exec", title: "Run in a sandbox", sandbox: true,
+            description: "Run a command in a sandbox and get its exit code and output. Files and installed packages stay for the next command; the working folder and variables do not. Needs script or command.",
+            input: object(both(exec_props(), [
+                text("sandbox", "Sandbox name"),
+                text("workdir", "Folder to run in"),
+                texts("env", "Environment variables as KEY=VALUE"),
+            ]), ["sandbox"]),
+        },
+        Tool {
+            name: "sandbox_write_file", title: "Write a file", sandbox: true,
+            description: "Write a text file into a sandbox, creating its folder.",
+            input: object([text("sandbox", "Sandbox name"), text("path", "Absolute path"), text("content", "The whole file")], ["sandbox", "path", "content"]),
+        },
+        Tool {
+            name: "sandbox_read_file", title: "Read a file", sandbox: true, read_only: true,
+            description: "Read a text file from a sandbox.",
+            input: object([
+                text("sandbox", "Sandbox name"), text("path", "Path of the file"),
+                number("maxBytes", "Read at most this much. Default 65536"),
+            ], ["sandbox", "path"]),
+        },
+        Tool {
+            name: "sandbox_snapshot", title: "Snapshot a sandbox", sandbox: true,
+            description: "Save a sandbox's filesystem as an image. Create new sandboxes from it to try several things from the same starting point, or to skip installing packages again. Mounted folders are not included.",
+            input: object([
+                text("sandbox", "Sandbox name"),
+                text("image", "Image name to save as. A name is made up if you leave it out"),
+            ], ["sandbox"]),
+        },
+        Tool {
+            name: "sandbox_list", title: "List sandboxes", sandbox: true, read_only: true, input: object([]),
+            description: "Sandboxes that exist now, who made them and when they expire.",
+        },
+        Tool {
+            name: "sandbox_delete", title: "Delete a sandbox", sandbox: true,
+            description: "Delete a sandbox now instead of waiting for it to expire. Refuses anything that is not a sandbox.",
+            input: object([text("sandbox", "Sandbox name")], ["sandbox"]),
+        },
+    ]
+}
+
+/// The answer to `tools/list`.
+pub fn describe(offered: Vec<Tool>) -> str {
+    let out: Vec<str> = []
+    for t in offered {
+        // Sandboxes are disposable, so losing one is not destructive.
+        out.push("{\"name\":${quote(t.name)},\"title\":${quote(t.title)},\"description\":${quote(t.description)},\"inputSchema\":${t.input},\"annotations\":{\"readOnlyHint\":${t.read_only},\"destructiveHint\":${!t.read_only && !t.sandbox},\"openWorldHint\":false}}")
+    }
+    "{\"tools\":[${std.text.join(out, ",")}]}"
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct NoInput {}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct NameInput { name: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LogsInput { name: str = "", tail: u64 = 0, grep: str = "", boot: bool = false }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct WaitInput { name: str = "", state: str = "", port: u16 = 0, http: str = "", log: str = "", timeout_seconds: u64 = 0 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ControlInput { name: str = "", action: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct RunInput {
+    image: str = "", mounts: Vec<str> = [], env: Vec<str> = [], cpus: u64 = 0, memory: str = "", offline: bool = false, purpose: str = "",
+    command: Vec<str> = [], script: str = "", stdin: str = "", timeout_seconds: u64 = 0,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct CreateInput {
+    name: str = "", image: str = "", mounts: Vec<str> = [], env: Vec<str> = [], cpus: u64 = 0, memory: str = "",
+    ttl_minutes: u64 = 0, offline: bool = false, purpose: str = "",
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct ExecInput {
+    sandbox: str = "", command: Vec<str> = [], script: str = "", stdin: str = "", workdir: str = "", env: Vec<str> = [], timeout_seconds: u64 = 0,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields, rename_all: "camelCase")
+priv struct FileInput { sandbox: str = "", path: str = "", content: str = "", max_bytes: u64 = 0, image: str = "" }
+
+@derive(std.Json)
+priv struct Wrote { bytes: u64, path: str, sandbox: str }
+
+@derive(std.Json)
+pub struct ReadAnswer { pub content: str, pub path: str, pub sandbox: str, pub truncated: bool }
+
+@derive(std.Json)
+pub struct SnapshotAnswer { pub image: str, pub sandbox: str }
+
+@derive(std.Json)
+priv struct SandboxesAnswer { sandboxes: Vec<Container> }
+
+@derive(std.Json)
+priv struct Deleted { deleted: str }
+
+/// Unknown arguments are an error, so a misspelled option is not silently ignored.
+priv fn read_input<T: std.Json>(arguments: str) -> T fails { Failure } {
+    std.json.decode<T>(if arguments.is_empty() || arguments == "null" { "{}" } else { arguments }) catch {
+        std.json.Bad { field, expected, .. } => {
+            let name = field ?? "the arguments"
+            if expected == "a known field" { fail invalid("unknown field \"$name\"") }
+            fail invalid("$name should be ${if expected == "str" { "text" } else { expected }}")
+        },
+    }
+}
+
+/// Only the arguments a tool describes may be given to it.
+priv fn only(arguments: str, allowed: Vec<str>) fails { Failure } {
+    if arguments.is_empty() || arguments == "null" { return }
+    let c = std.json.Cursor.new(arguments)
+    loop {
+        let next: Option<std.json.Field> = c.next_field() catch { std.json.Bad { .. } => fail invalid("the arguments are not an object") }
+        let .Some(field) = next else { return }
+        let name = std.sys.decode_utf8_lossy(field.key_raw.to_vec()).replace("\"", "").clone()
+        if !allowed.contains(name) { fail invalid("unknown field \"$name\"") }
+    }
+}
+
+const MINUTE_MS: u64 = 60_000
+
+priv fn stdin_of(text: str) -> Input { if text.is_empty() { .Nothing } else { .Text(text.clone()) } }
+
+/// Does what one tool does and answers in JSON.
+pub fn call_tool(name: str, arguments: str, owner: str) -> str needs { Cli, Halt, std.sys.Clock, std.sys.Random, std.sys.Fs, Account, Journal, Reach, std.tasks.Tasks } fails { Failure } {
+    match name {
+        "fleet_status" => {
+            let _ = read_input<NoInput>(arguments)?
+            std.json.encode(status()?)
+        },
+        "container_logs" => {
+            let i = read_input<LogsInput>(arguments)?
+            std.json.encode(logs(LogsRequest { name: i.name, tail: i.tail, grep: i.grep, boot: i.boot })?)
+        },
+        "container_diagnose" => std.json.encode(diagnose(read_input<NameInput>(arguments)?.name)?),
+        "container_wait" => {
+            let i = read_input<WaitInput>(arguments)?
+            std.json.encode(wait(WaitRequest { name: i.name, state: i.state, port: i.port, http: i.http, log: i.log, timeout_ms: i.timeout_seconds * 1000 })?)
+        },
+        "container_control" => {
+            let i = read_input<ControlInput>(arguments)?
+            std.json.encode(control(i.name, i.action)?)
+        },
+        "sandbox_run" => {
+            let i = read_input<RunInput>(arguments)?
+            let timeout = if i.timeout_seconds == 0 { 120_000 } else { i.timeout_seconds * 1000 }
+            let create = SandboxRequest {
+                image: i.image, mounts: i.mounts, env: i.env, cpus: i.cpus, memory: i.memory, offline: i.offline, purpose: i.purpose,
+                // The VM only has to outlive its one command.
+                ttl_ms: std.num.min(timeout + MINUTE_MS, DAY_MS),
+            }
+            std.json.encode(run_sandbox(create, ExecRequest { command: i.command, script: i.script, input: stdin_of(i.stdin), timeout_ms: timeout }, owner)?)
+        },
+        "sandbox_create" => {
+            let i = read_input<CreateInput>(arguments)?
+            std.json.encode(create_sandbox(SandboxRequest {
+                name: i.name, image: i.image, mounts: i.mounts, env: i.env, cpus: i.cpus, memory: i.memory,
+                ttl_ms: i.ttl_minutes * MINUTE_MS, offline: i.offline, purpose: i.purpose,
+            }, owner)?)
+        },
+        "sandbox_exec" => {
+            let i = read_input<ExecInput>(arguments)?
+            std.json.encode(exec_sandbox(ExecRequest {
+                name: i.sandbox, command: i.command, script: i.script, input: stdin_of(i.stdin), workdir: i.workdir, env: i.env,
+                timeout_ms: i.timeout_seconds * 1000,
+            }, owner)?)
+        },
+        "sandbox_write_file" => {
+            only(arguments, ["sandbox", "path", "content"])?
+            let i = read_input<FileInput>(arguments)?
+            write_file(i.sandbox, i.path, .Text(i.content.clone()))?
+            std.json.encode(Wrote { bytes: i.content.len(), path: i.path.clone(), sandbox: i.sandbox.clone() })
+        },
+        "sandbox_read_file" => {
+            only(arguments, ["sandbox", "path", "maxBytes"])?
+            let i = read_input<FileInput>(arguments)?
+            let got = read_file(i.sandbox, i.path, i.max_bytes)?
+            std.json.encode(ReadAnswer { content: got.content.clone(), path: i.path.clone(), sandbox: i.sandbox.clone(), truncated: got.truncated })
+        },
+        "sandbox_snapshot" => {
+            only(arguments, ["sandbox", "image"])?
+            let i = read_input<FileInput>(arguments)?
+            std.json.encode(SnapshotAnswer { image: snapshot_sandbox(i.sandbox, i.image)?, sandbox: i.sandbox.clone() })
+        },
+        "sandbox_list" => {
+            let _ = read_input<NoInput>(arguments)?
+            std.json.encode(SandboxesAnswer { sandboxes: sandboxes()? })
+        },
+        "sandbox_delete" => {
+            only(arguments, ["sandbox"])?
+            let i = read_input<FileInput>(arguments)?
+            delete_sandbox(i.sandbox)?
+            std.json.encode(Deleted { deleted: i.sandbox.clone() })
+        },
+        _ => fail invalid("unknown tool \"$name\""),
+    }
+}
