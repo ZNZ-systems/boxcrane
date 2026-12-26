@@ -145,7 +145,7 @@ func render(p page, look, mark, body string) string {
 %[9]s</article>
 </main>
 <footer>
-  <a href="../">Try boxcrane in your browser</a>
+  <a href="../#dashboard">Try the dashboard in your browser</a>
   <a href="../%[4]s">This page as Markdown</a>
 </footer>
 </body>
