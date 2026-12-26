@@ -154,7 +154,7 @@ func TestUpAllOrdersDependenciesFirst(t *testing.T) {
 		{Name: "api", Image: "api", DependsOn: []string{"db"}},
 		{Name: "db", Image: "postgres"},
 	}}
-	ordered := project.orderedServices()
+	ordered := project.Ordered()
 	var names []string
 	for _, s := range ordered {
 		names = append(names, s.Name)
@@ -174,7 +174,7 @@ func TestOrderedServicesToleratesCycles(t *testing.T) {
 		{Name: "a", DependsOn: []string{"b"}},
 		{Name: "b", DependsOn: []string{"a"}},
 	}}
-	if got := len(project.orderedServices()); got != 2 {
+	if got := len(project.Ordered()); got != 2 {
 		t.Fatalf("cycle should not drop services, got %d", got)
 	}
 }

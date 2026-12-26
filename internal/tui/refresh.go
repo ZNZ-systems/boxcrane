@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/pzep1/lazycontainer/internal/compose"
 	"github.com/pzep1/lazycontainer/internal/containercli"
+	"github.com/pzep1/lazycontainer/internal/ops"
 )
 
 const (
@@ -44,6 +46,7 @@ type snapshotMsg struct {
 	project          compose.Project
 	projectErr       error
 	stats            []containercli.Stat
+	activity         []ops.Activity
 	err              error
 	updated          time.Time
 }
@@ -93,7 +96,7 @@ func (m Model) snapshotCmd(includeSlow bool) tea.Cmd {
 		systemDNS:        m.systemDNS,
 		systemProperties: m.systemProperties,
 	}
-	loadProject := m.loadProject
+	loadProject, loadActivity := m.loadProject, m.loadActivity
 	return func() tea.Msg {
 		ctx := context.Background()
 
@@ -146,6 +149,9 @@ func (m Model) snapshotCmd(includeSlow bool) tea.Cmd {
 		// Re-read the Compose file each time so edits apply live.
 		if loadProject != nil {
 			msg.project, msg.projectErr = loadProject()
+		}
+		if loadActivity != nil && slices.ContainsFunc(msg.containers, isSandbox) {
+			msg.activity = loadActivity()
 		}
 		msg.sort()
 		msg.err = joinErrors(errs)
@@ -207,6 +213,7 @@ func (m Model) handleSnapshot(msg snapshotMsg) (tea.Model, tea.Cmd) {
 	m.systemVersions = msg.systemVersions
 	m.systemDNS = msg.systemDNS
 	m.systemProperties = msg.systemProperties
+	m.activity = msg.activity
 	m.project = msg.project
 	m.projectErr = msg.projectErr
 	if msg.stats != nil {

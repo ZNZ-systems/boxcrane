@@ -107,7 +107,7 @@ func (p Project) RestartArgs(service Service) [][]string {
 // dependency order so a service's dependencies start first.
 func (p Project) UpAll() [][]string {
 	var steps [][]string
-	for _, service := range p.orderedServices() {
+	for _, service := range p.Ordered() {
 		steps = append(steps, p.UpArgs(service)...)
 	}
 	return steps
@@ -116,7 +116,7 @@ func (p Project) UpAll() [][]string {
 // DownAll returns every invocation to take the whole project down, in reverse
 // dependency order so dependents stop before their dependencies.
 func (p Project) DownAll() [][]string {
-	ordered := p.orderedServices()
+	ordered := p.Ordered()
 	var steps [][]string
 	for i := len(ordered) - 1; i >= 0; i-- {
 		steps = append(steps, p.DownArgs(ordered[i])...)
@@ -124,11 +124,11 @@ func (p Project) DownAll() [][]string {
 	return steps
 }
 
-// orderedServices returns services topologically sorted by depends_on so
+// Ordered returns services topologically sorted by depends_on so
 // dependencies come first. It is stable (preserves file order among
 // independent services) and tolerant of cycles or unknown deps (it falls back
 // to file order rather than dropping a service).
-func (p Project) orderedServices() []Service {
+func (p Project) Ordered() []Service {
 	index := make(map[string]int, len(p.Services))
 	for i, service := range p.Services {
 		index[service.Name] = i

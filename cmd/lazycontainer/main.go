@@ -1,20 +1,26 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
+	"github.com/pzep1/lazycontainer/internal/activity"
 	"github.com/pzep1/lazycontainer/internal/appmeta"
+	"github.com/pzep1/lazycontainer/internal/cli"
 	"github.com/pzep1/lazycontainer/internal/compose"
 	appconfig "github.com/pzep1/lazycontainer/internal/config"
 	"github.com/pzep1/lazycontainer/internal/containercli"
+	"github.com/pzep1/lazycontainer/internal/ops"
 	"github.com/pzep1/lazycontainer/internal/tui"
 )
 
@@ -25,40 +31,51 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
-	if len(args) > 0 {
-		if len(args) > 1 {
-			fmt.Fprintf(stderr, "%s: unexpected argument %q\n", appmeta.Name, args[1])
-			printUsage(stderr)
-			return 2
-		}
-
-		switch args[0] {
-		case "--help", "-h", "help":
-			printUsage(stdout)
-			return 0
-		case "--version", "-v", "version":
-			fmt.Fprintf(stdout, "%s %s\n", appmeta.Name, version)
-			return 0
-		default:
-			fmt.Fprintf(stderr, "%s: unexpected argument %q\n", appmeta.Name, args[0])
-			printUsage(stderr)
-			return 2
-		}
+	if len(args) == 0 {
+		return runTUI(stderr)
 	}
-
-	return runTUI(stderr)
+	unexpected := args[0]
+	switch args[0] {
+	case "--help", "-h", "help", "--version", "-v", "version":
+		if len(args) > 1 {
+			unexpected = args[1]
+			break
+		}
+		if strings.Contains(args[0], "v") {
+			fmt.Fprintf(stdout, "%s %s\n", appmeta.Name, version)
+		} else {
+			printUsage(stdout)
+		}
+		return 0
+	}
+	if cli.Has(args[0]) {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return cli.Run(ctx, &cli.Env{
+			Stdin: os.Stdin, Stdout: stdout, Stderr: stderr, Ops: cli.NewOps(), Version: version,
+			StdinTTY: cli.IsTerminal(os.Stdin), StdoutTTY: cli.IsTerminal(os.Stdout),
+		}, args)
+	}
+	fmt.Fprintf(stderr, "%s: unexpected argument %q\n", appmeta.Name, unexpected)
+	printUsage(stderr)
+	return 2
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintf(w, `%s - terminal UI for Apple's container CLI
+	fmt.Fprintf(w, `%[1]s: Apple containers, for you and your agents
 
 Usage:
-  %s [--help] [--version]
+  %[1]s            open the interface
+  %[1]s COMMAND    run one of the commands below
 
+Commands:
+`, appmeta.Name)
+	cli.Usage(w)
+	fmt.Fprint(w, `
 Options:
-  --help     Show this help.
-  --version  Print the %s version.
-`, appmeta.Name, appmeta.Name, appmeta.Name)
+  --help       show this help, or a command's options after its name
+  --version    print the version
+`)
 }
 
 func runTUI(stderr io.Writer) int {
@@ -77,6 +94,12 @@ func runTUI(stderr io.Writer) int {
 	opts.ReloadConfig = reloadConfig
 	opts.OpenLinkCommand = openLinkCommand
 	opts.LoadProject = loadProject
+	if journal, err := activity.Default(); err == nil {
+		opts.LoadActivity = func() []ops.Activity {
+			entries, _ := journal.Recent("", 1000)
+			return entries
+		}
+	}
 	program := tea.NewProgram(tui.NewWithOptions(client, opts), tea.WithAltScreen(), tea.WithMouseCellMotion())
 	if _, err := program.Run(); err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", appmeta.Name, err)
