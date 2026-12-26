@@ -18,6 +18,7 @@ type menuItem struct {
 // active resource.
 type actionMenu struct {
 	title  string
+	target target
 	items  []menuItem
 	cursor int
 }
@@ -150,7 +151,7 @@ func (m Model) openActionMenu() (tea.Model, tea.Cmd) {
 		m.statusLine = "no actions for " + resourceLabel(m.active)
 		return m, nil
 	}
-	m.menu = &actionMenu{title: title, items: items}
+	m.menu = &actionMenu{title: title, items: items, target: m.selectedTarget()}
 	return m, nil
 }
 
@@ -177,15 +178,21 @@ func (m Model) handleMenuKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.menu = nil
 			return m, nil
 		}
-		item := m.menu.items[m.menu.cursor]
-		m.menu = nil
-		return m.handleKey(keyMsgFor(item.key))
+		return m.runMenuItem(m.menu.items[m.menu.cursor])
 	}
 	if item, ok := m.menuItemForKey(msg); ok {
-		m.menu = nil
-		return m.handleKey(keyMsgFor(item.key))
+		return m.runMenuItem(item)
 	}
 	return m, nil
+}
+
+func (m Model) runMenuItem(item menuItem) (tea.Model, tea.Cmd) {
+	aimed := m.menu.target
+	m.menu = nil
+	if !m.aim(aimed) {
+		return m, nil
+	}
+	return m.handleKey(keyMsgFor(item.key))
 }
 
 func (m Model) menuItemForKey(msg tea.KeyMsg) (menuItem, bool) {

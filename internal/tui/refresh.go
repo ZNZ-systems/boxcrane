@@ -155,6 +155,9 @@ func (m Model) snapshotCmd(includeSlow bool) tea.Cmd {
 		if loadActivity != nil && slices.ContainsFunc(msg.containers, isSandbox) {
 			msg.activity = loadActivity()
 		}
+		msg.containers = slices.DeleteFunc(slices.Clone(msg.containers), func(c containercli.Container) bool {
+			return ops.Overdue(c, time.Now()) && client.DeleteContainer(ctx, c.Name(), true) == nil
+		})
 		msg.sort()
 		msg.err = joinErrors(errs)
 		msg.updated = time.Now()
@@ -257,6 +260,12 @@ func (m Model) handleSnapshot(msg snapshotMsg) (tea.Model, tea.Cmd) {
 // selectionNames records which resource each panel's cursor is on.
 func (m Model) selectionNames() map[resourceKind]string {
 	names := map[resourceKind]string{}
+	if s, ok := m.selectedService(); ok {
+		names[resourceServices] = s.Name
+	}
+	if r, ok := m.selectedRegistry(); ok {
+		names[resourceRegistries] = r.Name()
+	}
 	if c, ok := m.selectedContainer(); ok {
 		names[resourceContainers] = c.Name()
 	}
@@ -289,16 +298,17 @@ func (m *Model) restoreSelection(names map[resourceKind]string) {
 		}
 	}
 	restore(resourceContainers, &m.containerCursor, m.filteredContainerIndexes(), func(i int) string { return m.containers[i].Name() })
+	restore(resourceServices, &m.serviceCursor, m.filteredServiceIndexes(), func(i int) string { return m.project.Services[i].Name })
+	restore(resourceRegistries, &m.registryCursor, m.filteredRegistryIndexes(), func(i int) string { return m.registries[i].Name() })
 	restore(resourceImages, &m.imageCursor, m.filteredImageIndexes(), func(i int) string { return m.images[i].Name() })
 	restore(resourceVolumes, &m.volumeCursor, m.filteredVolumeIndexes(), func(i int) string { return m.volumes[i].Name() })
 	restore(resourceNetworks, &m.networkCursor, m.filteredNetworkIndexes(), func(i int) string { return m.networks[i].Name() })
 	restore(resourceMachines, &m.machineCursor, m.filteredMachineIndexes(), func(i int) string { return m.machines[i].Name() })
 }
 
+// autoRefreshCmd schedules the next tick. There is one timer, which keeps going
+// while updates are paused, so pausing and resuming cannot add a second.
 func (m Model) autoRefreshCmd() tea.Cmd {
-	if !m.autoRefresh {
-		return nil
-	}
 	interval := m.refreshInterval
 	if interval <= 0 {
 		interval = defaultRefreshInterval
@@ -315,11 +325,8 @@ func (m Model) refreshWithActiveTab(nextTick tea.Cmd) tea.Cmd {
 // handleAutoRefresh starts a background refresh. It never announces itself:
 // data changing on screen is the signal, a flashing status line is noise.
 func (m Model) handleAutoRefresh() (tea.Model, tea.Cmd) {
-	if !m.autoRefresh {
-		return m, nil
-	}
 	nextTick := m.autoRefreshCmd()
-	if m.refreshing || m.confirm != nil || m.prompt != promptNone || m.filtering {
+	if !m.autoRefresh || m.refreshing || m.confirm != nil || m.prompt != promptNone || m.filtering {
 		return m, nextTick
 	}
 	m.refreshing = true
@@ -374,4 +381,31 @@ func (m Model) runningCount() int {
 		}
 	}
 	return n
+}
+
+// target is a resource by name. Lists change while a menu is open, so menus
+// remember what they were opened for and not where it was.
+type target struct {
+	kind resourceKind
+	name string
+}
+
+func (m Model) selectedTarget() target {
+	return target{m.active, m.selectionNames()[m.active]}
+}
+
+// aim selects a target again, and reports whether it still exists.
+func (m *Model) aim(t target) bool {
+	if m.active != t.kind {
+		m.goToResource(t.kind)
+	}
+	if t.name == "" {
+		return true // the section itself, or a single thing such as the builder
+	}
+	m.restoreSelection(map[resourceKind]string{t.kind: t.name})
+	if m.selectionNames()[t.kind] == t.name {
+		return true
+	}
+	m.statusLine = t.name + " is gone"
+	return false
 }

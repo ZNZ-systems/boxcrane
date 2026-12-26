@@ -101,6 +101,11 @@ func New() *Client {
 		port(8000, 8000)(k)
 		k.InitProcess = containercli.InitProcess{Executable: "/app/api", Arguments: []string{"--listen", "0.0.0.0:8000"}, WorkingDirectory: "/app", Environment: []string{"DATABASE_URL=postgres://postgres:5432/shop", "REDIS_URL=redis://redis:6379", "STRIPE_API_KEY=not-a-real-key", "LOG_LEVEL=info"}}
 	})
+	for _, it := range c.items { // web and api are the services of Project
+		it.container.Configuration.Labels = map[string]string{
+			"com.docker.compose.project": "shop", "com.docker.compose.service": it.container.Name(),
+		}
+	}
 	add("worker", "ghcr.io/harbor/shop-worker:2.14", 3*time.Hour, "running", 2*gb, load{cpu: 58, cpuSwing: 52, memory: 198 * mb, receive: 90e3, send: 60e3, processes: 8, period: 7}, nil)
 	add("postgres", "docker.io/library/postgres:18", 26*time.Hour, "running", 4*gb, load{cpu: 18, cpuSwing: 12, memory: 524 * mb, receive: 190e3, send: 720e3, read: 1.8e6, write: 3.1e6, processes: 14, period: 23}, func(k *containercli.ContainerConfiguration) {
 		port(5432, 5432)(k)

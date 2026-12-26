@@ -162,6 +162,7 @@ func (o *Ops) Logs(ctx context.Context, req LogsRequest) (Logs, error) {
 	if tail <= 0 {
 		tail = 100
 	}
+	tail = min(tail, 10000)
 	args := []string{"logs", "-n", strconv.Itoa(tail)}
 	if req.Boot {
 		args = append(args, "--boot")
@@ -323,6 +324,13 @@ func dials(ctx context.Context, address string) bool {
 	return true
 }
 
+// direct asks the container itself: no proxy in between, and a redirect counts as
+// an answer.
+var direct = &http.Client{
+	Transport:     &http.Transport{DisableKeepAlives: true},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
 func answers(ctx context.Context, url string) (string, bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -330,7 +338,7 @@ func answers(ctx context.Context, url string) (string, bool, error) {
 	if err != nil {
 		return "", false, fail(CodeInvalid, "", "bad path: %v", err)
 	}
-	response, err := http.DefaultClient.Do(request)
+	response, err := direct.Do(request)
 	if err != nil {
 		return "", false, nil
 	}

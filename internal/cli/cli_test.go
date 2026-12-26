@@ -53,6 +53,10 @@ func TestErrorsAreJSONWhenAsked(t *testing.T) {
 		{[]string{"ps", "--json", "--wat"}, ops.CodeInvalid, 2},
 		{[]string{"sandbox", "rm", "web", "--json"}, ops.CodeNotSandbox, 1},
 		{[]string{"sandbox", "rm", "--json"}, ops.CodeInvalid, 2},
+		{[]string{"--json", "logs", "nope"}, ops.CodeNotFound, 3},
+		{[]string{"logs", "nope", "--json=1"}, ops.CodeNotFound, 3},
+		{[]string{"nonsense", "--json"}, ops.CodeInvalid, 2},
+		{[]string{"sandbox", "run", "--json", "--timeout", "0", "--", "ls"}, ops.CodeInvalid, 2},
 		{[]string{"wait", "web", "--log", "never", "--timeout", "10ms", "--json"}, ops.CodeTimeout, 4},
 	} {
 		exit, stdout, stderr := execute(t, o, "", tt.args...)
@@ -122,6 +126,10 @@ func TestGuideMatchesTheCommands(t *testing.T) {
 				t.Errorf("the guide uses %s, which %v does not have", word, name)
 			}
 		}
+	}
+	var asJSON map[string]string
+	if _, stdout, _ := execute(t, o, "", "guide", "--json"); json.Unmarshal([]byte(stdout), &asJSON) != nil || asJSON["guide"] != guide {
+		t.Error("guide --json is not JSON")
 	}
 	if _, stdout, _ := execute(t, o, "", "guide", "--skill"); !strings.HasPrefix(stdout, "---\nname: lazycontainer\n") {
 		t.Error("the skill has no front matter")

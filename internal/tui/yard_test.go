@@ -181,3 +181,16 @@ func TestStudioTakesPictures(t *testing.T) {
 		}
 	}
 }
+
+func TestReopeningTheYardDoesNotSpeedItUp(t *testing.T) {
+	s, _ := demoStudio(t, 150, 42)
+	s.Press("y")
+	old := s.model.yard
+	s.Press("esc", "y")
+	if _, cmd := s.model.handleYardTick(yardTickMsg{old, time.Now()}); cmd != nil {
+		t.Fatal("a tick from the earlier Yard keeps going")
+	}
+	if _, cmd := s.model.handleYardTick(yardTickMsg{s.model.yard, time.Now()}); cmd == nil {
+		t.Fatal("the current Yard stopped")
+	}
+}

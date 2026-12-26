@@ -71,7 +71,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "--demo", "yard":
 		return runView(args, stdout, stderr)
 	}
-	if cli.Has(args[0]) {
+	if cli.Handles(args) {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		return cli.Run(ctx, &cli.Env{

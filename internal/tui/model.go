@@ -320,7 +320,6 @@ type Model struct {
 	activity        []ops.Activity
 	graphics        Graphics
 	job             *job // the latest long-running operation, while it runs
-	jobCount        int
 	hostsDir        string
 	search          search
 	palette         *palette
@@ -515,7 +514,7 @@ func (m Model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 	case jobMsg:
 		return m.handleJob(msg)
 	case yardTickMsg:
-		return m.handleYardTick(time.Time(msg))
+		return m.handleYardTick(msg)
 	case outputMsg:
 		m.busy = ""
 		m.err = msg.err
@@ -796,7 +795,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.autoRefresh = !m.autoRefresh
 		if m.autoRefresh {
 			m.statusLine = "live updates on"
-			return m, m.autoRefreshCmd()
+			return m, m.snapshotCmd(true)
 		}
 		m.statusLine = "live updates paused"
 		return m, nil

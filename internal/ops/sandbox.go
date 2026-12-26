@@ -6,6 +6,7 @@ import (
 	"io"
 	"math/rand/v2"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -113,10 +114,8 @@ func (o *Ops) CreateSandbox(ctx context.Context, req SandboxRequest) (Sandbox, e
 	if err != nil {
 		return Sandbox{}, err
 	}
-	for _, entry := range req.Env {
-		if name, _, ok := strings.Cut(entry, "="); !ok || name == "" {
-			return Sandbox{}, fail(CodeInvalid, "", "environment entries look like KEY=VALUE, not %q", entry)
-		}
+	if err := checkEnv(req.Env); err != nil {
+		return Sandbox{}, err
 	}
 
 	name := req.Name
@@ -167,6 +166,11 @@ func (o *Ops) CreateSandbox(ctx context.Context, req SandboxRequest) (Sandbox, e
 		fmt.Sprintf(`trap "exit 0" TERM INT; sleep %d & wait $!`, int(ttl.Seconds())))
 
 	if _, err := o.command(ctx, nil, args...); err != nil {
+		// Interrupted halfway, the CLI leaves a container that never ran, and so
+		// has no timer to remove it. A name already in use is not ours to clean up.
+		if message := AsError(err).Message; !strings.Contains(message, "exists") {
+			o.discard(ctx, name)
+		}
 		return Sandbox{}, AsError(err)
 	}
 	sandbox := Sandbox{
@@ -177,6 +181,40 @@ func (o *Ops) CreateSandbox(ctx context.Context, req SandboxRequest) (Sandbox, e
 		sandbox.Address = c.IP()
 	}
 	return sandbox, nil
+}
+
+// discard deletes a sandbox even when the caller has given up. The CLI may still
+// be finishing its creation, so it looks more than once.
+func (o *Ops) discard(ctx context.Context, name string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	defer cancel()
+	for range 3 {
+		if o.DeleteSandbox(ctx, name) == nil {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+}
+
+// Overdue reports whether a sandbox should be gone by now. The timer inside is
+// what normally ends it, but code in there can stop the timer, so sandboxes past
+// their time are also removed from the outside whenever lazycontainer runs. So
+// are ones that stopped without being deleted.
+func Overdue(c containercli.Container, now time.Time) bool {
+	label := sandboxLabel(c)
+	if label == nil {
+		return false
+	}
+	expires, err := time.Parse(time.RFC3339, label.ExpiresAt)
+	if err != nil || now.After(expires.Add(10*time.Second)) {
+		return true
+	}
+	created, err := time.Parse(time.RFC3339, c.Configuration.CreationDate)
+	return err == nil && c.State() != "running" && now.Sub(created) > time.Minute
 }
 
 // resolveMounts turns host paths into absolute ones and refuses the two that
@@ -212,11 +250,8 @@ func resolveMounts(requested []string) ([]string, string, error) {
 		} else {
 			return nil, "", fail(CodeInvalid, "", "there is no folder at %s", absolute)
 		}
-		if resolvedHome, err := filepath.EvalSymlinks(home); err == nil {
-			home = resolvedHome
-		}
-		if rel, err := filepath.Rel(absolute, home); err == nil && !strings.HasPrefix(rel, "..") {
-			return nil, "", fail(CodeInvalid, "Mount just the project folder", "refusing to mount %s: it contains your whole home folder", absolute)
+		if protected(absolute) {
+			return nil, "", fail(CodeInvalid, "Mount just the project folder", "refusing to mount %s: your whole home folder is in it", absolute)
 		}
 		if i == 0 {
 			workdir = guest
@@ -224,6 +259,51 @@ func resolveMounts(requested []string) ([]string, string, error) {
 		mounts = append(mounts, absolute+":"+guest+mode)
 	}
 	return mounts, workdir, nil
+}
+
+// protected reports whether a folder is the home folder or holds it. It compares
+// the folders themselves and not their names, because one folder has several
+// names on a Mac: letters in another case, or a path through
+// /System/Volumes/Data. The home folder comes from the user database as well as
+// $HOME, which can say anything.
+func protected(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil {
+		return true
+	}
+	homes := []string{"/System/Volumes/Data/Users"}
+	if home, err := os.UserHomeDir(); err == nil {
+		homes = append(homes, home)
+	}
+	if account, err := user.Current(); err == nil {
+		homes = append(homes, account.HomeDir)
+	}
+	for _, home := range homes {
+		if home == "" {
+			continue
+		}
+		if resolved, err := filepath.EvalSymlinks(home); err == nil {
+			home = resolved
+		}
+		for folder := home; ; folder = filepath.Dir(folder) {
+			if other, err := os.Stat(folder); err == nil && os.SameFile(info, other) {
+				return true
+			}
+			if folder == filepath.Dir(folder) {
+				break
+			}
+		}
+	}
+	return false
+}
+
+func checkEnv(entries []string) error {
+	for _, entry := range entries {
+		if name, _, ok := strings.Cut(entry, "="); !ok || name == "" {
+			return fail(CodeInvalid, "", "environment entries look like KEY=VALUE, not %q", entry)
+		}
+	}
+	return nil
 }
 
 func oneLine(value string, limit int) string {
@@ -246,6 +326,14 @@ func (o *Ops) sandbox(ctx context.Context, name string) (containercli.Container,
 		return c, fail(CodeNotSandbox, "Sandbox commands only touch containers made with: lazycontainer sandbox create", "%s is not a sandbox", name)
 	}
 	return c, nil
+}
+
+func (o *Ops) runningSandbox(ctx context.Context, name string) error {
+	c, err := o.sandbox(ctx, name)
+	if err == nil && c.State() != "running" {
+		return fail(CodeNotRunning, "Create a new one", "sandbox %s has ended", name)
+	}
+	return err
 }
 
 // ExecRequest is one command to run in a sandbox.
@@ -289,12 +377,11 @@ func (o *Ops) ExecSandbox(ctx context.Context, req ExecRequest) (ExecResult, err
 	if len(command) == 0 {
 		return ExecResult{}, fail(CodeInvalid, "", "there is no command to run")
 	}
-	c, err := o.sandbox(ctx, req.Name)
-	if err != nil {
+	if err := checkEnv(req.Env); err != nil {
 		return ExecResult{}, err
 	}
-	if c.State() != "running" {
-		return ExecResult{}, fail(CodeNotRunning, "Create a new one", "sandbox %s has ended", req.Name)
+	if err := o.runningSandbox(ctx, req.Name); err != nil {
+		return ExecResult{}, err
 	}
 	timeout := req.Timeout
 	if timeout <= 0 {
@@ -305,7 +392,8 @@ func (o *Ops) ExecSandbox(ctx context.Context, req ExecRequest) (ExecResult, err
 		limit = defaultMaxOutput
 	}
 
-	args := []string{"exec"}
+	mark := fmt.Sprintf("%s=%08x%08x", markVariable, rand.Uint32(), rand.Uint32())
+	args := []string{"exec", "--env", mark}
 	if req.Stdin != nil {
 		args = append(args, "--interactive")
 	}
@@ -323,7 +411,18 @@ func (o *Ops) ExecSandbox(ctx context.Context, req ExecRequest) (ExecResult, err
 	started := o.Now()
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	out, err := o.Exec(runCtx, Streams{In: req.Stdin, Out: req.Stdout, Err: req.Stderr}, args...)
+	stdout, stderr := &clipped{limit: limit}, &clipped{limit: limit}
+	streams := Streams{In: req.Stdin, Out: req.Stdout, Err: req.Stderr}
+	if streams.Out == nil {
+		streams.Out = stdout
+	}
+	if streams.Err == nil {
+		streams.Err = stderr
+	}
+	out, err := o.Exec(runCtx, streams, args...)
+	if err != nil {
+		o.stopMarked(ctx, req.Name, mark)
+	}
 	result := ExecResult{Sandbox: req.Name, ExitCode: out.ExitCode, DurationMs: o.Now().Sub(started).Milliseconds()}
 	if err != nil {
 		if runCtx.Err() != context.DeadlineExceeded || ctx.Err() != nil {
@@ -332,10 +431,8 @@ func (o *Ops) ExecSandbox(ctx context.Context, req ExecRequest) (ExecResult, err
 		result.TimedOut = true
 		result.ExitCode = 124 // what timeout(1) uses
 	}
-	var cutOut, cutErr bool
-	result.Stdout, cutOut = clip(out.Stdout, limit)
-	result.Stderr, cutErr = clip(out.Stderr, limit)
-	result.Truncated = cutOut || cutErr
+	result.Stdout, result.Stderr = stdout.String(), stderr.String()
+	result.Truncated = stdout.cut() || stderr.cut()
 	if o.Record != nil {
 		shown := strings.Join(command, " ")
 		if req.Script != "" {
@@ -359,22 +456,81 @@ type Activity struct {
 	DurationMs int64     `json:"durationMs"`
 }
 
-// clip keeps the start and the end of long output. Errors are usually at the
-// end, and what led to them at the start.
-func clip(data []byte, limit int) (string, bool) {
-	if len(data) <= limit {
-		return strings.ToValidUTF8(string(data), "\uFFFD"), false
+// markVariable is set for every command, and so for everything it starts. It is
+// how a command's processes are found again to stop them all.
+const markVariable = "LAZYCONTAINER_RUN"
+
+// stopMarked kills everything a command started. The CLI passes a stop signal
+// only to the process it launched, which may ignore it or leave children behind.
+// Killing the process groups catches children that dropped the variable.
+func (o *Ops) stopMarked(ctx context.Context, name string, mark string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	const script = `n=0
+while [ $n -lt 10 ]; do
+	hit=
+	for p in /proc/[0-9]*; do
+		grep -q "$1" "$p/environ" 2>/dev/null || continue
+		hit=1
+		group=$(sed "s/.*) //" "$p/stat" 2>/dev/null | cut -d" " -f3)
+		[ "${group:-0}" -gt 1 ] && kill -9 "-$group" 2>/dev/null
+		kill -9 "${p#/proc/}" 2>/dev/null
+	done
+	[ -z "$hit" ] && exit 0
+	n=$((n+1))
+done`
+	_, _ = o.Exec(ctx, Streams{}, "exec", name, "/bin/sh", "-c", script, "sh", mark)
+}
+
+// clipped collects output but keeps only its start and its end, however much
+// there is. Errors are usually at the end, and what led to them at the start.
+type clipped struct {
+	limit int
+	total int
+	head  []byte
+	tail  []byte
+}
+
+func (c *clipped) Write(data []byte) (int, error) {
+	n := len(data)
+	c.total += n
+	if room := c.limit/2 - len(c.head); room > 0 {
+		take := min(room, len(data))
+		c.head = append(c.head, data[:take]...)
+		data = data[take:]
 	}
-	head, end := limit/2, len(data)-limit/2
-	for head > 0 && !utf8.RuneStart(data[head]) {
-		head--
+	c.tail = append(c.tail, data...)
+	keep := c.limit - c.limit/2
+	if len(c.tail) > 2*keep+4096 { // trim now and then, not on every write
+		c.tail = append(c.tail[:0], c.tail[len(c.tail)-keep:]...)
 	}
-	for end < len(data) && !utf8.RuneStart(data[end]) {
-		end++
+	return n, nil
+}
+
+func (c *clipped) cut() bool { return c.total > c.limit }
+
+func (c *clipped) String() string {
+	valid := func(data []byte) string { return strings.ToValidUTF8(string(data), "\uFFFD") }
+	if !c.cut() {
+		return valid(append(append([]byte(nil), c.head...), c.tail...))
 	}
-	return strings.ToValidUTF8(string(data[:head]), "\uFFFD") +
-		fmt.Sprintf("\n… %d bytes left out …\n", end-head) +
-		strings.ToValidUTF8(string(data[end:]), "\uFFFD"), true
+	head, tail := c.head, c.tail
+	if keep := c.limit - c.limit/2; len(tail) > keep {
+		tail = tail[len(tail)-keep:]
+	}
+	// Do not cut a character in half.
+	for i := 1; i <= min(utf8.UTFMax, len(head)); i++ {
+		if start := len(head) - i; utf8.RuneStart(head[start]) {
+			if !utf8.FullRune(head[start:]) {
+				head = head[:start]
+			}
+			break
+		}
+	}
+	for i := 0; i < utf8.UTFMax && len(tail) > 0 && !utf8.RuneStart(tail[0]); i++ {
+		tail = tail[1:]
+	}
+	return valid(head) + fmt.Sprintf("\n… %d bytes left out …\n", c.total-len(head)-len(tail)) + valid(tail)
 }
 
 // RunSandbox runs one command in a fresh sandbox and deletes it afterwards.
@@ -383,12 +539,7 @@ func (o *Ops) RunSandbox(ctx context.Context, create SandboxRequest, run ExecReq
 	if err != nil {
 		return ExecResult{}, err
 	}
-	defer func() {
-		// Clean up even when the caller has already given up.
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		defer cancel()
-		_ = o.DeleteSandbox(cleanup, sandbox.Name)
-	}()
+	defer o.discard(ctx, sandbox.Name)
 	run.Name = sandbox.Name
 	return o.ExecSandbox(ctx, run)
 }
@@ -444,7 +595,7 @@ func (o *Ops) WriteFile(ctx context.Context, name string, path string, content i
 	if !filepath.IsAbs(path) {
 		return fail(CodeInvalid, "", "the path must be absolute, not %q", path)
 	}
-	if _, err := o.sandbox(ctx, name); err != nil {
+	if err := o.runningSandbox(ctx, name); err != nil {
 		return err
 	}
 	_, err := o.command(ctx, content, "exec", "--interactive", name, "/bin/sh", "-c",
@@ -457,7 +608,7 @@ func (o *Ops) WriteFile(ctx context.Context, name string, path string, content i
 
 // ReadFile returns a file from a sandbox, up to limit bytes.
 func (o *Ops) ReadFile(ctx context.Context, name string, path string, limit int) (string, bool, error) {
-	if _, err := o.sandbox(ctx, name); err != nil {
+	if err := o.runningSandbox(ctx, name); err != nil {
 		return "", false, err
 	}
 	if limit <= 0 {
@@ -477,11 +628,16 @@ func (o *Ops) ReadFile(ctx context.Context, name string, path string, limit int)
 // SnapshotSandbox saves a sandbox's filesystem as an image, so new sandboxes can
 // start from this exact point.
 func (o *Ops) SnapshotSandbox(ctx context.Context, name string, image string) (string, error) {
-	if _, err := o.sandbox(ctx, name); err != nil {
+	if err := o.runningSandbox(ctx, name); err != nil {
 		return "", err
 	}
 	if image == "" {
 		image = "sandbox/" + name + ":" + o.Now().Format("20060102-150405")
+	}
+	if out, err := o.Exec(ctx, Streams{}, "image", "inspect", image); err != nil {
+		return "", AsError(err)
+	} else if out.ExitCode == 0 {
+		return "", fail(CodeInvalid, "Pick another name", "there already is an image called %s", image)
 	}
 	if _, err := o.command(ctx, nil, "commit", name, image); err != nil {
 		return "", AsError(err)

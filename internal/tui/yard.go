@@ -32,7 +32,12 @@ const (
 	yardRailRows = 3     // rows the crane needs above the tallest stack
 )
 
-type yardTickMsg time.Time
+// yardTickMsg belongs to one opening of the Yard, so ticks left over from an
+// earlier one end there.
+type yardTickMsg struct {
+	yard *yard
+	at   time.Time
+}
 
 type yardBay struct {
 	name    string
@@ -63,8 +68,8 @@ type yard struct {
 	frame int // alternates image ids so a new frame replaces the old without a gap
 }
 
-func yardTick() tea.Cmd {
-	return tea.Tick(yardFrame, func(t time.Time) tea.Msg { return yardTickMsg(t) })
+func (y *yard) tick() tea.Cmd {
+	return tea.Tick(yardFrame, func(t time.Time) tea.Msg { return yardTickMsg{y, t} })
 }
 
 func (m Model) openYard() (tea.Model, tea.Cmd) {
@@ -75,7 +80,7 @@ func (m Model) openYard() (tea.Model, tea.Cmd) {
 	}
 	m.yard = y
 	m.syncYard()
-	return m, yardTick()
+	return m, y.tick()
 }
 
 func (m Model) closeYard() (tea.Model, tea.Cmd) {
@@ -84,12 +89,12 @@ func (m Model) closeYard() (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-func (m Model) handleYardTick(at time.Time) (tea.Model, tea.Cmd) {
-	if m.yard == nil {
+func (m Model) handleYardTick(msg yardTickMsg) (tea.Model, tea.Cmd) {
+	if m.yard == nil || m.yard != msg.yard {
 		return m, nil
 	}
-	m.advanceYard(at)
-	return m, yardTick()
+	m.advanceYard(msg.at)
+	return m, m.yard.tick()
 }
 
 // advanceYard moves the scene to a moment in time.

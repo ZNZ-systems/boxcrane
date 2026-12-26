@@ -19,8 +19,9 @@ import (
 	"github.com/pzep1/lazycontainer/internal/ops"
 )
 
-// protocolVersions this server can speak, newest first.
-var protocolVersions = []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
+// protocolVersions this server can speak, newest first. 2025-03-26 is missing on
+// purpose: only that version sends several messages as one.
+var protocolVersions = []string{"2025-11-25", "2025-06-18", "2024-11-05"}
 
 const instructions = `Tools for Apple containers on this Mac. Each container is its own lightweight Linux VM.
 
@@ -97,17 +98,41 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	defer calls.Wait()
 	defer cancel() // input is gone, so nobody is waiting for the answers
 
-	reader := bufio.NewReader(in)
+	// Reading happens on the side, so that a request to stop is not held up by
+	// waiting for input.
+	type input struct {
+		line []byte
+		err  error
+	}
+	lines := make(chan input)
+	go func() {
+		reader := bufio.NewReader(in)
+		for {
+			line, err := reader.ReadBytes('\n')
+			select {
+			case lines <- input{line, err}:
+			case <-ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
 	for {
-		line, err := reader.ReadBytes('\n')
-		if message := bytes.TrimSpace(line); len(message) > 0 {
-			s.handle(ctx, &calls, message)
-		}
-		if errors.Is(err, io.EOF) {
+		select {
+		case <-ctx.Done():
 			return nil
-		}
-		if err != nil {
-			return err
+		case next := <-lines:
+			if message := bytes.TrimSpace(next.line); len(message) > 0 {
+				s.handle(ctx, &calls, message)
+			}
+			if errors.Is(next.err, io.EOF) {
+				return nil
+			}
+			if next.err != nil {
+				return next.err
+			}
 		}
 	}
 }

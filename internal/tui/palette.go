@@ -49,20 +49,25 @@ func (m Model) paletteItems() []paletteItem {
 		} else if image, ok := m.selectedImage(); ok && m.active == resourceImages {
 			subject = shortImageRef(image.Name())
 		}
+		aimed := m.selectedTarget()
 		for _, action := range actions {
 			label := action.label
 			if subject != "" {
 				label = subject + ": " + strings.ToLower(label[:1]) + label[1:]
 			}
-			items = append(items, paletteItem{label: label, note: action.key, run: press(action.key)})
+			items = append(items, paletteItem{label: label, note: action.key, run: func(m Model) (tea.Model, tea.Cmd) {
+				if !m.aim(aimed) {
+					return m, nil
+				}
+				return m.handleKey(keyMsgFor(action.key))
+			}})
 		}
 	}
-	for position, index := range m.filteredContainerIndexes() {
+	for _, index := range m.filteredContainerIndexes() {
 		c := m.containers[index]
 		items = append(items, paletteItem{label: c.Name(), note: c.State(), run: func(m Model) (tea.Model, tea.Cmd) {
 			m.goToResource(resourceContainers)
-			m.containerCursor = position
-			m.clampCursors()
+			m.aim(target{resourceContainers, c.Name()})
 			cmd := m.ensureMainPanelCmd()
 			return m, cmd
 		}})

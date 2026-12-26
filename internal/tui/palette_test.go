@@ -7,6 +7,8 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/x/ansi"
+
+	"github.com/pzep1/lazycontainer/internal/containercli"
 )
 
 func key(kind tea.KeyType) tea.KeyMsg { return tea.KeyMsg{Type: kind} }
@@ -110,5 +112,28 @@ func TestMatchPastTheEdgeIsShown(t *testing.T) {
 	offset := 0
 	if got := content.window(60, 1, &offset, search{query: "needle"})[0]; !strings.Contains(ansi.Strip(got), "NEEDLE") || cellWidth(got) > 60 {
 		t.Fatalf("got %q (%d wide)", ansi.Strip(got), cellWidth(got))
+	}
+}
+
+func TestChoicesAimAtWhatTheyWereOpenedFor(t *testing.T) {
+	for name, open := range map[string]tea.KeyMsg{"palette": key(tea.KeyCtrlP), "menu": {Type: tea.KeySpace, Runes: []rune{' '}}} {
+		client := &fakeClient{}
+		base := fleetModel(t, 120, 40)
+		base.client = client
+		base.containers = []containercli.Container{testContainerWithState("doomed", "x", "running"), testContainerWithState("web", "x", "running")}
+		model, _ := base.Update(open)
+		if name == "palette" {
+			model = typeKeys(model, "doomed stop")
+		}
+		// It disappears while the choice is on screen.
+		model, _ = model.Update(snapshotMsg{system: base.system, containers: []containercli.Container{testContainerWithState("web", "x", "running")}})
+		final := key(tea.KeyEnter)
+		if name == "menu" {
+			final = tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}}
+		}
+		model, _ = model.Update(final)
+		if state := model.(Model); state.busy != "" || !strings.Contains(state.statusLine, "doomed is gone") {
+			t.Errorf("%s: acted on another container: busy %q, status %q", name, state.busy, state.statusLine)
+		}
 	}
 }

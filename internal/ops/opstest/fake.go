@@ -116,6 +116,7 @@ func (c *CLI) exec(ctx context.Context, streams ops.Streams, args ...string) (op
 				container = Container(args[i+1], "running")
 			case "--label":
 				key, value, _ := strings.Cut(args[i+1], "=")
+				container.Configuration.CreationDate = time.Now().UTC().Format(time.RFC3339)
 				container.Configuration.Labels[key] = value
 			}
 		}
@@ -133,6 +134,9 @@ func (c *CLI) exec(ctx context.Context, streams ops.Streams, args ...string) (op
 		}
 		c.containers = slices.Clone(c.containers)
 		c.containers[index].Status.State = map[string]string{"start": "running", "stop": "stopped"}[args[0]]
+	case "image": // no images exist
+		c.mu.Unlock()
+		return ops.Output{Stderr: []byte("Error: image " + name + " not found"), ExitCode: 1}, nil
 	case "logs":
 		text := c.Logs[name]
 		if slices.Contains(args, "--boot") {
@@ -143,6 +147,9 @@ func (c *CLI) exec(ctx context.Context, streams ops.Streams, args ...string) (op
 	}
 	c.mu.Unlock()
 
+	if args[0] == "exec" && strings.Contains(args[len(args)-1], "LAZYCONTAINER_RUN=") {
+		return ops.Output{}, nil // the clean-up after an interrupted command
+	}
 	if args[0] == "exec" && c.OnExec != nil {
 		rest := args[1:]
 		for len(rest) > 0 && strings.HasPrefix(rest[0], "--") {

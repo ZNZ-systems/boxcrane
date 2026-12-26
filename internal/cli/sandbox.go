@@ -97,6 +97,9 @@ func sandboxRun(ctx context.Context, env *Env, args []string) error {
 	}
 	create := request()
 	// The VM only has to outlive its one command.
+	if *timeout <= 0 {
+		return usageError("--timeout must be longer than zero")
+	}
 	create.TTL = min(*timeout+time.Minute, 24*time.Hour)
 	run := env.execRequest(f, append(rest, f.after...), *timeout)
 	result, err := env.Ops.RunSandbox(ctx, create, run)
