@@ -144,7 +144,20 @@ func (c *Canvas) Tile(x, y, w, h, radius float64, fill int) {
 	for py := y0; py < y1; py++ {
 		row := c.pix[py*c.Width : (py+1)*c.Width]
 		dy := math.Abs(float64(py)+0.5-cy) - (h/2 - radius)
+		// Away from the edges everything is solid, which is most of the tile.
+		solidFrom, solidTo := x1, x1
+		if dy-radius <= -0.5 {
+			solidFrom = clampInt(int(math.Ceil(x+radius+1)), x0, x1)
+			solidTo = clampInt(int(math.Floor(x+w-radius-1)), solidFrom, x1)
+			for px := solidFrom; px < solidTo; px++ {
+				row[px] = base + 7
+			}
+		}
 		for px := x0; px < x1; px++ {
+			if px == solidFrom && solidTo > solidFrom {
+				px = solidTo - 1
+				continue
+			}
 			dx := math.Abs(float64(px)+0.5-cx) - (w/2 - radius)
 			// Distance to the edge: negative inside, positive outside.
 			d := math.Max(dx, dy) - radius
@@ -162,6 +175,8 @@ func (c *Canvas) Tile(x, y, w, h, radius float64, fill int) {
 		}
 	}
 }
+
+func clampInt(v, low, high int) int { return max(low, min(v, high)) }
 
 // Text writes on a tile, centred between x and x+w and between y and y+h.
 func (c *Canvas) Text(face *Face, x, y, w, h float64, text string, fill int) {

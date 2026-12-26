@@ -6,7 +6,7 @@
 
 A terminal app for Apple's [`container`](https://github.com/apple/container). See your containers live, run your Compose files, and give coding agents throwaway Linux VMs to work in.
 
-[Website](https://pzep1.github.io/boxcrane) · [Install](#install) · [For agents](#give-your-agent-a-computer) · [Compose](#run-your-compose-files) · [Configuration](docs/configuration.md)
+**[Try it in your browser](https://pzep1.github.io/boxcrane)** · [Install](#install) · [For agents](#give-your-agent-a-computer) · [Compose](#run-your-compose-files) · [Configuration](docs/configuration.md)
 
 <img src="docs/media/yard.gif" alt="The Yard: every container is a stack of chips in its own colour" width="100%">
 
@@ -28,7 +28,7 @@ Without Homebrew:
 curl -fsSL https://raw.githubusercontent.com/pzep1/boxcrane/main/install.sh | sh
 ```
 
-**To look around first, run `boxcrane --demo`.** It uses made-up containers, so you can press anything.
+**To look around first, [try it in your browser](https://pzep1.github.io/boxcrane)** or run `boxcrane --demo`. Both use made-up containers, so you can press anything.
 
 For real containers you need an Apple silicon Mac and Apple's `container`, which Homebrew installs along with boxcrane. Start its services once with `container system start`, then run `boxcrane`.
 

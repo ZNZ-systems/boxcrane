@@ -63,8 +63,11 @@ const (
 
 // New returns a small shop: a web tier, its data stores, workers, monitoring,
 // and an agent busy in a sandbox.
-func New() *Client {
-	c := &Client{Now: time.Now, nextIP: 10}
+func New() *Client { return NewAt(time.Now) }
+
+// NewAt is New with a clock of the caller's choosing.
+func NewAt(clock func() time.Time) *Client {
+	c := &Client{Now: clock, nextIP: 10}
 	now := c.Now()
 	c.last, c.started = now, now
 
@@ -689,8 +692,8 @@ func (c *Client) InspectMachine(_ context.Context, name string) (string, error) 
 	return inspectNamed(c, &c.machines, name)
 }
 
-// LogsArgument makes the binary print pretend logs, because the interface
-// follows logs by running a process.
+// LogsArgument makes the binary print pretend logs, because the full screen view
+// hands the terminal to a process.
 const LogsArgument = "__demo-logs"
 
 func followLogs(name string) (*exec.Cmd, error) {
@@ -736,6 +739,14 @@ func LogLine(name string, n int, at time.Time) string {
 	case strings.Contains(name, "postgres"):
 		lines := []string{"LOG:  checkpoint starting: time", "LOG:  checkpoint complete: wrote 412 buffers (2.5%)", "LOG:  automatic vacuum of table \"shop.public.orders\"", "LOG:  duration: 184.220 ms  statement: SELECT * FROM orders WHERE status = 'open'"}
 		return clock + " UTC [58] " + lines[seed%4]
+	case strings.Contains(name, "redis"):
+		lines := []string{"* 100 changes in 300 seconds. Saving...", "* Background saving started by pid 212", "* DB saved on disk", "* Background saving terminated with success"}
+		return fmt.Sprintf("1:M %s %s", clock, lines[n%4])
+	case strings.Contains(name, "grafana"):
+		lines := []string{"Completed cleanup jobs", "Update check succeeded", "Alert rule evaluated", "Dashboard provisioned"}
+		return fmt.Sprintf("%s level=info msg=%q duration=%dms", clock, lines[seed%4], 3+seed%60)
+	case strings.HasPrefix(name, "migrate"):
+		return fmt.Sprintf("%s applied migration %04d", clock, n+1)
 	case strings.Contains(name, "worker"):
 		if seed%17 == 0 {
 			return fmt.Sprintf("%s WARN  job %d is slow, still running after 5s", clock, 40000+n)
@@ -748,16 +759,43 @@ func LogLine(name string, n int, at time.Time) string {
 	}
 }
 
-// PrintLogs writes pretend logs until interrupted.
-func PrintLogs(name string) {
-	for n := 0; ; n++ {
-		if n >= 60 {
-			time.Sleep(time.Duration(80+hash(strconv.Itoa(n))%600) * time.Millisecond)
+// stoppedNow reports whether a container is there and not running, and so has
+// nothing more to say.
+func (c *Client) stoppedNow(name string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	it, err := c.find(name)
+	return err == nil && it.container.State() != "running"
+}
+
+// FollowLines makes up logs until ctx ends or the container stops: a page of them
+// at once, then more at an uneven pace.
+func (c *Client) FollowLines(ctx context.Context, name string, emit func(string)) {
+	const page = 60
+	for n := 0; ctx.Err() == nil; n++ {
+		if n >= page {
+			if c.stoppedNow(name) {
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Duration(80+hash(strconv.Itoa(n))%600) * time.Millisecond):
+			}
 		}
-		if _, err := fmt.Println(LogLine(name, n, time.Now())); err != nil {
-			return
-		}
+		emit(LogLine(name, n, time.Now()))
 	}
+}
+
+// PrintLogs writes pretend logs until interrupted, for the full screen view.
+func PrintLogs(name string) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	New().FollowLines(ctx, name, func(line string) {
+		if _, err := fmt.Println(line); err != nil {
+			cancel()
+		}
+	})
 }
 
 // Project is a Compose file that matches the pretend containers.

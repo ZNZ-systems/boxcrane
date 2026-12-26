@@ -62,18 +62,32 @@ func (s *Studio) Advance(step time.Duration) {
 	}
 }
 
-// Press sends keys. Names such as "enter" and "right" work, and so does text.
+// Press sends keys, by the names in keyByName or as text.
 func (s *Studio) Press(keys ...string) {
-	named := map[string]tea.KeyType{"enter": tea.KeyEnter, "esc": tea.KeyEsc, "left": tea.KeyLeft, "right": tea.KeyRight, "up": tea.KeyUp, "down": tea.KeyDown, "tab": tea.KeyTab}
 	for _, key := range keys {
-		msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(key)}
-		if kind, ok := named[key]; ok {
-			msg = tea.KeyMsg{Type: kind}
-		} else if key == " " {
-			msg.Type = tea.KeySpace
-		}
-		s.send(msg)
+		s.send(keyByName(key))
 	}
+}
+
+var keyNames = map[string]tea.KeyType{
+	"enter": tea.KeyEnter, "esc": tea.KeyEsc, "tab": tea.KeyTab, "shift+tab": tea.KeyShiftTab, "backspace": tea.KeyBackspace, "delete": tea.KeyDelete,
+	"left": tea.KeyLeft, "right": tea.KeyRight, "up": tea.KeyUp, "down": tea.KeyDown,
+	"home": tea.KeyHome, "end": tea.KeyEnd, "pgup": tea.KeyPgUp, "pgdown": tea.KeyPgDown,
+}
+
+// keyByName turns "enter", "ctrl+p" or plain text into a key press.
+func keyByName(name string) tea.KeyMsg {
+	if kind, ok := keyNames[name]; ok {
+		return tea.KeyMsg{Type: kind}
+	}
+	if letter, ok := strings.CutPrefix(name, "ctrl+"); ok && len(letter) == 1 && letter[0] >= 'a' && letter[0] <= 'z' {
+		return tea.KeyMsg{Type: tea.KeyCtrlA + tea.KeyType(letter[0]-'a')}
+	}
+	msg := tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune(name)}
+	if name == " " {
+		msg.Type = tea.KeySpace
+	}
+	return msg
 }
 
 // AddLogs puts lines in the log view, which has no process behind it here.
@@ -84,33 +98,56 @@ func (s *Studio) AddLogs(lines ...string) {
 
 // Picture draws the current frame with cells of the given size in pixels.
 func (s *Studio) Picture(cellW, cellH float64) (*raster.Screen, error) {
-	m := s.model
+	var p painter
+	return p.paint(s.model, cellW, cellH)
+}
+
+// painter draws frames, and remembers the last one so that it only has to draw
+// the lines that changed.
+type painter struct {
+	screen *raster.Screen
+	lines  []string
+	theme  string
+	yard   bool
+}
+
+func (p *painter) paint(m Model, cellW, cellH float64) (*raster.Screen, error) {
 	background := RGBOf(theme.Ink)
 	if theme.Light {
 		background = raster.RGB{R: 255, G: 255, B: 255}
 	}
-	screen, err := raster.NewScreen(m.width, m.height, cellW, cellH, background)
-	if err != nil {
-		return nil, err
+	lines := strings.Split(m.View(), "\n")
+	inYard := m.yard != nil && m.palette == nil && !m.showHelp && len(m.yard.bays) > 0
+	fresh := p.screen == nil || p.screen.CellW != cellW || p.screen.CellH != cellH || len(p.lines) != len(lines) ||
+		p.screen.Bounds().Dx() != int(float64(m.width)*cellW) || p.theme != theme.Name || p.yard != inYard
+	if fresh {
+		screen, err := raster.NewScreen(m.width, m.height, cellW, cellH, background)
+		if err != nil {
+			return nil, err
+		}
+		p.screen, p.theme, p.yard = screen, theme.Name, inYard
+		p.lines = make([]string, len(lines))
 	}
-	for y, line := range strings.Split(m.View(), "\n") {
-		drawLine(screen, y, line)
+	top, bottom := 0, 0 // the rows the Yard's picture covers
+	grid, ok := m.yardGrid()
+	if inYard && ok {
+		top, bottom = grid.y, grid.y+grid.height
 	}
-	if m.yard != nil {
-		if g, ok := m.yardGrid(); ok && len(m.yard.bays) > 0 {
-			// Replace the character version of the stacks with the real thing.
-			blank := background
-			for y := range g.height {
-				for x := range g.width {
-					screen.Cell(g.x+x, g.y+y, ' ', blank, &blank, false)
-				}
-			}
-			if picture := m.yard.drawPixels(g, cellW, cellH); picture != nil {
-				screen.Overlay(picture, g.x, g.y)
-			}
+	for y, line := range lines {
+		if y >= top && y < bottom || !fresh && line == p.lines[y] {
+			continue
+		}
+		p.lines[y] = line
+		p.screen.ClearRows(y, y+1, background)
+		drawLine(p.screen, y, line)
+	}
+	if bottom > top {
+		p.screen.ClearRows(top, bottom, background)
+		if picture := m.yard.drawPixels(grid, cellW, cellH); picture != nil {
+			p.screen.Overlay(picture, grid.x, grid.y)
 		}
 	}
-	return screen, nil
+	return p.screen, nil
 }
 
 // WritePNG saves the current frame.

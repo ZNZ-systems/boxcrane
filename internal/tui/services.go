@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"os/exec"
 	"strings"
 	"sync"
 
@@ -258,15 +259,14 @@ func (m Model) projectLogs() (tea.Model, tea.Cmd) {
 	for i, s := range sources {
 		sources[i].prefix = lipglossFg(m.colorOf(s.name)).Render(padRight(s.prefix, width)) + "  "
 	}
-	client, project := m.client, m.project.Name
+	project, style := m.project.Name, logStyler()
 	next, cmd := m.startJob("Logs of "+project, "", func(ctx context.Context, emit func(string)) error {
 		var wait sync.WaitGroup
 		for _, s := range sources {
-			cmd, err := client.FollowLogsCommand(s.name, 50)
+			stream, _, err := m.openLogs(0, s.name, func() (*exec.Cmd, error) { return m.client.FollowLogsCommand(s.name, 50) })
 			if err != nil {
 				return err
 			}
-			stream, _ := startStream(0, cmd)
 			if stream == nil {
 				continue
 			}
@@ -280,7 +280,7 @@ func (m Model) projectLogs() (tea.Model, tea.Cmd) {
 						if !ok {
 							return
 						}
-						emit(s.prefix + styleLogLine(line))
+						emit(s.prefix + style(line))
 					case <-ctx.Done():
 						return
 					}
