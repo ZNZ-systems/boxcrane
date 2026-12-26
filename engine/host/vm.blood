@@ -1,0 +1,170 @@
+/// One Linux VM, by way of Apple's Virtualization framework.
+namespace engine
+
+/// Any Objective-C object. A VM lives as long as this process, so these are never
+/// released.
+@repr(transparent) @derive(Copy)
+pub struct Obj { priv raw: u64 }
+
+pub shareable extern service Mac {
+    @objc_class("NSString") fn c_string() -> objc.ObjcClass
+    @objc_class("NSURL") fn c_url() -> objc.ObjcClass
+    @objc_class("NSArray") fn c_array() -> objc.ObjcClass
+    @objc_class("NSFileHandle") fn c_handle() -> objc.ObjcClass
+    @objc_class("VZLinuxBootLoader") fn c_loader() -> objc.ObjcClass
+    @objc_class("VZVirtualMachineConfiguration") fn c_config() -> objc.ObjcClass
+    @objc_class("VZVirtioConsoleDeviceSerialPortConfiguration") fn c_port() -> objc.ObjcClass
+    @objc_class("VZFileHandleSerialPortAttachment") fn c_port_attachment() -> objc.ObjcClass
+    @objc_class("VZVirtioEntropyDeviceConfiguration") fn c_entropy() -> objc.ObjcClass
+    @objc_class("VZVirtioSocketDeviceConfiguration") fn c_socket() -> objc.ObjcClass
+    @objc_class("VZDiskImageStorageDeviceAttachment") fn c_image() -> objc.ObjcClass
+    @objc_class("VZVirtioBlockDeviceConfiguration") fn c_block() -> objc.ObjcClass
+    @objc_class("VZVirtualMachine") fn c_vm() -> objc.ObjcClass
+
+    @objc("alloc") fn alloc(c: objc.ObjcClass) -> Obj
+    @objc("new") fn new(c: objc.ObjcClass) -> Obj
+    @objc("stringWithUTF8String:") fn string(c: objc.ObjcClass, s: std.ffi.CStr) -> Obj
+    @objc("fileURLWithPath:") fn url(c: objc.ObjcClass, path: Obj) -> Obj
+    @objc("arrayWithObject:") fn array(c: objc.ObjcClass, item: Obj) -> Obj
+    @objc("firstObject") fn first(a: Obj) -> Option<Obj>
+    @objc("initWithFileDescriptor:") fn handle(h: Obj, fd: i32) -> Obj
+    @objc("initWithKernelURL:") fn loader(l: Obj, kernel: Obj) -> Obj
+    @objc("setInitialRamdiskURL:") fn set_ramdisk(l: Obj, url: Obj)
+    @objc("setCommandLine:") fn set_command_line(l: Obj, text: Obj)
+    @objc("setBootLoader:") fn set_loader(c: Obj, l: Obj)
+    @objc("setCPUCount:") fn set_cpus(c: Obj, n: u64)
+    @objc("setMemorySize:") fn set_memory(c: Obj, bytes: u64)
+    @objc("setSerialPorts:") fn set_ports(c: Obj, all: Obj)
+    @objc("setEntropyDevices:") fn set_entropy(c: Obj, all: Obj)
+    @objc("setSocketDevices:") fn set_sockets(c: Obj, all: Obj)
+    @objc("setStorageDevices:") fn set_storage(c: Obj, all: Obj)
+    @objc("setAttachment:") fn set_attachment(p: Obj, a: Obj)
+    @objc("initWithFileHandleForReading:fileHandleForWriting:") fn port_attachment(a: Obj, reading: Obj, writing: Obj) -> Obj
+    @objc("initWithURL:readOnly:cachingMode:synchronizationMode:error:") fn image(a: Obj, url: Obj, read_only: bool, caching: i64, sync: i64, error: Option<Obj>) -> Option<Obj>
+    @objc("initWithAttachment:") fn block_device(b: Obj, attachment: Obj) -> Obj
+    @objc("initWithConfiguration:queue:") fn vm(v: Obj, config: Obj, queue: Obj) -> Obj
+    @objc("startWithCompletionHandler:") fn start(v: Obj, done: objc.ObjcBlock<fn(Option<Obj>) -> ()>)
+    @objc("socketDevices") fn sockets(v: Obj) -> Obj
+    @objc("connectToPort:completionHandler:") fn connect(s: Obj, port: u32, done: objc.ObjcBlock<fn(Option<Obj>, Option<Obj>) -> ()>)
+    @objc("fileDescriptor") fn descriptor(c: Obj) -> i32
+    @objc("localizedDescription") fn description(e: Obj) -> Obj
+    @objc("UTF8String") fn text(s: Obj) -> std.ffi.CStr
+
+    @objc_block("repeatable") fn on_error(f: Option<Obj> -> ()) -> objc.ObjcBlock<fn(Option<Obj>) -> ()>
+    @objc_block("repeatable") fn on_connection(f: (Option<Obj>, Option<Obj>) -> ()) -> objc.ObjcBlock<fn(Option<Obj>, Option<Obj>) -> ()>
+    @objc_block("once") fn once(f: () -> ()) -> objc.OnceBlock<fn() -> ()>
+    fn queue(name: std.ffi.CStr, attributes: Option<Obj>) -> Obj = "dispatch_queue_create";
+    fn sync(q: Obj, b: objc.OnceBlock<fn() -> ()>) = "dispatch_sync";
+
+    fn pipe(@ptr mut ends: [i32]) -> i32 = "pipe";
+    fn dup(fd: i32) -> i32 = "dup";
+    fn read(fd: i32, @ptr mut into: [u8], n: u64) -> i64 = "read";
+    fn write(fd: i32, @ptr from: [u8], n: u64) -> i64 = "write";
+    fn close(fd: i32) -> i32 = "close";
+}
+
+pub struct Failure { pub message: str }
+
+priv fn ns(text: str) -> Obj needs { Mac } {
+    provide { std.mem.Arena } { Mac.string(Mac.c_string(), std.ffi.CStr.from_str(text) ?? c"") }
+}
+
+priv fn list(item: Obj) -> Obj needs { Mac } { Mac.array(Mac.c_array(), item) }
+
+priv fn why(error: Obj) -> str needs { Mac } { std.ffi.CStr.to_str(Mac.text(Mac.description(error))) ?? "no reason given" }
+
+pub struct Machine {
+    pub kernel: str
+    pub ramdisk: str
+    /// An ext4 image. The VM writes to it.
+    pub disk: str
+    pub cpus: u64 = 4
+    pub memory: u64 = 1_073_741_824
+}
+
+const PORT: u32 = 1024
+
+/// Boots a VM and answers the socket to the program inside it.
+pub fn boot(m: Machine) -> i32 needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
+    let loader = Mac.loader(Mac.alloc(Mac.c_loader()), Mac.url(Mac.c_url(), ns(m.kernel)))
+    Mac.set_ramdisk(loader, Mac.url(Mac.c_url(), ns(m.ramdisk)))
+    Mac.set_command_line(loader, ns("console=hvc0 quiet loglevel=1 panic=1 rdinit=/init"))
+
+    // The console: the guest writes one letter there once it listens.
+    let ends: [i32; 2] = [0, 0]
+    if Mac.pipe(mut ends) != 0 { fail Failure { message: "no pipe for the console" } }
+    let silence: [i32; 2] = [0, 0]
+    if Mac.pipe(mut silence) != 0 { fail Failure { message: "no pipe for the console" } }
+    let port = Mac.new(Mac.c_port())
+    Mac.set_attachment(port, Mac.port_attachment(
+        Mac.alloc(Mac.c_port_attachment()), Mac.handle(Mac.alloc(Mac.c_handle()), silence[0]), Mac.handle(Mac.alloc(Mac.c_handle()), ends[1]),
+    ))
+
+    // Cached by the Mac, and not forced to the SSD at every step: this disk is a
+    // copy that goes away with the VM.
+    let .Some(image) = Mac.image(Mac.alloc(Mac.c_image()), Mac.url(Mac.c_url(), ns(m.disk)), false, 2, 3, .None) else {
+        fail Failure { message: "cannot use the disk ${m.disk}" }
+    }
+
+    let config = Mac.new(Mac.c_config())
+    Mac.set_loader(config, loader)
+    Mac.set_cpus(config, m.cpus)
+    Mac.set_memory(config, m.memory)
+    Mac.set_ports(config, list(port))
+    Mac.set_entropy(config, list(Mac.new(Mac.c_entropy())))
+    Mac.set_sockets(config, list(Mac.new(Mac.c_socket())))
+    Mac.set_storage(config, list(Mac.block_device(Mac.alloc(Mac.c_block()), image)))
+
+    let queue = Mac.queue(c"boxcrane.vm", .None)
+    let vm = Mac.vm(Mac.alloc(Mac.c_vm()), config, queue)
+    let console = ends[1]
+    let go = Mac.once() { start_on_queue(vm, console) }
+    Mac.sync(queue, go)
+    objc.once_block_release(move go)
+
+    let said = ""
+    loop {
+        let letter: [u8; 1] = [0]
+        if Mac.read(ends[0], mut letter, 1) <= 0 { fail Failure { message: "the VM ended before it was ready: ${said.trim()}" } }
+        if letter[0] == 'R' { break }
+        if letter[0] == '!' { fail Failure { message: "the VM did not start" } }
+        said.push(std.sys.decode_utf8_lossy([letter[0]]))
+    }
+
+    let answer: [i32; 2] = [0, 0]
+    if Mac.pipe(mut answer) != 0 { fail Failure { message: "no pipe for the connection" } }
+    let tell = answer[1]
+    let call = Mac.once() { connect_on_queue(vm, tell) }
+    Mac.sync(queue, call)
+    objc.once_block_release(move call)
+    let number: [u8; 4] = [0, 0, 0, 0]
+    if Mac.read(answer[0], mut number, 4) != 4 { fail Failure { message: "no connection to the VM" } }
+    let fd = (number[0].to_u32() | (number[1].to_u32() << 8) | (number[2].to_u32() << 16) | (number[3].to_u32() << 24)).to_i64()
+    if fd == 0xFFFF_FFFF { fail Failure { message: "the VM did not answer" } }
+    fd.to_i32()
+}
+
+/// A VM may only be touched on its own queue.
+priv fn start_on_queue(vm: Obj, console: i32) needs { Mac, objc.BlockRuntime, std.sys.Stdio } {
+    let done = Mac.on_error() { e =>
+        if e is .Some(error) {
+            std.sys.Stdio.eprintln("engine: ${why(error)}")
+            let _ = Mac.write(console, "!", 1)
+        }
+    }
+    Mac.start(vm, done)
+    objc.block_release(move done)
+}
+
+priv fn connect_on_queue(vm: Obj, tell: i32) needs { Mac, objc.BlockRuntime, std.sys.Stdio } {
+    let .Some(socket) = Mac.first(Mac.sockets(vm)) else { return }
+    let done = Mac.on_connection() { c, _ =>
+        // The connection closes its own descriptor when it goes, so keep another.
+        let fd = if c is .Some(connection) { Mac.dup(Mac.descriptor(connection)) } else { -1 }
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_u32_le(if fd < 0 { 0xFFFF_FFFF } else { fd.to_u32() })
+        let _ = Mac.write(tell, bytes.view_of(), 4)
+    }
+    Mac.connect(socket, PORT, done)
+    objc.block_release(move done)
+}

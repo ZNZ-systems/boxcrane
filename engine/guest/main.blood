@@ -1,0 +1,179 @@
+/// The first process inside a VM. It mounts the disk, says that it is ready, and
+/// runs one command for the Mac at the other end of a socket.
+///
+/// Both sides talk in frames: a letter, the length as four bytes (little-endian),
+/// and that many bytes.
+///
+///     to the VM      R  the command, as JSON
+///     to the Mac     O  bytes of its standard output
+///                    E  bytes of its standard error
+///                    Q  how it ended: its exit code, as text
+namespace guest
+
+/// What the Mac asks for.
+@derive(std.Json)
+pub struct Request {
+    pub args: Vec<str>
+    pub env: Vec<str> = []
+    pub cwd: str = "/"
+    pub stdin: str = ""
+}
+
+const PORT: u32 = 1024
+const VSOCK: i32 = 40
+const STREAM: i32 = 1
+
+priv extern service Linux {
+    fn mount(source: std.ffi.CStr, target: std.ffi.CStr, kind: std.ffi.CStr, flags: u64, data: Option<std.ffi.CStr>) -> i32 = "mount";
+    fn chroot(path: std.ffi.CStr) -> i32 = "chroot";
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket";
+    fn bind(fd: i32, @ptr address: [u8], len: u32) -> i32 = "bind";
+    fn listen(fd: i32, waiting: i32) -> i32 = "listen";
+    fn accept(fd: i32, address: Option<std.ffi.Ptr<u8>>, len: Option<std.ffi.Ptr<u8>>) -> i32 = "accept";
+    fn read(fd: i32, @ptr mut into: [u8], n: u64) -> i64 = "read";
+    fn write(fd: i32, @ptr from: [u8], n: u64) -> i64 = "write";
+    fn sync() = "sync";
+}
+
+/// Something that must work for the VM to be of any use.
+struct Broken { what: str }
+
+priv fn must(result: i32, what: str) fails { Broken } { if result < 0 { fail Broken { what: what.clone() } } }
+
+/// Puts the disk where the root of the file system is, with the folders Linux
+/// programs expect.
+priv fn settle() needs { Linux, std.sys.Fs } fails { Broken } {
+    std.sys.Fs.make_dir_all("/dev") ?? ()
+    std.sys.Fs.make_dir_all("/disk") ?? ()
+    must(Linux.mount(c"dev", c"/dev", c"devtmpfs", 0, .None), "mounting /dev")?
+    must(Linux.mount(c"/dev/vda", c"/disk", c"ext4", 0, .None), "mounting the disk")?
+    must(Linux.mount(c"/dev", c"/disk/dev", c"", 0x2000, .None), "moving /dev")?
+    must(Linux.chroot(c"/disk"), "entering the disk")?
+    must(Linux.mount(c"proc", c"/proc", c"proc", 0, .None), "mounting /proc")?
+    must(Linux.mount(c"sys", c"/sys", c"sysfs", 0, .None), "mounting /sys")?
+    must(Linux.mount(c"tmp", c"/tmp", c"tmpfs", 0, .None), "mounting /tmp")?
+    std.sys.Fs.make_dir_all("/dev/pts") ?? ()
+    let _ = Linux.mount(c"pts", c"/dev/pts", c"devpts", 0, .None)
+}
+
+/// Waits for the Mac and answers the socket it is on.
+priv fn meet() -> i32 needs { Linux, std.sys.Stdio } fails { Broken } {
+    let listener = Linux.socket(VSOCK, STREAM, 0)
+    must(listener, "opening a socket")?
+    // struct sockaddr_vm: family, padding, port, and any address.
+    let address = std.bytes.Bytes.new()
+    address.push_u16_le(VSOCK.to_u16())
+    address.push_u16_le(0)
+    address.push_u32_le(PORT)
+    address.push_u32_le(0xFFFF_FFFF)
+    address.push_u32_le(0)
+    must(Linux.bind(listener, address.view_of(), 16), "binding the socket")?
+    must(Linux.listen(listener, 1), "listening")?
+    // The Mac reads this on the console and calls.
+    std.sys.Stdio.write_out("R") ?? ()
+    let caller = Linux.accept(listener, .None, .None)
+    must(caller, "answering")?
+    caller
+}
+
+priv fn read_exactly(fd: i32, n: u64) -> Vec<u8> needs { Linux } fails { Broken } {
+    let out = Vec.filled<u8>(n, 0)
+    let at: u64 = 0
+    while at < n {
+        let got = Linux.read(fd, mut out.items.slice_mut(at, n), n - at)
+        if got <= 0 { fail Broken { what: "the Mac hung up" } }
+        at += got.to_u64()
+    }
+    out
+}
+
+pub fn send(fd: i32, kind: str, data: [u8]) needs { Linux } fails { Broken } {
+    let frame = std.bytes.Bytes.with_capacity(data.len() + 5)
+    frame.push_str(kind)
+    frame.push_u32_le(data.len().to_u32())
+    frame.push_bytes(data)
+    let at: u64 = 0
+    while at < frame.len() {
+        let sent = Linux.write(fd, frame.view_of()[at..frame.len()], frame.len() - at)
+        if sent <= 0 { fail Broken { what: "the Mac hung up" } }
+        at += sent.to_u64()
+    }
+}
+
+priv fn serve(fd: i32) needs { Linux, std.sys.Process, std.sys.Clock } fails { Broken } {
+    let head = read_exactly(fd, 5)?
+    let len = head[1].to_u64() | (head[2].to_u64() << 8) | (head[3].to_u64() << 16) | (head[4].to_u64() << 24)
+    let text = std.sys.decode_utf8_lossy(read_exactly(fd, len)?)
+    let request = std.json.decode<Request>(text) catch { std.json.Bad { .. } => fail Broken { what: "the request is not readable" } }
+    let code = run(fd, request) catch {
+        std.sys.IoError { kind, .. } => {
+            let missing = kind is .NotFound
+            send(fd, "E", if missing { "${request.args[0]}: not found\n" } else { "${request.args[0]}: cannot be run\n" })?
+            if missing { 127 } else { 126 }
+        },
+        Broken { what } => fail Broken { what },
+    }
+    send(fd, "Q", "$code")?
+}
+
+/// Runs the command and passes on what it prints, as it prints it.
+priv fn run(fd: i32, request: Request) -> i64 needs { Linux, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Broken } {
+    let command = std.sys.command(request.args[0])
+    command.args = request.args.slice(1, request.args.len())
+    command.cwd = request.cwd.clone()
+    command.env = .Some(request.env.clone())
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: if request.stdin.is_empty() { .Null } else { .Pipe }, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
+    })?
+    if !request.stdin.is_empty() {
+        let _ = try child.write_all(request.stdin)
+        child.close_stdin()
+    }
+    let failed = try pass_on(fd, mut child)
+    if failed is .Err(e) {
+        child.abort()
+        fail e.clone()
+    }
+    match child.wait()? {
+        .Code(code) => code.to_i64(),
+        .Signal(number) => 128 + number.to_i64(),
+        .Unknown => 1,
+    }
+}
+
+priv fn pass_on(fd: i32, mut child: std.sys.IoChild) needs { Linux } fails { Broken } {
+    let chunk = std.bytes.Bytes.new()
+    let out = true
+    let err = true
+    while out || err {
+        if out { out = pass(fd, "O", mut child, mut chunk, 5_000_000)? }
+        if err { err = pass(fd, "E", mut child, mut chunk, if out { 0 } else { 5_000_000 })? }
+    }
+}
+
+/// Passes on what one stream has now. False once it has ended.
+priv fn pass(fd: i32, kind: str, mut child: std.sys.IoChild, mut chunk: std.bytes.Bytes, wait_ns: u64) -> bool needs { Linux } fails { Broken } {
+    chunk.clear()
+    let n = try {
+        if kind == "O" { child.read_stdout_within(mut chunk, wait_ns)? } else { child.read_stderr_within(mut chunk, wait_ns)? }
+    } catch {
+        std.sys.IoError { kind: why, .. } => return why is .TimedOut
+    }
+    if n == 0 { return false }
+    send(fd, kind, chunk.view_of())?
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Linux } {
+        try {
+            settle()?
+            serve(meet()?)?
+            Linux.sync()
+        } catch { Broken { what } => std.sys.Stdio.eprintln("guest: $what") }
+        // The first process must not end, or Linux panics. The Mac switches the VM
+        // off once it has the answer.
+        while std.sys.Clock.now() > 0 { std.sys.Clock.sleep(std.time.seconds(3600)) }
+        0
+    }
+}

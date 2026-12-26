@@ -1,0 +1,78 @@
+/// Runs one command in a new Linux VM:
+///
+///     engine KERNEL RAMDISK DISK -- COMMAND
+///
+/// DISK is copied first, which costs nothing on APFS, so the original never
+/// changes. The VM lives inside this process and ends with it.
+namespace engine
+
+@derive(std.Json)
+priv struct Request {
+    args: Vec<str>
+    env: Vec<str>
+    cwd: str
+}
+
+priv fn send(fd: i32, kind: str, data: str) needs { Mac } fails { Failure } {
+    let frame = std.bytes.Bytes.new()
+    frame.push_str(kind)
+    frame.push_u32_le(data.len().to_u32())
+    frame.push_str(data)
+    let at: u64 = 0
+    while at < frame.len() {
+        let sent = Mac.write(fd, frame.view_of()[at..frame.len()], frame.len() - at)
+        if sent <= 0 { fail Failure { message: "the VM hung up" } }
+        at += sent.to_u64()
+    }
+}
+
+priv fn read_exactly(fd: i32, n: u64) -> Vec<u8> needs { Mac } fails { Failure } {
+    let out = Vec.filled<u8>(n, 0)
+    let at: u64 = 0
+    while at < n {
+        let got = Mac.read(fd, mut out.items.slice_mut(at, n), n - at)
+        if got <= 0 { fail Failure { message: "the VM hung up" } }
+        at += got.to_u64()
+    }
+    out
+}
+
+/// Passes on what the command prints until it ends, and answers its exit code.
+priv fn follow(fd: i32) -> u8 needs { Mac, std.sys.Stdio } fails { Failure } {
+    loop {
+        let head = read_exactly(fd, 5)?
+        let len = head[1].to_u64() | (head[2].to_u64() << 8) | (head[3].to_u64() << 16) | (head[4].to_u64() << 24)
+        let data = read_exactly(fd, len)?
+        match head[0] {
+            'O' => std.sys.Stdio.write_out_no_sigpipe(data) ?? (),
+            'E' => std.sys.Stdio.write_err_bytes(data) ?? (),
+            'Q' => break (std.num.parse_u64(std.sys.decode_utf8_lossy(data)) ?? 1).to_u8(),
+            _ => fail Failure { message: "the VM said something unknown" },
+        }
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { Failure } {
+    if args.len() < 5 || args[3] != "--" { fail Failure { message: "use: engine KERNEL RAMDISK DISK -- COMMAND" } }
+    let disk = "${args[2]}.${std.sys.Process.pid()}"
+    std.sys.Fs.copy_file(args[2], disk) catch { std.sys.IoError { .. } => fail Failure { message: "cannot copy ${args[2]}" } }
+    defer std.sys.Fs.remove(disk) ?? ()
+    let fd = boot(Machine { kernel: args[0].clone(), ramdisk: args[1].clone(), disk: disk.clone() })?
+    let request = Request {
+        args: args.slice(4, args.len()), cwd: "/",
+        env: ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root"],
+    }
+    send(fd, "R", std.json.encode(request))?
+    follow(fd)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Mac, objc.BlockSys, objc.DarwinBlockRuntime } {
+        try { run(std.os.args())? } catch {
+            Failure { message } => {
+                std.sys.Stdio.eprintln("engine: $message")
+                125
+            },
+        }
+    }
+}
