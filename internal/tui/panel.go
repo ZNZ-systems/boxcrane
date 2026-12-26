@@ -43,6 +43,9 @@ func (m Model) panel(width int, height int) panelContent {
 			return panelContent{lines: m.containerOverview(container, width, height)}
 		}
 	case tabLogs:
+		if container, ok := m.focusedContainer(); ok && isSandbox(container) {
+			return panelContent{lines: m.sandboxCommands(container.Name(), width)}
+		}
 		if len(m.logLines) == 0 {
 			_, message := m.logsTabContent()
 			return panelContent{lines: []string{mutedStyle.Render(message)}}

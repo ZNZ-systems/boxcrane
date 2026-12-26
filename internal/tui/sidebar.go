@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/pzep1/lazycontainer/internal/containercli"
+	"github.com/pzep1/lazycontainer/internal/ops"
 )
 
 // section describes one resource kind in the sidebar.
@@ -386,7 +387,11 @@ func (m Model) containerRow(c containercli.Container, alias string, width int, s
 		values, _ := historyValues(m.statHistoryForContainer(c.Name()), func(s statHistorySample) (float64, bool) { return s.cpuPercent, s.hasCPU })
 		right = sparkline(values, 12, sparkScale(values), tintRamp(color)) + right
 	}
-	return sideColumns(lipglossFg(color).Render("● ")+style.Render(name), right, width)
+	left := lipglossFg(color).Render("● ") + style.Render(name)
+	if label, ok := ops.SandboxOf(c); ok && label.Owner != "" {
+		left += "  " + faintStyle.Render(label.Owner)
+	}
+	return sideColumns(left, right, width)
 }
 
 // sparkScale fits a small chart to its own range, with a floor so an idle

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/pzep1/lazycontainer/internal/containercli"
+	"github.com/pzep1/lazycontainer/internal/ops"
 )
 
 // focusedContainer is the container the main column is about: the selected one,
@@ -52,8 +53,19 @@ func (m Model) containerOverview(c containercli.Container, width int, height int
 	config := c.Configuration
 	var f facts
 	f.lines = append(f.lines, "Container")
+	if label, ok := ops.SandboxOf(c); ok {
+		f.add("For", label.Purpose)
+		if commands := m.sandboxCommands(c.Name(), width); len(m.activityOf(c.Name())) > 0 {
+			const shown = 8
+			out = append(out, mutedStyle.Render("latest commands"))
+			out = append(out, commands[max(len(commands)-shown, 0):]...)
+			out = append(out, "", "")
+		}
+	}
 	f.add("Image", shortImageRef(c.ImageName()))
-	f.add("Command", commandLine(config.InitProcess))
+	if !isSandbox(c) { // a sandbox's own process is only a timer
+		f.add("Command", commandLine(config.InitProcess))
+	}
 	f.add("Folder", strings.TrimSuffix(config.InitProcess.WorkingDirectory, "/"))
 	f.add("Created", createdLabel(config.CreationDate, c.CreatedAgo(now)))
 	f.add("Limits", fmt.Sprintf("%s CPUs, %s memory", c.CPUs(), compactBytes(float64(config.Resources.MemoryInBytes))))

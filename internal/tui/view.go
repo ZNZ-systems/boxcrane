@@ -7,6 +7,7 @@ import (
 
 	"github.com/pzep1/lazycontainer/internal/appmeta"
 	"github.com/pzep1/lazycontainer/internal/containercli"
+	"github.com/pzep1/lazycontainer/internal/ops"
 )
 
 // statusLifetime is how long a message stays in the footer. After that the
@@ -286,6 +287,15 @@ func (m Model) containerTitle(c containercli.Container, name string) string {
 		return chip(name, theme.Faint) + "  " + mutedStyle.Render(c.State())
 	}
 	facts := []string{"up " + c.Uptime(now)}
+	if label, ok := ops.SandboxOf(c); ok {
+		facts = []string{"sandbox"}
+		if label.Owner != "" {
+			facts = append(facts, "by "+label.Owner)
+		}
+		if left := timeLeft(label, now); left != "" {
+			facts = append(facts, "gone in "+left)
+		}
+	}
 	if ip := c.IP(); ip != "" {
 		facts = append(facts, ip)
 	}
@@ -330,7 +340,7 @@ func (m Model) renderTabs(width int) string {
 	var out strings.Builder
 	used := 0
 	for i, t := range m.activeTabs() {
-		label := t.label()
+		label := m.tabLabel(t)
 		if i > 0 {
 			if used+tabGap+len(label) > width {
 				break
@@ -355,16 +365,17 @@ func (m Model) tabAtColumn(column int, width int) (mainTab, bool) {
 	}
 	at := 0
 	for i, t := range m.activeTabs() {
+		label := m.tabLabel(t)
 		if i > 0 {
 			at += tabGap
 		}
-		if at+len(t.label()) > width && i > 0 {
+		if at+len(label) > width && i > 0 {
 			break
 		}
-		if column >= at-1 && column <= at+len(t.label()) {
+		if column >= at-1 && column <= at+len(label) {
 			return t, true
 		}
-		at += len(t.label())
+		at += len(label)
 	}
 	return tabConfig, false
 }

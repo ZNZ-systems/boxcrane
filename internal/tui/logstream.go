@@ -117,7 +117,8 @@ func (m *Model) ensureMainPanelCmd() tea.Cmd {
 		m.stopStream()
 		return nil
 	}
-	if m.activeMainTab() == tabLogs {
+	container, ok := m.focusedContainer()
+	if m.activeMainTab() == tabLogs && !(ok && isSandbox(container)) {
 		return m.ensureStreamCmd()
 	}
 	m.stopStream()

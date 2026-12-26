@@ -13,6 +13,7 @@ import (
 
 	"github.com/pzep1/lazycontainer/internal/compose"
 	"github.com/pzep1/lazycontainer/internal/containercli"
+	"github.com/pzep1/lazycontainer/internal/ops"
 )
 
 type Client interface {
@@ -213,6 +214,8 @@ type Options struct {
 	// A missing file returns a zero Project and nil error; a parse failure
 	// returns the error. It is re-invoked on each refresh so edits apply live.
 	LoadProject func() (compose.Project, error)
+	// LoadActivity returns the commands agents ran in sandboxes, oldest first.
+	LoadActivity func() []ops.Activity
 }
 
 type CustomCommand struct {
@@ -302,6 +305,8 @@ type Model struct {
 	reloadConfig    func() (Options, error)
 	openLink        func(string) (*exec.Cmd, error)
 	loadProject     func() (compose.Project, error)
+	loadActivity    func() []ops.Activity
+	activity        []ops.Activity
 	logsTail        int
 	logsSince       string
 	screenMode      screenMode
@@ -400,6 +405,7 @@ func NewWithOptions(client Client, opts Options) Model {
 		project:         project,
 		projectErr:      projectErr,
 		loadProject:     opts.LoadProject,
+		loadActivity:    opts.LoadActivity,
 		customCommands:  commands,
 		configPath:      opts.ConfigPath,
 		openConfig:      opts.OpenConfigCommand,
