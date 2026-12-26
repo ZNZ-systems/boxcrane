@@ -256,14 +256,14 @@ func TestDiagnose(t *testing.T) {
 }
 
 func TestErrorsAreRecognised(t *testing.T) {
-	for text, code := range map[string]string{
-		`exec: "container": executable file not found in $PATH`:                         ops.CodeCLIMissing,
-		"Error: get failed: container web not found":                                    ops.CodeNotFound,
-		"Error: XPC connection error. Ensure container system service has been started": ops.CodeServicesStopped,
-		"Error: something else":                                                         ops.CodeFailed,
+	for _, tt := range [][2]string{
+		{`exec: "container": executable file not found in $PATH`, ops.CodeCLIMissing},
+		{"Error: get failed: container web not found", ops.CodeNotFound},
+		{"Error: XPC connection error. Ensure container system service has been started", ops.CodeServicesStopped},
+		{"Error: something else", ops.CodeFailed},
 	} {
-		if got := ops.AsError(errors.New(text)); got.Code != code {
-			t.Errorf("%q: %s, want %s", text, got.Code, code)
+		if got := ops.AsError(errors.New(tt[0])); got.Code != tt[1] {
+			t.Errorf("%q: %s, want %s", tt[0], got.Code, tt[1])
 		}
 	}
 	if got := ops.AsError(errors.New("container start: exit status 1: Error: bad thing\nmore")); got.Message != "bad thing" {

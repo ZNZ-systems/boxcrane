@@ -170,12 +170,16 @@ func TestSlowCallsDoNotBlockAndCanBeCancelled(t *testing.T) {
 func TestBadMessages(t *testing.T) {
 	o, _ := opstest.New()
 	s := start(t, o, Options{})
-	for message, code := range map[string]float64{
-		`{oops`: parseError,
-		`{"jsonrpc":"2.0","id":1,"method":"nope"}`:                                unknownMethod,
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nope"}}`: invalidParams,
-		`{"jsonrpc":"2.0","id":1}`:                                                invalidRequest,
+	for _, tt := range []struct {
+		message string
+		code    float64
+	}{
+		{`{oops`, parseError},
+		{`{"jsonrpc":"2.0","id":1,"method":"nope"}`, unknownMethod},
+		{`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nope"}}`, invalidParams},
+		{`{"jsonrpc":"2.0","id":1}`, invalidRequest},
 	} {
+		message, code := tt.message, tt.code
 		s.send(message)
 		answer := s.read()
 		if answer["error"] == nil || answer["error"].(map[string]any)["code"] != code {
