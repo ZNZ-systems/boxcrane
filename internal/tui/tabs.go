@@ -9,7 +9,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/pzep1/lazycont/internal/compose"
+	"github.com/pzep1/lazycontainer/internal/compose"
 )
 
 // tabFetchedMsg carries the result of an asynchronous fetch for a fetched tab
@@ -605,9 +605,9 @@ func (m Model) mountsTabContent() (string, string) {
 				mode = "ro"
 			}
 		}
-		src := mt.Source
-		if src == "" {
-			src = "-"
+		src := emptyDash(mt.Source)
+		if volume := mt.VolumeName(); volume != "" {
+			src = "volume " + volume
 		}
 		lines = append(lines, fmt.Sprintf("  %s -> %s  (%s)", src, emptyDash(mt.Destination), mode))
 	}

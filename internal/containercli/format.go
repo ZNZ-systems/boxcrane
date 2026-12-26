@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -19,9 +20,14 @@ func (s SystemStatus) DetailLines(usage SystemDiskUsage, versions []SystemVersio
 		"  API version: " + emptyDash(s.APIServerVersion),
 		"  App root:    " + emptyDash(s.AppRoot),
 		"  Install:     " + emptyDash(s.InstallRoot),
+	}
+	if s.HostOS != "" {
+		lines = append(lines, fmt.Sprintf("  Host:        macOS %s, %s, %d CPUs", s.HostOS, s.HostArchitecture, s.HostCPUs))
+	}
+	lines = append(lines,
 		"",
 		"Disk usage",
-	}
+	)
 	lines = append(lines, usage.DetailLines()...)
 	if len(versions) > 0 {
 		lines = append(lines, "", "Versions")
@@ -122,6 +128,25 @@ func (c Container) Ports() string {
 	return strings.Join(parts, ", ")
 }
 
+// IP is the container's first IPv4 address without its prefix length, or "" when
+// it has none (a stopped container has no address).
+func (c Container) IP() string {
+	for _, network := range c.Status.Networks {
+		if address, _, _ := strings.Cut(network.IPv4Address, "/"); address != "" {
+			return address
+		}
+	}
+	return ""
+}
+
+// CPUs is the number of virtual CPUs assigned to the container's VM.
+func (c Container) CPUs() string {
+	if c.Configuration.Resources.CPUs <= 0 {
+		return "-"
+	}
+	return strconv.Itoa(c.Configuration.Resources.CPUs)
+}
+
 func (c Container) Platform() string {
 	return formatPlatform(c.Configuration.Platform)
 }
@@ -163,7 +188,9 @@ func (c Container) DetailLines(now time.Time) []string {
 		"  Platform: " + emptyDash(c.Platform()),
 		"  Created:  " + c.CreatedAgo(now),
 		"  Started:  " + c.StartedAgo(now),
+		"  IP:       " + emptyDash(c.IP()),
 		"  Ports:    " + c.Ports(),
+		"  CPUs:     " + c.CPUs(),
 		"  Memory:   " + c.Memory(),
 		"  Runtime:  " + emptyDash(c.Configuration.RuntimeHandler),
 		"",
@@ -172,12 +199,32 @@ func (c Container) DetailLines(now time.Time) []string {
 		"  Args:     " + emptyDash(strings.Join(c.Configuration.InitProcess.Arguments, " ")),
 		"  Workdir:  " + emptyDash(c.Configuration.InitProcess.WorkingDirectory),
 	}
+	if len(c.Status.Networks) > 0 {
+		lines = append(lines, "", "Networks")
+		for _, network := range c.Status.Networks {
+			lines = append(lines, fmt.Sprintf("  %s  %s  gateway %s", emptyDash(network.Network), emptyDash(network.IPv4Address), emptyDash(network.IPv4Gateway)))
+			if network.IPv6Address != "" {
+				lines = append(lines, "  "+strings.Repeat(" ", len(emptyDash(network.Network)))+"  "+network.IPv6Address)
+			}
+		}
+	}
+	if len(c.Configuration.Labels) > 0 {
+		lines = append(lines, "", "Labels")
+		keys := make([]string, 0, len(c.Configuration.Labels))
+		for key := range c.Configuration.Labels {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		for _, key := range keys {
+			lines = append(lines, "  "+key+"="+c.Configuration.Labels[key])
+		}
+	}
 	if len(c.Configuration.Mounts) > 0 {
 		lines = append(lines, "", "Mounts")
 		for _, mount := range c.Configuration.Mounts {
-			source := mount.Source
-			if source != "" {
-				source = filepath.Base(source)
+			source := mount.VolumeName()
+			if source == "" && mount.Source != "" {
+				source = filepath.Base(mount.Source)
 			}
 			lines = append(lines, fmt.Sprintf("  %s -> %s", emptyDash(source), emptyDash(mount.Destination)))
 		}

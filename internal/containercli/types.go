@@ -3,6 +3,8 @@ package containercli
 import (
 	"bytes"
 	"encoding/json"
+	"sort"
+	"strings"
 )
 
 type SystemStatus struct {
@@ -13,6 +15,52 @@ type SystemStatus struct {
 	AppRoot          string `json:"appRoot"`
 	InstallRoot      string `json:"installRoot"`
 	Status           string `json:"status"`
+
+	// Host details, reported since the nested status format.
+	HostOS           string `json:"-"`
+	HostArchitecture string `json:"-"`
+	HostCPUs         int    `json:"-"`
+}
+
+// UnmarshalJSON accepts both shapes of `container system status`: the flat one
+// from the 1.0 series and the nested client/server/paths one that replaced it.
+func (s *SystemStatus) UnmarshalJSON(data []byte) error {
+	type flat SystemStatus
+	var status flat
+	if err := json.Unmarshal(data, &status); err != nil {
+		return err
+	}
+	var nested struct {
+		Server struct {
+			AppName string `json:"appName"`
+			Build   string `json:"build"`
+			Commit  string `json:"commit"`
+			Version string `json:"version"`
+		} `json:"server"`
+		Paths struct {
+			AppRoot     string `json:"appRoot"`
+			InstallRoot string `json:"installRoot"`
+		} `json:"paths"`
+		Host struct {
+			OperatingSystem string `json:"operatingSystem"`
+			Architecture    string `json:"architecture"`
+			CPUs            int    `json:"cpus"`
+		} `json:"host"`
+	}
+	if err := json.Unmarshal(data, &nested); err != nil {
+		return err
+	}
+	status.APIServerAppName = firstNonEmpty(status.APIServerAppName, nested.Server.AppName)
+	status.APIServerBuild = firstNonEmpty(status.APIServerBuild, nested.Server.Build)
+	status.APIServerCommit = firstNonEmpty(status.APIServerCommit, nested.Server.Commit)
+	status.APIServerVersion = firstNonEmpty(status.APIServerVersion, nested.Server.Version)
+	status.AppRoot = firstNonEmpty(status.AppRoot, nested.Paths.AppRoot)
+	status.InstallRoot = firstNonEmpty(status.InstallRoot, nested.Paths.InstallRoot)
+	status.HostOS = strings.TrimPrefix(nested.Host.OperatingSystem, "Version ")
+	status.HostArchitecture = nested.Host.Architecture
+	status.HostCPUs = nested.Host.CPUs
+	*s = SystemStatus(status)
+	return nil
 }
 
 type SystemDiskUsage struct {
@@ -60,6 +108,10 @@ type ContainerConfiguration struct {
 	Resources        Resources     `json:"resources"`
 	RuntimeHandler   string        `json:"runtimeHandler"`
 	StopSignal       string        `json:"stopSignal"`
+
+	Labels   map[string]string `json:"labels"`
+	ReadOnly bool              `json:"readOnly"`
+	Rosetta  bool              `json:"rosetta"`
 }
 
 type ImageRef struct {
@@ -88,9 +140,25 @@ type Mount struct {
 	Type        any      `json:"type"`
 }
 
+// VolumeName is the named volume behind a mount, or "" for a bind mount. The CLI
+// reports a volume's source as the path of its disk image, so the name has to
+// come from the mount type.
+func (m Mount) VolumeName() string {
+	kinds, ok := m.Type.(map[string]any)
+	if !ok {
+		return ""
+	}
+	return stringFromNestedMap(kinds, "volume", "name")
+}
+
 type Network struct {
-	Network string         `json:"network"`
-	Options map[string]any `json:"options"`
+	Network     string         `json:"network"`
+	Options     map[string]any `json:"options"`
+	Hostname    string         `json:"hostname"`
+	IPv4Address string         `json:"ipv4Address"`
+	IPv4Gateway string         `json:"ipv4Gateway"`
+	IPv6Address string         `json:"ipv6Address"`
+	MACAddress  string         `json:"macAddress"`
 }
 
 type Platform struct {
@@ -309,6 +377,37 @@ func (p *SystemProperty) UnmarshalJSON(data []byte) error {
 		stringFromMap(raw, "default"),
 	)
 	return nil
+}
+
+// SystemProperties is the output of `container system property list`. Early
+// releases returned a list of entries; current ones return one object of nested
+// groups, which is flattened here to dotted names such as "build.cpus".
+type SystemProperties []SystemProperty
+
+func (p *SystemProperties) UnmarshalJSON(data []byte) error {
+	var list []SystemProperty
+	if err := json.Unmarshal(data, &list); err == nil {
+		*p = list
+		return nil
+	}
+	var groups map[string]any
+	if err := json.Unmarshal(data, &groups); err != nil {
+		return err
+	}
+	*p = nil
+	p.flatten("", groups)
+	sort.Slice(*p, func(i, j int) bool { return (*p)[i].ID < (*p)[j].ID })
+	return nil
+}
+
+func (p *SystemProperties) flatten(prefix string, values map[string]any) {
+	for key, value := range values {
+		if nested, ok := value.(map[string]any); ok {
+			p.flatten(prefix+key+".", nested)
+			continue
+		}
+		*p = append(*p, SystemProperty{ID: prefix + key, Value: stringFromMap(values, key)})
+	}
 }
 
 type BuilderStatus struct {

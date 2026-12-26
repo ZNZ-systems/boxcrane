@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pzep1/lazycont/internal/appmeta"
-	appconfig "github.com/pzep1/lazycont/internal/config"
-	"github.com/pzep1/lazycont/internal/tui"
+	"github.com/pzep1/lazycontainer/internal/appmeta"
+	appconfig "github.com/pzep1/lazycontainer/internal/config"
+	"github.com/pzep1/lazycontainer/internal/tui"
 )
 
 func TestRunPrintsVersion(t *testing.T) {

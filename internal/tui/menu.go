@@ -2,10 +2,8 @@ package tui
 
 import (
 	"context"
-	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 )
 
 // menuItem is one selectable action in the actions menu, paired with the
@@ -201,30 +199,35 @@ func (m Model) menuItemForKey(msg tea.KeyMsg) (menuItem, bool) {
 	return menuItem{}, false
 }
 
-func (m Model) renderMenuOverlay() string {
-	width := m.width / 2
-	if width < 32 {
-		width = 32
+func (m Model) renderMenuOverlay(base string) string {
+	rows := make([]string, 0, len(m.menu.items))
+	for _, item := range m.menu.items {
+		rows = append(rows, padRight(item.key, 8)+item.label)
 	}
-	if width > m.width-4 {
-		width = m.width - 4
+	return m.renderListPopup(base, m.menu.title, rows, m.menu.cursor, [][2]string{{"↑/↓", "move"}, {"enter", "run"}, {"esc", "close"}})
+}
+
+// renderListPopup draws a selectable list as a popup, scrolling when the list is
+// taller than the terminal.
+func (m Model) renderListPopup(base string, title string, rows []string, cursor int, hints [][2]string) string {
+	width := cellWidth(title) + 8
+	for _, row := range rows {
+		width = max(width, cellWidth(row)+8)
 	}
-	lines := make([]string, 0, len(m.menu.items)+1)
-	lines = append(lines, mutedStyle.Render("↑/↓ move · enter or key · esc close"))
-	for i, item := range m.menu.items {
-		key := item.key
-		row := padRight(key, 7) + item.label
-		if i == m.menu.cursor {
-			row = selectedStyle.Width(width - 2).Render(truncate("▶ "+row, width-2))
+	width = clamp(max(width, 40), 24, m.width-4)
+	inner := width - 4
+	height := clamp(m.height-10, 1, len(rows))
+	start := visibleStart(cursor, height, len(rows))
+	lines := make([]string, 0, height+2)
+	for i := start; i < min(start+height, len(rows)); i++ {
+		if i == cursor {
+			lines = append(lines, selectedStyle.Width(inner).Render(truncate("▸ "+rows[i], inner)))
 		} else {
-			row = truncate("  "+row, width-2)
+			lines = append(lines, truncate("  "+rows[i], inner))
 		}
-		lines = append(lines, row)
 	}
-	box := activePanelStyle.Width(width - 2).Render(
-		tabActiveStyle.Render(m.menu.title) + "\n\n" + strings.Join(lines, "\n"),
-	)
-	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box)
+	lines = append(lines, "", keyHints(hints))
+	return m.popup(base, title, lines, width)
 }
 
 // bulkMenuItem is one entry in the bulk-commands menu. Each owns its own
@@ -333,34 +336,10 @@ func (m Model) handleBulkMenuKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) renderBulkMenuOverlay() string {
-	width := m.width / 2
-	if width < 32 {
-		width = 32
+func (m Model) renderBulkMenuOverlay(base string) string {
+	rows := make([]string, 0, len(m.bulkMenu.items))
+	for _, item := range m.bulkMenu.items {
+		rows = append(rows, item.label)
 	}
-	if width > m.width-4 {
-		width = m.width - 4
-	}
-	lines := make([]string, 0, len(m.bulkMenu.items)+1)
-	lines = append(lines, mutedStyle.Render("↑/↓ move · enter run · esc close"))
-	for i, item := range m.bulkMenu.items {
-		row := "  " + item.label
-		if i == m.bulkMenu.cursor {
-			row = selectedStyle.Width(width - 2).Render(truncate("▶ "+item.label, width-2))
-		} else {
-			row = truncate(row, width-2)
-		}
-		lines = append(lines, row)
-	}
-	box := activePanelStyle.Width(width - 2).Render(
-		tabActiveStyle.Render(m.bulkMenu.title) + "\n\n" + strings.Join(lines, "\n"),
-	)
-	return lipgloss.Place(m.width, m.height, lipgloss.Center, lipgloss.Center, box)
-}
-
-func padRight(value string, width int) string {
-	if len(value) >= width {
-		return value
-	}
-	return value + strings.Repeat(" ", width-len(value))
+	return m.renderListPopup(base, m.bulkMenu.title, rows, m.bulkMenu.cursor, [][2]string{{"↑/↓", "move"}, {"enter", "run"}, {"esc", "close"}})
 }

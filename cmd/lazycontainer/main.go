@@ -11,11 +11,11 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/pzep1/lazycont/internal/appmeta"
-	"github.com/pzep1/lazycont/internal/compose"
-	appconfig "github.com/pzep1/lazycont/internal/config"
-	"github.com/pzep1/lazycont/internal/containercli"
-	"github.com/pzep1/lazycont/internal/tui"
+	"github.com/pzep1/lazycontainer/internal/appmeta"
+	"github.com/pzep1/lazycontainer/internal/compose"
+	appconfig "github.com/pzep1/lazycontainer/internal/config"
+	"github.com/pzep1/lazycontainer/internal/containercli"
+	"github.com/pzep1/lazycontainer/internal/tui"
 )
 
 var version = "dev"
