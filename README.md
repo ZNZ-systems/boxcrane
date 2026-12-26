@@ -35,7 +35,16 @@ For real containers you need an Apple silicon Mac and Apple's `container`, which
 <details>
 <summary>Coming from lazycontainer?</summary>
 
-boxcrane is the new name, since version 0.7.0. `brew update && brew upgrade` moves you over, and your settings, theme and Compose containers carry over. If an agent uses the MCP server, add it again under the new name.
+boxcrane is the new name, since version 0.7.0. Homebrew needs to be told once:
+
+```sh
+brew update
+brew trust --formula pzep1/tap/boxcrane
+brew migrate lazycontainer
+brew upgrade boxcrane
+```
+
+Your settings, theme and Compose containers carry over. If an agent uses the MCP server, add it again under the new name.
 
 </details>
 
