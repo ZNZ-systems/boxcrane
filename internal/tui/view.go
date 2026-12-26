@@ -25,7 +25,14 @@ func (m Model) View() string {
 	if m.showHelp {
 		return m.renderHelp()
 	}
+	if m.yard != nil {
+		return m.renderYard()
+	}
 	screen := m.renderScreen(l)
+	if m.graphics.Images {
+		// Pictures outlive the text around them, so clear away the Yard's.
+		screen = ClearImages() + screen
+	}
 	switch {
 	case m.menu != nil:
 		return m.renderMenuOverlay(screen)
@@ -142,8 +149,9 @@ func (m Model) renderFooter(width int) string {
 		left = stoppedStyle.Render("paused") + faintStyle.Render("  u resumes")
 	}
 	pairs := m.footerKeyHints()
-	for len(pairs) > 2 && cellWidth(keyHints(pairs)) > width-min(cellWidth(left), width/2)-3 {
-		pairs = append(pairs[:len(pairs)-3:len(pairs)-3], pairs[len(pairs)-2:]...)
+	const always = 3
+	for len(pairs) > always && cellWidth(keyHints(pairs)) > width-min(cellWidth(left), width/2)-3 {
+		pairs = append(pairs[:len(pairs)-always-1:len(pairs)-always-1], pairs[len(pairs)-always:]...)
 	}
 	return footerColumns(left, keyHints(pairs), width)
 }
@@ -156,7 +164,7 @@ func footerColumns(left string, right string, width int) string {
 	return padRight(truncate(left, room), room+2) + right
 }
 
-// footerKeyHints is the few keys that matter most here. The last two are always
+// footerKeyHints is the few keys that matter most here. The last three are always
 // the way to everything else.
 func (m Model) footerKeyHints() [][2]string {
 	var pairs [][2]string
@@ -183,7 +191,7 @@ func (m Model) footerKeyHints() [][2]string {
 	case resourceBuilder, resourceSystem:
 		pairs = [][2]string{{"s", "start"}, {"x", "stop"}}
 	}
-	return append(pairs, [2]string{"space", "actions"}, [2]string{"?", "help"})
+	return append(pairs, [2]string{"y", "yard"}, [2]string{"space", "actions"}, [2]string{"?", "help"})
 }
 
 // keyHints renders "key label   key label" with bright keys and quiet labels.

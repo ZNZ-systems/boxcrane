@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -162,5 +164,22 @@ func TestEditorCommandAppendsConfigPath(t *testing.T) {
 func TestEditorCommandRequiresEditor(t *testing.T) {
 	if _, err := editorCommand(" ", "/tmp/lazycontainer/config.json"); err == nil || !strings.Contains(err.Error(), "editor is required") {
 		t.Fatalf("err = %v, want editor validation error", err)
+	}
+}
+
+func TestDemoPictureNeedsNothingInstalled(t *testing.T) {
+	t.Setenv("PATH", "")
+	path := filepath.Join(t.TempDir(), "yard.png")
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"yard", "--demo", "--shot", path, "--size", "80x24"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr.String())
+	}
+	if info, err := os.Stat(path); err != nil || info.Size() < 1000 {
+		t.Fatalf("no picture: %v", err)
+	}
+	for _, args := range [][]string{{"--demo", "what"}, {"yard", "--nope"}, {"yard", "--shot", path, "--size", "1x1"}} {
+		if code := run(args, &stdout, &stderr); code != 2 {
+			t.Errorf("%v: exit %d, want 2", args, code)
+		}
 	}
 }

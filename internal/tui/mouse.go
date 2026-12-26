@@ -6,6 +6,9 @@ func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	if m.confirm != nil || m.prompt != promptNone || m.filtering || m.menu != nil || m.bulkMenu != nil || m.showHelp {
 		return m, nil
 	}
+	if m.yard != nil {
+		return m.handleYardMouse(msg)
+	}
 	l, ok := m.layout()
 	if !ok {
 		return m, nil
