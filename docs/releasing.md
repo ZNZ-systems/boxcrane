@@ -22,6 +22,8 @@ The tap is a separate repository. The workflow writes to it with a deploy key, s
 
 The website is `docs/index.html`. Every push to `main` publishes it, with the demo built from the current code by `web/build.sh`. The guides in `docs/` become pages of it with `go run -C tools/site .`, which also writes the sitemap. To see it all locally, run both and then `python3 -m http.server -d docs`.
 
+Keep `docs/google572e538be148dd23.html` and the `.txt` file with a 32 character name. They show Google and IndexNow that the website is ours.
+
 The pictures and the video come from the demo fleet. After changing how something looks, run `go run ./tools/media`.
 
 ## MCP registry
