@@ -7,9 +7,21 @@ name: Release
 # exist before the tap changes, because the formula downloads from it. Every step
 # can run again.
 
+# It runs on Linux because GitHub's Mac runners can take longer to turn up than it
+# allows a job to wait. Go builds the same Mac binary, byte for byte, on both.
+#
+# To publish a tag whose run failed for a reason since fixed here, start this by
+# hand with the tag's name. It then builds the tag with this version of the
+# workflow.
+
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: An existing tag, such as v0.7.0
+        required: true
 
 permissions:
   contents: write
@@ -20,19 +32,22 @@ concurrency:
 
 jobs:
   release:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
 
       - name: Check the tag
         run: |
-          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Tag '$GITHUB_REF_NAME' is not vMAJOR.MINOR.PATCH." >&2
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Tag '$TAG' is not vMAJOR.MINOR.PATCH." >&2
             exit 1
           fi
-          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
 
       - name: Check access to the tap
         env:
@@ -57,31 +72,34 @@ jobs:
       - name: Build
         run: .github/build.sh "$VERSION" dist
 
-      - name: Try the archive
+      - name: Check the archive
         run: |
           mkdir try && tar -xzf dist/boxcrane-darwin-arm64.tar.gz -C try
-          [[ "$(try/boxcrane --version)" == "boxcrane $VERSION" ]]
-          try/boxcrane yard --demo --shot try/yard.png
+          file try/boxcrane | tee /dev/stderr | grep -q 'Mach-O 64-bit.*arm64'
+          # The same code for this machine: does it run, and say the right version?
+          go build -trimpath -ldflags "-X main.version=$VERSION" -o try/here ./cmd/boxcrane
+          [[ "$(try/here --version)" == "boxcrane $VERSION" ]]
+          try/here yard --demo --shot try/yard.png
 
       - name: Publish the release
         run: |
-          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes dist/*
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes dist/*
             exit 0
           fi
           # Run again: keep an archive that people may already have checked.
-          if ! gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | grep -qx boxcrane-darwin-arm64.tar.gz; then
-            gh release upload "$GITHUB_REF_NAME" dist/*
+          if ! gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx boxcrane-darwin-arm64.tar.gz; then
+            gh release upload "$TAG" dist/*
           fi
 
       - name: Update the Homebrew tap
         run: |
           latest="$(gh release view --json tagName --jq .tagName)"
-          if [[ "$latest" != "$GITHUB_REF_NAME" ]]; then
+          if [[ "$latest" != "$TAG" ]]; then
             echo "$latest is newer, so the tap stays on it."
             exit 0
           fi
-          gh release download "$GITHUB_REF_NAME" --pattern 'boxcrane-darwin-arm64.tar.gz' --dir published
+          gh release download "$TAG" --pattern 'boxcrane-darwin-arm64.tar.gz' --dir published
           sha256="$(shasum -a 256 published/boxcrane-darwin-arm64.tar.gz | cut -d' ' -f1)"
           git clone --depth 1 git@github.com:pzep1/homebrew-tap.git tap
           .github/formula.sh "$VERSION" "$sha256" > tap/Formula/boxcrane.rb
