@@ -16,6 +16,8 @@ A terminal app for Apple's [`container`](https://github.com/apple/container), in
 
 </div>
 
+**[Try the native Linux VM preview](engine/README.md)** on Apple silicon. Boot an Alpine shell, save and clone a disk, or serve a project on localhost. This source build runs independently of Apple's container service. The release below still uses it.
+
 ## Install
 
 ```sh

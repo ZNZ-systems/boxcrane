@@ -11,10 +11,13 @@ blood build -o boxcrane && ./boxcrane --help
 
 `package.blood` pins the compiler. Blood changes often, so raise the pin on purpose and in its own commit.
 
+For the native VM preview on Apple silicon, run [engine/setup.sh](../engine/README.md) from the repository root. Use `engine/out/boxcrane vm` so the signed host and disk are next to the CLI.
+
 ## What works
 
 | Part | State |
 | --- | --- |
+| `vm` | native Alpine shell, persistent disks, clones, pipes, read-only shares, NAT and local TCP forwarding |
 | `status`, `ps`, `logs`, `wait`, `diagnose`, `guide` | done |
 | `sandbox` and all nine of its commands | done |
 | MCP server, all 13 tools | done |

@@ -1,0 +1,57 @@
+namespace guest
+
+// The guest is single threaded. forkpty creates a session and makes the slave
+// its controlling terminal, so job control and Ctrl-C belong to Linux.
+pub extern service Pty {
+    fn start(@ptr mut master: [i32], name: Option<std.ffi.Ptr<u8>>, attr: Option<std.ffi.Ptr<u8>>, @ptr size: [u16]) -> i32 = "forkpty";
+    fn exit(code: i32) = "_exit";
+    fn poll(@ptr mut fds: [u64], count: u64, ms: i32) -> i32 = "poll";
+    fn close(fd: i32) -> i32 = "close";
+    fn wait(pid: i32, @ptr mut status: [i32], options: i32) -> i32 = "waitpid";
+}
+
+pub fn terminal(fd: i32, request: wire.Request) -> i64 needs { Linux, std.sys.ProcSys, Pty } fails { Broken } {
+    let master: [i32; 1] = [0]
+    let size: [u16; 4] = [request.rows, request.cols, 0, 0]
+    let argv: Vec<str> = ["sh", "-c", "exec \"$@\"", "sh"]
+    for arg in request.args { argv.push(arg.clone()) }
+    let env = std.sys.EnvMap.empty()
+    for entry in request.env {
+        if (try entry.find("=")) is .Ok(at) {
+            env = std.sys.EnvMap.set(move env, entry[0..at].clone(), entry[at + 1..entry.len()].clone()) ?? std.sys.EnvMap.empty()
+        }
+    }
+    let pid = Pty.start(mut master, .None, .None, size)
+    must(pid, "opening the terminal")?
+    if pid == 0 {
+        let _ = try std.sys.exec_replace("/bin/sh", argv, env)
+        Pty.exit(127)
+    }
+    let tty = master[0]
+    defer { let _ = Pty.close(tty) }
+    let buffer = Vec.filled<u8>(8192, 0)
+    loop {
+        // pollfd is one i32 followed by two shorts. Ask for POLLIN.
+        let fds: [u64; 2] = [tty.to_u64() | (1 << 32), fd.to_u64() | (1 << 32)]
+        must(Pty.poll(mut fds, 2, -1), "polling the terminal")?
+        if fds[0] >> 48 != 0 {
+            let n = Linux.read(tty, mut buffer.items.slice_mut(0, 8192), 8192)
+            if n <= 0 { break }
+            send(fd, "O", buffer.view_of()[0..n.to_u64()])?
+        }
+        if fds[1] >> 48 != 0 {
+            let n = Linux.read(fd, mut buffer.items.slice_mut(0, 8192), 8192)
+            if n <= 0 { fail Broken { what: "terminal disconnected" } }
+            let at: u64 = 0
+            while at < n.to_u64() {
+                let sent = Linux.write(tty, buffer.view_of()[at..n.to_u64()], n.to_u64() - at)
+                if sent <= 0 { fail Broken { what: "writing to the terminal" } }
+                at += sent.to_u64()
+            }
+        }
+    }
+    let status: [i32; 1] = [0]
+    must(Pty.wait(pid, mut status, 0), "waiting for the shell")?
+    let signal = status[0] & 127
+    if signal != 0 { 128 + signal.to_i64() } else { (status[0] >> 8).to_i64() }
+}

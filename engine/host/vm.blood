@@ -19,6 +19,18 @@ pub shareable extern service Mac {
     @objc_class("VZVirtioSocketDeviceConfiguration") fn c_socket() -> objc.ObjcClass
     @objc_class("VZDiskImageStorageDeviceAttachment") fn c_image() -> objc.ObjcClass
     @objc_class("VZVirtioBlockDeviceConfiguration") fn c_block() -> objc.ObjcClass
+    @objc_class("VZVirtioFileSystemDeviceConfiguration") fn c_fs() -> objc.ObjcClass
+    @objc_class("VZSharedDirectory") fn c_dir() -> objc.ObjcClass
+    @objc_class("VZSingleDirectoryShare") fn c_share() -> objc.ObjcClass
+    @objc("initWithTag:") fn filesystem(device: Obj, tag: Obj) -> Obj
+    @objc("initWithURL:readOnly:") fn directory(d: Obj, url: Obj, read_only: bool) -> Obj
+    @objc("initWithDirectory:") fn share(s: Obj, d: Obj) -> Obj
+    @objc("setShare:") fn set_share(device: Obj, share: Obj)
+    @objc("setDirectorySharingDevices:") fn set_shares(c: Obj, devices: Obj)
+    @objc_class("VZVirtioNetworkDeviceConfiguration") fn c_net() -> objc.ObjcClass
+    @objc_class("VZNATNetworkDeviceAttachment") fn c_nat() -> objc.ObjcClass
+    @objc("setNetworkDevices:") fn set_network(c: Obj, devices: Obj)
+    @objc("validateWithError:") fn validate(c: Obj, error: Option<Obj>) -> bool
     @objc_class("VZVirtualMachine") fn c_vm() -> objc.ObjcClass
 
     @objc("alloc") fn alloc(c: objc.ObjcClass) -> Obj
@@ -56,6 +68,17 @@ pub shareable extern service Mac {
     fn queue(name: std.ffi.CStr, attributes: Option<Obj>) -> Obj = "dispatch_queue_create";
     fn sync(q: Obj, b: objc.OnceBlock<fn() -> ()>) = "dispatch_sync";
 
+    fn poll(@ptr mut fds: [u64], count: u32, ms: i32) -> i32 = "poll";
+    fn clone_file(src: std.ffi.CStr, dst: std.ffi.CStr, flags: i32) -> i32 = "clonefile";
+    fn lock(fd: i32, flags: i32) -> i32 = "flock";
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open";
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
+    fn submit(q: Obj, b: objc.OnceBlock<fn() -> ()>) = "dispatch_async";
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket";
+    fn bind(fd: i32, @ptr address: [u8], len: u32) -> i32 = "bind";
+    fn listen(fd: i32, waiting: i32) -> i32 = "listen";
+    fn accept(fd: i32, address: Option<std.ffi.Ptr<u8>>, len: Option<std.ffi.Ptr<u8>>) -> i32 = "accept";
+    fn option(fd: i32, layer: i32, name: i32, @ptr value: [i32], n: u32) -> i32 = "setsockopt";
     fn pipe(@ptr mut ends: [i32]) -> i32 = "pipe";
     fn dup(fd: i32) -> i32 = "dup";
     fn read(fd: i32, @ptr mut into: [u8], n: u64) -> i64 = "read";
@@ -78,6 +101,10 @@ pub struct Machine {
     pub ramdisk: str
     /// An ext4 image. The VM writes to it.
     pub disk: str
+    pub publish: u16 = 0
+    pub folder: str = ""
+    pub network: bool = false
+    pub save: bool = false
     pub cpus: u64 = 4
     pub memory: u64 = 1_073_741_824
 }
@@ -85,7 +112,7 @@ pub struct Machine {
 const PORT: u32 = 1024
 
 /// Boots a VM and answers the socket to the program inside it.
-pub fn boot(m: Machine) -> i32 needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
+pub fn boot(m: Machine) -> i32 needs { wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
     let loader = Mac.loader(Mac.alloc(Mac.c_loader()), Mac.url(Mac.c_url(), ns(m.kernel)))
     Mac.set_ramdisk(loader, Mac.url(Mac.c_url(), ns(m.ramdisk)))
     Mac.set_command_line(loader, ns("console=hvc0 quiet loglevel=1 panic=1 rdinit=/init"))
@@ -100,9 +127,8 @@ pub fn boot(m: Machine) -> i32 needs { Mac, objc.BlockRuntime, std.sys.Stdio } f
         Mac.alloc(Mac.c_port_attachment()), Mac.handle(Mac.alloc(Mac.c_handle()), silence[0]), Mac.handle(Mac.alloc(Mac.c_handle()), ends[1]),
     ))
 
-    // Cached by the Mac, and not forced to the SSD at every step: this disk is a
-    // copy that goes away with the VM.
-    let .Some(image) = Mac.image(Mac.alloc(Mac.c_image()), Mac.url(Mac.c_url(), ns(m.disk)), false, 2, 3, .None) else {
+    // Only disposable clones may ignore guest flushes.
+    let .Some(image) = Mac.image(Mac.alloc(Mac.c_image()), Mac.url(Mac.c_url(), ns(m.disk)), false, 2, if m.save { 1 } else { 3 }, .None) else {
         fail Failure { message: "cannot use the disk ${m.disk}" }
     }
 
@@ -115,6 +141,18 @@ pub fn boot(m: Machine) -> i32 needs { Mac, objc.BlockRuntime, std.sys.Stdio } f
     Mac.set_sockets(config, list(Mac.new(Mac.c_socket())))
     Mac.set_storage(config, list(Mac.block_device(Mac.alloc(Mac.c_block()), image)))
 
+    if !m.folder.is_empty() {
+        let fs = Mac.filesystem(Mac.alloc(Mac.c_fs()), ns("workspace"))
+        let dir = Mac.directory(Mac.alloc(Mac.c_dir()), Mac.url(Mac.c_url(), ns(m.folder)), true)
+        Mac.set_share(fs, Mac.share(Mac.alloc(Mac.c_share()), dir))
+        Mac.set_shares(config, list(fs))
+    }
+    if m.network {
+        let net = Mac.new(Mac.c_net())
+        Mac.set_attachment(net, Mac.new(Mac.c_nat()))
+        Mac.set_network(config, list(net))
+    }
+    if !Mac.validate(config, .None) { fail Failure { message: "invalid VM configuration, check RAM, CPU count and boot files" } }
     let queue = Mac.queue(c"boxcrane.vm", .None)
     let vm = Mac.vm(Mac.alloc(Mac.c_vm()), config, queue)
     let console = ends[1]
@@ -124,20 +162,31 @@ pub fn boot(m: Machine) -> i32 needs { Mac, objc.BlockRuntime, std.sys.Stdio } f
 
     let said = ""
     loop {
+        if said.len() > 4096 { fail Failure { message: "unexpected boot output" } }
+        wait_for(ends[0], "boot")?
         let letter: [u8; 1] = [0]
         if Mac.read(ends[0], mut letter, 1) <= 0 { fail Failure { message: "the VM ended before it was ready: ${said.trim()}" } }
         if letter[0] == 'R' { break }
-        if letter[0] == '!' { fail Failure { message: "the VM did not start" } }
+        if letter[0] == '!' { fail Failure { message: "the VM did not start: ${said.trim()}" } }
         said.push(std.sys.decode_utf8_lossy([letter[0]]))
     }
 
+    let fd = connect_port(vm, queue, PORT)?
+    if m.publish > 0 { publish(vm, queue, m.publish)? }
+    let _ = Mac.option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
+    fd
+}
+
+pub fn connect_port(vm: Obj, queue: Obj, port: u32) -> i32 needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
     let answer: [i32; 2] = [0, 0]
     if Mac.pipe(mut answer) != 0 { fail Failure { message: "no pipe for the connection" } }
+    defer { let _ = Mac.close(answer[0]); let _ = Mac.close(answer[1]) }
     let tell = answer[1]
-    let call = Mac.once() { connect_on_queue(vm, tell) }
+    let call = Mac.once() { connect_on_queue(vm, tell, port) }
     Mac.sync(queue, call)
     objc.once_block_release(move call)
     let number: [u8; 4] = [0, 0, 0, 0]
+    wait_for(answer[0], "guest connection")?
     if Mac.read(answer[0], mut number, 4) != 4 { fail Failure { message: "no connection to the VM" } }
     let fd = (number[0].to_u32() | (number[1].to_u32() << 8) | (number[2].to_u32() << 16) | (number[3].to_u32() << 24)).to_i64()
     if fd == 0xFFFF_FFFF { fail Failure { message: "the VM did not answer" } }
@@ -156,7 +205,7 @@ priv fn start_on_queue(vm: Obj, console: i32) needs { Mac, objc.BlockRuntime, st
     objc.block_release(move done)
 }
 
-priv fn connect_on_queue(vm: Obj, tell: i32) needs { Mac, objc.BlockRuntime, std.sys.Stdio } {
+priv fn connect_on_queue(vm: Obj, tell: i32, port: u32) needs { Mac, objc.BlockRuntime, std.sys.Stdio } {
     let .Some(socket) = Mac.first(Mac.sockets(vm)) else { return }
     let done = Mac.on_connection() { c, _ =>
         // The connection closes its own descriptor when it goes, so keep another.
@@ -165,6 +214,14 @@ priv fn connect_on_queue(vm: Obj, tell: i32) needs { Mac, objc.BlockRuntime, std
         bytes.push_u32_le(if fd < 0 { 0xFFFF_FFFF } else { fd.to_u32() })
         let _ = Mac.write(tell, bytes.view_of(), 4)
     }
-    Mac.connect(socket, PORT, done)
+    Mac.connect(socket, port, done)
     objc.block_release(move done)
+}
+
+// Darwin pollfd is an i32 descriptor and two i16 masks, little endian.
+pub fn watch(fd: i32, mask: u64 = 1) -> u64 { fd.to_u64() | (mask << 32) }
+
+priv fn wait_for(fd: i32, stage: str) needs { Mac } fails { Failure } {
+    let fds: [u64; 1] = [watch(fd)]
+    if Mac.poll(mut fds, 1, 15000) <= 0 { fail Failure { message: "timed out waiting for $stage" } }
 }

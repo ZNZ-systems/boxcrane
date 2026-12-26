@@ -1,0 +1,82 @@
+namespace engine
+
+pub fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 48 || name.byte(0) == '-' { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false }
+    }
+    true
+}
+
+pub fn lock_folder(path: str) -> i32 needs { Mac } fails { Failure } {
+    provide { std.mem.Arena } {
+        let fd = Mac.open(std.ffi.CStr.from_str(path) ?? c"", 0)
+        if fd < 0 { fail Failure { message: "cannot open $path" } }
+        // LOCK_EX | LOCK_NB, held until the host exits (including abnormal exit).
+        if Mac.lock(fd, 6) != 0 { fail Failure { message: "this VM is already running" } }
+        fd
+    }
+}
+
+pub fn clone_disk(base: str, disk: str) needs { Mac } fails { Failure } {
+    provide { std.mem.Arena } {
+        let a = std.ffi.CStr.from_str(base) ?? c""
+        let b = std.ffi.CStr.from_str(disk) ?? c""
+        if Mac.clone_file(a, b, 0) != 0 { fail Failure { message: "cannot clone $base to $disk (use the same APFS volume)" } }
+    }
+}
+
+/// Only a missing file means "start from the base". Never replace a saved
+/// disk just because a metadata read failed.
+pub fn saved_disk(path: str) -> bool needs { std.sys.Fs } fails { Failure } {
+    let info = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { return false }
+            fail Failure { message: "cannot inspect $path" }
+        },
+    }
+    if info.kind != .File { fail Failure { message: "expected a regular disk image at $path" } }
+    true
+}
+
+/// Lock the directory, whose inode stays the same across atomic disk replaces.
+pub fn reserve(dir: str, create: bool) needs { Mac, std.sys.Fs } fails { Failure } {
+    if create { std.sys.Fs.create_dir_mode(dir, 448) ?? () }
+    let .Ok(info) = try std.sys.Fs.stat(dir) else { fail Failure { message: "cannot open $dir" } }
+    if info.kind != .Dir { fail Failure { message: "expected a directory at $dir" } }
+    let _ = lock_folder(dir)?
+}
+
+pub fn manage(root: str, args: Vec<str>) -> u8 needs { Mac, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    if args.len() == 1 && args[0] == "list" {
+        let names: Vec<str> = []
+        if std.sys.Fs.exists(root) ?? false {
+            let dirs = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => fail Failure { message: "cannot list $root" } }
+            for d in dirs {
+                if d.kind == .Dir && valid_name(d.name) && saved_disk("$root/${d.name}/root.img")? { names.push(d.name.clone()) }
+            }
+        }
+        names.sort_by { a, b => a.cmp(b) }
+        for n in names { std.sys.Stdio.write_out("$n\n") ?? () }
+        return 0
+    }
+    let copy = args[0] == "clone"
+    if args.len() != 3 || !valid_name(args[1]) || !(copy && valid_name(args[2]) || args[0] == "rm" && args[2] == "--yes") {
+        fail Failure { message: "use boxcrane vm list, vm clone FROM TO or vm rm NAME --yes" }
+    }
+    let dir = "$root/${args[1]}"
+    reserve(dir, false)?
+    let source = "$dir/root.img"
+    if !saved_disk(source)? { fail Failure { message: "no saved disk for ${args[1]}" } }
+    if copy {
+        let dest = "$root/${args[2]}"
+        reserve(dest, true)?
+        if saved_disk("$dest/root.img")? { fail Failure { message: "${args[2]} already exists" } }
+        clone_disk(source, "$dest/root.img")?
+    } else {
+        std.sys.Fs.remove(source) catch { std.sys.IoError { .. } => fail Failure { message: "cannot remove $source" } }
+        std.sys.Fs.remove("$dir/.session") ?? ()
+    }
+    0
+}

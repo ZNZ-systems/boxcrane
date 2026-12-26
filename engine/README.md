@@ -1,37 +1,68 @@
-# The engine
+# Linux on Apple silicon
 
-Runs Linux VMs from [Blood](https://github.com/anomalyco/blood), without Apple's `container`. The goal is that boxcrane needs nothing but itself. An experiment for now: boxcrane does not use it yet.
+`boxcrane vm` opens an Alpine Linux shell on your Mac. Type `exit` to throw the VM away. Use `--name` to keep its disk. The Blood host uses macOS Virtualization.framework directly. The Blood guest runs as PID 1. Neither setup nor runtime needs Docker or Apple's `container`.
+
+This is a source preview. The released Boxcrane app and its Homebrew formula do not include this command. The container dashboard, Compose, MCP and sandbox commands still use Apple's CLI.
+
+## Try it
+
+Use an Apple silicon Mac with Xcode Command Line Tools, Homebrew and [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23). Keep the checkout on the same APFS volume as your home directory. From the repository root run
 
 ```sh
-engine/build.sh
-engine/out/engine KERNEL engine/out/ramdisk DISK -- sh -c 'uname -a'
+brew install lld e2fsprogs
+engine/setup.sh
+engine/out/boxcrane vm
 ```
 
-`KERNEL` is a Linux kernel for arm64, and `DISK` an ext4 image with a Linux system. Apple's `container` leaves both on the Mac, under `~/Library/Application Support/com.apple.container` in `kernels` and `snapshots`.
+Setup downloads about 700 MiB, mostly the [Kata 4.3.1 release archive](https://github.com/kata-containers/kata-containers/releases/tag/4.3.1). It checks the downloads against pinned SHA-256 hashes, extracts the arm64 kernel, and builds a 4 GiB sparse disk from the [Alpine 3.25.1 mini root filesystem](https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/). Extraction happens as root **inside** a temporary offline Linux VM. Setup checks the new disk with `e2fsck` before replacing the template. Rerunning setup leaves named disks alone.
 
-## How it works
+Keep `boxcrane`, `boxcrane-vm`, `kernel`, `ramdisk` and `alpine.img` together. The compiler, build tools and download cache are only needed for rebuilding.
 
-- `host/` is the program on the Mac. It clones the disk, which costs nothing on APFS, boots the kernel through Apple's Virtualization framework, and talks to the VM over a socket that does not touch any network. The VM lives inside this process and ends with it, so there is nothing to clean up.
-- `guest/` is the first process in the VM, about 500 KB. It mounts the disk, runs the command, and sends back what it prints and how it ended. The top of `guest/main.blood` describes the messages.
+## Keep a toolbox and clone it
 
-## Against Apple's `container`
+```sh
+bcvm=./engine/out/boxcrane
+"$bcvm" vm --name tools --net -- apk add --no-cache git python3
+"$bcvm" vm clone tools experiment
+"$bcvm" vm --name experiment --cpus 2 --memory 2048 -- python3 --version
+"$bcvm" vm list
+"$bcvm" vm rm experiment --yes
+```
 
-One command in a new VM, Debian, on an M6 with macOS 27.2. Medians of twelve runs, taking turns.
+- Each invocation boots a new VM. A name saves filesystem changes, including package installs, across boots. RAM, processes, `/tmp`, shares and networking settings last one boot.
+- Each boot works on an APFS clone. The guest flushes and remounts the root disk read-only before the host atomically replaces the saved image. **A nonzero guest exit still saves changes.** Killing the host before that point keeps the previous disk. A stale working copy is discarded on the next boot of that name.
+- The host locks the named directory for the session. Cloning refuses to overwrite another disk. Saved disks live in `~/Library/Application Support/boxcrane/vms/NAME/root.img`.
+- A shell gets a Linux PTY and the initial terminal dimensions. Ctrl-C interrupts the foreground Linux job. With an explicit command, stdout, stderr and exit status pass through separately. Use `-i` for binary stdin.
 
-| | |
-| --- | --- |
-| this engine | 209 ms |
-| `container run --rm` 1.8.0 | 497 ms |
-| `boxcrane sandbox run` 0.7.0, on top of `container` | 702 ms |
+## Run a project locally
 
-Not the same job yet: Apple's also sets up a network, keeps logs, and works for containers that outlive the command.
+After installing Python in the example above, run this from a project directory with files you want to serve
 
-## What is missing
+```sh
+/path/to/engine/out/boxcrane vm --name tools --share . --publish 8080:8000 \
+  -- python3 -m http.server 8000 --bind 127.0.0.1
+```
 
-- a network, and ports on the Mac (over the socket, so that macOS does not have to ask about the local network)
-- more than one command in a VM, standard input, a terminal, users, folders from the Mac
-- VMs that stay when the program that started them ends
-- getting images from a registry and making disks out of them
-- its own kernel
+Open <http://127.0.0.1:8080> on the Mac. The guest sees the folder read-only at `/workspace`. Only share files you want the guest and the server to read. Boxcrane refuses your whole home directory and its parents. No Mac folder is shared by default.
 
-Apple's [container](https://github.com/apple/container) and [containerization](https://github.com/apple/containerization), under the Apache License 2.0, showed what a VM needs to be a container. No code is copied from them.
+`--publish` binds IPv4 loopback on the Mac and connects to guest loopback through a virtio socket. It works offline. One TCP mapping, eight simultaneous clients and a two-minute idle timeout are supported. A separate `--net` switch enables NAT and DHCP for that boot. Treat a networked guest as having access to your network.
+
+## Check the engine
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+(cd engine && blood pkg fetch && blood check engine.main && blood check guest.main && blood check wire)
+engine/setup.sh
+python3 engine/smoke.py
+TEST_NET=1 python3 engine/smoke.py
+```
+
+The tests use a temporary home and an empty executable search path. The opt-in test downloads a package and uses it after rebooting offline. For a quick rebuild of just the signed host and guest ramdisk, run `engine/build.sh`. The low-level host also accepts `engine/out/boxcrane-vm KERNEL RAMDISK DISK -- COMMAND` to test a disposable clone of a custom arm64 ext4 root.
+
+On an M6 running macOS 27.2, the median elapsed time of 20 successive `engine/out/boxcrane vm -- uname -m` runs was **196 ms**. Each run started a new offline VM using an already prepared local disk and included process startup and shutdown. This is a single-machine measurement.
+
+## Scope
+
+The preview boots Alpine as root. It has no OCI registry or image-layer support, Docker API, detached VM service, live terminal resizing or graphical desktop. The guest is experimental. Use trusted workloads and keep important data backed up.
+
+The [Apple container](https://github.com/apple/container) and [containerization](https://github.com/apple/containerization) projects informed the design. Host, guest and transport code live in `host/`, `guest/` and `wire/` respectively.
