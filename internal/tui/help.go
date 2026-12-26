@@ -23,10 +23,12 @@ func helpGroups() []helpGroup {
 			{"pgup pgdn", "scroll"},
 			{"home end", "top, bottom. end follows logs again"},
 			{"+ _", "more or less room for the right side"},
-			{"/", "filter"},
-			{"esc", "clear the filter, close output"},
+			{"/", "filter the lists"},
+			{"ctrl+f", "find text in logs or output, then n and N"},
+			{"esc", "clear the search or filter, close output"},
 		}},
 		{"Everywhere", [][2]string{
+			{"ctrl+p", "find any action, container or theme"},
 			{"y", "the Yard, your fleet as a container port"},
 			{"space", "actions for the selection"},
 			{"B", "actions for all of them at once"},
@@ -56,6 +58,7 @@ func helpGroups() []helpGroup {
 			{"u U", "up one, up all"},
 			{"d D", "down one, down all"},
 			{"R", "recreate"},
+			{"L", "logs of all of them together"},
 		}},
 		{"Images", [][2]string{
 			{"R", "run"},

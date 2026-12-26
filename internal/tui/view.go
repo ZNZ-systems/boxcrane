@@ -25,7 +25,7 @@ func (m Model) View() string {
 	if m.showHelp {
 		return m.renderHelp()
 	}
-	if m.yard != nil {
+	if m.palette == nil && m.yard != nil {
 		return m.renderYard()
 	}
 	screen := m.renderScreen(l)
@@ -42,6 +42,8 @@ func (m Model) View() string {
 		return m.renderPrompt(screen)
 	case m.confirm != nil:
 		return m.renderConfirm(screen)
+	case m.palette != nil:
+		return m.renderPalette(screen)
 	}
 	return screen
 }
@@ -135,6 +137,13 @@ func (m Model) renderFooter(width int) string {
 		left := keyHintStyle.Render("/") + " " + m.filterInput.view(max(width/2, 12))
 		return footerColumns(left, keyHints([][2]string{{"enter", "keep"}, {"esc", "cancel"}}), width)
 	}
+	if found, active := m.searchStatus(); active {
+		keys := [][2]string{{"n", "older"}, {"N", "newer"}, {"esc", "clear"}}
+		if m.search.typing {
+			keys = [][2]string{{"enter", "keep"}, {"esc", "cancel"}}
+		}
+		return footerColumns(found, keyHints(keys), width)
+	}
 	left := ""
 	switch {
 	case m.busy != "":
@@ -191,7 +200,7 @@ func (m Model) footerKeyHints() [][2]string {
 	case resourceBuilder, resourceSystem:
 		pairs = [][2]string{{"s", "start"}, {"x", "stop"}}
 	}
-	return append(pairs, [2]string{"y", "yard"}, [2]string{"space", "actions"}, [2]string{"?", "help"})
+	return append(pairs, [2]string{"y", "yard"}, [2]string{"ctrl+p", "find anything"}, [2]string{"?", "help"})
 }
 
 // keyHints renders "key label   key label" with bright keys and quiet labels.
@@ -250,7 +259,7 @@ func (m Model) renderMain(l layout) []string {
 	lines = append(lines, m.renderTabs(l.mainW), "")
 	content := m.panel(l.mainW, l.textH)
 	offset := m.panelOffset
-	return append(lines, content.window(l.mainW, l.textH, &offset)...)
+	return append(lines, content.window(l.mainW, l.textH, &offset, m.search)...)
 }
 
 // mainTitle names the selection. Containers wear their identity colour.
@@ -339,7 +348,7 @@ const tabGap = 3
 
 func (m Model) renderTabs(width int) string {
 	if m.bufferKind == bufOutput {
-		if m.job != nil && m.panelTitle == m.job.title {
+		if m.job != nil && !m.job.follow && m.panelTitle == m.job.title {
 			return faintStyle.Render("esc leaves it running   x stops it")
 		}
 		return faintStyle.Render("esc returns")

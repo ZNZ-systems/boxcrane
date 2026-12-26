@@ -15,12 +15,33 @@ type panelContent struct {
 	style func(string) string
 }
 
-func (p panelContent) window(width int, height int, offset *int) []string {
-	visible := windowLines(p.lines, width, height, offset)
-	if p.style != nil {
-		for i, line := range visible {
-			visible[i] = truncate(p.style(line), width)
+// window returns the visible lines, styled, with search matches marked. A match
+// past the right edge scrolls its line sideways so it can be seen.
+func (p panelContent) window(width int, height int, offset *int, find search) []string {
+	*offset = clamp(*offset, 0, max(len(p.lines)-height, 0))
+	visible := make([]string, height)
+	for i := range visible {
+		if *offset+i >= len(p.lines) {
+			break
 		}
+		line := p.lines[*offset+i]
+		shift := 0
+		if find.query != "" {
+			plain := ansi.Strip(line)
+			if ranges := findAll(plain, find.query); len(ranges) > 0 {
+				if end := cellWidth(plain[:ranges[0][1]]); end > width {
+					shift = min(end-width/2, cellWidth(plain)-width+1)
+				}
+			}
+		}
+		if p.style != nil {
+			line = p.style(line)
+		}
+		line = find.highlight(line)
+		if shift > 0 {
+			line = faintStyle.Render("…") + ansi.TruncateLeft(line, shift+1, "")
+		}
+		visible[i] = truncate(line, width)
 	}
 	return visible
 }

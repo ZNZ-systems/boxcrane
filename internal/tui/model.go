@@ -221,6 +221,8 @@ type Options struct {
 	// HostsDir is where Compose projects keep the files that let services find
 	// each other by name.
 	HostsDir string
+	// SaveTheme remembers a theme picked in the interface.
+	SaveTheme func(string) error
 	// Graphics describes what the terminal can draw.
 	Graphics Graphics
 	// StartInYard opens the Yard first.
@@ -320,6 +322,9 @@ type Model struct {
 	job             *job // the latest long-running operation, while it runs
 	jobCount        int
 	hostsDir        string
+	search          search
+	palette         *palette
+	saveTheme       func(string) error
 	yard            *yard // nil unless the Yard is open
 	startInYard     bool
 	logsTail        int
@@ -423,6 +428,7 @@ func NewWithOptions(client Client, opts Options) Model {
 		loadActivity:    opts.LoadActivity,
 		graphics:        opts.Graphics,
 		hostsDir:        opts.HostsDir,
+		saveTheme:       opts.SaveTheme,
 		startInYard:     opts.StartInYard,
 		customCommands:  commands,
 		configPath:      opts.ConfigPath,
@@ -668,11 +674,21 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.filtering {
 		return m.handleFilterKey(msg)
 	}
+	if m.palette != nil {
+		return m.handlePaletteKey(msg)
+	}
 	if m.yard != nil {
 		return m.handleYardKey(msg)
 	}
+	if m.search.typing {
+		return m.handleSearchKey(msg)
+	}
 
 	switch key {
+	case "ctrl+p":
+		return m.openPalette()
+	case "ctrl+f":
+		return m.startSearch()
 	case "y":
 		return m.openYard()
 	case "ctrl+c", "q":
@@ -681,10 +697,17 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "/":
 		return m.startFiltering(), nil
 	case "esc":
+		if m.search.query != "" {
+			m.search = search{}
+			return m, nil
+		}
 		if m.bufferKind == bufOutput {
 			m.bufferKind = bufNone
 			m.panelOffset = 0
-			m.statusLine = "closed output"
+			if m.job != nil && m.job.follow {
+				m.job.cancel()
+				m.busy = ""
+			}
 			cmd := m.ensureMainPanelCmd()
 			return m, cmd
 		}
@@ -706,6 +729,12 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.job != nil && key == "x" && m.bufferKind == bufOutput && m.panelTitle == m.job.title {
 		m.job.cancel()
 		m.busy = "stopping"
+		return m, nil
+	}
+
+	if m.search.query != "" && (key == "n" || key == "N") {
+		direction := map[string]int{"n": -1, "N": 1}[key]
+		m.stepMatch(direction)
 		return m, nil
 	}
 

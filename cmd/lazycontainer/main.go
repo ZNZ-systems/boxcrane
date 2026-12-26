@@ -177,6 +177,16 @@ func interfaceFor(pretend bool) (tui.Client, tui.Options) {
 	} else {
 		applyConfigToOptions(&opts, cfg)
 	}
+	// A theme in the config file wins over one picked in the interface.
+	if opts.Theme == "" {
+		opts.Theme = appconfig.LoadState().Theme
+	}
+	opts.SaveTheme = func(name string) error {
+		if cfg.GUI.Theme.Name != "" {
+			return errors.New("the config file sets gui.theme.name, which comes first")
+		}
+		return appconfig.SaveState(appconfig.State{Theme: name})
+	}
 	if pretend {
 		opts.Ignore = nil
 		opts.LoadProject = demo.Project
