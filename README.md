@@ -2,9 +2,9 @@
 
 # boxcrane
 
-**Linux workspaces for coding agents on Apple silicon.**
+**Linux development environments for Apple silicon Macs.**
 
-[Set up Ubuntu](engine/workspaces.md) · [Reproduce the benchmark](benchmarks/git-pnpm/README.md) · [Container dashboard](#install) · [Try the demo](https://pzep1.github.io/boxcrane)
+[Website](https://pzep1.github.io/boxcrane/) · [Set up Ubuntu](engine/workspaces.md) · [Agent skills](engine/workspaces.md#install-agent-skills) · [Reproduce the benchmark](benchmarks/git-pnpm/README.md) · [Container dashboard](#install) · [Try the demo](https://pzep1.github.io/boxcrane/#dashboard)
 
 </div>
 
@@ -44,6 +44,12 @@ bx agent dev          # Start Codex, then detach with Ctrl-B, D
 bx diff dev           # Review the patch on the Mac
 ```
 
+### Use Claude Code or Codex on your Mac
+
+Run `engine/install-skills.sh` from this repository to [install the Boxcrane skill](engine/workspaces.md#install-agent-skills) for both clients. Open a new session in your project and start with `/boxcrane` in Claude Code or `$boxcrane` in Codex.
+
+> Run this repo’s tests in a fresh Ubuntu workspace. Fix the failure there and show me the patch. Leave my Mac checkout untouched.
+
 Boxcrane boots Linux through Apple’s Virtualization framework. You can also [open a disposable Alpine shell](engine/README.md).
 
 ## Install
@@ -64,7 +70,7 @@ Without Homebrew:
 curl -fsSL https://raw.githubusercontent.com/pzep1/boxcrane/main/install.sh | sh
 ```
 
-**To look around first, [try it in your browser](https://pzep1.github.io/boxcrane)** or run `boxcrane --demo`. Both use made-up containers, so you can press anything.
+**To look around first, [try it in your browser](https://pzep1.github.io/boxcrane/#dashboard)** or run `boxcrane --demo`. Both use made-up containers, so you can press anything.
 
 For real containers you need an Apple silicon Mac and Apple's `container`, which Homebrew installs along with boxcrane. Start its services once with `container system start`, then run `boxcrane`.
 

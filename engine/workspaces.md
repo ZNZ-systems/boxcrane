@@ -21,6 +21,25 @@ The first script builds the signed Blood host, the Linux guest init and a sparse
 
 The second script installs `bx` in `~/.local/bin` and a private copy of the runtime in `~/.local/share/boxcrane/agents`. It leaves the Homebrew release and your shell configuration alone. Without installing, substitute `engine/out/boxcrane machine` for `bx` throughout. Rebuilding updates the base for future machines. Existing Ubuntu disks keep their packages.
 
+## Install agent skills
+
+To keep your sign-in on the Mac, install the [Boxcrane skill](../skills/boxcrane/SKILL.md) from the Boxcrane checkout after setting up `bx`. The skill can start a fresh VM and import your project, or use a workspace you name.
+
+```sh
+engine/install-skills.sh
+```
+
+This installs a copy in [Claude Code](https://code.claude.com/docs/en/skills) at `~/.claude/skills/boxcrane` and [Codex](https://developers.openai.com/codex/skills/) at `~/.agents/skills/boxcrane`. Add `--claude` or `--codex` for one client. Add `--project /path/to/repo` to install under that directory instead of your home folder. Choose one scope to avoid duplicate entries.
+
+Start a new session from your own Git checkout. For example, try one of these prompts.
+
+- **Claude Code** — `/boxcrane Run the test suite in a fresh Ubuntu workspace, fix failures there and show me the patch.`
+- **Codex** — `$boxcrane Use the existing dev workspace. Start the app there and forward its port to my Mac.`
+
+The skill sends project commands through `bx`. Existing client permissions still apply. The source checkout and guest are independent. Review the import and fork caveats below, especially for tracked secrets. A client running inside Ubuntu needs its own setup and authentication.
+
+To uninstall, remove the installed `boxcrane` skill folder for that client. To upgrade, move the old folder outside the skills directory and rerun the installer. It refuses to overwrite modified or older copies.
+
 ## Give an agent a project
 
 In a Git checkout on the Mac, run
