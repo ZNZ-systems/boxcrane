@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -181,5 +182,24 @@ func TestDemoPictureNeedsNothingInstalled(t *testing.T) {
 		if code := run(args, &stdout, &stderr); code != 2 {
 			t.Errorf("%v: exit %d, want 2", args, code)
 		}
+	}
+}
+
+// See the quiet package: it only works if it is initialised before Bubble Tea.
+func TestQuietComesBeforeBubbleTea(t *testing.T) {
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(binary, "-test.run=^$")
+	cmd.Env = append(os.Environ(), "GODEBUG=inittrace=1")
+	trace, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v\n%s", err, trace)
+	}
+	quiet := bytes.Index(trace, []byte("init github.com/pzep1/lazycontainer/internal/quiet "))
+	library := bytes.Index(trace, []byte("init github.com/charmbracelet/bubbletea "))
+	if quiet < 0 || library < 0 || quiet > library {
+		t.Fatalf("quiet is initialised at %d, Bubble Tea at %d:\n%s", quiet, library, trace)
 	}
 }

@@ -1,0 +1,33 @@
+# Compose
+
+`lazycontainer up` starts the project in the current folder or the nearest folder above it. The same project appears under Services in the app.
+
+```sh
+lazycontainer up                 # everything, dependencies first
+lazycontainer up api             # one service and what it depends on
+lazycontainer up --build         # build images again first
+lazycontainer down               # stop and remove containers and networks
+lazycontainer down --volumes     # delete the volumes and their data too
+```
+
+Add `--json` for structured output.
+
+## What works
+
+- **Names.** A service reaches another by its service name. `host.docker.internal` is the Mac.
+- **Order.** `depends_on`, with `service_healthy` and `service_completed_successfully`.
+- **Variables.** `${TAG:-latest}`, `${KEY:?message}` and the rest, from the environment and `.env`.
+- **YAML.** Anchors, aliases and `<<` merges.
+- **Services.** `image`, `build` with `dockerfile`, `target` and `args`, `command`, `entrypoint`, `environment`, `env_file`, `ports` with ranges, `volumes`, `tmpfs`, `networks`, `network_mode: none`, `extra_hosts`, `dns`, `healthcheck`, `profiles`, `labels`, `user`, `working_dir`, `platform`, `init`, `read_only`, `cap_add`, `cap_drop`, `shm_size`, `cpus`, `mem_limit` and `deploy.resources.limits`.
+
+Running `up` again starts what stopped, recreates what changed in the file, and leaves the rest alone.
+
+## What does not
+
+`restart`, `privileged`, `devices`, `secrets`, `configs`, `extends`, `include`, override files and replicas. If a file uses one of these, `up` says so and carries on.
+
+## Worth knowing
+
+- Each container is a VM, so `cpus` is rounded up to a whole number.
+- Services find each other through a hosts file that lazycontainer keeps up to date and mounts read only at `/etc/hosts`. If a container gets a new address while lazycontainer is not running, `lazycontainer up` updates the others.
+- Volumes are disks with a `lost+found` folder in them, which PostgreSQL before 18 refuses to use. For those images the data goes into a `pgdata` subfolder, unless you set `PGDATA` yourself.

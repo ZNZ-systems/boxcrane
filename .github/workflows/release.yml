@@ -1,31 +1,11 @@
 name: Release
 
-# Publishes a GitHub Release and bumps the Homebrew formulae whenever a
-# version tag is pushed:
+# Pushing a tag such as v0.6.0 builds the binary, publishes a GitHub release and
+# points the Homebrew tap at it. See docs/releasing.md.
 #
-#   git tag v0.6.0 && git push origin v0.6.0
-#
-# The job runs in three deliberate phases so a half-finished release is not
-# possible:
-#   1. preflight  — validate the tag, the tap credential and access, and
-#                   compute the archive sha256. No side effects.
-#   2. mutate     — push an in-tree formula bump branch (and open a PR when
-#                   repository settings allow Actions to do so) and bump the tap
-#                   repo formula, using one canonical helper
-#                   (.github/bump-formula.sh) that asserts each file actually
-#                   holds the new url + sha256 (failing loudly if a formula's
-#                   shape has drifted).
-#   3. publish    — create the GitHub Release last and idempotently.
-# Every mutation is rerunnable (a re-run is a no-op), so the only irreversible
-# step — publishing the release — happens after everything required succeeds.
-#
-# The tap lives in a separate repo (pzep1/homebrew-lazycont), which the default
-# GITHUB_TOKEN can't write to. Cross-repo write is granted by a deploy key: a
-# write-enabled SSH key on the tap repo whose private half is the required
-# HOMEBREW_TAP_DEPLOY_KEY secret here. (Provisioned via the gh CLI; to rotate,
-# run `ssh-keygen`, `gh repo deploy-key add --allow-write` on the tap, and
-# `gh secret set HOMEBREW_TAP_DEPLOY_KEY` here.) The tap bump is part of the
-# release contract: if the secret is missing, preflight fails before any change.
+# Everything that can fail without side effects comes first. The release has to
+# exist before the tap changes, because the formula downloads from it. Every step
+# can run again.
 
 on:
   push:
@@ -33,135 +13,79 @@ on:
 
 permissions:
   contents: write
-  pull-requests: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   release:
-    name: release and bump formulae
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
-      # Check out main explicitly: this job commits the in-tree formula bump
-      # back to it, and relying on the tag-triggered checkout state to reach
-      # main is fragile.
       - uses: actions/checkout@v4
-        with:
-          ref: main
 
-      # ---------------------------------------------------------------- #
-      # Preflight: validate everything before any side effect.            #
-      # ---------------------------------------------------------------- #
-      - name: Preflight — tag is semver
+      - name: Check the tag
         run: |
-          # The trigger matches any v* tag, but the formula updater only
-          # supports strict MAJOR.MINOR.PATCH. Reject other shapes up front.
           if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Tag '$GITHUB_REF_NAME' is not vMAJOR.MINOR.PATCH; refusing to release." >&2
+            echo "Tag '$GITHUB_REF_NAME' is not vMAJOR.MINOR.PATCH." >&2
             exit 1
           fi
+          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
 
-      - name: Preflight — set up tap deploy key
+      - name: Check access to the tap
         env:
           DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
         run: |
-          if [[ -z "$DEPLOY_KEY" ]]; then
-            echo "HOMEBREW_TAP_DEPLOY_KEY is not set, but the tap bump is part of the" >&2
-            echo "release contract. Provision the deploy key before releasing." >&2
-            exit 1
-          fi
+          [[ -n "$DEPLOY_KEY" ]] || { echo "HOMEBREW_TAP_DEPLOY_KEY is not set." >&2; exit 1; }
           key="$RUNNER_TEMP/tap_deploy_key"
           install -m 600 /dev/null "$key"
           printf '%s\n' "$DEPLOY_KEY" > "$key"
-          # Export for every later git step that touches the tap.
           echo "GIT_SSH_COMMAND=ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" >> "$GITHUB_ENV"
+          GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+            git ls-remote git@github.com:pzep1/homebrew-lazycont.git >/dev/null
 
-      - name: Preflight — verify tap access
-        run: git ls-remote git@github.com:pzep1/homebrew-lazycont.git >/dev/null
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
 
-      - name: Preflight — compute release tarball sha256
-        id: sha
+      - name: Test
+        run: go test ./...
+
+      - name: Build
+        run: .github/build.sh "$VERSION" dist
+
+      - name: Try the archive
         run: |
-          url="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${GITHUB_REF_NAME}.tar.gz"
-          # Retry: GitHub's tag archive can take a moment to become available.
-          for attempt in 1 2 3 4 5; do
-            if curl -fsSL "$url" -o release.tar.gz; then
-              break
-            fi
-            echo "Tarball not ready yet (attempt $attempt), retrying..."
-            sleep 10
-          done
-          sha="$(sha256sum release.tar.gz | cut -d' ' -f1)"
-          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
-          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          mkdir try && tar -xzf dist/lazycontainer-darwin-arm64.tar.gz -C try
+          [[ "$(try/lazycontainer --version)" == "lazycontainer $VERSION" ]]
+          try/lazycontainer yard --demo --shot try/yard.png
 
-      # ---------------------------------------------------------------- #
-      # Mutate: bump both formulae with the canonical helper.             #
-      # ---------------------------------------------------------------- #
-      - name: Push in-tree formula bump branch
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.sha.outputs.version }}
-          SHA256: ${{ steps.sha.outputs.sha256 }}
+      - name: Publish the release
         run: |
-          .github/bump-formula.sh Formula/lazycontainer.rb "$VERSION" "$SHA256"
-          if git diff --quiet -- Formula/lazycontainer.rb; then
-            echo "In-tree formula already up to date."
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes dist/*
             exit 0
           fi
-          branch="release/bump-formula-v${VERSION}"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -B "$branch"
-          git commit -m "Bump in-tree Homebrew formula to v${VERSION}" -- Formula/lazycontainer.rb
-          git push --force origin "$branch"
-          pr_number="$(gh pr list \
-            --repo "$GITHUB_REPOSITORY" \
-            --head "$branch" \
-            --state open \
-            --json number \
-            --jq '.[0].number // ""')"
-          if [[ -n "$pr_number" ]]; then
-            echo "In-tree formula bump PR already open: #$pr_number"
-            exit 0
-          fi
-          if ! gh pr create \
-            --repo "$GITHUB_REPOSITORY" \
-            --base main \
-            --head "$branch" \
-            --title "Bump in-tree Homebrew formula to v${VERSION}" \
-            --body "Updates Formula/lazycontainer.rb to v${VERSION} with SHA256 ${SHA256}."; then
-            echo "::warning::Formula bump branch '$branch' was pushed, but this repository does not allow GitHub Actions to create pull requests. Open the PR manually."
+          # Run again: keep an archive that people may already have checked.
+          if ! gh release view "$GITHUB_REF_NAME" --json assets --jq '.assets[].name' | grep -qx lazycontainer-darwin-arm64.tar.gz; then
+            gh release upload "$GITHUB_REF_NAME" dist/*
           fi
 
-      - name: Bump tap repo formula
-        env:
-          VERSION: ${{ steps.sha.outputs.version }}
-          SHA256: ${{ steps.sha.outputs.sha256 }}
+      - name: Update the Homebrew tap
         run: |
-          git clone git@github.com:pzep1/homebrew-lazycont.git tap
-          .github/bump-formula.sh tap/Formula/lazycontainer.rb "$VERSION" "$SHA256"
+          gh release download "$GITHUB_REF_NAME" --pattern 'lazycontainer-darwin-arm64.tar.gz' --dir published
+          sha256="$(shasum -a 256 published/lazycontainer-darwin-arm64.tar.gz | cut -d' ' -f1)"
+          git clone --depth 1 git@github.com:pzep1/homebrew-lazycont.git tap
+          .github/formula.sh "$VERSION" "$sha256" > tap/Formula/lazycontainer.rb
           cd tap
           if git diff --quiet; then
-            echo "Tap formula already up to date."
+            echo "The tap is up to date."
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "Bump lazycontainer to v${VERSION}"
+          git commit -am "lazycontainer $VERSION"
           git push origin HEAD
-
-      # ---------------------------------------------------------------- #
-      # Publish: idempotent, and last — every required step has passed.   #
-      # ---------------------------------------------------------------- #
-      - name: Publish GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release $GITHUB_REF_NAME already exists; nothing to do."
-            exit 0
-          fi
-          gh release create "$GITHUB_REF_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "$GITHUB_REF_NAME" \
-            --latest \
-            --generate-notes

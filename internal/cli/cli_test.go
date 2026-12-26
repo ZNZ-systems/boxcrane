@@ -149,3 +149,13 @@ func TestUpAndDown(t *testing.T) {
 		t.Fatalf("unknown service: exit %d", code)
 	}
 }
+
+func TestPublishedGuideIsCurrent(t *testing.T) {
+	published, err := os.ReadFile(filepath.Join("..", "..", "docs", "agents.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(published) != guide {
+		t.Fatal("docs/agents.md is out of date. Run: go run ./cmd/lazycontainer guide > docs/agents.md")
+	}
+}

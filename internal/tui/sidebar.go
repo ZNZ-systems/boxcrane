@@ -389,7 +389,9 @@ func (m Model) containerRow(c containercli.Container, alias string, width int, s
 	}
 	left := lipglossFg(color).Render("● ") + style.Render(name)
 	if label, ok := ops.SandboxOf(c); ok && label.Owner != "" {
-		left += "  " + faintStyle.Render(label.Owner)
+		if noted := left + "  " + faintStyle.Render(label.Owner); cellWidth(noted)+cellWidth(right)+2 <= width {
+			left = noted
+		}
 	}
 	return sideColumns(left, right, width)
 }

@@ -1,26 +1,25 @@
-# Contributing to lazycontainer
+# Contributing
 
-Thanks for your interest in improving lazycontainer! This is a small project, so the
-bar for contributions is: does it work, is it tested, and does it match the existing
-style?
-
-## Dev setup
-
-lazycontainer is a Go TUI for Apple's [`container`](https://github.com/apple/container)
-CLI. You'll need Go 1.26+ (see `go.mod`).
+You need Go 1.26 or newer. You do not need Apple's `container` for most work:
 
 ```sh
-go run ./cmd/lazycontainer                      # run the TUI
-go build -o bin/lazycontainer ./cmd/lazycontainer    # build a binary
-go test ./...                                   # run tests
+go run ./cmd/lazycontainer --demo    # the whole interface on made-up containers
+go test ./...
 ```
 
-## Pull requests
+Before opening a pull request, run `gofmt -l .`, `go vet ./...` and `go test -race ./...`. Keep each pull request to one thing, and add a test when behaviour changes.
 
-- Keep changes focused — one logical change per PR when possible.
-- Run `gofmt`, `go vet`, and `go test ./...` before opening a PR.
-- Add or update tests when changing behavior.
+## Where things are
 
-## Homebrew / releases
+| Folder | What is in it |
+| --- | --- |
+| `internal/tui` | the interface. `layout.go` decides where things go, `view.go` draws them, `yard.go` is the Yard |
+| `internal/ops` | operations for scripts and agents, including sandboxes |
+| `internal/cli`, `internal/mcp` | the command line and the MCP server, both thin layers over `ops` |
+| `internal/compose` | reading and running Compose files |
+| `internal/containercli` | calls to Apple's `container` and what it answers |
+| `internal/demo` | the made-up containers |
 
-See [docs/homebrew.md](docs/homebrew.md) for tap maintenance and release steps.
+If `container` changes its output, add what it prints now to `internal/containercli/testdata` and make the tests pass for old and new.
+
+After changing how something looks, update the README pictures with `go run ./tools/media`. After changing the agent guide, run `go run ./cmd/lazycontainer guide > docs/agents.md`.

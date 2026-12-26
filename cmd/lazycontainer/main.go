@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -23,11 +24,21 @@ import (
 	"github.com/pzep1/lazycontainer/internal/containercli"
 	"github.com/pzep1/lazycontainer/internal/demo"
 	"github.com/pzep1/lazycontainer/internal/ops"
+	"github.com/pzep1/lazycontainer/internal/quiet"
 	"github.com/pzep1/lazycontainer/internal/term"
 	"github.com/pzep1/lazycontainer/internal/tui"
 )
 
+// version is set when a release is built. `go install` leaves it alone, and then
+// the module version says which release this is.
 var version = "dev"
+
+func init() {
+	quiet.Restore()
+	if info, ok := debug.ReadBuildInfo(); ok && version == "dev" && strings.HasPrefix(info.Main.Version, "v") && !strings.Contains(info.Main.Version, "-") {
+		version = strings.TrimPrefix(info.Main.Version, "v")
+	}
+}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -212,10 +223,12 @@ func interfaceFor(pretend bool) (tui.Client, tui.Options) {
 }
 
 func runTUI(stderr io.Writer, pretend bool, yard bool) int {
+	abilities := term.Probe(os.Stdin, os.Stdout)
+	tui.SetLightTerminal(abilities.Light)
 	client, opts := interfaceFor(pretend)
 	opts.StartInYard = yard
 	opts.Graphics = tui.Graphics{
-		Images:   term.SupportsImages(os.Stdin, os.Stdout),
+		Images:   abilities.Images,
 		CellSize: func() (int, int) { return term.CellSize(os.Stdout) },
 	}
 	program := tea.NewProgram(tui.NewWithOptions(client, opts), tea.WithAltScreen(), tea.WithMouseCellMotion())
