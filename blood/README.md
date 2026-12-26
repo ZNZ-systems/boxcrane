@@ -4,6 +4,7 @@ A rewrite of boxcrane in [Blood](https://github.com/anomalyco/blood). The goal i
 
 ```sh
 cd blood
+blood pkg fetch
 blood check && blood test
 blood build -o boxcrane && ./boxcrane --help
 ```
