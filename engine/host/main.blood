@@ -1,0 +1,211 @@
+namespace engine
+
+priv fn send(fd: i32, kind: str, data: str) needs { Mac } fails { Failure } {
+    let frame = std.bytes.Bytes.new()
+    frame.push_str(kind)
+    frame.push_u32_le(data.len().to_u32())
+    frame.push_str(data)
+    let at: u64 = 0
+    while at < frame.len() {
+        let sent = Mac.write(fd, frame.view_of()[at..frame.len()], frame.len() - at)
+        if sent <= 0 { fail Failure { message: "the VM hung up" } }
+        at += sent.to_u64()
+    }
+}
+
+priv fn read_exactly(fd: i32, n: u64) -> Vec<u8> needs { Mac } fails { Failure } {
+    let out = Vec.filled<u8>(n, 0)
+    let at: u64 = 0
+    while at < n {
+        let got = Mac.read(fd, mut out.items.slice_mut(at, n), n - at)
+        if got <= 0 { fail Failure { message: "the VM hung up" } }
+        at += got.to_u64()
+    }
+    out
+}
+
+/// Reading the Mac's input can block forever. The VM owns this process, so
+/// use a separate queue for the writer and let it end with the VM. In particular
+/// a full input socket must never stop the host from draining guest output.
+priv fn feed(fd: i32) needs { Mac } {
+    let buffer: [u8; 16384] = [0; 16384]
+    loop {
+        let n = Mac.read(0, mut buffer, 16384)
+        if n <= 0 { break }
+        let at: u64 = 0
+        while at < n.to_u64() {
+            let sent = Mac.write(fd, buffer[at..n.to_u64()], n.to_u64() - at)
+            if sent <= 0 { return }
+            at += sent.to_u64()
+        }
+    }
+    let _ = Mac.shutdown(fd, 1)
+}
+
+/// Passes on what the command prints until it ends, and answers its exit code.
+priv fn follow(fd: i32, input: bool, stop: i32 = -1) -> u8 needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
+    if input {
+        let task = Mac.once() { feed(fd) }
+        Mac.submit(Mac.queue(c"boxcrane.stdin", .None), task)
+        objc.once_block_release(move task)
+    }
+    loop {
+        if stop >= 0 {
+            let fds: [u64; 2] = [watch(fd), watch(stop)]
+            if Mac.poll(mut fds, 2, -1) < 0 || fds[1] >> 48 != 0 {
+                fail Failure { message: "session interrupted" }
+            }
+        }
+        let head = read_exactly(fd, 5)?
+        let len = head[1].to_u64() | (head[2].to_u64() << 8) | (head[3].to_u64() << 16) | (head[4].to_u64() << 24)
+        if len > 1_048_576 { fail Failure { message: "oversized guest frame" } }
+        let data = read_exactly(fd, len)?
+        match head[0] {
+            'O' => std.sys.Stdio.write_out_no_sigpipe(data) ?? (),
+            'E' => std.sys.Stdio.write_err_bytes(data) ?? (),
+            'F' => fail Failure { message: "guest setup or disk flush failed" },
+            'Q' => {
+                let code = std.num.parse_u64(std.sys.decode_utf8_lossy(data)) ?? 256
+                if code > 255 { fail Failure { message: "invalid exit status" } }
+                break code.to_u8()
+            },
+            _ => fail Failure { message: "the VM said something unknown" },
+        }
+    }
+}
+
+pub fn execute(m: Machine, request: wire.Request) -> u8 needs { wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Signals } fails { Failure } {
+    let payload = std.json.encode(request)
+    if payload.len() > 1_048_576 { fail Failure { message: "command is too long" } }
+    let fd = boot(m)?
+    // VZ has the file open. Even SIGKILL now leaves no throwaway disk.
+    if !m.save { std.sys.Fs.remove(m.disk) ?? () }
+    send(fd, "R", payload)?
+    if !request.tty { return follow(fd, request.input)? }
+    let stdin = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move stdin) }
+    let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch {
+        std.sys.IoError { .. } => fail Failure { message: "cannot monitor terminal signals" }
+    }
+    defer std.sys.Signals.close(move signals) ?? ()
+    let .Some(stop) = std.sys.Signals.poll_fd(signals) else { fail Failure { message: "cannot wait for terminal signals" } }
+    let saved = std.sys.Tty.raw_mode(stdin) catch { std.sys.IoError { .. } => fail Failure { message: "cannot enter raw mode" } }
+    defer std.sys.Tty.restore(stdin, saved) ?? ()
+    follow(fd, true, stop.raw_fd())?
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Tty, std.sys.Signals } fails { Failure } {
+    let env: Vec<str> = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color"]
+    if args.len() == 4 && args[0] == "--provision" {
+        return execute(Machine { kernel: args[1].clone(), ramdisk: args[2].clone(), disk: args[3].clone(), save: true, network: true, memory: 4_294_967_296 },
+            wire.Request { args: ["/opt/boxcrane/provision"], env: env.clone(), save: true, network: true })?
+    }
+    if args.len() == 4 && args[0] == "--install" {
+        return execute(Machine { kernel: args[1].clone(), ramdisk: args[2].clone(), disk: args[3].clone(), save: true },
+            wire.Request { args: ["/bin/true"], env: env.clone(), save: true })?
+    }
+    let folder = std.path.parent(std.sys.Process.self_path() ?? "") ?? ""
+    let kernel = "$folder/kernel"
+    let ramdisk = "$folder/ramdisk"
+    let base = "$folder/alpine.img"
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.starts_with("/") { fail Failure { message: "HOME must be an absolute path" } }
+    if !args.is_empty() && (args[0] == "--machine" || args[0] == "--serve") {
+        return machine(args, folder, "$home/Library/Application Support/boxcrane/machines", env)?
+    }
+    let root = "$home/Library/Application Support/boxcrane/vms"
+    let host_port: u16 = 0
+    let guest_port: u16 = 0
+    let network = false
+    let share = ""
+    let input = false
+    let name = ""
+    let cpus: u64 = 4
+    let memory: u64 = 1024
+    let start: u64 = 0
+    if !args.is_empty() && args[0] == "--vm" {
+        start = 1
+        if args.len() > 1 && (args[1] == "list" || args[1] == "rm" || args[1] == "clone") {
+            return manage(root, args.slice(1, args.len()))?
+        }
+    } else if args.len() >= 5 && args[3] == "--" {
+        kernel = args[0].clone()
+        ramdisk = args[1].clone()
+        base = args[2].clone()
+        start = 4
+    } else { fail Failure { message: "use boxcrane vm --help" } }
+    if start == 1 {
+        while start < args.len() {
+            let arg = args[start].clone()
+            start += 1
+            if arg == "--" { break }
+            if arg == "--net" { network = true; continue }
+            if arg == "-i" { input = true; continue }
+            if start >= args.len() { fail Failure { message: "expected -- COMMAND or an option value after $arg" } }
+            let value = args[start].clone()
+            start += 1
+            match arg {
+                "--publish" => {
+                    let pair = value.split(":")
+                    if pair.len() != 2 || host_port != 0 { fail Failure { message: "use one --publish HOST:GUEST" } }
+                    let a = std.num.parse_u64(pair[0]) ?? 0
+                    let b = std.num.parse_u64(pair[1]) ?? 0
+                    if a < 1 || a > 65535 || b < 1 || b > 65535 { fail Failure { message: "ports must be in 1–65535" } }
+                    host_port = a.to_u16()
+                    guest_port = b.to_u16()
+                },
+                "--share" => share = value.clone(),
+                "--name" => {
+                    if !valid_name(value) { fail Failure { message: "use 1–48 lowercase letters, numbers or hyphens for the name, starting with a letter or number" } }
+                    name = value.clone()
+                },
+                "--cpus" => cpus = std.num.parse_u64(value) ?? 0,
+                "--memory" => memory = std.num.parse_u64(value) ?? 0,
+                _ => fail Failure { message: "unknown option $arg, use -- before a command" },
+            }
+        }
+    }
+    if cpus < 1 || cpus > 64 || memory < 256 || memory > 65536 { fail Failure { message: "expected 1–64 CPUs and 256–65536 MiB" } }
+    let shell = start == args.len()
+    let tty = shell && std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    let request = wire.Request {
+        args: if shell { ["/bin/sh"] } else { args.slice(start, args.len()) },
+        env, network, tty, publish: guest_port, share: !share.is_empty(), input: input || shell, save: !name.is_empty(),
+    }
+    if tty {
+        let stdin = std.os.from_raw(0)
+        if (try std.sys.Tty.winsize(stdin)) is .Ok(size) {
+            if size.rows > 0 && size.cols > 0 { request.rows = size.rows; request.cols = size.cols }
+        }
+        let _ = std.os.into_raw(move stdin)
+    }
+    let dir = if name.is_empty() { root.clone() } else { "$root/$name" }
+    std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => fail Failure { message: "cannot create $root" } }
+    if request.save { reserve(dir, true)? }
+    let target = "$dir/root.img"
+    let disk = "$dir/.session-${std.sys.Process.pid()}"
+    if request.save {
+        if saved_disk(target)? { base = target.clone() }
+        disk = "$dir/.session"
+        // A dead host can leave only this uncommitted, private clone.
+        std.sys.Fs.remove(disk) ?? ()
+    }
+    clone_disk(base, disk)?
+    defer std.sys.Fs.remove(disk) ?? ()
+    let code = execute(Machine { kernel, ramdisk, disk: disk.clone(), folder: share, publish: host_port, network, save: request.save, cpus, memory: memory * 1048576 }, request)?
+    if request.save {
+        std.sys.Fs.rename(disk, target) catch { std.sys.IoError { .. } => fail Failure { message: "could not commit $target" } }
+    }
+    code
+}
+
+pub fn main() -> u8 {
+    provide { wire.Sockets, std.sys.Host, std.sys.ProcSys, Mac, objc.BlockSys, objc.DarwinBlockRuntime } {
+        try { run(std.os.args())? } catch {
+            Failure { message } => {
+                std.sys.Stdio.eprintln("engine: $message")
+                125
+            },
+        }
+    }
+}

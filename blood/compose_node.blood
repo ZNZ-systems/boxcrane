@@ -1,0 +1,324 @@
+/// Reading a Compose file: its YAML with aliases, `<<` merges and variables
+/// resolved. Compose allows several spellings for most things, a string or a list,
+/// a list or a mapping, and the helpers here read a node whichever way it is written.
+namespace boxcrane
+
+pub enum Node {
+    Null
+    Text { text: str }
+    List { items: Vec<Node> }
+    Table { pairs: Vec<Pair> }
+}
+
+pub struct Pair {
+    pub key: str
+    pub value: Node
+}
+
+/// The variables a file can use. The environment of this process, or a list in tests.
+pub shareable service Variables { fn get(name: str) -> Option<str>; }
+
+pub layer Variables.Of(move known: Map<str, str>): Variables {
+    fn get(name: str) -> Option<str> { known.lookup(name) }
+}
+
+/// What reading a file collects on the way.
+pub struct Reading {
+    /// From .env next to the file. The environment comes first.
+    pub dotenv: Map<str, str> = Map.new()
+    pub warnings: Vec<str> = []
+    /// Nodes made so far. Aliases of aliases can stand for billions.
+    pub made: u64 = 0
+}
+
+pub fn Reading.warn(mut r: Reading, message: str) {
+    if !r.warnings.contains(message) { r.warnings.push(message.clone()) }
+}
+
+priv fn Reading.lookup(r: Reading, name: str) -> Option<str> needs { Variables } {
+    let value = Variables.get(name)
+    if value.is_some() { value } else { r.dotenv.lookup(name) }
+}
+
+/// Where the name at the start of `text` ends.
+priv fn name_length(text: str) -> u64 {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let letter = c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+        if !letter && (i == 0 || c < '0' || c > '9') { return i }
+    }
+    text.len()
+}
+
+/// The brace that ends the one `text` starts with, allowing `${A:-${B}}`.
+priv fn closing_brace(text: str) -> Option<u64> {
+    let depth: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '{' { depth += 1 }
+        if text.byte(i) == '}' {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// Replaces $NAME, ${NAME} and the ${NAME:-default} family, and turns $$ into a
+/// plain dollar sign. Variables that are not set become empty, with a warning.
+pub fn interpolate(value: str, mut r: Reading) -> str needs { Variables } fails { Failure } {
+    if !value.contains("$$") { return value.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i < value.len() {
+        let from = i
+        while i < value.len() && value.byte(i) != '$' { i += 1 }
+        out.push(value[from..i])
+        if i == value.len() { break }
+        let rest = value[i + 1..value.len()].clone()
+        if rest.starts_with("$$") {
+            out.push("$$")
+            i += 2
+        } else if rest.starts_with("{") {
+            let .Some(end) = closing_brace(rest) else { fail invalid("unclosed $${ in \"$value\"") }
+            out.push(expand(rest[1..end].clone(), mut r)?)
+            i += end + 2
+        } else {
+            let n = name_length(rest)
+            if n == 0 { out.push("$$") } else { out.push(plain(rest[0..n].clone(), mut r)) }
+            i += n + 1
+        }
+    }
+    out
+}
+
+priv fn plain(name: str, mut r: Reading) -> str needs { Variables } {
+    let .Some(value) = r.lookup(name) else {
+        r.warn("the variable $name is not set, so it is empty")
+        return ""
+    }
+    value
+}
+
+/// The inside of ${...}.
+priv fn expand(expression: str, mut r: Reading) -> str needs { Variables } fails { Failure } {
+    let n = name_length(expression)
+    let name = expression[0..n].clone()
+    let operator = expression[n..expression.len()].clone()
+    let bad = invalid("bad variable $${$expression}")
+    if n == 0 { fail bad }
+    if operator.is_empty() { return plain(name, mut r) }
+    let value = r.lookup(name)
+    if operator.starts_with(":") {
+        // With a colon, an empty value counts as not set.
+        if value is .Some(v) && v.is_empty() { value = .None }
+        operator = operator[1..operator.len()].clone()
+    }
+    if operator.is_empty() { fail bad }
+    let argument = operator[1..operator.len()].clone()
+    match operator.byte(0) {
+        '-' => if value is .Some(v) { v.clone() } else { interpolate(argument, mut r)? },
+        '+' => if value.is_some() { interpolate(argument, mut r)? } else { "" },
+        '?' => {
+            if value is .Some(v) { return v.clone() }
+            fail invalid("the variable $name is not set: ${if argument.is_empty() { "it is required" } else { argument }}")
+        },
+        _ => fail bad,
+    }
+}
+
+const MOST_NODES: u64 = 200_000
+
+/// Reads the document `text` into a tree.
+pub fn read_yaml(text: str, mut r: Reading) -> Node needs { Variables } fails { Failure } {
+    let doc = yaml.parse(text) catch { yaml.Error { line, msg, .. } => fail invalid("line $line: $msg") }
+    let .Some(root) = doc.root_id() else { return .Null }
+    make(doc, root, [], mut r)?
+}
+
+/// `inside` holds the nodes being made, because a file can refer to a node from
+/// within itself.
+priv fn make(doc: yaml.Doc, id: yaml.NodeId, inside: Vec<u64>, mut r: Reading) -> Node needs { Variables } fails { Failure } {
+    let .Some(at) = doc.resolve(id) else { fail invalid("an alias refers to nothing") }
+    let mark = at.idx.to_u64()
+    if inside.contains(mark) { return .Null }
+    r.made += 1
+    if r.made > MOST_NODES { fail invalid("the file is too large once its aliases are filled in") }
+    let within = inside.clone()
+    within.push(mark)
+    match doc.kind(at) {
+        .Scalar => {
+            if doc.is_null(at) { return .Null }
+            .Text(interpolate(doc.as_str(at) ?? "", mut r)?)
+        },
+        .Seq => {
+            let items: Vec<Node> = []
+            let next = doc.first_child(at)
+            while next is .Some(child) {
+                items.push(make(doc, child, within, mut r)?)
+                next = doc.next_child(at, child)
+            }
+            .List(items)
+        },
+        .Map => {
+            let pairs: Vec<Pair> = []
+            let merged: Vec<Pair> = []
+            let next = doc.first_child(at)
+            while next is .Some(key) {
+                let .Some(value) = doc.next_child(at, key) else { break }
+                next = doc.next_child(at, value)
+                let name = doc.as_str(doc.resolve(key) ?? key) ?? ""
+                let node = make(doc, value, within, mut r)?
+                if name != "<<" {
+                    pairs.push(Pair { key: name, value: move node })
+                    continue
+                }
+                match move node {
+                    .Table(found) => merged.append_move(move found),
+                    .List(sources) => for source in move sources { if move source is .Table(found) { merged.append_move(move found) } },
+                    _ => {},
+                }
+            }
+            // Keys written out win over merged ones, and earlier merges over later.
+            for pair in move merged {
+                if pairs.find_index({ p => p.key == pair.key }).is_none() { pairs.push(move pair) }
+            }
+            .Table(pairs)
+        },
+        _ => .Null,
+    }
+}
+
+const NOTHING: Node = Node.Null
+
+/// The value of a key, or null. The last one counts when a key is there twice.
+pub fn Node.get(n: Node, key: str) -> Node {
+    if n is .Table(pairs) {
+        let i = pairs.len()
+        while i > 0 {
+            i -= 1
+            if pairs[i].key == key { return pairs[i].value.clone() }
+        }
+    }
+    .Null
+}
+
+pub fn Node.has(n: Node, key: str) -> bool {
+    if n is .Table(pairs) { pairs.find_index({ p => p.key == key }).is_some() } else { false }
+}
+
+pub fn Node.is_table(n: Node) -> bool { n is .Table(_) }
+
+pub fn Node.pairs(n: Node) -> Vec<Pair> { if n is .Table(pairs) { pairs.clone() } else { [] } }
+
+pub fn Node.items(n: Node) -> Vec<Node> { if n is .List(items) { items.clone() } else { [] } }
+
+/// A scalar's value, or "" for null and everything else.
+pub fn Node.text(n: Node) -> str { if n is .Text(text) { text.trim().clone() } else { "" } }
+
+/// One value, or a list of them.
+pub fn Node.many(n: Node) -> Vec<Node> {
+    match n {
+        .List(items) => items.clone(),
+        .Null => [],
+        other => [other.clone()],
+    }
+}
+
+pub fn Node.texts(n: Node) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in n.many() {
+        let text = item.text()
+        if !text.is_empty() { out.push(text) }
+    }
+    out
+}
+
+/// A list of names, or the keys of a mapping.
+pub fn Node.names(n: Node) -> Vec<str> {
+    let pairs = n.pairs()
+    if pairs.is_empty() { n.texts() } else { [p.key.clone() for p in pairs] }
+}
+
+/// "KEY=VALUE" items or a mapping. A key without a value stays bare, which means
+/// "take it from the environment".
+pub fn Node.assignments(n: Node) -> Vec<str> {
+    let pairs = n.pairs()
+    if pairs.is_empty() { return n.texts() }
+    let out: Vec<str> = []
+    for p in pairs {
+        match p.value {
+            .Null => out.push(p.key.clone()),
+            .Text(text) => out.push("${p.key}=$text"),
+            _ => out.push("${p.key}="),
+        }
+    }
+    out
+}
+
+/// A list of words, or a string split the way a shell would.
+pub fn Node.words(n: Node) -> Vec<str> {
+    if !(n is .List(_)) { return split_words(n.text()) }
+    let out: Vec<str> = []
+    for item in n.items() { out.push(if item is .Text(text) { text.clone() } else { "" }) }
+    out
+}
+
+/// On spaces, respecting quotes and backslashes.
+pub fn split_words(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let in_word = false
+    let escaped = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if escaped {
+            word.push_byte(c)
+            escaped = false
+        } else if c == '\\' && quote != '\'' {
+            escaped = true
+            in_word = true
+        } else if quote != 0 {
+            if c == quote { quote = 0 } else { word.push_byte(c) }
+        } else if c == '"' || c == '\'' {
+            quote = c
+            in_word = true
+        } else if c == ' ' || c == '\t' || c == '\n' {
+            if in_word { words.push(std.sys.decode_utf8_lossy(word.view_of().to_vec())) }
+            word.clear()
+            in_word = false
+        } else {
+            word.push_byte(c)
+            in_word = true
+        }
+    }
+    if in_word { words.push(std.sys.decode_utf8_lossy(word.view_of().to_vec())) }
+    words
+}
+
+/// KEY=VALUE lines, as in .env.
+pub fn read_env(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for raw in text.lines() {
+        let line = raw.trim().clone()
+        if line.starts_with("export ") { line = line[7..line.len()].trim().clone() }
+        if line.is_empty() || line.starts_with("#") { continue }
+        let .Ok(at) = try line.find("=") else { continue }
+        out.insert(line[0..at].trim().clone(), unquote(line[at + 1..line.len()].trim()))
+    }
+    out
+}
+
+priv fn unquote(value: str) -> str {
+    if value.len() >= 2 && (value.byte(0) == '"' || value.byte(0) == '\'') {
+        for end in 1..value.len() {
+            if value.byte(end) != value.byte(0) { continue }
+            // Between double quotes, one after a backslash is part of the value.
+            if value.byte(0) == '"' && value.byte(end - 1) == '\\' { continue }
+            let inside = value[1..end].clone()
+            if value.byte(0) == '\'' { return inside }
+            return inside.replace("\\n", "\n").replace("\\\"", "\"").replace("\\\\", "\\").clone()
+        }
+    }
+    if (try value.find(" #")) is .Ok(at) { value[0..at].trim().clone() } else { value.clone() }
+}

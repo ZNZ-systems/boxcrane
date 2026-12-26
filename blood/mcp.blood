@@ -1,0 +1,180 @@
+/// Serves boxcrane's operations to agents over the Model Context Protocol:
+/// JSON-RPC 2.0, one message per line, on standard input and output.
+namespace boxcrane
+
+/// Versions this server can speak, newest first. 2025-03-26 is missing on purpose:
+/// only that version sends several messages as one.
+const VERSIONS: [str; 3] = ["2025-11-25", "2025-06-18", "2024-11-05"]
+
+const INSTRUCTIONS: str = "Tools for Apple containers on this Mac. Each container is its own lightweight Linux VM.\n\nUse a sandbox to run code you do not want on the Mac: sandbox_run for one command, or sandbox_create followed by sandbox_exec for several. Mount the project folder to work on real files. Sandboxes delete themselves when they expire; delete them earlier with sandbox_delete when you are done.\n\nAfter starting something, call container_wait instead of sleeping. When a container misbehaves, call container_diagnose first.\n\nA command that exits non-zero is a normal result: read exitCode, stdout and stderr. Errors carry a code and usually a hint.\n\nThe person at this Mac can see every sandbox and the commands you ran by opening boxcrane."
+
+pub struct Offer {
+    pub version: str
+    pub read_only: bool = false
+    pub sandbox_only: bool = false
+    pub owner: str = ""
+    /// The person chose a name for their sandboxes; do not use the client's.
+    pub keep_owner: bool = false
+}
+
+pub fn Offer.tools(o: Offer) -> Vec<Tool> {
+    tools().filter { t => (!o.read_only || t.read_only) && (!o.sandbox_only || t.sandbox) }
+}
+
+/// Where answers go. Calls answer at any moment, so each line is written whole.
+pub shareable service Wire { fn send(line: str); }
+
+pub layer Wire.Stdout(move turn: Shared<Mutex<u64>>): Wire needs { std.sys.Stdio } {
+    fn send(line: str) {
+        turn.with_mutex { mut sent =>
+            // A client that is gone does not need its answer.
+            let _ = try std.sys.Stdio.write_out_no_sigpipe("$line\n")
+            sent += 1
+        }
+    }
+}
+
+priv fn reply(id: str, result: str) needs { Wire } { Wire.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}") }
+
+priv fn refuse(id: str, code: i64, message: str) needs { Wire } {
+    Wire.send("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${quote(message)}}}")
+}
+
+/// What a line of input asks for.
+priv struct Message {
+    /// As the client wrote it; empty for a notification.
+    id: str = ""
+    method: str = ""
+    params: str = ""
+    answer: bool = false
+}
+
+priv fn raw(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(value) = c.opt_field(key)? else { return "" }
+    std.sys.decode_utf8_lossy(value.raw()?.to_vec())
+}
+
+priv fn parse_message(line: str) -> Message fails { std.json.Bad } {
+    let _ = std.json.Value.parse(line)?
+    let c = std.json.Cursor.new(line)
+    Message {
+        id: raw(c, "id")?,
+        method: c.str_or("method", "")?,
+        params: raw(c, "params")?,
+        answer: c.opt_field("result")?.is_some() || c.opt_field("error")?.is_some(),
+    }
+}
+
+priv fn initialize(offer: Offer, mut owner: str, message: Message) needs { Wire } {
+    let c = std.json.Cursor.new(message.params)
+    let asked = c.str_or("protocolVersion", "") ?? ""
+    let client: str = try { c.field("clientInfo")?.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
+    if !client.trim().is_empty() && !offer.keep_owner { owner = client.trim().clone() }
+    let version = VERSIONS[0].clone()
+    for known in VERSIONS { if known == asked { version = known.clone() } }
+    reply(message.id, "{\"protocolVersion\":${quote(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"boxcrane\",\"version\":${quote(offer.version)}},\"instructions\":${quote(INSTRUCTIONS)}}")
+}
+
+/// Runs the tool call on one slip and answers, unless the client no longer wants
+/// to know.
+priv fn answer(move desk: Shared<Mutex<Desk>>, seq: u64)
+    needs { Cli, Wire, std.sys.Clock, std.sys.Random, std.sys.Fs, Account, Journal, Reach, std.tasks.Tasks } {
+    let slip = desk.with_mutex { mut d => d.slips.filter { s => s.seq == seq }[0].clone() }
+    let mark = ""
+    let result = provide { Halt.On(desk.share(), seq) } {
+        call_tool(slip.name, slip.arguments, slip.owner) catch {
+            f => {
+                mark = ",\"isError\":true"
+                "{\"error\":${std.json.encode(f)}}"
+            },
+        }
+    }
+    let wanted = desk.with_mutex { mut d => !d.halted(seq) }
+    if wanted { reply(slip.id, "{\"content\":[{\"type\":\"text\",\"text\":${quote(result)}}]$mark,\"structuredContent\":$result}") }
+    desk.with_mutex { mut d =>
+        for s in mut d.slips { if s.seq == seq { s.ended = true } }
+    }
+    Shared.release_mutex(move desk)
+}
+
+/// The task that works on one slip.
+linear struct Worker { seq: u64, task: std.tasks.Task<(), std.tasks.NoError> }
+
+/// Where lines come from. Waits without polling, and ends when there is no more
+/// input or somebody asked the process to stop.
+pub service Lines { fn next() -> Option<str>; }
+
+/// Answers messages until the input ends. Tool calls run at the same time, so a
+/// long command does not hold up a quick question.
+pub fn serve(offer: Offer)
+    needs { Lines, Cli, Wire, std.sys.Clock, std.sys.Random, std.sys.Fs, Account, Journal, Reach, std.tasks.Tasks } {
+    let offered = offer.tools()
+    let owner = offer.owner.clone()
+    let desk = Shared.new_mutex<Desk>(Desk {})
+    scope {
+        let workers: Vec<Worker> = Vec.new_linear<Worker>()
+        while Lines.next() is .Some(line) {
+            if line.trim().is_empty() { continue }
+            let .Ok(message) = try parse_message(line) else {
+                refuse("null", -32700, "not valid JSON")
+                continue
+            }
+            if message.method.is_empty() {
+                if !message.id.is_empty() && !message.answer { refuse(message.id, -32600, "method is missing") }
+                continue
+            }
+            if message.id.is_empty() {
+                if message.method == "notifications/cancelled" {
+                    let which = raw(std.json.Cursor.new(message.params), "requestId") ?? ""
+                    desk.with_mutex { mut d => for s in mut d.slips { if s.id == which { s.halted = true } } }
+                }
+                continue
+            }
+            match message.method {
+                "initialize" => initialize(offer, mut owner, message),
+                "ping" => reply(message.id, "{}"),
+                "tools/list" => reply(message.id, describe(offered)),
+                "tools/call" => {
+                    let c = std.json.Cursor.new(message.params)
+                    let name = c.str_or("name", "") ?? ""
+                    let arguments = raw(c, "arguments") ?? ""
+                    if !offered.any({ t => t.name == name }) {
+                        refuse(message.id, -32602, "unknown tool \"$name\"")
+                        continue
+                    }
+                    sweep(desk, mut workers)
+                    let slip = Slip { seq: 0, id: message.id.clone(), name, arguments, owner: owner.clone() }
+                    let seq = desk.with_mutex { mut d => d.open(slip.clone()) }
+                    let task = fork { answer(desk.share(), seq) }
+                    workers.push_linear(Worker { seq, task: move task })
+                },
+                _ => refuse(message.id, -32601, "unknown method ${message.method}"),
+            }
+        }
+        // The input is gone, so nobody waits for the answers.
+        desk.with_mutex { mut d => for s in mut d.slips { s.halted = true } }
+        workers.drain_with { move w => finish(move w) }
+    }
+    Shared.release_mutex(move desk)
+}
+
+priv fn finish(move w: Worker) needs { std.tasks.Tasks } {
+    let Worker { seq: _, task } = move w
+    std.tasks.Task.join_ok(move task)
+}
+
+/// Lets go of the calls that have ended.
+priv fn sweep(desk: Shared<Mutex<Desk>>, mut workers: Vec<Worker>) needs { std.tasks.Tasks } {
+    let ended = desk.with_mutex { mut d =>
+        let seqs = [s.seq for s in d.slips if s.ended]
+        d.slips = d.slips.filter { s => !s.ended }
+        seqs
+    }
+    if ended.is_empty() { return }
+    let still: Vec<Worker> = Vec.new_linear<Worker>()
+    while (try workers.pop_linear()).ok() is .Some(w) {
+        if ended.contains(w.seq) { finish(move w) } else { still.push_linear(move w) }
+    }
+    while (try still.pop_linear()).ok() is .Some(w) { workers.push_linear(move w) }
+    still.drain_with { move w => finish(move w) }
+}

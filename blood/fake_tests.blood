@@ -1,0 +1,127 @@
+/// A `container` CLI in memory. Containers are created by run, changed by start
+/// and stop, and removed by delete.
+namespace boxcrane
+
+pub struct FakeContainer {
+    pub name: str
+    pub state: str = "running"
+    pub labels: Map<str, str> = Map.new()
+    pub created: str = "2026-01-01T00:00:00Z"
+    pub port: i64 = 0
+    pub logs: str = ""
+    pub boot: str = ""
+}
+
+pub struct World {
+    pub containers: Vec<FakeContainer> = []
+    pub calls: Vec<str> = []
+    /// What the next commands in a container answer.
+    pub exec: Ran = Ran { code: 0 }
+    /// Everything fails with this.
+    pub broken: str = ""
+    /// `run` leaves the container behind and never answers, until it is given up on.
+    pub slow_run: bool = false
+    /// So does `exec`.
+    pub slow_exec: bool = false
+    pub images: Vec<str> = []
+    pub input: str = ""
+}
+
+pub fn World.called(w: World, start: str) -> u64 {
+    let n: u64 = 0
+    for call in w.calls { if call.starts_with(start) { n += 1 } }
+    n
+}
+
+priv fn listing(w: World) -> str {
+    let raw: Vec<RawContainer> = []
+    for c in w.containers {
+        raw.push(RawContainer {
+            id: c.name.clone(),
+            configuration: RawConfiguration {
+                creation_date: c.created.clone(), image: RawImage { reference: "alpine" }, labels: c.labels.clone(),
+                published_ports: if c.port == 0 { [] } else { [RawPort { container_port: c.port, host_port: c.port + 8000, proto: "tcp" }] },
+                resources: RawResources { memory_in_bytes: 1000 },
+            },
+            status: RawStatus { state: c.state.clone(), networks: if c.state == "running" { [RawAddress { ipv4: "10.0.0.2/24" }] } else { [] } },
+        })
+    }
+    std.json.encode(raw)
+}
+
+priv fn World.answer(mut w: World, call: Call) -> Ran {
+    w.calls.push(std.text.join(call.args, " "))
+    if !w.broken.is_empty() { return Ran { code: 1, err: w.broken.clone() } }
+    let target = call.args[call.args.len() - 1].clone()
+    let at = w.containers.find_index { c => c.name == target }
+    let missing = Ran { code: 1, err: "Error: container $target not found" }
+    match call.args[0] {
+        "list" => Ran { code: 0, out: listing(w) },
+        "system" => Ran { code: 0, out: "{\"status\":\"running\",\"server\":{\"version\":\"1.8.0\"},\"images\":{\"sizeInBytes\":1000,\"reclaimable\":400}}" },
+        "stats" => Ran { code: 0, out: "[{\"id\":\"web\",\"cpuUtilization\":0.254,\"memoryUsageBytes\":950,\"numProcesses\":3}]" },
+        "run" => {
+            let made = FakeContainer { name: "" }
+            for i in 0..call.args.len() - 1 {
+                if call.args[i] == "--name" { made.name = call.args[i + 1].clone() }
+                if call.args[i] == "--label" {
+                    let parts = call.args[i + 1].split("=")
+                    made.labels.insert(parts[0].clone(), parts[1].clone())
+                }
+            }
+            w.containers.push(move made)
+            Ran { code: 0 }
+        },
+        "delete" => {
+            let .Some(i) = at else { return missing }
+            let _ = try w.containers.remove(i)
+            Ran { code: 0 }
+        },
+        "start" | "stop" => {
+            let .Some(i) = at else { return missing }
+            w.containers[i].state = if call.args[0] == "start" { "running" } else { "stopped" }
+            Ran { code: 0 }
+        },
+        "image" => if w.images.contains(target) { Ran { code: 0 } } else { Ran { code: 1, err: "Error: image not found" } },
+        "logs" => {
+            let .Some(i) = at else { return missing }
+            Ran { code: 0, out: if call.args.contains("--boot") { w.containers[i].boot.clone() } else { w.containers[i].logs.clone() } }
+        },
+        "exec" => {
+            if call.input is .Text(text) { w.input = text.clone() }
+            w.exec.clone()
+        },
+        _ => Ran { code: 0 },
+    }
+}
+
+pub layer Cli.Fake(move world: Shared<Mutex<World>>): Cli {
+    fn start(call: Call, halted: () -> bool) -> Ran {
+        let ran = world.with_mutex { mut w => w.answer(call) }
+        let slow = world.with_mutex { mut w => w.slow_run && call.args[0] == "run" || w.slow_exec && call.args[0] == "exec" && !call.finish }
+        if !slow { return ran }
+        if halted() { Ran { code: 124, halted: true } } else { Ran { code: 124, timed_out: true } }
+    }
+    fn stream(args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64 {
+        let ran = world.with_mutex { mut w => w.answer(Call { args: args.clone() }) }
+        lines("${ran.out}${ran.err}".lines())
+        ran.code
+    }
+}
+
+pub layer Halt.Asked: Halt { fn asked() -> bool { true } }
+
+pub layer Account.Fake: Account {
+    fn stated_home() -> str { "/Users/me" }
+    fn home() -> str { "/Users/me" }
+}
+
+pub layer Steps.Quiet: Steps { fn step(service: str, what: str) {} }
+
+/// An environment with two variables in it.
+pub layer Variables.Fake: Variables { fn get(name: str) -> Option<str> { if name == "TAG" { .Some("1.27") } else if name == "EMPTY" { .Some("") } else { .None } } }
+
+/// Only port 80 of a container answers.
+pub layer Reach.Fake: Reach {
+    fn dials(address: str, port: u16) -> bool { port == 80 }
+    fn get(address: str, port: u16, path: str) -> Option<str> { if path == "/ok" { .Some("204 No Content") } else { .Some("503 Service Unavailable") } }
+}

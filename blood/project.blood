@@ -1,0 +1,286 @@
+/// Bringing a Compose project up and down: networks, start order, health checks,
+/// and services finding each other by name.
+namespace boxcrane
+
+pub struct Plan {
+    pub project: Project
+    /// Where hosts files are kept. Without it, services cannot find each other.
+    pub hosts: str = ""
+    /// Build images again and replace the containers that use them.
+    pub rebuild: bool = false
+}
+
+/// Told what is happening to which service.
+pub shareable service Steps { fn step(service: str, what: str); }
+
+pub layer Steps.Say(quiet: bool): Steps needs { std.sys.Stdio } {
+    fn step(service: str, what: str) {
+        // Whoever stopped reading does not need to know.
+        if !quiet { let _ = try std.sys.Stdio.write_out_no_sigpipe("$service: $what\n") }
+    }
+}
+
+const STARTED: str = "started"
+const UNCHANGED: str = "already running"
+const RECREATED: str = "recreated"
+const FINISHED: str = "finished"
+const REMOVED: str = "removed"
+const ABSENT: str = "not there"
+
+priv fn everything() -> Vec<RawContainer> needs { Cli, Halt } fails { Failure } {
+    ask_json<Vec<RawContainer>>(["list", "--all", "--format", "json"])?
+}
+
+priv fn about(name: str, f: Failure) -> Failure {
+    Failure { code: f.code.clone(), message: "$name: ${f.message}", hint: f.hint.clone(), output: f.output.clone() }
+}
+
+/// Starts the named services and what they depend on, or everything. Services that
+/// already run with the same options are left alone. Answers how each ended up.
+pub fn up(plan: Plan, names: Vec<str>) -> Vec<(str, str)> needs { Cli, Halt, Steps, std.sys.Clock, std.sys.Fs, Variables } fails { Failure } {
+    let services = plan.project.select(names)
+    create_networks(plan.project, services)?
+    let done: Vec<(str, str)> = []
+    // One after the other: the container service boots one VM at a time anyway.
+    for s in services {
+        let result = up_one(plan, s) catch { f => fail if f.output.is_empty() && f.code != "services_stopped" && f.code != "cli_missing" { about(s.name, f) } else { f.clone() } }
+        Steps.step(s.name, result)
+        done.push((s.name.clone(), result))
+    }
+    done
+}
+
+priv fn create_networks(p: Project, services: Vec<Service>) needs { Cli, Halt } fails { Failure } {
+    let made: Set<str> = Set.new()
+    for s in services {
+        for key in s.networks {
+            let .Some(n) = p.network(key) else { continue }
+            if n.external || !made.insert(n.name.clone()) { continue }
+            let args: Vec<str> = ["network", "create"]
+            if n.internal { args.push("--internal") }
+            if !n.subnet.is_empty() { args.append_move(["--subnet", n.subnet.clone()]) }
+            args.push(n.name.clone())
+            if (try ask(Call { args })) is .Err(f) && !f.message.contains("exists") { fail about("network ${n.name}", f) }
+        }
+    }
+}
+
+priv fn up_one(plan: Plan, s: Service) -> str needs { Cli, Halt, Steps, std.sys.Clock, std.sys.Fs, Variables } fails { Failure } {
+    let p = plan.project.clone()
+    for (name, condition) in s.conditions {
+        // One that has to finish first was run to its end when it was its turn.
+        if condition == HEALTHY { await_healthy(p, name)? }
+    }
+    let name = p.container_of(s)
+    let all = everything()?
+    let at = all.find_index { c => c.name() == name }
+    let one_shot = p.runs_to_completion(s)
+    let force = plan.rebuild && !s.build.is_empty()
+    if at is .Some(i) {
+        if !p.owns(s, all[i]) {
+            fail failed("there already is a container called $name that this project did not create. Delete it, or set container_name")
+        }
+        let same = first_of(label(all[i], LABEL_CONFIG), label(all[i], LABEL_CONFIG_BEFORE)) == p.fingerprint(s)
+        if same && !force && !one_shot {
+            if all[i].running() { return UNCHANGED.clone() }
+            let _ = ask(Call { args: ["start", name.clone()] })?
+            sync_hosts(plan)?
+            return STARTED.clone()
+        }
+    }
+
+    // Build before removing anything: if it fails, what runs now keeps running.
+    if !s.build.is_empty() && (s.image.is_empty() || at.is_none() || force) {
+        Steps.step(s.name, "building")
+        let ran = Cli.run(Call { args: p.build_args(s) })?
+        if ran.halted { fail failed("cancelled") }
+        if ran.code != 0 {
+            fail Failure { code: "failed", message: "the build of ${s.name} failed", output: last(split_lines("${ran.out}${ran.err}".trim()), 20) }
+        }
+    }
+    if at.is_some() { remove_container(name)? }
+    for volume in s.volumes {
+        // A missing folder on the Mac side is created, as Docker does.
+        if !volume.starts_with("/") { continue }
+        let source = volume.split(":")[0].clone()
+        if !(std.sys.Fs.exists(source) ?? true) {
+            std.sys.Fs.make_dir_all(source) catch { std.sys.IoError { .. } => fail failed("cannot create the folder $source") }
+        }
+    }
+    let hosts = plan.hosts_file(s)
+    if !hosts.is_empty() { write_hosts(hosts, p.hosts_text(s, all.filter { c => c.running() && c.name() != name }))? }
+    Steps.step(s.name, if one_shot { "running until it finishes" } else { "starting" })
+    let ran = Cli.run(Call { args: p.run_args(s, hosts) })?
+    if ran.halted { fail failed("cancelled") }
+    if ran.code != 0 {
+        if !one_shot { fail complaint(ran.err) }
+        // The CLI reports its own progress on standard error, before what the
+        // service says there.
+        let lines = split_lines(ran.out.trim())
+        if lines.is_empty() { lines = split_lines(ran.err.trim()).filter { l => !l.starts_with("[") } }
+        fail failed("it failed, and other services need it to succeed: ${if lines.is_empty() { "exit status ${ran.code}" } else { lines[lines.len() - 1].trim() }}")
+    }
+    sync_hosts(plan)?
+    if one_shot { FINISHED.clone() } else if at.is_some() { RECREATED.clone() } else { STARTED.clone() }
+}
+
+/// Runs the check until it passes. It asks more often than the file says, because
+/// nobody is served by waiting out a 30 second interval, but allows as much time as
+/// the file would.
+priv fn await_healthy(p: Project, name: str) needs { Cli, Halt, Steps, std.sys.Clock } fails { Failure } {
+    let .Some(s) = p.service(name) else { return }
+    let .Some(check) = s.healthcheck else { fail invalid("it waits for $name to be healthy, but $name has no healthcheck") }
+    let patience = check.start_period + std.num.max(check.retries, 1) * (check.interval + check.timeout)
+    let deadline = std.sys.Clock.now() + std.num.max(patience, 10_000) * 1_000_000
+    let pause: u64 = 50
+    let args: Vec<str> = ["exec", p.container_of(s)]
+    args.append_cloned(check.probe)
+    let tries: u64 = 0
+    loop {
+        let ran = Cli.run(Call { args: args.clone(), timeout_ms: std.num.max(check.timeout, 1000), keep: 4096 })?
+        if ran.halted { fail failed("cancelled") }
+        if ran.code == 0 && !ran.timed_out { return }
+        if std.sys.Clock.now() > deadline {
+            fail failed("$name did not become healthy: ${if ran.timed_out { "the check took too long" } else { first_of("${ran.out}${ran.err}".trim(), "exit status ${ran.code}") }}")
+        }
+        if tries == 0 { Steps.step(name, "waiting until healthy") }
+        tries += 1
+        // Most are ready within a moment, so start impatient.
+        std.sys.Clock.sleep(std.time.millis(std.num.min(pause, check.interval).to_i64()))
+        pause = std.num.min(pause * 2, 1000)
+    }
+}
+
+/// Stops and deletes a container. One that is already gone is fine.
+priv fn remove_container(name: str) needs { Cli, Halt } fails { Failure } {
+    let steps: Vec<Vec<str>> = [["stop", name.clone()], ["delete", "--force", name.clone()]]
+    for step in steps {
+        if (try ask(Call { args: step.clone() })) is .Err(f) && !gone(f) { fail f.clone() }
+    }
+}
+
+/// Whether a command failed only because its target was not there any more.
+priv fn gone(f: Failure) -> bool {
+    let text = f.message.lower()
+    for phrase in ["not found", "no such", "does not exist", "doesn't exist", "not running", "no container", "cannot find"] { if text.contains(phrase) { return true } }
+    false
+}
+
+/// Stops and removes the named services, or all of them along with the project's
+/// networks. Volumes are kept unless told otherwise.
+pub fn down(plan: Plan, names: Vec<str>, volumes: bool) -> Vec<(str, str)> needs { Cli, Halt, Steps, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let p = plan.project.clone()
+    let all = everything()?
+    let done: Vec<(str, str)> = []
+    let waiting: Vec<Service> = []
+    for s in p.ordered() {
+        if !names.is_empty() && !names.contains(s.name) { continue }
+        let name = p.container_of(s)
+        let at = all.find_index { c => c.name() == name }
+        if at is .Some(i) {
+            if p.owns(s, all[i]) { waiting.push(s.clone()) } else { Steps.step(s.name, "left alone: this project did not create $name") }
+        } else if !names.is_empty() {
+            Steps.step(s.name, ABSENT)
+            done.push((s.name.clone(), ABSENT.clone()))
+        }
+    }
+    // Dependents go before what they depend on; those that do not need each other
+    // go at the same time.
+    while !waiting.is_empty() {
+        let now = waiting.filter { s => waiting.find_index({ other => other.name != s.name && other.depends_on.contains(s.name) }).is_none() }
+        if now.is_empty() { now = waiting.clone() } // a circle
+        let results = std.tasks.par_map(now, { s => remove_service(p, s) })
+        for i in 0..now.len() {
+            if results[i] is .Some(f) { fail about(now[i].name, f) }
+            done.push((now[i].name.clone(), REMOVED.clone()))
+        }
+        waiting = waiting.filter { s => now.find_index({ n => n.name == s.name }).is_none() }
+    }
+    if !names.is_empty() {
+        sync_hosts(plan)?
+        return done
+    }
+    // One that is still in use, or never existed, is not a failure.
+    for n in p.networks { if !n.external { let _ = try ask(Call { args: ["network", "delete", n.name.clone()] }) } }
+    if volumes {
+        for v in p.volumes {
+            if v.external { continue }
+            if (try ask(Call { args: ["volume", "delete", v.name.clone()] })) is .Err(f) && !gone(f) { fail about("volume ${v.name}", f) }
+        }
+    }
+    if !plan.hosts.is_empty() && !p.name.is_empty() { let _ = try std.sys.Fs.remove_tree("${plan.hosts}/${p.name}") }
+    done
+}
+
+priv fn remove_service(p: Project, s: Service) -> Option<Failure> needs { Cli, Halt, Steps } {
+    if (try remove_container(p.container_of(s))) is .Err(f) { return .Some(f.clone()) }
+    Steps.step(s.name, REMOVED)
+    .None
+}
+
+// Compose files expect a service to reach another by its name. The CLI's own name
+// service needs a domain that only an administrator can register. So every service
+// gets its own hosts file, kept on the Mac and mounted over /etc/hosts.
+// Dependencies start first, so their addresses are in place before a service boots,
+// and later changes show up inside running containers at once.
+
+priv fn Plan.hosts_file(plan: Plan, s: Service) -> str {
+    if plan.hosts.is_empty() || s.no_network { "" } else { "${plan.hosts}/${plan.project.name}/${s.name}" }
+}
+
+/// The content of a service's hosts file, given what is running.
+pub fn Project.hosts_text(p: Project, s: Service, running: Vec<RawContainer>) -> str {
+    let out = "127.0.0.1 localhost\n::1 localhost ip6-localhost\n"
+    let gateway = ""
+    let own = p.container_of(s)
+    for c in running { if c.name() == own { for n in c.status.networks { gateway = first_of(gateway, n.gateway) } } }
+    for other in p.services {
+        let name = p.container_of(other)
+        let at = running.find_index { c => c.name() == name }
+        let .Some(i) = at else { continue }
+        let address = ""
+        for n in running[i].status.networks {
+            let shared = false
+            for key in s.networks { if p.network(key) is .Some(known) && known.name == n.network { shared = true } }
+            if !shared { continue }
+            address = first_of(address, n.ipv4.split("/")[0])
+            gateway = first_of(gateway, n.gateway)
+        }
+        if !address.is_empty() { out.push(if other.name == name { "$address $name\n" } else { "$address ${other.name} $name\n" }) }
+    }
+    for entry in s.extra_hosts {
+        let name = entry.split(":")[0].clone()
+        let address = entry[name.len() + 1..entry.len()].clone()
+        if address == "host-gateway" { address = gateway.clone() }
+        if !address.is_empty() { out.push("$address $name\n") }
+    }
+    if !gateway.is_empty() { out.push("$gateway host.docker.internal host.container.internal\n") }
+    out
+}
+
+/// Updates the hosts file of every service to match what is running.
+priv fn sync_hosts(plan: Plan) needs { Cli, Halt, std.sys.Fs } fails { Failure } {
+    if plan.hosts.is_empty() { return }
+    let running = everything()?.filter { c => c.running() }
+    for s in plan.project.services {
+        let path = plan.hosts_file(s)
+        if path.is_empty() { continue }
+        let name = plan.project.container_of(s)
+        let written: Option<str> = try std.sys.Fs.read_text(path)
+        // Written when the service first starts.
+        if written.is_none() && running.find_index({ c => c.name() == name }).is_none() { continue }
+        let text = plan.project.hosts_text(s, running)
+        if written != .Some(text.clone()) { write_hosts(path, text)? }
+    }
+}
+
+/// Replaces the content but keeps the file. A mounted file is followed by identity,
+/// so a new file under the same name would not be seen inside.
+priv fn write_hosts(path: str, text: str) needs { std.sys.Fs } fails { Failure } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+    } catch { std.sys.IoError { .. } => fail failed("cannot write $path") }
+}

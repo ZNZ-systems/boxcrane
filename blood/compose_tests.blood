@@ -1,0 +1,125 @@
+namespace boxcrane
+
+priv fn parsed(text: str) -> Project needs { std.sys.Fs, Variables, Account } fails { Failure } {
+    let reading = Reading {}
+    let p = parse_project(text, "/work/shop", mut reading)?
+    p.warnings = reading.warnings.clone()
+    p
+}
+
+priv fn first_service(p: Project) -> Service { p.services[0].clone() }
+
+test "every spelling of a service" {
+    provide { Quiet } {
+        let short = first_service(parsed("services:\n  a:\n    image: x\n    ports: ['8080:80', '3000-3001:4000-4001', '127.0.0.1:53:53/udp']\n    volumes: ['./data:/d:ro', 'named:/n', '/anon/dir']\n    environment: [A=1, B]\n    command: sh -c \"echo 'hi there'\"\n    cpus: 1.2\n    mem_limit: 1gb\n")?)
+        assert short.ports == ["8080:80", "3000:4000", "3001:4001", "127.0.0.1:53:53/udp"]
+        assert short.volumes == ["/work/shop/data:/d:ro", "shop_named:/n", "shop_a_anon_dir:/anon/dir"]
+        assert short.environment == ["A=1", "B"] && short.command == ["sh", "-c", "echo 'hi there'"]
+        assert short.cpus == 2 && short.memory == "1G" && short.networks == ["default"]
+        let long = first_service(parsed("services:\n  a:\n    build: {context: ./app, dockerfile: D, args: {V: 1}, target: t}\n    ports: [{target: 80, published: 8080, host_ip: 0.0.0.0}]\n    volumes: [{type: bind, source: src, target: /s, read_only: true}, {type: tmpfs, target: /t}]\n    environment: {A: 1, B: null, C: ''}\n    network_mode: none\n")?)
+        assert long.build == "/work/shop/app" && long.build_args == ["V=1"] && long.no_network && long.networks.is_empty()
+        assert long.ports == ["0.0.0.0:8080:80"] && long.volumes == ["/work/shop/src:/s:ro"] && long.tmpfs == ["/t"]
+        assert long.environment == ["A=1", "B", "C="]
+    }
+}
+
+test "variables" {
+    provide { Quiet } {
+        for (given, wanted) in [
+            ("a", "a"), ("$$TAG", "1.27"), ("x$${TAG}y", "x1.27y"), ("$${NO:-d}", "d"), ("$${EMPTY:-d}", "d"), ("$${EMPTY-d}", ""), ("$${NO:-$${TAG}}", "1.27"),
+            ("$${TAG:+yes}", "yes"), ("$${NO+yes}", ""), ("$$$$5", "$$5"), ("cost: $$ 5", "cost: $$ 5"), ("ä$${TAG}ö", "ä1.27ö"),
+        ] {
+            let r = Reading {}
+            assert interpolate(given, mut r)? == wanted
+        }
+        let r = Reading {}
+        assert interpolate("$$NO", mut r)? == "" && r.warnings == ["the variable NO is not set, so it is empty"]
+        for bad in ["$${NO:?say why}", "$${NO", "$${}", "$${A:}", "$${A!b}"] { assert (try interpolate(bad, mut r)).is_err() }
+    }
+}
+
+test "aliases, merges and files that refer to themselves" {
+    provide { Quiet } {
+        let p = parsed("x-base: &base {image: alpine, environment: {A: 1}}\nservices:\n  a: {<<: *base, user: me}\n  b: {<<: [{image: first}, *base]}\n")?
+        assert p.services[0].image == "alpine" && p.services[0].user == "me" && p.services[0].environment == ["A=1"]
+        assert p.services[1].image == "first"
+        // Each level stands for ten of the one before: billions in the end.
+        let bomb = "a0: &a0 [x, x]\n"
+        for i in 1..11u64 {
+            bomb.push("a$i: &a$i [")
+            for _ in 0..9 { bomb.push("*a${i - 1}, ") }
+            bomb.push("*a${i - 1}]\n")
+        }
+        assert (try parsed(bomb)) is .Err(f) && f.message.contains("too large")
+    }
+}
+
+test ".env files" {
+    let e = read_env("# c\nA=1\nexport B = two words # note\nC=\"q \\\"x\\\"\\n\"\nD='$$raw'\nbroken\n")
+    for (key, value) in [("A", "1"), ("B", "two words"), ("C", "q \"x\"\n"), ("D", "$$raw")] { assert e.lookup(key) == .Some(value.clone()) }
+    assert e.len() == 4
+}
+
+test "PostgreSQL gets a folder that is empty" {
+    provide { Quiet } {
+        assert first_service(parsed("services: {db: {image: 'postgres:17', volumes: ['v:/var/lib/postgresql/data']}}")?).environment == ["PGDATA=/var/lib/postgresql/data/pgdata"]
+        assert first_service(parsed("services: {db: {image: 'postgres:17', volumes: ['./v:/var/lib/postgresql/data']}}")?).environment.is_empty()
+        assert first_service(parsed("services: {db: {image: 'postgres:17', environment: {PGDATA: /x}, volumes: ['v:/var/lib/postgresql/data']}}")?).environment == ["PGDATA=/x"]
+    }
+}
+
+const SHOP: str = "services:\n  web: {image: nginx, depends_on: {db: {condition: service_healthy}}, ports: ['8080:80']}\n  db: {image: pg, healthcheck: {test: ready, interval: 10ms, timeout: 1s, retries: 1}}\n  tool: {image: t, profiles: [debug]}\n"
+
+test "dependencies come first, and profiles only when named" {
+    provide { Quiet } {
+        let p = parsed(SHOP)?
+        assert [s.name.clone() for s in p.ordered()] == ["db", "web", "tool"]
+        assert [s.name.clone() for s in p.select([])] == ["db", "web"]
+        assert [s.name.clone() for s in p.select(["web"])] == ["db", "web"]
+        assert [s.name.clone() for s in p.select(["tool"])] == ["tool"]
+        let circle = parsed("services: {a: {image: x, depends_on: [b]}, b: {image: x, depends_on: [a]}}")?
+        assert circle.ordered().len() == 2
+    }
+}
+
+test "up starts in order, and again only what changed; down leaves nothing" {
+    let w = world(World {})
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Fake(w.share()) } {
+        let plan = Plan { project: parsed(SHOP)?, hosts: "/hosts" }
+        assert up(plan, [])? == [("db", "started"), ("web", "started")]
+        assert std.sys.Fs.read_text("/hosts/shop/web")?.starts_with("127.0.0.1 localhost\n")
+        assert up(plan, [])? == [("db", "already running"), ("web", "already running")]
+        plan.project = parsed(SHOP.replace("8080", "9090"))?
+        assert up(plan, [])? == [("db", "already running"), ("web", "recreated")]
+        assert down(plan, [], false)? == [("web", "removed"), ("db", "removed")]
+        assert !std.sys.Fs.exists("/hosts/shop")?
+    }
+    w.with_mutex { mut x =>
+        assert x.containers.is_empty()
+        assert x.called("volume") == 0
+        // The check runs before web starts.
+        assert x.called("exec shop-db /bin/sh -c ready") == 3
+    }
+}
+
+test "somebody else's container is left alone" {
+    let w = world(World { containers: [FakeContainer { name: "shop-db" }] })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Fake(w.share()) } {
+        let plan = Plan { project: parsed(SHOP)? }
+        assert (try up(plan, [])) is .Err(f) && f.message.contains("this project did not create")
+        assert down(plan, [], false)?.is_empty()
+    }
+    w.with_mutex { mut x => assert x.called("stop") == 0 && x.containers.len() == 1 }
+}
+
+test "a failed migration stops the rest" {
+    let w = world(World { slow_run: true })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Fake(w.share()) } {
+        let p = parsed("services:\n  m: {image: x}\n  w: {image: x, depends_on: {m: {condition: service_completed_successfully}}}\n")?
+        assert (try up(Plan { project: p }, [])) is .Err(f) && f.message.contains("other services need it to succeed")
+    }
+    w.with_mutex { mut x => assert x.called("run") == 1 }
+}

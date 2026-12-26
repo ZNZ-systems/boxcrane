@@ -1,0 +1,345 @@
+/// Reaching Apple's `container` command line. Everything boxcrane knows and does
+/// goes through the service `Cli`, so a test can answer in its place.
+namespace boxcrane
+
+/// A failure a program can act on: a stable code, what happened, what to do.
+@derive(std.Json, Eq)
+pub struct Failure {
+    pub code: str
+    pub message: str
+    @std.Json(omit_empty: true)
+    pub hint: str = ""
+    /// The end of what a failed command printed, when the message alone does not
+    /// explain it.
+    @std.Json(omit_empty: true)
+    pub output: Vec<str> = []
+}
+
+pub fn invalid(message: str, hint: str = "") -> Failure {
+    Failure { code: "invalid", message: message.clone(), hint: hint.clone() }
+}
+
+pub fn failed(message: str) -> Failure { Failure { code: "failed", message: message.clone() } }
+
+/// The process exit status for a failure.
+pub fn Failure.exit(f: Failure) -> u8 {
+    match f.code {
+        "invalid" => 2,
+        "not_found" => 3,
+        "timeout" => 4,
+        "services_stopped" | "cli_missing" => 5,
+        _ => 1,
+    }
+}
+
+/// Whether whoever is waiting for the answer has given up: Ctrl-C, or an agent
+/// that cancelled its call.
+pub shareable service Halt default Halt.Never { fn asked() -> bool; }
+
+pub layer Halt.Never: Halt { fn asked() -> bool { false } }
+
+/// One job that somebody may stop waiting for.
+pub struct Slip {
+    pub seq: u64
+    /// What the job is about, for whoever runs it: an MCP call.
+    pub id: str = ""
+    pub name: str = ""
+    pub arguments: str = ""
+    pub owner: str = ""
+    pub halted: bool = false
+    pub ended: bool = false
+}
+
+/// The jobs under way, shared between those who run them and the one who waits.
+pub struct Desk {
+    pub last: u64 = 0
+    pub slips: Vec<Slip> = []
+}
+
+pub fn Desk.open(mut d: Desk, move slip: Slip) -> u64 {
+    d.last += 1
+    slip.seq = d.last
+    d.slips.push(move slip)
+    d.last
+}
+
+pub fn Desk.halted(d: Desk, seq: u64) -> bool {
+    for s in d.slips { if s.seq == seq { return s.halted } }
+    true
+}
+
+pub layer Halt.On(move desk: Shared<Mutex<Desk>>, seq: u64): Halt {
+    fn asked() -> bool { desk.with_mutex { mut d => d.halted(seq) } }
+}
+
+/// What a command reads.
+pub enum Input {
+    Nothing
+    Text { text: str }
+    /// Whatever this process was given: a pipe, a file or the terminal.
+    Ours
+}
+
+pub struct Call {
+    pub args: Vec<str>
+    pub input: Input = .Nothing
+    /// Hand its output straight to this process's own, instead of keeping it.
+    pub pass: bool = false
+    /// Keep this many bytes of each stream: the start and the end.
+    pub keep: u64 = 64_000_000
+    /// 0 means as long as it takes.
+    pub timeout_ms: u64 = 0
+    /// Clean-up. It runs to its end even when nobody waits any more.
+    pub finish: bool = false
+}
+
+/// What one `container` process produced. It ran out of time, was given up on, or
+/// ended by itself with `code`.
+pub struct Ran {
+    pub code: i64
+    pub out: str = ""
+    pub err: str = ""
+    pub cut: bool = false
+    pub timed_out: bool = false
+    pub halted: bool = false
+}
+
+pub shareable service Cli default Cli.Live {
+    /// Runs it, looking at `halted` now and then.
+    fn start(call: Call, halted: () -> bool) -> Ran fails { Failure };
+    /// Runs it and hands over whole lines of both streams as they come. Answers the
+    /// exit code, or -1 when it was given up on.
+    fn stream(args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64 fails { Failure };
+}
+
+/// Runs one command for as long as somebody waits for it.
+pub fn Cli.run(call: Call) -> Ran needs { Cli, Halt } fails { Failure } {
+    Cli.start(call, { => Halt.asked() })?
+}
+
+/// Output of which only the start and the end are kept, however much there is.
+/// Errors are usually at the end, and what led to them at the start.
+pub struct Clip {
+    limit: u64
+    total: u64 = 0
+    head: std.bytes.Bytes = std.bytes.Bytes.new()
+    tail: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Clip.add(mut c: Clip, data: [u8]) {
+    c.total += data.len()
+    let room = c.limit / 2 - c.head.len()
+    let taken = std.num.min(room, data.len())
+    c.head.push_bytes(data[0..taken])
+    c.tail.push_bytes(data[taken..data.len()])
+    let keep = c.limit - c.limit / 2
+    if c.tail.len() > 2 * keep + 4096 {
+        // Now and then, not on every write.
+        let next = std.bytes.Bytes.with_capacity(2 * keep + 4096)
+        next.push_bytes(c.tail.view_of()[c.tail.len() - keep..c.tail.len()])
+        c.tail = move next
+    }
+}
+
+pub fn Clip.cut(c: Clip) -> bool { c.total > c.limit }
+
+pub fn Clip.text(c: Clip) -> str {
+    let out = std.bytes.Bytes.with_capacity(c.head.len() + c.tail.len())
+    let head = c.head.view_of()
+    let tail = c.tail.view_of()
+    if !c.cut() {
+        out.push_bytes(head)
+        out.push_bytes(tail)
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    // Do not cut a character in half.
+    let end = std.bytes.utf8_safe_prefix_len(head, head.len())
+    let keep = c.limit - c.limit / 2
+    let start = if tail.len() > keep { tail.len() - keep } else { 0 }
+    for _ in 0..3 {
+        if start < tail.len() && tail[start] & 0xC0 == 0x80 { start += 1 }
+    }
+    out.push_bytes(head[0..end])
+    out.push_str("\n… ${c.total - end - (tail.len() - start)} bytes left out …\n")
+    out.push_bytes(tail[start..tail.len()])
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// How long to wait for output before looking whether anybody still wants it.
+const SLICE_NS: u64 = 50_000_000
+
+priv enum Read { Some, Nothing, End }
+
+priv fn read(mut child: std.sys.IoChild, err: bool, mut clip: Clip, mut chunk: std.bytes.Bytes, wait_ns: u64) -> Read fails { std.sys.IoError } {
+    chunk.clear()
+    try {
+        let n = if err { child.read_stderr_within(mut chunk, wait_ns)? } else { child.read_stdout_within(mut chunk, wait_ns)? }
+        if n == 0 { return .End }
+        clip.add(chunk.view_of())
+        .Some
+    } catch { std.sys.IoError { kind, .. } if kind is .TimedOut => .Nothing, _ => ? }
+}
+
+priv enum Ended { Itself, TimedOut, Halted }
+
+/// Follows a child until it ends, its time is up, or nobody waits any more.
+priv fn follow(mut child: std.sys.IoChild, call: Call, mut out: Clip, mut err: Clip, halted: () -> bool) -> Ended needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let limit = if call.timeout_ms == 0 { std.u64.MAX } else { std.sys.Clock.now() + call.timeout_ms * 1_000_000 }
+    if call.input is .Text(text) {
+        // A command that does not read all of it is no failure.
+        let _ = try child.write_all(text)
+        child.close_stdin()
+    }
+    let chunk = std.bytes.Bytes.new()
+    let out_open = !call.pass
+    let err_open = !call.pass
+    loop {
+        if !call.finish && halted() { return .Halted }
+        let now = std.sys.Clock.now()
+        if now >= limit { return .TimedOut }
+        let wait = std.num.min(SLICE_NS, limit - now)
+        if !out_open && !err_open {
+            if child.wait_within(wait)?.is_some() { return .Itself }
+            continue
+        }
+        if out_open && read(mut child, false, mut out, mut chunk, wait)? is .End { out_open = false }
+        if err_open && read(mut child, true, mut err, mut chunk, if out_open { 0 } else { wait })? is .End { err_open = false }
+    }
+}
+
+priv fn exit_code(exit: std.sys.Exit) -> i64 {
+    match exit {
+        .Code(code) => code.to_i64(),
+        .Signal(number) => 128 + number.to_i64(),
+        .Unknown => -1,
+    }
+}
+
+priv fn launch(call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let command = std.sys.command("container")
+    command.args = call.args.clone()
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: match call.input { .Nothing => .Null, .Text { .. } => .Pipe, .Ours => .Inherit },
+        stdout: if call.pass { .Inherit } else { .Capture },
+        stderr: if call.pass { .Inherit } else { .Capture },
+        own_group: false,
+        reset_sigpipe: true,
+    })?
+    let out = Clip { limit: call.keep }
+    let err = Clip { limit: call.keep }
+    let ended = follow(mut child, call, mut out, mut err, halted) catch {
+        e => {
+            child.abort()
+            fail e
+        },
+    }
+    let code: i64 = 124
+    if ended is .Itself { code = exit_code(child.wait()?) } else { child.abort() }
+    Ran {
+        code, out: out.text(), err: err.text(), cut: out.cut() || err.cut(),
+        timed_out: ended is .TimedOut, halted: ended is .Halted,
+    }
+}
+
+/// Text that arrives in pieces, cut into lines.
+priv struct Cutter { rest: str = "", ready: Vec<str> = [] }
+
+priv fn Cutter.add(mut l: Cutter, data: [u8]) {
+    let parts = std.sys.decode_utf8_lossy(data.to_vec()).split("\n")
+    for i in 0..parts.len() {
+        l.rest.push(parts[i])
+        if i + 1 < parts.len() {
+            // A progress bar redraws its line; the latest state is the line.
+            let shown = l.rest.trim_end().split("\r")
+            l.ready.push(shown[shown.len() - 1].clone())
+            l.rest = ""
+        }
+    }
+}
+
+priv fn pour(args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("container")
+    command.args = args.clone()
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })?
+    let chunk = std.bytes.Bytes.new()
+    let streams: [Cutter; 2] = [Cutter {}, Cutter {}]
+    let open: [bool; 2] = [true, true]
+    while open[0] || open[1] {
+        if halted() {
+            child.abort()
+            return -1
+        }
+        for i in 0..2u64 {
+            if !open[i] { continue }
+            chunk.clear()
+            let wait = if i == 1 && open[0] { 0 } else { 2 * SLICE_NS }
+            let n: Option<u64> = try {
+                .Some(if i == 1 { child.read_stderr_within(mut chunk, wait)? } else { child.read_stdout_within(mut chunk, wait)? })
+            } catch { std.sys.IoError { kind, .. } if kind is .TimedOut => .None, _ => .Some(0) }
+            if n is .Some(got) {
+                if got == 0 {
+                    open[i] = false
+                    if !streams[i].rest.is_empty() { streams[i].add(b"\n") }
+                } else { streams[i].add(chunk.view_of()) }
+            }
+            if !streams[i].ready.is_empty() {
+                lines(streams[i].ready)
+                streams[i].ready = []
+            }
+        }
+    }
+    exit_code(child.wait()?)
+}
+
+priv fn unusable(kind: std.sys.IoKind) -> Failure {
+    if kind is .NotFound {
+        Failure { code: "cli_missing", message: "Apple's container CLI is not installed", hint: "Install it with: brew install container" }
+    } else { failed("the container CLI could not be run") }
+}
+
+pub layer Cli.Live: Cli needs { std.sys.Process, std.sys.Clock } {
+    fn start(call: Call, halted: () -> bool) -> Ran fails { Failure } {
+        launch(call, halted) catch { std.sys.IoError { kind, .. } => fail unusable(kind) }
+    }
+    fn stream(args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64 fails { Failure } {
+        pour(args, lines, halted) catch { std.sys.IoError { kind, .. } => fail unusable(kind) }
+    }
+}
+
+/// Turns the CLI's own complaint into a failure with a stable code. It nests
+/// causes inside causes; the first line names the problem.
+pub fn complaint(text: str) -> Failure {
+    let rest = if (try text.find("Error: ")) is .Ok(at) { text[at + 7..text.len()].clone() } else { text.clone() }
+    let lines = rest.trim().lines()
+    let message = if lines.is_empty() { "the container CLI failed" } else { lines[0].trim() }
+    let lower = message.lower()
+    if lower.contains("container system start") || lower.contains("xpc connection error") || lower.contains("apiserver is not running") {
+        return Failure {
+            code: "services_stopped",
+            message: "The container services are not running",
+            hint: "Start them with: container system start",
+        }
+    }
+    if lower.contains("not found") || lower.contains("no such") { return Failure { code: "not_found", message } }
+    Failure { code: "failed", message }
+}
+
+/// Runs the CLI and treats anything but success as a failure.
+pub fn ask(call: Call) -> Ran needs { Cli, Halt } fails { Failure } {
+    let ran = Cli.run(call)?
+    if ran.halted { fail Failure { code: "failed", message: "cancelled" } }
+    if ran.timed_out { fail Failure { code: "timeout", message: "timed out" } }
+    if ran.code != 0 { fail complaint(ran.err) }
+    ran
+}
+
+/// For questions that Apple's CLI answers at once.
+pub const QUICK_MS: u64 = 30_000
+
+/// Asks the CLI something it answers in JSON.
+pub fn ask_json<T: std.Json>(move args: Vec<str>) -> T needs { Cli, Halt } fails { Failure } {
+    let ran = ask(Call { args, timeout_ms: QUICK_MS })?
+    std.json.decode<T>(ran.out) catch {
+        std.json.Bad { .. } => fail failed("the container CLI answered with something boxcrane cannot read"),
+    }
+}

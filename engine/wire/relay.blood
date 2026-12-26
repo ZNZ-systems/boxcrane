@@ -1,0 +1,117 @@
+namespace wire
+
+pub const FORWARD: u32 = 1025
+pub const WORKERS: u64 = 8
+
+pub shareable extern service Sockets {
+    @target(os = "macos") fn poll_mac(@ptr mut fds: [u64], count: u32, timeout: i32) -> i32 = "poll";
+    @target(os = "linux") fn poll_linux(@ptr mut fds: [u64], count: u64, timeout: i32) -> i32 = "poll";
+    fn read(fd: i32, @ptr mut buf: [u8], n: u64) -> i64 = "read";
+    fn send(fd: i32, @ptr buf: [u8], n: u64, flags: i32) -> i64 = "send";
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
+    fn close(fd: i32) -> i32 = "close";
+}
+
+// Each direction gets a bounded buffer. A slow reader stops only its own
+// direction, and a half-close still permits a response from the other side.
+priv struct Flow {
+    bytes: Vec<u8> = Vec.filled<u8>(4096, 0)
+    start: u64 = 0
+    end: u64 = 0
+    eof: bool = false
+}
+
+// A worker reuses its VM socket across TCP connections. Each stream starts
+// with a one-byte marker, followed by little-endian length-prefixed chunks.
+// Zero means end of just this direction. Never half-close the VM transport.
+pub fn start(peer: i32) -> bool needs { Sockets } {
+    Sockets.send(peer, [1], 1, std.os.MSG_NOSIGNAL) == 1
+}
+
+pub fn started(peer: i32) -> bool needs { Sockets } {
+    let byte: [u8; 1] = [0]
+    Sockets.read(peer, mut byte, 1) == 1 && byte[0] == 1
+}
+
+priv fn chunk(mut f: Flow, mut waiting: bool, peer: i32) -> bool needs { Sockets } {
+    let at: u64 = 0
+    let want: u64 = 2
+    loop {
+        let got = Sockets.read(peer, mut f.bytes.items.slice_mut(at, want), want - at)
+        if got <= 0 { return false }
+        at += got.to_u64()
+        if at != want { continue }
+        if want > 2 { break }
+        let n = f.bytes[0].to_u64() | (f.bytes[1].to_u64() << 8)
+        if n == 65535 {
+            if !waiting { return false }
+            waiting = false
+            return true
+        }
+        if f.eof || f.end != 0 { return false }
+        if n > 4094 { return false }
+        if n == 0 { f.eof = true; return true }
+        want = 2 + n
+    }
+    f.start = 2
+    f.end = want
+    true
+}
+
+priv fn flush(mut f: Flow, dst: i32) -> bool needs { Sockets } {
+    let n = Sockets.send(dst, f.bytes.view_of()[f.start..f.end], f.end - f.start, std.os.MSG_NOSIGNAL)
+    if n <= 0 { return false }
+    f.start += n.to_u64()
+    if f.start == f.end { f.start = 0; f.end = 0 }
+    true
+}
+
+priv fn watch(fd: i32, read: bool, write: bool) -> u64 {
+    if !read && !write { return 0xFFFF_FFFF }
+    let mask: u64 = if read { 1 } else { 0 }
+    if write { mask |= 4 }
+    fd.to_u64() | (mask << 32)
+}
+
+/// Owns tcp. One outstanding frame in each direction keeps slow TCP clients
+/// from blocking the VM transport for unrelated connections. Acknowledge
+/// only after delivering to TCP. Both ends acknowledge EOF before reuse.
+pub fn relay(tcp: i32, peer: i32) -> bool needs { Sockets } {
+    defer { let _ = Sockets.close(tcp) }
+    let up = Flow {}
+    let down = Flow {}
+    let waiting = false
+    while !up.eof || waiting || !down.eof {
+        let fds: [u64; 2] = [watch(tcp, !up.eof && !waiting, down.end > 0), watch(peer, true, false)]
+        let ready = if std.os.target() is .Linux { Sockets.poll_linux(mut fds, 2, 120000) } else { Sockets.poll_mac(mut fds, 2, 120000) }
+        if ready <= 0 { return false }
+        let x = fds[0] >> 48
+        let y = fds[1] >> 48
+        if ((x | y) & 0x28) != 0 { return false }
+        let ack = false
+        if down.end != 0 && (x & 20) != 0 {
+            if !flush(mut down, tcp) { return false }
+            ack = down.end == 0
+        }
+        if (y & 17) != 0 {
+            let ended = down.eof
+            if !chunk(mut down, mut waiting, peer) { return false }
+            if !ended && down.eof {
+                let _ = Sockets.shutdown(tcp, 1)
+                ack = true
+            }
+        }
+        if ack && Sockets.send(peer, [255, 255], 2, std.os.MSG_NOSIGNAL) != 2 { return false }
+        if !up.eof && !waiting && (x & 17) != 0 {
+            let n = Sockets.read(tcp, mut up.bytes.items.slice_mut(2, 4096), 4094)
+            if n < 0 { return false }
+            up.eof = n == 0
+            up.bytes[0] = (n & 255).to_u8()
+            up.bytes[1] = (n >> 8).to_u8()
+            up.end = 2 + n.to_u64()
+            while up.end > 0 { if !flush(mut up, peer) { return false } }
+            waiting = true
+        }
+    }
+    true
+}

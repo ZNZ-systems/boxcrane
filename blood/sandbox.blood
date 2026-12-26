@@ -1,0 +1,496 @@
+/// Throwaway Linux VMs for running code you do not want on your Mac. A sandbox is
+/// an ordinary container with labels, so every other tool sees it too. It removes
+/// itself when its time is up: its main process is a timer, and when that ends the
+/// CLI deletes the container.
+namespace boxcrane
+
+pub const DEFAULT_IMAGE: str = "debian:stable-slim"
+const WORKSPACE: str = "/workspace"
+const DAY_MS: u64 = 86_400_000
+
+pub struct SandboxRequest {
+    pub name: str = ""
+    pub image: str = ""
+    /// `host[:guest][:ro]`; the first one goes to /workspace.
+    pub mounts: Vec<str> = []
+    pub env: Vec<str> = []
+    pub cpus: u64 = 0
+    pub memory: str = ""
+    pub ttl_ms: u64 = 0
+    pub offline: bool = false
+    pub purpose: str = ""
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Sandbox {
+    pub name: str
+    pub image: str
+    @std.Json(omit_empty: true)
+    pub address: str = ""
+    pub workdir: str
+    @std.Json(omit_empty: true)
+    pub mounts: Vec<str> = []
+    pub offline: bool
+    pub expires_at: str
+    pub started_ms: u64
+}
+
+const ADJECTIVES: str = "amber brisk calm clever cosmic crisp dusty eager fuzzy gentle golden happy jolly keen lucky mellow misty nimble proud quiet rapid shiny silent sunny swift tidy vivid witty"
+const ANIMALS: str = "badger beaver crane dolphin falcon ferret finch gecko heron ibis koala lemur lynx marlin mole newt otter owl panda pelican puffin quail raven seal stoat tapir walrus wombat"
+
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Failure } {
+    std.sys.Random.bytes(n) catch { std.os.Errno { .. } => fail failed("no random numbers") }
+}
+
+/// Such as `sbx-calm-otter`. `attempt` makes it longer when that one is taken.
+priv fn random_name(attempt: u64) -> str needs { std.sys.Random } fails { Failure } {
+    let bytes = random_bytes(4)?
+    let adjectives = ADJECTIVES.split(" ")
+    let animals = ANIMALS.split(" ")
+    let name = "sbx-${adjectives[bytes[0].to_u64() % adjectives.len()]}-${animals[bytes[1].to_u64() % animals.len()]}"
+    if attempt == 0 { name } else { "$name-${bytes[2].to_u64() * 256 + bytes[3].to_u64()}" }
+}
+
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 41 || name.byte(0) == '-' { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false }
+    }
+    true
+}
+
+priv fn check_env(entries: Vec<str>) fails { Failure } {
+    for entry in entries {
+        if (try entry.find("=")) is .Ok(at) && at > 0 { continue }
+        fail invalid("environment entries look like KEY=VALUE, not \"$entry\"")
+    }
+}
+
+/// Words with single spaces between them, at most `limit` characters.
+pub fn one_line(text: str, limit: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    let gap = false
+    for c in text.chars() {
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+            gap = !out.is_empty()
+            continue
+        }
+        if gap {
+            out.push(" ")
+            count += 1
+            gap = false
+        }
+        if count >= limit { break }
+        std.text.push_char(mut out, c)
+        count += 1
+    }
+    out
+}
+
+/// Where the person's home folder is.
+pub shareable service Account {
+    /// What `$HOME` says, which can be anything.
+    fn stated_home() -> str;
+    /// What the user database says.
+    fn home() -> str;
+}
+
+/// `stated` is `$HOME`, read once at the start: the environment is not safe to
+/// read from several tasks.
+pub layer Account.Live(move stated: str): Account needs { std.sys.Process } {
+    fn stated_home() -> str { stated.clone() }
+    fn home() -> str {
+        let command = std.sys.command("/usr/bin/id")
+        command.args = ["-P"]
+        let answer: Option<std.sys.Output> = try std.sys.Process.run(command)
+        if answer is .Some(done) {
+            // name:password:uid:gid:class:change:expire:full name:home:shell
+            let parts = done.stdout.trim().split(":")
+            if parts.len() >= 10 { return parts[parts.len() - 2].clone() }
+        }
+        ""
+    }
+}
+
+/// Whether a folder is the home folder or holds it. It compares the folders
+/// themselves and not their names, because one folder has several names on a Mac:
+/// letters in another case, or a path through /System/Volumes/Data.
+pub fn protected(path: str) -> bool needs { std.sys.Fs, Account } {
+    // Looks behind links first: `stat` describes a link itself.
+    let .Ok(asked) = try std.sys.Fs.stat(std.sys.Fs.resolve(path) ?? path.clone()) else { return true }
+    for home in ["/System/Volumes/Data/Users", Account.stated_home(), Account.home()] {
+        if home.is_empty() { continue }
+        let folder = std.sys.Fs.resolve(home) ?? home.clone()
+        loop {
+            if (try std.sys.Fs.stat(folder)) is .Ok(other) && other.file_id() == asked.file_id() { return true }
+            let up = std.path.parent(folder) ?? "/"
+            if up == folder || folder == "/" { break }
+            folder = up
+        }
+    }
+    false
+}
+
+pub struct Mounts {
+    pub list: Vec<str> = []
+    pub workdir: str = "/"
+}
+
+/// Turns host paths into absolute ones and refuses those that would hand over
+/// everything: the home folder and whatever holds it.
+pub fn resolve_mounts(requested: Vec<str>) -> Mounts needs { std.sys.Fs, Account } fails { Failure } {
+    let out = Mounts {}
+    for i in 0..requested.len() {
+        let spec = requested[i].clone()
+        let mode = ""
+        if spec.ends_with(":ro") {
+            spec = spec[0..spec.len() - 3].clone()
+            mode = ":ro"
+        }
+        let at = spec.find(":") ?? spec.len()
+        let host = spec[0..at].clone()
+        let guest = if at < spec.len() { spec[at + 1..spec.len()].clone() } else { "" }
+        if guest.is_empty() {
+            if i > 0 { fail invalid("only the first mount can leave out where it goes", "Write it as host:guest") }
+            guest = WORKSPACE.clone()
+        }
+        if !guest.starts_with("/") { fail invalid("the path inside the sandbox must be absolute, not \"$guest\"") }
+        if host == "~" || host.starts_with("~/") {
+            host = "${Account.stated_home()}${host[1..host.len()]}"
+        }
+        let absolute = std.sys.Fs.resolve(if host.is_empty() { "." } else { host.clone() }) catch {
+            std.sys.IoError { .. } => fail invalid("there is no folder at $host"),
+        }
+        if !(std.sys.Fs.exists(absolute) ?? false) { fail invalid("there is no folder at $absolute") }
+        if protected(absolute) {
+            fail invalid("refusing to mount $absolute: your whole home folder is in it", "Mount just the project folder")
+        }
+        if i == 0 { out.workdir = guest.clone() }
+        out.list.push("$absolute:$guest$mode")
+    }
+    out
+}
+
+/// Whether a sandbox should be gone by now. The timer inside normally ends it, but
+/// code in there can stop the timer, so sandboxes past their time are also removed
+/// from the outside whenever boxcrane looks at the containers.
+pub fn overdue(c: RawContainer, now: std.time.Timestamp) -> bool {
+    let .Some(label) = c.sandbox() else { return false }
+    let .Ok(expires) = try std.time.parse_rfc3339(label.expires_at) else { return true }
+    if now.ns > expires.ns + 10_000_000_000 { return true }
+    let .Ok(created) = try std.time.parse_rfc3339(c.configuration.creation_date) else { return false }
+    !c.running() && now.ns - created.ns > 60_000_000_000
+}
+
+/// Every container as Apple's CLI describes it, without overdue sandboxes.
+pub fn containers() -> Vec<RawContainer> needs { Cli, Halt, std.sys.Clock } fails { Failure } {
+    let raw = ask_json<Vec<RawContainer>>(["list", "--all", "--format", "json"])?
+    let now = std.sys.Clock.wall()
+    let kept: Vec<RawContainer> = []
+    for c in move raw {
+        if overdue(c, now) && (try ask(Call { args: ["delete", "--force", c.name()], timeout_ms: QUICK_MS })).is_ok() { continue }
+        kept.push(move c)
+    }
+    kept
+}
+
+/// The container with exactly this name.
+pub fn find(name: str) -> RawContainer needs { Cli, Halt, std.sys.Clock } fails { Failure } {
+    if name.trim().is_empty() { fail invalid("a container name is required") }
+    let names: Vec<str> = []
+    for c in move containers()? {
+        if c.name() == name { return c }
+        names.push(c.name())
+    }
+    let hint = if names.is_empty() { "There are no containers" } else { "Containers: ${std.text.join(names, ", ")}" }
+    fail Failure { code: "not_found", message: "no container named \"$name\"", hint }
+}
+
+/// Finds a container and makes sure it is a sandbox. Everything that changes one
+/// goes through here, so a wrong name never reaches a container somebody cares about.
+priv fn sandbox(name: str) -> RawContainer needs { Cli, Halt, std.sys.Clock } fails { Failure } {
+    let c = find(name)?
+    if c.sandbox().is_none() {
+        fail Failure {
+            code: "not_a_sandbox", message: "$name is not a sandbox",
+            hint: "Sandbox commands only touch containers made with: boxcrane sandbox create",
+        }
+    }
+    c
+}
+
+priv fn running_sandbox(name: str) needs { Cli, Halt, std.sys.Clock } fails { Failure } {
+    if !sandbox(name)?.running() {
+        fail Failure { code: "not_running", message: "sandbox $name has ended", hint: "Create a new one" }
+    }
+}
+
+/// Boots a VM and returns once commands can run in it.
+pub fn create_sandbox(request: SandboxRequest, owner: str) -> Sandbox needs { Cli, Halt, std.sys.Clock, std.sys.Random, std.sys.Fs, Account, std.tasks.Tasks } fails { Failure } {
+    let made = boot(request, owner)?
+    if (try find(made.name)) is .Ok(c) { made.address = c.address() }
+    made
+}
+
+/// Boots it, and meanwhile removes sandboxes that are past their time.
+priv fn boot(request: SandboxRequest, owner: str) -> Sandbox needs { Cli, Halt, std.sys.Clock, std.sys.Random, std.sys.Fs, Account, std.tasks.Tasks } fails { Failure } {
+    let ttl_ms = if request.ttl_ms == 0 { 3_600_000 } else { request.ttl_ms }
+    if ttl_ms < 1000 || ttl_ms > DAY_MS { fail invalid("the lifetime must be between 1s and 24h0m0s") }
+    let mounts = resolve_mounts(request.mounts)?
+    check_env(request.env)?
+    if !request.name.is_empty() && !valid_name(request.name) {
+        fail invalid("sandbox names use lowercase letters, digits and dashes, not \"${request.name}\"")
+    }
+    scope {
+        let tidy = fork { (try containers()).is_ok() }
+        let made = try start_vm(request, mounts, ttl_ms, owner)
+        let _ = std.tasks.Task.join_ok(move tidy)
+        made?
+    }
+}
+
+priv fn start_vm(request: SandboxRequest, mounts: Mounts, ttl_ms: u64, owner: str) -> Sandbox needs { Cli, Halt, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let started = std.sys.Clock.now()
+    let expires = std.time.format_rfc3339(std.time.Timestamp {
+        ns: (std.sys.Clock.wall().ns / 1_000_000_000 + (ttl_ms / 1000).to_i64()) * 1_000_000_000,
+    })
+    let image = if request.image.is_empty() { DEFAULT_IMAGE.clone() } else { request.image.clone() }
+    let options: Vec<str> = [
+        "--workdir", mounts.workdir.clone(),
+        "--label", "$LABEL_SANDBOX=true",
+        "--label", "$LABEL_EXPIRES=$expires",
+    ]
+    if !owner.is_empty() { options.append_move(["--label", "$LABEL_OWNER=$owner"]) }
+    if !request.purpose.is_empty() { options.append_move(["--label", "$LABEL_PURPOSE=${one_line(request.purpose, 120)}"]) }
+    for mount in mounts.list { options.append_move(["--volume", mount.clone()]) }
+    for entry in request.env { options.append_move(["--env", entry.clone()]) }
+    if request.cpus > 0 { options.append_move(["--cpus", "${request.cpus}"]) }
+    if !request.memory.is_empty() { options.append_move(["--memory", request.memory.clone()]) }
+    if request.offline { options.append_move(["--network", "none"]) }
+    options.append_move([
+        "--entrypoint", "/bin/sh", image.clone(), "-c",
+        "trap \"exit 0\" TERM INT; sleep ${ttl_ms / 1000} & wait $$!",
+    ])
+
+    for attempt in 0..5u64 {
+        let name = if request.name.is_empty() { random_name(attempt)? } else { request.name.clone() }
+        let args: Vec<str> = ["run", "--detach", "--rm", "--name", name.clone()]
+        args.append_cloned(options)
+        if (try ask(Call { args })) is .Err(f) {
+            // A name already in use is not ours to clean up. A made up one is worth
+            // another try.
+            if f.message.contains("exists") {
+                if request.name.is_empty() { continue }
+                fail f.clone()
+            }
+            // Interrupted halfway, the CLI leaves a container that never ran, and so
+            // has no timer to remove it.
+            discard(name)
+            fail f.clone()
+        }
+        return Sandbox {
+            name, image, workdir: mounts.workdir.clone(), mounts: mounts.list.clone(), offline: request.offline,
+            expires_at: expires, started_ms: (std.sys.Clock.now() - started) / 1_000_000,
+        }
+    }
+    fail failed("no name was free for the sandbox")
+}
+
+/// Deletes a sandbox even when the caller has given up. The CLI may still be
+/// finishing its creation, so it tries more than once.
+priv fn discard(name: str) needs { Cli, Halt, std.sys.Clock } {
+    for _ in 0..3 {
+        let call = Call { args: ["delete", "--force", name.clone()], timeout_ms: 7000, finish: true }
+        if (try Cli.run(call)) is .Ok(ran) && ran.code == 0 { return }
+        std.sys.Clock.sleep(std.time.millis(300))
+    }
+}
+
+pub struct ExecRequest {
+    pub name: str = ""
+    pub command: Vec<str> = []
+    /// Or a shell script, run with sh -c.
+    pub script: str = ""
+    pub input: Input = .Nothing
+    pub workdir: str = ""
+    pub env: Vec<str> = []
+    pub timeout_ms: u64 = 0
+    pub max_output: u64 = 65_536
+    /// Hand the output straight to this process's own.
+    pub pass: bool = false
+    pub tty: bool = false
+}
+
+/// How a command went. A failing one is a result, not a failure.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct ExecResult {
+    pub sandbox: str
+    pub exit_code: i64
+    pub stdout: str
+    pub stderr: str
+    pub duration_ms: u64
+    @std.Json(omit_empty: true)
+    pub timed_out: Option<bool> = .None
+    @std.Json(omit_empty: true)
+    pub truncated: Option<bool> = .None
+}
+
+priv fn yes(on: bool) -> Option<bool> { if on { .Some(true) } else { .None } }
+
+/// Set for every command, and so for everything it starts. It is how a command's
+/// processes are found again to stop them all.
+const MARK: str = "BOXCRANE_RUN"
+
+const STOP_MARKED: str = """
+n=0
+while [ $$n -lt 10 ]; do
+	hit=
+	for p in /proc/[0-9]*; do
+		grep -q "$$1" "$$p/environ" 2>/dev/null || continue
+		hit=1
+		group=$$(sed "s/.*) //" "$$p/stat" 2>/dev/null | cut -d" " -f3)
+		[ "$${group:-0}" -gt 1 ] && kill -9 "-$$group" 2>/dev/null
+		kill -9 "$${p#/proc/}" 2>/dev/null
+	done
+	[ -z "$$hit" ] && exit 0
+	n=$$((n+1))
+done
+"""
+
+/// Runs a command in a sandbox and waits for it.
+pub fn exec_sandbox(request: ExecRequest, owner: str) -> ExecResult needs { Cli, Halt, std.sys.Clock, std.sys.Random, Journal } fails { Failure } {
+    let command = checked_command(request)?
+    running_sandbox(request.name)?
+    exec_in(request, command, owner, false)?
+}
+
+priv fn checked_command(request: ExecRequest) -> Vec<str> fails { Failure } {
+    if !request.script.is_empty() && !request.command.is_empty() { fail invalid("give a command or a script, not both") }
+    check_env(request.env)?
+    if !request.script.is_empty() { return ["/bin/sh", "-c", request.script.clone()] }
+    if request.command.is_empty() { fail invalid("there is no command to run") }
+    request.command.clone()
+}
+
+/// `last` says that the VM goes right after this, and everything in it too.
+priv fn exec_in(request: ExecRequest, command: Vec<str>, owner: str, last: bool) -> ExecResult needs { Cli, Halt, std.sys.Clock, std.sys.Random, Journal } fails { Failure } {
+    let bits: u64 = 0
+    for b in random_bytes(8)? { bits = (bits << 8) | b.to_u64() }
+    let digits = std.bytes.Bytes.new()
+    digits.push_hex(bits, 16, .Lower)
+    let mark = "$MARK=${std.bytes.Bytes.into_str_lossy(move digits)}"
+    let args: Vec<str> = ["exec", "--env", mark.clone()]
+    if !(request.input is .Nothing) { args.push("--interactive") }
+    if request.tty { args.push("--tty") }
+    if !request.workdir.is_empty() { args.append_move(["--workdir", request.workdir.clone()]) }
+    for entry in request.env { args.append_move(["--env", entry.clone()]) }
+    args.push(request.name.clone())
+    args.append_cloned(command)
+
+    let at = std.sys.Clock.wall()
+    let started = std.sys.Clock.now()
+    let ran = Cli.run(Call {
+        args, input: request.input.clone(), pass: request.pass,
+        keep: if request.max_output == 0 { 65_536 } else { request.max_output },
+        timeout_ms: if request.timeout_ms == 0 { 120_000 } else { request.timeout_ms },
+    })?
+    let took = (std.sys.Clock.now() - started) / 1_000_000
+    if (ran.timed_out || ran.halted) && !last {
+        // Stopping the CLI stops only what it launched, if that. This stops the rest.
+        let stop = Call {
+            args: ["exec", request.name.clone(), "/bin/sh", "-c", STOP_MARKED.clone(), "sh", mark.clone()],
+            timeout_ms: 10_000, finish: true,
+        }
+        let _ = try Cli.run(stop)
+    }
+    if ran.halted { fail failed("cancelled") }
+    let shown = if request.script.is_empty() { std.text.join(command, " ") } else { request.script.clone() }
+    Journal.record(Activity {
+        time: std.time.format_rfc3339(at), owner: owner.clone(), sandbox: request.name.clone(),
+        command: one_line(shown, 500), exit_code: ran.code, duration_ms: took,
+    })
+    ExecResult {
+        sandbox: request.name.clone(), exit_code: ran.code, stdout: ran.out.clone(), stderr: ran.err.clone(),
+        duration_ms: took, timed_out: yes(ran.timed_out), truncated: yes(ran.cut),
+    }
+}
+
+/// Runs one command in a new sandbox and deletes that afterwards.
+pub fn run_sandbox(create: SandboxRequest, move request: ExecRequest, owner: str) -> ExecResult needs { Cli, Halt, std.sys.Clock, std.sys.Random, std.sys.Fs, Account, Journal, std.tasks.Tasks } fails { Failure } {
+    // A command that cannot run is no reason to boot anything.
+    let command = checked_command(request)?
+    let made = boot(create, owner)?
+    defer discard(made.name)
+    request.name = made.name.clone()
+    exec_in(request, command, owner, true)?
+}
+
+pub fn delete_sandbox(name: str) needs { Cli, Halt, std.sys.Clock } fails { Failure } {
+    let _ = sandbox(name)?
+    let _ = ask(Call { args: ["delete", "--force", name.clone()], timeout_ms: QUICK_MS }) catch {
+        f => if f.code == "not_found" { Ran { code: 0 } } else { fail f },
+    }
+}
+
+/// Removes every sandbox, or only those of one owner, and returns their names.
+pub fn delete_sandboxes(owner: str) -> Vec<str> needs { Cli, Halt, std.sys.Clock } fails { Failure } {
+    let removed: Vec<str> = []
+    for c in containers()? {
+        let .Some(label) = c.sandbox() else { continue }
+        if !owner.is_empty() && label.owner != owner { continue }
+        delete_sandbox(c.name()) catch {
+            f => if f.code != "not_found" { fail f },
+        }
+        removed.push(c.name())
+    }
+    removed.sort()
+    removed
+}
+
+/// Puts a file into a sandbox, creating its folder.
+pub fn write_file(name: str, path: str, move content: Input) needs { Cli, Halt, std.sys.Clock } fails { Failure } {
+    if !path.starts_with("/") { fail invalid("the path must be absolute, not \"$path\"") }
+    running_sandbox(name)?
+    let _ = ask(Call {
+        args: ["exec", "--interactive", name.clone(), "/bin/sh", "-c", "mkdir -p \"$$(dirname \"$$1\")\" && cat > \"$$1\"", "sh", path.clone()],
+        input: move content,
+    })?
+}
+
+pub struct FileText {
+    pub content: str
+    pub truncated: bool
+}
+
+/// A file from a sandbox, up to `limit` bytes of it.
+pub fn read_file(name: str, path: str, limit: u64) -> FileText needs { Cli, Halt, std.sys.Clock } fails { Failure } {
+    running_sandbox(name)?
+    let most = if limit == 0 { 65_536 } else { limit }
+    let ran = ask(Call { args: ["exec", name.clone(), "head", "-c", "${most + 1}", "--", path.clone()], keep: 2 * most + 2 })?
+    if ran.out.len() <= most { return FileText { content: ran.out.clone(), truncated: false } }
+    FileText { content: ran.out[0..ran.out.floor_char_boundary(most)].clone(), truncated: true }
+}
+
+/// Saves a sandbox's filesystem as an image, so that new ones can start from this
+/// exact point.
+pub fn snapshot_sandbox(name: str, image: str) -> str needs { Cli, Halt, std.sys.Clock } fails { Failure } {
+    running_sandbox(name)?
+    let target = image.clone()
+    if target.is_empty() {
+        // 2026-12-26T16:27:15Z becomes 20261226-162715, in local time.
+        let now = std.sys.Clock.wall()
+        let local = std.time.Timestamp { ns: now.ns + (std.sys.Clock.zone_offset(now) ?? 0) * 1_000_000_000 }
+        let written = std.time.format_rfc3339(local)
+        let stamp = written[0..19].clone().replace("-", "").replace(":", "").replace("T", "-").clone()
+        target = "sandbox/$name:$stamp"
+    }
+    if Cli.run(Call { args: ["image", "inspect", target.clone()], timeout_ms: QUICK_MS })?.code == 0 {
+        fail invalid("there already is an image called $target", "Pick another name")
+    }
+    let _ = ask(Call { args: ["commit", name.clone(), target.clone()] })?
+    target
+}

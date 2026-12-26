@@ -1,0 +1,128 @@
+# Run coding agents on Apple silicon
+
+Keep your editor on the Mac and put the working tree, compilers, dependencies, Docker daemon and long-running processes on an Ubuntu ext4 disk. Boxcrane uses Apple silicon hardware virtualization. The VM runs arm64 Linux with its own kernel. macOS still hosts the VM.
+
+## Set up a Mac once
+
+Use a native Apple silicon shell, Xcode Command Line Tools, Homebrew and [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23). Keep this checkout on the same APFS volume as your home folder. From the repository root run
+
+```sh
+brew install lld e2fsprogs
+engine/agents.sh
+engine/install-agents.sh
+export PATH="$HOME/.local/bin:$PATH"
+bx start dev --cpus 8 --memory 12288 --docker
+bx shell dev
+```
+
+Adjust the CPU and memory limits to leave room for macOS. The example uses 8 virtual CPUs and 12 GiB RAM. The defaults are 4 CPUs and 8 GiB. Docker starts only when enabled. Settings persist across starts. Use `--no-docker` at the next start to disable it.
+
+The first script builds the signed Blood host, the Linux guest init and a sparse 64 GiB Ubuntu 24.04 disk. It downloads a [Kata kernel and Alpine tools](README.md), [Ubuntu Base](https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/) and Node.js with pinned hashes. Provisioning runs inside a temporary VM using Ubuntu packages and the npm registry. Package updates can change the resulting image. Allow a few GiB of free space for setup plus space for your projects. The template is checked with e2fsck before installation.
+
+The second script installs `bx` in `~/.local/bin` and a private copy of the runtime in `~/.local/share/boxcrane/agents`. It leaves the Homebrew release and your shell configuration alone. Without installing, substitute `engine/out/boxcrane machine` for `bx` throughout. Rebuilding updates the base for future machines. Existing Ubuntu disks keep their packages.
+
+## Give an agent a project
+
+In a Git checkout on the Mac, run
+
+```sh
+bx import dev .
+bx run dev -- git status
+bx agent dev
+```
+
+Import copies a Git archive of **HEAD** into `~/project` and initializes an independent Git repo. Commit work you need first. The archive excludes history, remotes, unstaged edits, untracked files, submodule contents and paths marked export-ignore. **Tracked secrets are included.** Import refuses to overwrite an existing project. For history, submodules or Git LFS, clone directly inside Linux instead. The patch command below requires the baseline made by import.
+
+`bx agent` opens Codex in tmux. Sign in inside Linux if you use this mode. Device code sign-in works without a browser in the VM. Press **Ctrl-B**, then **D** to detach. Run the same command to return. `bx shell dev` gives you a separate persistent tmux shell. `bx ssh dev` opens an ordinary SSH session.
+
+Already using an agent on the Mac? Give it the following instructions after import. This workflow keeps model authentication on the host.
+
+> Run commands in Linux with `bx run dev -- COMMAND ARG...`. Use `bx run dev -- bash -lc '...'` for pipelines. Edit files only in the imported project. Run the project's tests there. Show me `bx diff dev` when finished. Leave my Mac checkout untouched.
+
+`bx exec dev -- COMMAND` starts in the Linux home directory. Both commands preserve stdin, stdout, stderr and the exit code. For example, from the Mac you can pipe a source file to a Linux build or inspect a service.
+
+```sh
+bx exec dev -- uname -m
+bx run dev -- docker compose up -d
+bx forward dev 8080:3000
+```
+
+Leave the last command running and visit http://127.0.0.1:8080 for a service listening on guest port 3000. Press Ctrl-C to close the tunnel. For a container, publish its service to the guest loopback interface. Docker Engine, Compose and Buildx run in Ubuntu. No Docker Desktop or Apple container daemon is needed for this workflow.
+
+## Work on two approaches at once
+
+```sh
+bx fork dev alternate
+bx start alternate --cpus 3 --memory 3072
+bx list --json
+bx shell alternate
+```
+
+Fork creates an APFS disk clone that shares storage until files change. A live fork syncs the guest first and gives crash-consistent disk state. Stop the source first for a clean database snapshot. Each clone gets new SSH keys and default resource limits. **Everything saved on the disk, including login tokens, is copied.** Fork before signing in if tasks should have separate credentials. RAM, processes, tmux sessions, /tmp and /run are excluded.
+
+Back in the original Mac checkout, review either workspace's changes. The patch includes commits since import, working tree edits, deletions and new non-ignored files, including binary files. It leaves the guest's Git index alone.
+
+```sh
+bx diff alternate > /tmp/alternate.patch
+git apply --stat /tmp/alternate.patch
+git apply --check /tmp/alternate.patch
+```
+
+Review the contents before applying with `git apply /tmp/alternate.patch`. Keep independent backups of important work.
+
+## Connect an editor or another Mac
+
+```sh
+config="$(bx config dev)"
+ssh -F "$config" dev
+scp -F "$config" ./input.txt dev:/tmp/
+```
+
+Use the printed config path in a Remote SSH editor. The path stays the same when the port and host key change after reboot. Boxcrane pins the guest's public host key from the VM channel, creates a separate client key for each workspace and disables SSH agent forwarding. It never edits `~/.ssh/config`. The relay accepts eight simultaneous connections per machine.
+
+If this Mac is already reachable by SSH under an alias such as `studio`, run these from another Mac. They reuse that connection without publishing the guest's SSH server.
+
+```sh
+ssh -t studio '~/.local/bin/bx shell dev'
+ssh studio '~/.local/bin/bx list --json'
+```
+
+The host Mac must be awake and reachable. Boxcrane does not configure Remote Login, public endpoints, cross-Mac scheduling or backups. No GPU passthrough or x86 translation is configured. Services requiring systemd need a different startup method. Blood runs as PID 1, with tini reaping orphaned workspace processes.
+
+## Stop and recover
+
+```sh
+bx stop alternate
+bx rm alternate --yes
+bx stop dev
+bx start dev
+```
+
+Stopping ends all processes, including detached agents. It keeps files. Removing a stopped machine deletes its local disk and SSH identity. Disks are at `~/Library/Application Support/boxcrane/machines/NAME/root.img`. The sibling `boot.log` records startup errors. The disk is writable while running. Abrupt host exits rely on ext4 journal recovery. Never edit a mounted image on the Mac.
+
+Use trusted workloads. The guest user has passwordless sudo, Docker access when enabled and outbound networking through NAT, including access to reachable LAN services. SSH and Boxcrane tunnels bind only to loopback. Other services started inside the VM choose their own bind addresses.
+
+## Build Boxcrane in a workspace
+
+From this repository on the Mac, use a fresh machine to work on the Blood CLI. The optional helper installs Clang, LLD and Blood 0.0.23 inside Linux and adds Blood to the guest user's Bash path. It checks the upstream installer against a pinned hash.
+
+```sh
+bx start build --cpus 4 --memory 4096
+engine/blood-tools.sh build
+bx import build .
+bx run build -- bash -ec 'cd blood && blood pkg fetch && blood check && blood test && blood build -o /tmp/boxcrane'
+bx exec build -- /tmp/boxcrane --version
+```
+
+The signed virtualization host and the macOS-only tests still require the Mac.
+
+## Verify on hardware
+
+```sh
+python3 engine/machine_test.py
+TEST_NET=1 python3 engine/machine_test.py
+```
+
+The tests use temporary machine stores. They check a sandboxed Codex edit and binary patch, process exit codes and argument quoting, tmux, live clone isolation, separate SSH identities, restart, deletion guards and forwarding. The opt-in test pulls a container, runs Compose and reuses the image after a reboot. No model login is needed.
+
+On one M6 Mac running macOS 27.2, five consecutive starts of the same 4-vCPU, 4 GiB workspace took a median **635 ms** through the first successful SSH probe. A live disk fork including guest sync took a median **232 ms** across those runs. The Ubuntu template was already built, Docker was off, and the workspace was idle. Fork time excludes starting the clone. These figures describe this test machine and workload.
