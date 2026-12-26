@@ -1,0 +1,178 @@
+/// The command line: `boxcrane ps`, `boxcrane sandbox run -- make test`.
+namespace boxcrane
+
+const HELP: str = """
+boxcrane, rewritten in Blood. Early: these commands work, the rest are still in the Go version.
+
+  boxcrane                open the interface
+  boxcrane --demo         open it on made-up containers
+  boxcrane ps [--json]
+  boxcrane sandbox list [--json]
+  boxcrane sandbox run [--image IMAGE] [--timeout SECONDS] [--purpose WORDS] [--offline] [--json] -- COMMAND
+
+"""
+
+priv fn invalid(message: str) -> Failure { Failure { code: "invalid", message: message.clone() } }
+
+priv fn say(text: str) needs { std.sys.Stdio } fails { Failure } {
+    std.sys.Stdio.write_out(text) catch { std.sys.IoError { .. } => fail Failure { code: "failed", message: "could not write the answer" } }
+}
+
+priv fn pretty<T: std.Json>(value: T) -> str fails { Failure } {
+    let out = std.bytes.Bytes.new()
+    std.json.encode_pretty_into(value, std.json.PrettyOptions {}, mut out)
+    out.push_byte('\n')
+    out.to_str() catch { std.Malformed { .. } => fail Failure { code: "failed", message: "the answer is not valid text" } }
+}
+
+/// How many characters a text has, which is how wide it is for the ones used here.
+priv fn width(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+/// Columns as wide as their widest cell, three spaces apart.
+pub fn table(rows: Vec<Vec<str>>) -> str {
+    let widths: Vec<u64> = []
+    for row in rows {
+        for i in 0..row.len() {
+            let cell = width(row[i])
+            if i == widths.len() { widths.push(cell) } else if cell > widths[i] { widths[i] = cell }
+        }
+    }
+    let out = ""
+    for row in rows {
+        for i in 0..row.len() {
+            out.push(row[i])
+            if i + 1 < row.len() {
+                for _ in 0..widths[i] - width(row[i]) + 3 { out.push(" ") }
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn dash(value: str) -> str { if value.is_empty() { "-" } else { value.clone() } }
+
+pub fn containers_table(containers: Vec<Container>) -> str {
+    let rows: Vec<Vec<str>> = [["NAME", "STATE", "IMAGE", "ADDRESS", "PORTS"]]
+    for c in containers {
+        let ports = std.text.join(["${p.host}→${p.container}" for p in c.ports], ",")
+        rows.push([c.name.clone(), c.state.clone(), c.image.clone(), dash(c.address), dash(ports)])
+    }
+    table(rows)
+}
+
+/// `--json` counts only before a `--`, which starts someone else's command.
+pub fn wants_json(args: Vec<str>) -> bool {
+    for arg in args {
+        if arg == "--" { return false }
+        if arg == "--json" { return true }
+    }
+    false
+}
+
+priv fn only_json(args: Vec<str>) fails { Failure } {
+    for arg in args {
+        if arg != "--json" { fail invalid("unexpected argument \"$arg\"") }
+    }
+}
+
+pub fn parse_run(args: Vec<str>) -> RunRequest fails { Failure } {
+    let request = RunRequest { command: [], pass: !wants_json(args) }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        if arg == "--" {
+            request.command.append_cloned(args.slice(i, args.len()))
+            break
+        }
+        if arg == "--json" { continue }
+        if arg == "--offline" {
+            request.offline = true
+            continue
+        }
+        if !arg.starts_with("--") {
+            request.command.push(arg)
+            continue
+        }
+        if i == args.len() { fail invalid("flag needs an argument: $arg") }
+        let value = args[i].clone()
+        i += 1
+        match arg {
+            "--image" => request.image = value,
+            "--purpose" => request.purpose = value,
+            "--timeout" => {
+                let seconds = std.num.parse_u64(value) ?? 0
+                if seconds == 0 || seconds > 86_000 { fail invalid("--timeout is a number of seconds, from 1 to 86000") }
+                request.timeout_ms = seconds * 1000
+            },
+            _ => fail invalid("flag provided but not defined: $arg"),
+        }
+    }
+    request
+}
+
+/// Runs one command and answers with the process's exit status.
+pub fn run(args: Vec<str>, owner: str) -> u8 needs { Cli, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Failure } {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        say(HELP)?
+        return 0
+    }
+    let rest = args.slice(1, args.len())
+    if args[0] == "ps" {
+        only_json(rest)?
+        let found = list()?
+        say(if wants_json(rest) { pretty(found)? } else { containers_table(found) })?
+        return 0
+    }
+    if args[0] == "sandbox" && !rest.is_empty() && rest[0] == "list" {
+        let options = rest.slice(1, rest.len())
+        only_json(options)?
+        let found = sandboxes()?
+        say(if wants_json(options) { pretty(found)? } else { containers_table(found) })?
+        return 0
+    }
+    if args[0] == "sandbox" && !rest.is_empty() && rest[0] == "run" {
+        let request = parse_run(rest.slice(1, rest.len()))?
+        request.owner = owner.clone()
+        let result = run_sandbox(request)?
+        if !request.pass { say(pretty(result)?)? }
+        if request.pass && result.timed_out.is_some() {
+            std.sys.Stdio.eprintln("boxcrane: the command was stopped because it ran out of time")
+        }
+        return if result.exit_code < 0 || result.exit_code > 255 { 1 } else { result.exit_code.to_u8() }
+    }
+    fail invalid("unknown command \"${args[0]}\"")
+}
+
+/// Which agent is asking, so its sandboxes carry its name.
+priv fn owner() -> str needs { std.sys.Env } {
+    let known = [("BOXCRANE_OWNER", ""), ("CLAUDECODE", "claude-code"), ("CODEX_SANDBOX", "codex"), ("CURSOR_AGENT", "cursor"), ("GEMINI_CLI", "gemini-cli"), ("USER", "")]
+    for (variable, name) in known {
+        let value = std.sys.Env.var(variable) ?? ""
+        if !value.is_empty() { return if name.is_empty() { value } else { name.clone() } }
+    }
+    ""
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Cli.Live, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--demo" { return open(demo_fleet()) }
+        try { if args.is_empty() { open(Fleet { containers: list()? }) } else { run(args, owner())? } } catch {
+            f => {
+                if wants_json(args) {
+                    std.sys.Stdio.eprintln("{\"error\":${std.json.encode(f)}}")
+                } else {
+                    std.sys.Stdio.eprintln("boxcrane: ${f.message}")
+                    if !f.hint.is_empty() { std.sys.Stdio.eprintln(f.hint) }
+                }
+                f.exit()
+            },
+        }
+    }
+}
