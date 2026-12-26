@@ -21,6 +21,7 @@ type job struct {
 	cancel context.CancelFunc
 	output chan string
 	result *error
+	follow bool // it only shows something, so closing the output ends it
 }
 
 type jobMsg struct {
@@ -52,7 +53,7 @@ func (m Model) startJob(title string, busy string, work func(ctx context.Context
 			mu.Lock()
 			defer mu.Unlock()
 			select {
-			case j.output <- sanitizeLine(line):
+			case j.output <- line:
 			case <-ctx.Done():
 			}
 		})
@@ -97,7 +98,13 @@ func (m Model) handleJob(msg jobMsg) (tea.Model, tea.Cmd) {
 		j.lines = j.lines[len(j.lines)-maxLogLines:]
 	}
 	shown := m.bufferKind == bufOutput && m.panelTitle == j.title
-	if msg.done {
+	if j.follow && !shown {
+		j.cancel()
+	}
+	if msg.done && j.follow {
+		m.job = nil
+		m.busy = ""
+	} else if msg.done {
 		m.job = nil
 		if m.busy == j.busy {
 			m.busy = ""

@@ -3,7 +3,7 @@ package tui
 import tea "github.com/charmbracelet/bubbletea"
 
 func (m Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
-	if m.confirm != nil || m.prompt != promptNone || m.filtering || m.menu != nil || m.bulkMenu != nil || m.showHelp {
+	if m.confirm != nil || m.prompt != promptNone || m.filtering || m.menu != nil || m.bulkMenu != nil || m.showHelp || m.palette != nil || m.search.typing {
 		return m, nil
 	}
 	if m.yard != nil {

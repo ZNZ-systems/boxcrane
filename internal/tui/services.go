@@ -2,10 +2,13 @@ package tui
 
 import (
 	"context"
+	"strings"
+	"sync"
+
 	tea "github.com/charmbracelet/bubbletea"
+
 	"github.com/pzep1/lazycontainer/internal/compose"
 	"github.com/pzep1/lazycontainer/internal/containercli"
-	"strings"
 )
 
 // handleServiceKey owns the keys specific to the Services pane so the global
@@ -28,6 +31,9 @@ func (m Model) handleServiceKey(key string) (tea.Model, tea.Cmd, bool) {
 		return model, cmd, true
 	case "R": // recreate the selected service
 		model, cmd := m.recreateServiceSelected()
+		return model, cmd, true
+	case "L": // every service's logs in one place
+		model, cmd := m.projectLogs()
 		return model, cmd, true
 	case "e": // shell into the service's container
 		model, cmd := m.serviceShellSelected()
@@ -73,7 +79,7 @@ func (m Model) runCompose(title string, busy string, act func(context.Context, c
 			var output []string
 			err := m.client.Stream(ctx, args, func(line string) {
 				output = append(output, line)
-				emit("  " + line)
+				emit("  " + sanitizeLine(line))
 			})
 			return strings.Join(output, "\n"), err
 		}
@@ -229,4 +235,62 @@ func (m Model) filteredServiceIndexes() []int {
 		}
 	}
 	return indexes
+}
+
+// projectLogs follows every running service at once, each line led by the name
+// of its service in that service's colour.
+func (m Model) projectLogs() (tea.Model, tea.Cmd) {
+	type source struct {
+		name   string
+		prefix string
+	}
+	var sources []source
+	width := 0
+	for _, service := range m.project.Services {
+		if c, ok := m.serviceContainer(service); ok && c.State() == "running" {
+			width = max(width, cellWidth(service.Name))
+			sources = append(sources, source{name: c.Name(), prefix: service.Name})
+		}
+	}
+	if len(sources) == 0 {
+		m.statusLine = "no service is running"
+		return m, nil
+	}
+	for i, s := range sources {
+		sources[i].prefix = lipglossFg(m.colorOf(s.name)).Render(padRight(s.prefix, width)) + "  "
+	}
+	client, project := m.client, m.project.Name
+	next, cmd := m.startJob("Logs of "+project, "", func(ctx context.Context, emit func(string)) error {
+		var wait sync.WaitGroup
+		for _, s := range sources {
+			cmd, err := client.FollowLogsCommand(s.name, 50)
+			if err != nil {
+				return err
+			}
+			stream, _ := startStream(0, cmd)
+			if stream == nil {
+				continue
+			}
+			wait.Add(1)
+			go func() {
+				defer wait.Done()
+				defer stream.stop()
+				for {
+					select {
+					case line, ok := <-stream.ch:
+						if !ok {
+							return
+						}
+						emit(s.prefix + styleLogLine(line))
+					case <-ctx.Done():
+						return
+					}
+				}
+			}()
+		}
+		wait.Wait()
+		return ctx.Err()
+	})
+	next.(Model).job.follow = true
+	return next, cmd
 }

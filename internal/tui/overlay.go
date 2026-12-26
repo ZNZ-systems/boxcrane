@@ -41,6 +41,11 @@ func dimScreen(screen string) string {
 // popup renders a titled panel over the dimmed main screen. It is a filled block
 // with room around the text; the fill is the only thing marking its edge.
 func (m Model) popup(base string, title string, lines []string, width int) string {
+	return m.popupOver(dimScreen(base), title, lines, width)
+}
+
+// popupOver is popup without dimming what is behind it.
+func (m Model) popupOver(base string, title string, lines []string, width int) string {
 	const padX, padY = 3, 1
 	width = clamp(width, 24, m.width-4)
 	inner := width - 2*padX
@@ -55,7 +60,7 @@ func (m Model) popup(base string, title string, lines []string, width int) strin
 	}
 	x := (m.width - width) / 2
 	y := (m.height - len(content)) / 3
-	return placeOverlay(dimScreen(base), strings.Join(content, "\n"), max(x, 0), max(y, 0))
+	return placeOverlay(base, strings.Join(content, "\n"), max(x, 0), max(y, 0))
 }
 
 // popupInner is the text width inside a popup of the given width.

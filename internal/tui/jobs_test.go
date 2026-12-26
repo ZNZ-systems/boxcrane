@@ -66,3 +66,21 @@ func TestJobFailureStaysOnScreen(t *testing.T) {
 		t.Fatalf("the failure or what led to it is missing:\n%s", view)
 	}
 }
+
+func TestClosingFollowedLogsStopsThem(t *testing.T) {
+	stopped := make(chan struct{})
+	model, cmd := jobModel(t, func(ctx context.Context, emit func(string)) error {
+		emit("a line")
+		<-ctx.Done()
+		close(stopped)
+		return ctx.Err()
+	})
+	model.(Model).job.follow = true
+	model, cmd = model.Update(cmd())
+	model, _ = model.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	<-stopped
+	model, _ = model.Update(cmd())
+	if state := model.(Model); state.job != nil || state.busy != "" || state.err != nil {
+		t.Fatalf("left behind: busy %q, err %v", state.busy, state.err)
+	}
+}

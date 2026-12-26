@@ -30,6 +30,8 @@ func keyMsgFor(key string) tea.KeyMsg {
 		return tea.KeyMsg{Type: tea.KeyCtrlR}
 	case "ctrl+b":
 		return tea.KeyMsg{Type: tea.KeyCtrlB}
+	case "ctrl+f":
+		return tea.KeyMsg{Type: tea.KeyCtrlF}
 	case "enter":
 		return tea.KeyMsg{Type: tea.KeyEnter}
 	default:
@@ -42,22 +44,22 @@ func (m Model) actionMenuItems() (string, []menuItem) {
 	switch m.active {
 	case resourceContainers:
 		return "Container actions", []menuItem{
-			{"l", "View logs (stream)"},
-			{"f", "Follow logs (full screen)"},
-			{"ctrl+b", "Boot logs (VM)"},
-			{"e", "Exec shell"},
-			{"X", "Run command"},
+			{"l", "Logs"},
+			{"f", "Logs, full screen"},
+			{"ctrl+b", "Boot logs of its VM"},
+			{"e", "Open a shell"},
+			{"X", "Run one command"},
 			{"i", "Inspect"},
 			{"w", "Open in browser"},
 			{"s", "Start"},
 			{"x", "Stop"},
 			{"ctrl+r", "Restart"},
 			{"K", "Kill"},
-			{"c", "Copy files"},
-			{"E", "Export filesystem"},
+			{"c", "Copy files in or out"},
+			{"E", "Export its filesystem"},
 			{"d", "Delete"},
 			{"p", "Prune stopped"},
-			{"B", "Bulk actions"},
+			{"B", "Actions for all at once"},
 		}
 	case resourceServices:
 		return "Service actions", []menuItem{
@@ -68,7 +70,8 @@ func (m Model) actionMenuItems() (string, []menuItem) {
 			{"x", "Stop"},
 			{"ctrl+r", "Restart"},
 			{"l", "Logs"},
-			{"ctrl+b", "Boot logs (VM)"},
+			{"L", "Logs of all services together"},
+			{"ctrl+b", "Boot logs of its VM"},
 			{"e", "Shell"},
 			{"i", "Inspect"},
 			{"d", "Down service"},
@@ -87,7 +90,7 @@ func (m Model) actionMenuItems() (string, []menuItem) {
 			{"i", "Inspect"},
 			{"d", "Delete"},
 			{"p", "Prune unused"},
-			{"B", "Bulk actions"},
+			{"B", "Actions for all at once"},
 		}
 	case resourceVolumes:
 		return "Volume actions", []menuItem{
@@ -95,7 +98,7 @@ func (m Model) actionMenuItems() (string, []menuItem) {
 			{"i", "Inspect"},
 			{"d", "Delete"},
 			{"p", "Prune unused"},
-			{"B", "Bulk actions"},
+			{"B", "Actions for all at once"},
 		}
 	case resourceNetworks:
 		return "Network actions", []menuItem{
@@ -103,7 +106,7 @@ func (m Model) actionMenuItems() (string, []menuItem) {
 			{"i", "Inspect"},
 			{"d", "Delete"},
 			{"p", "Prune unused"},
-			{"B", "Bulk actions"},
+			{"B", "Actions for all at once"},
 		}
 	case resourceMachines:
 		return "Machine actions", []menuItem{
@@ -111,7 +114,7 @@ func (m Model) actionMenuItems() (string, []menuItem) {
 			{"m", "Configure"},
 			{"S", "Set default"},
 			{"l", "Logs"},
-			{"ctrl+b", "Boot logs (VM)"},
+			{"ctrl+b", "Boot logs of its VM"},
 			{"e", "Shell"},
 			{"i", "Inspect"},
 			{"x", "Stop"},
