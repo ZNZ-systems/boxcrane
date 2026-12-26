@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pzep1/lazycontainer/internal/containercli"
-	"github.com/pzep1/lazycontainer/internal/ops"
+	"github.com/pzep1/boxcrane/internal/containercli"
+	"github.com/pzep1/boxcrane/internal/ops"
 )
 
 // focusedContainer is the container the main column is about: the selected one,

@@ -10,7 +10,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/pzep1/lazycontainer/internal/containercli"
+	"github.com/pzep1/boxcrane/internal/containercli"
 )
 
 func (m Model) startPullPrompt() Model {

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pzep1/lazycontainer/internal/ops"
+	"github.com/pzep1/boxcrane/internal/ops"
 )
 
 type tool struct {

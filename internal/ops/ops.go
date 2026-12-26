@@ -1,4 +1,4 @@
-// Package ops holds the operations lazycontainer offers to scripts and agents:
+// Package ops holds the operations boxcrane offers to scripts and agents:
 // one call, one structured answer. The command line and the MCP server are thin
 // layers over it, so both always behave the same.
 package ops
@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/pzep1/lazycontainer/internal/containercli"
+	"github.com/pzep1/boxcrane/internal/containercli"
 )
 
 // Error codes are part of the public contract: callers branch on them.

@@ -6,7 +6,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/pzep1/lazycontainer/internal/containercli"
+	"github.com/pzep1/boxcrane/internal/containercli"
 )
 
 // Compose files expect a service to reach another by its name. The CLI's own

@@ -16,17 +16,17 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/pzep1/lazycontainer/internal/activity"
-	"github.com/pzep1/lazycontainer/internal/appmeta"
-	"github.com/pzep1/lazycontainer/internal/cli"
-	"github.com/pzep1/lazycontainer/internal/compose"
-	appconfig "github.com/pzep1/lazycontainer/internal/config"
-	"github.com/pzep1/lazycontainer/internal/containercli"
-	"github.com/pzep1/lazycontainer/internal/demo"
-	"github.com/pzep1/lazycontainer/internal/ops"
-	"github.com/pzep1/lazycontainer/internal/quiet"
-	"github.com/pzep1/lazycontainer/internal/term"
-	"github.com/pzep1/lazycontainer/internal/tui"
+	"github.com/pzep1/boxcrane/internal/activity"
+	"github.com/pzep1/boxcrane/internal/appmeta"
+	"github.com/pzep1/boxcrane/internal/cli"
+	"github.com/pzep1/boxcrane/internal/compose"
+	appconfig "github.com/pzep1/boxcrane/internal/config"
+	"github.com/pzep1/boxcrane/internal/containercli"
+	"github.com/pzep1/boxcrane/internal/demo"
+	"github.com/pzep1/boxcrane/internal/ops"
+	"github.com/pzep1/boxcrane/internal/quiet"
+	"github.com/pzep1/boxcrane/internal/term"
+	"github.com/pzep1/boxcrane/internal/tui"
 )
 
 // version is set when a release is built. `go install` leaves it alone, and then

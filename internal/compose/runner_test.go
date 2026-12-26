@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/pzep1/lazycontainer/internal/containercli"
+	"github.com/pzep1/boxcrane/internal/containercli"
 )
 
 // fakeCLI keeps track of containers and gives each start a new address, as the
@@ -347,5 +347,20 @@ services:
 	}
 	if slices.ContainsFunc(cli.calls, func(call string) bool { return strings.Contains(call, "--name shop-app") }) {
 		t.Fatal("the app was started")
+	}
+}
+
+func TestContainersFromBeforeTheRenameAreKept(t *testing.T) {
+	ctx := context.Background()
+	r, cli, _ := newRunner(t, "services: { web: { image: nginx } }")
+	if err := r.Up(ctx); err != nil {
+		t.Fatal(err)
+	}
+	labels := cli.containers[0].Configuration.Labels
+	labels[labelConfigBefore] = labels[labelConfig]
+	delete(labels, labelConfig)
+	cli.calls = nil
+	if err := r.Up(ctx); err != nil || len(cli.runs()) != 0 {
+		t.Fatalf("an unchanged container was replaced: %q %v", cli.calls, err)
 	}
 }

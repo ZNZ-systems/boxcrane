@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/pzep1/lazycontainer/internal/ops"
+	"github.com/pzep1/boxcrane/internal/ops"
 )
 
 func TestJournal(t *testing.T) {

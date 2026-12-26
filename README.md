@@ -1,6 +1,6 @@
 <div align="center">
 
-# lazycontainer
+# boxcrane
 
 **Apple containers, for you and your agents.**
 
@@ -8,33 +8,31 @@ A fast terminal app for Apple's [`container`](https://github.com/apple/container
 
 <img src="docs/media/yard.gif" alt="The Yard: every container is a stack of chips in its own colour" width="100%">
 
-[![CI](https://github.com/pzep1/lazycontainer/actions/workflows/ci.yml/badge.svg)](https://github.com/pzep1/lazycontainer/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/pzep1/lazycontainer?color=3fb950)](https://github.com/pzep1/lazycontainer/releases)
-[![License: GPL v3](https://img.shields.io/badge/license-GPLv3-blue)](LICENSE)
+[![CI](https://github.com/pzep1/boxcrane/actions/workflows/ci.yml/badge.svg)](https://github.com/pzep1/boxcrane/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/pzep1/boxcrane?color=3fb950)](https://github.com/pzep1/boxcrane/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 </div>
 
 ## Install
 
 ```sh
-brew install pzep1/lazycont/lazycontainer
+brew install pzep1/tap/boxcrane
 ```
-
-Use the full name. Plain `brew install lazycontainer` is a different project.
 
 Without Homebrew:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/pzep1/lazycontainer/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/pzep1/boxcrane/main/install.sh | sh
 ```
 
-It needs an Apple silicon Mac and Apple's `container`. **To look around first, run `lazycontainer --demo`.** That uses made-up containers and needs nothing else installed.
+It needs an Apple silicon Mac and Apple's `container`. **To look around first, run `boxcrane --demo`.** That uses made-up containers and needs nothing else installed.
 
 ## See everything
 
 <img src="docs/media/overview.png" alt="Containers with live load on the left, the selected one on the right" width="100%">
 
-Run `lazycontainer`. Containers, services, images, volumes, networks and machines are on the left with live load. The selected one is on the right: how to reach it, what it runs, its logs, stats, processes and environment.
+Run `boxcrane`. Containers, services, images, volumes, networks and machines are on the left with live load. The selected one is on the right: how to reach it, what it runs, its logs, stats, processes and environment.
 
 | Key | |
 | --- | --- |
@@ -59,16 +57,16 @@ Every Apple container is its own lightweight VM. That makes your Mac a good plac
 Add it to Claude Code, or any agent that speaks MCP:
 
 ```sh
-claude mcp add lazycontainer -- lazycontainer mcp
+claude mcp add boxcrane -- boxcrane mcp
 ```
 
 Or use it from a shell:
 
 ```sh
-lazycontainer sandbox run -- uname -a                        # new VM, one command, gone
-lazycontainer sandbox run --mount . --image python:3.13-slim -- python test.py
-lazycontainer sandbox create --mount . --purpose "fix flaky test"
-lazycontainer sandbox snapshot NAME                          # start others from this point
+boxcrane sandbox run -- uname -a                        # new VM, one command, gone
+boxcrane sandbox run --mount . --image python:3.13-slim -- python test.py
+boxcrane sandbox create --mount . --purpose "fix flaky test"
+boxcrane sandbox snapshot NAME                          # start others from this point
 ```
 
 - **Quick.** A new VM, one command and cleaning up take about 0.6 seconds on an M6 once the image is there.
@@ -78,12 +76,12 @@ lazycontainer sandbox snapshot NAME                          # start others from
 
 `--offline` cuts off all networking. Without it, code in a sandbox can reach the internet and services on your Mac.
 
-There is more for agents: `wait` for a port, a URL or a log line instead of sleeping, `diagnose` a failing container, and JSON from every command. See [the agent guide](docs/agents.md).
+There is more for agents: `wait` for a port, a URL or a log line instead of sleeping, `diagnose` a failing container, and JSON from every command. See [the agent guide](docs/agent-guide.md).
 
 ## Run your Compose files
 
 ```sh
-cd my-project && lazycontainer up
+cd my-project && boxcrane up
 ```
 
 Services find each other by name, dependencies are waited for until healthy, and running it again changes only what changed. No `sudo`, no extra tools. See [what is supported](docs/compose.md).
@@ -94,6 +92,8 @@ Nine themes, your own commands, and a few settings. Pick a theme with `ctrl+p`, 
 
 ## Contributing
 
-Issues and pull requests are welcome. `go run ./cmd/lazycontainer --demo` is all you need to start, and [CONTRIBUTING.md](CONTRIBUTING.md) has the rest.
+Issues and pull requests are welcome. `go run ./cmd/boxcrane --demo` is all you need to start, and [CONTRIBUTING.md](CONTRIBUTING.md) has the rest.
 
-The Yard was inspired by [terminal-activity](https://github.com/govijr/terminal-activity), and the app by [lazydocker](https://github.com/jesseduffield/lazydocker). Licensed under the [GPL v3 or later](LICENSE).
+The Yard was inspired by [terminal-activity](https://github.com/govijr/terminal-activity), and the app by [lazydocker](https://github.com/jesseduffield/lazydocker). Licensed under the [MIT License](LICENSE). The bundled font, JetBrains Mono, has [its own license](internal/raster/fonts/OFL.txt).
+
+boxcrane was called lazycontainer until version 0.7.0.

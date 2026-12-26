@@ -15,7 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/pzep1/lazycontainer/internal/containercli"
+	"github.com/pzep1/boxcrane/internal/containercli"
 )
 
 // A sandbox is a throwaway Linux VM for running code you do not want on your
@@ -24,10 +24,10 @@ import (
 // after it: its main process simply ends and the CLI deletes the container.
 
 const (
-	labelSandbox = "dev.lazycontainer.sandbox"
-	labelOwner   = "dev.lazycontainer.owner"
-	labelExpires = "dev.lazycontainer.expires"
-	labelPurpose = "dev.lazycontainer.purpose"
+	labelSandbox = "dev.boxcrane.sandbox"
+	labelOwner   = "dev.boxcrane.owner"
+	labelExpires = "dev.boxcrane.expires"
+	labelPurpose = "dev.boxcrane.purpose"
 
 	DefaultImage = "debian:stable-slim"
 	Workspace    = "/workspace"
@@ -202,7 +202,7 @@ func (o *Ops) discard(ctx context.Context, name string) {
 
 // Overdue reports whether a sandbox should be gone by now. The timer inside is
 // what normally ends it, but code in there can stop the timer, so sandboxes past
-// their time are also removed from the outside whenever lazycontainer runs. So
+// their time are also removed from the outside whenever boxcrane runs. So
 // are ones that stopped without being deleted.
 func Overdue(c containercli.Container, now time.Time) bool {
 	label := sandboxLabel(c)
@@ -323,7 +323,7 @@ func (o *Ops) sandbox(ctx context.Context, name string) (containercli.Container,
 		return c, err
 	}
 	if sandboxLabel(c) == nil {
-		return c, fail(CodeNotSandbox, "Sandbox commands only touch containers made with: lazycontainer sandbox create", "%s is not a sandbox", name)
+		return c, fail(CodeNotSandbox, "Sandbox commands only touch containers made with: boxcrane sandbox create", "%s is not a sandbox", name)
 	}
 	return c, nil
 }
@@ -458,7 +458,7 @@ type Activity struct {
 
 // markVariable is set for every command, and so for everything it starts. It is
 // how a command's processes are found again to stop them all.
-const markVariable = "LAZYCONTAINER_RUN"
+const markVariable = "BOXCRANE_RUN"
 
 // stopMarked kills everything a command started. The CLI passes a stop signal
 // only to the process it launched, which may ignore it or leave children behind.

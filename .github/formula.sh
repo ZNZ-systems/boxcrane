@@ -5,15 +5,15 @@ version="${1:-}" sha256="${2:-}"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "formula: '$version' is not MAJOR.MINOR.PATCH" >&2; exit 1; }
 [[ "$sha256" =~ ^[a-f0-9]{64}$ ]] || { echo "formula: '$sha256' is not a sha256" >&2; exit 1; }
 cat <<RUBY
-class Lazycontainer < Formula
+class Boxcrane < Formula
   desc "Terminal app for Apple containers, with Compose and sandboxes for agents"
-  homepage "https://github.com/pzep1/lazycontainer"
-  url "https://github.com/pzep1/lazycontainer/releases/download/v${version}/lazycontainer-darwin-arm64.tar.gz"
+  homepage "https://pzep1.github.io/boxcrane"
+  url "https://github.com/pzep1/boxcrane/releases/download/v${version}/boxcrane-darwin-arm64.tar.gz"
   sha256 "${sha256}"
-  license "GPL-3.0-or-later"
+  license "MIT"
 
   head do
-    url "https://github.com/pzep1/lazycontainer.git", branch: "main"
+    url "https://github.com/pzep1/boxcrane.git", branch: "main"
     depends_on "go" => :build
   end
 
@@ -21,13 +21,11 @@ class Lazycontainer < Formula
   depends_on "container"
   depends_on :macos
 
-  conflicts_with "lazycontainer", because: "both install a \`lazycontainer\` binary"
-
   def install
     if build.head?
-      system "go", "build", *std_go_args(ldflags: "-s -w -X main.version=HEAD"), "./cmd/lazycontainer"
+      system "go", "build", *std_go_args(ldflags: "-s -w -X main.version=HEAD"), "./cmd/boxcrane"
     else
-      bin.install "lazycontainer"
+      bin.install "boxcrane"
     end
   end
 
@@ -37,13 +35,13 @@ class Lazycontainer < Formula
         container system start
 
       To look around without them:
-        lazycontainer --demo
+        boxcrane --demo
     EOS
   end
 
   test do
-    assert_match version.to_s, shell_output("#{bin}/lazycontainer --version")
-    system bin/"lazycontainer", "yard", "--demo", "--shot", testpath/"yard.png"
+    assert_match version.to_s, shell_output("#{bin}/boxcrane --version")
+    system bin/"boxcrane", "yard", "--demo", "--shot", testpath/"yard.png"
     assert_path_exists testpath/"yard.png"
   end
 end

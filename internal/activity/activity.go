@@ -9,8 +9,8 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/pzep1/lazycontainer/internal/config"
-	"github.com/pzep1/lazycontainer/internal/ops"
+	"github.com/pzep1/boxcrane/internal/config"
+	"github.com/pzep1/boxcrane/internal/ops"
 )
 
 const maxSize = 2 << 20

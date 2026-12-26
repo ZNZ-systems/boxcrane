@@ -17,11 +17,11 @@ A clear description of the bug.
 What you expected to happen.
 
 **Environment**
-- lazycontainer version (`lazycontainer --version`):
+- boxcrane version (`boxcrane --version`):
 - macOS version:
 - `container --version`:
 - terminal app:
-- does it also happen with `lazycontainer --demo`?
+- does it also happen with `boxcrane --demo`?
 
 **Logs / screenshots**
 Any relevant output from the status line, an error, or a terminal screenshot.

@@ -7,16 +7,16 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/pzep1/lazycontainer/internal/containercli"
-	"github.com/pzep1/lazycontainer/internal/ops"
+	"github.com/pzep1/boxcrane/internal/containercli"
+	"github.com/pzep1/boxcrane/internal/ops"
 )
 
 func TestSandboxShowsWhoWhyAndWhatRan(t *testing.T) {
 	now := time.Now()
 	c := testContainerWithState("sbx-calm-otter", "alpine", "running")
 	c.Configuration.Labels = map[string]string{
-		"dev.lazycontainer.sandbox": "true", "dev.lazycontainer.owner": "claude-code",
-		"dev.lazycontainer.purpose": "fix the tests", "dev.lazycontainer.expires": now.Add(30 * time.Minute).UTC().Format(time.RFC3339),
+		"dev.boxcrane.sandbox": "true", "dev.boxcrane.owner": "claude-code",
+		"dev.boxcrane.purpose": "fix the tests", "dev.boxcrane.expires": now.Add(30 * time.Minute).UTC().Format(time.RFC3339),
 	}
 	var model tea.Model = New(&fakeClient{})
 	model, _ = model.Update(tea.WindowSizeMsg{Width: 140, Height: 40})

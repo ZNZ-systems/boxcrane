@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/pzep1/lazycontainer/internal/ops"
-	"github.com/pzep1/lazycontainer/internal/ops/opstest"
+	"github.com/pzep1/boxcrane/internal/ops"
+	"github.com/pzep1/boxcrane/internal/ops/opstest"
 )
 
 func execute(t *testing.T, o *ops.Ops, stdin string, args ...string) (code int, stdout string, stderr string) {
@@ -105,7 +105,7 @@ func TestGuideMatchesTheCommands(t *testing.T) {
 	o, _ := opstest.New()
 	for _, line := range strings.Split(guide, "\n") {
 		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "lazycontainer ") {
+		if !strings.HasPrefix(line, "boxcrane ") {
 			continue
 		}
 		words := strings.Fields(line)[1:]
@@ -131,7 +131,7 @@ func TestGuideMatchesTheCommands(t *testing.T) {
 	if _, stdout, _ := execute(t, o, "", "guide", "--json"); json.Unmarshal([]byte(stdout), &asJSON) != nil || asJSON["guide"] != guide {
 		t.Error("guide --json is not JSON")
 	}
-	if _, stdout, _ := execute(t, o, "", "guide", "--skill"); !strings.HasPrefix(stdout, "---\nname: lazycontainer\n") {
+	if _, stdout, _ := execute(t, o, "", "guide", "--skill"); !strings.HasPrefix(stdout, "---\nname: boxcrane\n") {
 		t.Error("the skill has no front matter")
 	}
 }
@@ -159,11 +159,19 @@ func TestUpAndDown(t *testing.T) {
 }
 
 func TestPublishedGuideIsCurrent(t *testing.T) {
-	published, err := os.ReadFile(filepath.Join("..", "..", "docs", "agents.md"))
+	published, err := os.ReadFile(filepath.Join("..", "..", "docs", "agent-guide.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(published) != guide {
-		t.Fatal("docs/agents.md is out of date. Run: go run ./cmd/lazycontainer guide > docs/agents.md")
+		t.Fatal("docs/agent-guide.md is out of date. Run: go run ./cmd/boxcrane guide > docs/agent-guide.md")
+	}
+}
+
+func TestEarlierVariableNamesStillWork(t *testing.T) {
+	t.Setenv("BOXCRANE_NO_ACTIVITY", "")
+	t.Setenv("LAZYCONTAINER_NO_ACTIVITY", "1")
+	if NewOps().Record != nil {
+		t.Fatal("recording was turned off under the earlier name, and is on again")
 	}
 }

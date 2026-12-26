@@ -2,19 +2,23 @@
 // after changing how something looks:
 //
 //	go run ./tools/media
+//
+// It needs ffmpeg for the video.
 package main
 
 import (
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/gif"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"time"
 
-	"github.com/pzep1/lazycontainer/internal/demo"
-	"github.com/pzep1/lazycontainer/internal/tui"
+	"github.com/pzep1/boxcrane/internal/demo"
+	"github.com/pzep1/boxcrane/internal/tui"
 )
 
 const (
@@ -29,7 +33,9 @@ type scene struct {
 	now    time.Time
 }
 
-func newScene() *scene {
+func newScene() *scene { return newSceneOf(columns, rows) }
+
+func newSceneOf(columns, rows int) *scene {
 	s := &scene{now: time.Now()}
 	client := demo.New()
 	client.Now = func() time.Time { return s.now }
@@ -78,7 +84,63 @@ func run(dir string) error {
 	if err := s.still(filepath.Join(dir, "sandbox.png")); err != nil {
 		return err
 	}
-	return record(filepath.Join(dir, "yard.gif"))
+	if err := record(filepath.Join(dir, "yard.gif")); err != nil {
+		return err
+	}
+	if err := previewCard(filepath.Join(dir, "card.png")); err != nil {
+		return err
+	}
+	return video(filepath.Join(dir, "boxcrane.mp4"))
+}
+
+// previewCard is what a link to the website looks like when shared: 1200 by 630.
+func previewCard(path string) error {
+	s := newSceneOf(120, 30)
+	s.studio.Press("y")
+	s.run(3 * time.Second)
+	file, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	return s.studio.WritePNG(file, cellW, cellH)
+}
+
+// video films the Yard, then the sandbox of an agent, for the website.
+func video(path string) error {
+	const (
+		rate          = 30
+		width, height = 1920, 1056
+	)
+	encode := exec.Command("ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba",
+		"-s", fmt.Sprintf("%dx%d", width, height), "-r", fmt.Sprint(rate), "-i", "-",
+		"-vf", "pad=1920:1080:0:12:black,format=yuv420p", "-c:v", "libx264", "-preset", "slow", "-crf", "17", "-movflags", "+faststart", path)
+	encode.Stderr = os.Stderr
+	frames, err := encode.StdinPipe()
+	if err != nil {
+		return err
+	}
+	if err := encode.Start(); err != nil {
+		return err
+	}
+	s := newSceneOf(128, 33)
+	for _, shot := range []struct {
+		key     string
+		seconds float64
+	}{{"y", 4.2}, {"right", 0.55}, {"right", 0.55}, {"right", 0.55}, {"right", 2.4}, {"enter", 4.6}, {"y", 3.4}} {
+		s.studio.Press(shot.key)
+		for range int(shot.seconds * rate) {
+			s.step(time.Second / rate)
+			picture, err := s.studio.Picture(15, 32)
+			if err != nil {
+				return err
+			}
+			if _, err := frames.Write(picture.Pix); err != nil {
+				return err
+			}
+		}
+	}
+	return errors.Join(frames.Close(), encode.Wait())
 }
 
 // record films the Yard: stacks landing, the crane moving, a container starting.

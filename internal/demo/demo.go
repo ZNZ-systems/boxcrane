@@ -17,9 +17,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pzep1/lazycontainer/internal/compose"
-	"github.com/pzep1/lazycontainer/internal/containercli"
-	"github.com/pzep1/lazycontainer/internal/ops"
+	"github.com/pzep1/boxcrane/internal/compose"
+	"github.com/pzep1/boxcrane/internal/containercli"
+	"github.com/pzep1/boxcrane/internal/ops"
 )
 
 // load describes how a pretend container behaves over time.
@@ -118,9 +118,9 @@ func New() *Client {
 	add("grafana", "docker.io/grafana/grafana:13.0", 5*24*time.Hour, "running", gb, load{cpu: 3, cpuSwing: 2, memory: 142 * mb, receive: 12e3, send: 48e3, processes: 19, period: 31}, port(3001, 3000))
 	add("sbx-swift-otter", "docker.io/library/python:3.14-slim", 11*time.Minute, "running", 2*gb, load{cpu: 42, cpuSwing: 58, memory: 96 * mb, receive: 30e3, send: 4e3, write: 800e3, processes: 4, period: 9}, func(k *containercli.ContainerConfiguration) {
 		k.Labels = map[string]string{
-			"dev.lazycontainer.sandbox": "true", "dev.lazycontainer.owner": "claude-code",
-			"dev.lazycontainer.purpose": "fix the flaky checkout test",
-			"dev.lazycontainer.expires": now.Add(49 * time.Minute).UTC().Format(time.RFC3339),
+			"dev.boxcrane.sandbox": "true", "dev.boxcrane.owner": "claude-code",
+			"dev.boxcrane.purpose": "fix the flaky checkout test",
+			"dev.boxcrane.expires": now.Add(49 * time.Minute).UTC().Format(time.RFC3339),
 		}
 		k.InitProcess.WorkingDirectory = ops.Workspace
 		k.Mounts = []containercli.Mount{{Source: "/Users/you/shop", Destination: ops.Workspace}}

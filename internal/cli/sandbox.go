@@ -9,8 +9,8 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/pzep1/lazycontainer/internal/appmeta"
-	"github.com/pzep1/lazycontainer/internal/ops"
+	"github.com/pzep1/boxcrane/internal/appmeta"
+	"github.com/pzep1/boxcrane/internal/ops"
 )
 
 func sandboxCommands() []command {
@@ -307,7 +307,7 @@ func sandboxRemove(ctx context.Context, env *Env, args []string) error {
 		owner := ""
 		if *mine {
 			if owner = env.Ops.Owner; owner == "" {
-				return usageError("cannot tell who you are. Set LAZYCONTAINER_OWNER")
+				return usageError("cannot tell who you are. Set BOXCRANE_OWNER")
 			}
 		}
 		if removed, err = env.Ops.DeleteSandboxes(ctx, owner); err != nil {

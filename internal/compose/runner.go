@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pzep1/lazycontainer/internal/containercli"
+	"github.com/pzep1/boxcrane/internal/containercli"
 )
 
 // Runner brings a project up and down.
@@ -106,7 +106,8 @@ func (r Runner) up(ctx context.Context, service Service, force bool) error {
 		if !r.Project.Owns(service, existing) {
 			return fmt.Errorf("there already is a container called %s that this project did not create. Delete it, or set container_name", name)
 		}
-		same := existing.Configuration.Labels[labelConfig] == r.Project.Fingerprint(service)
+		labels := existing.Configuration.Labels
+		same := first(labels[labelConfig], labels[labelConfigBefore]) == r.Project.Fingerprint(service)
 		switch {
 		case !same || force || oneShot:
 			// Replaced below.

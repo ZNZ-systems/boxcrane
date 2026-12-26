@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/pzep1/lazycontainer/internal/containercli"
-	"github.com/pzep1/lazycontainer/internal/ops"
+	"github.com/pzep1/boxcrane/internal/containercli"
+	"github.com/pzep1/boxcrane/internal/ops"
 )
 
 func isSandbox(c containercli.Container) bool {

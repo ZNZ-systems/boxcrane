@@ -1,4 +1,4 @@
-// Package mcp serves lazycontainer's operations to agents over the Model Context
+// Package mcp serves boxcrane's operations to agents over the Model Context
 // Protocol: JSON-RPC 2.0, one message per line, on standard input and output.
 package mcp
 
@@ -10,13 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"slices"
 	"strings"
 	"sync"
 
-	"github.com/pzep1/lazycontainer/internal/appmeta"
-	"github.com/pzep1/lazycontainer/internal/ops"
+	"github.com/pzep1/boxcrane/internal/appmeta"
+	"github.com/pzep1/boxcrane/internal/ops"
 )
 
 // protocolVersions this server can speak, newest first. 2025-03-26 is missing on
@@ -31,13 +30,14 @@ After starting something, call container_wait instead of sleeping. When a contai
 
 A command that exits non-zero is a normal result: read exitCode, stdout and stderr. Errors carry a code and usually a hint.
 
-The person at this Mac can see every sandbox and the commands you ran by opening lazycontainer.`
+The person at this Mac can see every sandbox and the commands you ran by opening boxcrane.`
 
 // Options limit what the server offers.
 type Options struct {
 	Version     string
 	ReadOnly    bool
 	SandboxOnly bool
+	KeepOwner   bool // do not name sandboxes after the client
 }
 
 type Server struct {
@@ -208,7 +208,7 @@ func (s *Server) initialize(req request) {
 		} `json:"clientInfo"`
 	}
 	_ = json.Unmarshal(req.Params, &params)
-	if name := strings.TrimSpace(params.ClientInfo.Name); name != "" && os.Getenv("LAZYCONTAINER_OWNER") == "" {
+	if name := strings.TrimSpace(params.ClientInfo.Name); name != "" && !s.opts.KeepOwner {
 		s.ops.Owner = name
 	}
 	version := protocolVersions[0]
