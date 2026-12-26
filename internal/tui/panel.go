@@ -171,18 +171,25 @@ var logLevel = regexp.MustCompile(`(?i)\b(error|err|fatal|panic|critical|crit|ex
 
 // styleLogLine picks out problems and leaves everything else alone. Lines that
 // bring their own colours keep them.
-func styleLogLine(line string) string {
-	if line == "" || strings.Contains(line, "\x1b") {
-		return line
-	}
-	match := logLevel.FindString(line)
-	switch {
-	case match == "":
-		return textStyle.Render(line)
-	case strings.HasPrefix(strings.ToLower(match), "warn"):
-		return stoppedStyle.Render(line)
-	default:
-		return errorStyle.Render(line)
+func styleLogLine(line string) string { return logStyler()(line) }
+
+// logStyler is styleLogLine with the colours of this moment, for use outside the
+// interface's own goroutine, where the theme may change at any time.
+func logStyler() func(string) string {
+	plain, warning, problem := textStyle, stoppedStyle, errorStyle
+	return func(line string) string {
+		if line == "" || strings.Contains(line, "\x1b") {
+			return line
+		}
+		match := logLevel.FindString(line)
+		switch {
+		case match == "":
+			return plain.Render(line)
+		case strings.HasPrefix(strings.ToLower(match), "warn"):
+			return warning.Render(line)
+		default:
+			return problem.Render(line)
+		}
 	}
 }
 

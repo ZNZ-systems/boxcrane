@@ -17,6 +17,6 @@ The tap is a separate repository. The workflow writes to it with a deploy key, s
 
 `.github/formula.sh VERSION SHA256` prints the formula. Edit the formula there, not in the tap.
 
-The website is `docs/index.html`, published by GitHub Pages from `main`.
+The website is `docs/index.html`. Every push to `main` publishes it, with the demo built from the current code by `web/build.sh`. To see it locally, run `web/build.sh` and then `python3 -m http.server -d docs`.
 
 The pictures and the video come from the demo fleet. After changing how something looks, run `go run ./tools/media`.

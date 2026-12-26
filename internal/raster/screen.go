@@ -76,8 +76,35 @@ func (s *Screen) Cell(column, row int, r rune, fg RGB, bg *RGB, bold bool) {
 
 // Overlay draws a tile picture with its top left corner at a cell.
 func (s *Screen) Overlay(c *Canvas, column, row int) {
-	at := image.Pt(int(float64(column)*s.CellW), int(float64(row)*s.CellH))
-	draw.Draw(s, image.Rectangle{Min: at, Max: at.Add(image.Pt(c.Width, c.Height))}, c.Image(), image.Point{}, draw.Over)
+	left, top := int(float64(column)*s.CellW), int(float64(row)*s.CellH)
+	var palette [256]color.NRGBA
+	for i, entry := range c.palette {
+		palette[i], _ = entry.(color.NRGBA)
+	}
+	width := min(c.Width, s.Rect.Dx()-left)
+	for y := 0; y < c.Height && top+y < s.Rect.Dy(); y++ {
+		from := c.pix[y*c.Width:]
+		to := s.Pix[(top+y)*s.Stride+left*4:]
+		for x := range width {
+			p := palette[from[x]]
+			at := to[x*4 : x*4+4 : x*4+4]
+			switch p.A {
+			case 0:
+			case 255:
+				at[0], at[1], at[2] = p.R, p.G, p.B
+			default:
+				alpha := int(p.A)
+				at[0] = uint8((int(at[0])*(255-alpha) + int(p.R)*alpha) / 255)
+				at[1] = uint8((int(at[1])*(255-alpha) + int(p.G)*alpha) / 255)
+				at[2] = uint8((int(at[2])*(255-alpha) + int(p.B)*alpha) / 255)
+			}
+		}
+	}
+}
+
+// ClearRows paints rows of cells in one colour.
+func (s *Screen) ClearRows(from, to int, c RGB) {
+	s.fill(0, float64(from)*s.CellH, float64(s.Rect.Dx()), float64(to)*s.CellH, c)
 }
 
 // Supported reports whether every character of a string can be drawn.

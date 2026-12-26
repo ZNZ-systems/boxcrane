@@ -2,6 +2,7 @@ package tui
 
 import (
 	"bufio"
+	"context"
 	"os/exec"
 	"strings"
 	"sync"
@@ -78,6 +79,37 @@ func startStream(gen int, cmd *exec.Cmd) (*logStream, tea.Cmd) {
 	return &logStream{gen: gen, ch: ch, stop: stop}, readStream(gen, ch)
 }
 
+// lineFollower is a client that follows logs itself. The demo does, so that it
+// also works where no process can be started, such as in a browser.
+type lineFollower interface {
+	FollowLines(ctx context.Context, name string, emit func(string))
+}
+
+// openLogs follows the logs of name, through the client if it can and through
+// the process that start returns otherwise.
+func (m Model) openLogs(gen int, name string, start func() (*exec.Cmd, error)) (*logStream, tea.Cmd, error) {
+	if follower, ok := m.client.(lineFollower); ok {
+		ctx, cancel := context.WithCancel(context.Background())
+		ch := make(chan string, 1024)
+		go func() {
+			defer close(ch)
+			follower.FollowLines(ctx, name, func(line string) {
+				select {
+				case ch <- sanitizeLine(line):
+				case <-ctx.Done():
+				}
+			})
+		}()
+		return &logStream{gen: gen, ch: ch, stop: cancel}, readStream(gen, ch), nil
+	}
+	cmd, err := start()
+	if err != nil || cmd == nil {
+		return nil, nil, err
+	}
+	stream, read := startStream(gen, cmd)
+	return stream, read, nil
+}
+
 // readStream returns a command that waits for output on ch and returns every line
 // that arrives within the batch window.
 func readStream(gen int, ch chan string) tea.Cmd {
@@ -151,29 +183,27 @@ func (m *Model) ensureStreamCmd() tea.Cmd {
 
 func (m *Model) startLogStreamCmd(key string) tea.Cmd {
 	m.stopStream()
-	_, cmd, err := m.followLogsCommandForSelection()
+	m.logKey = key
+	stream, read, err := m.openLogs(m.streamGen+1, m.fetchTargetName(), func() (*exec.Cmd, error) {
+		_, cmd, err := m.followLogsCommandForSelection()
+		return cmd, err
+	})
 	if err != nil {
 		m.logLines = []string{"Logs unavailable: " + err.Error()}
-		m.logKey = key
 		return nil
 	}
-	if cmd == nil {
-		m.logLines = nil
-		m.logKey = key
+	m.logLines = nil
+	if read == nil {
 		return nil
 	}
 	m.streamGen++
-	gen := m.streamGen
-	m.logLines = nil
-	m.logKey = key
 	m.logFollow = true
 	m.panelOffset = 0
-	stream, readCmd := startStream(gen, cmd)
 	m.stream = stream
 	if stream == nil {
 		m.logKey = ""
 	}
-	return readCmd
+	return read
 }
 
 // handleLogStream appends a streamed line (or handles stream termination),

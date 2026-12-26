@@ -19,6 +19,7 @@ Before opening a pull request, run `gofmt -l .`, `go vet ./...` and `go test -ra
 | `internal/compose` | reading and running Compose files |
 | `internal/containercli` | calls to Apple's `container` and what it answers |
 | `internal/demo` | the made-up containers |
+| `web` | the same demo for a browser, used by the website in `docs` |
 
 If `container` changes its output, add what it prints now to `internal/containercli/testdata` and make the tests pass for old and new.
 

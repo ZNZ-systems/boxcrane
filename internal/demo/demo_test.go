@@ -2,6 +2,7 @@ package demo_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -82,5 +83,23 @@ func TestProjectMatchesContainers(t *testing.T) {
 		if !running[project.ContainerNameFor(service)] {
 			t.Errorf("service %s has no container", service.Name)
 		}
+	}
+}
+
+func TestLogsEndWhenTheContainerStops(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c := demo.New()
+	lines := 0
+	c.FollowLines(ctx, "redis", func(line string) {
+		if lines++; lines == 60 {
+			_ = c.Stop(ctx, "redis")
+		}
+		if strings.Contains(line, "GET /") {
+			t.Fatalf("redis does not serve web pages: %s", line)
+		}
+	})
+	if ctx.Err() != nil || lines != 60 {
+		t.Fatalf("%d lines, still going: %v", lines, ctx.Err() != nil)
 	}
 }
