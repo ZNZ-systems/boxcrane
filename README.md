@@ -2,36 +2,57 @@
 
 # boxcrane
 
-**Turn your Mac into a container port.**
+**Linux workspaces for coding agents on Apple silicon.**
 
-A terminal app for Apple's [`container`](https://github.com/apple/container), in the spirit of lazydocker. See your containers live, run your Docker Compose files, and give coding agents throwaway Linux VMs to work in.
+[Set up Ubuntu](engine/workspaces.md) · [Reproduce the benchmark](benchmarks/git-pnpm/README.md) · [Container dashboard](#install) · [Try the demo](https://pzep1.github.io/boxcrane)
 
-**[Try it in your browser](https://pzep1.github.io/boxcrane)** · [Install](#install) · [For agents](#give-your-agent-a-computer) · [Compose](#run-your-compose-files) · [Configuration](docs/configuration.md)
+</div>
 
-<img src="docs/media/yard.gif" alt="The Yard: every container is a stack of chips in its own colour" width="100%">
+## Git clean + pnpm install ran 5.4× faster on the same Mac
+
+Cleaning and reinstalling dependencies across 35 framework projects took **45.21 seconds on macOS** and **8.37 seconds in Boxcrane**. We used the same M6 Mac and SSD for both tests, with a warm pnpm store.
+
+[![Median time across seven runs. Boxcrane on M6 took 8.37 seconds, Ubuntu on Ryzen AI Max+ 395 took 11.10 seconds and macOS on M6 took 45.21 seconds. Lower is better.](benchmarks/git-pnpm/cycle.svg)](benchmarks/git-pnpm/README.md)
+
+Most of the savings came from deleting files. `git clean` took **25.15 s on macOS** and **1.37 s in Boxcrane**. The Ubuntu VM kept the checkout and pnpm store together on its ext4 disk.
+
+<details>
+<summary>See the timings and reproduce the test</summary>
+
+| System | Git clean | Warm pnpm install | Full cycle |
+| --- | ---: | ---: | ---: |
+| Boxcrane · M6 · Ubuntu arm64 | 1.37 s | 7.01 s | **8.37 s** |
+| Ryzen AI Max+ 395 · Ubuntu x86-64 | 2.86 s | 8.25 s | **11.10 s** |
+| Native macOS · M6 · APFS | 25.15 s | 20.16 s | **45.21 s** |
+
+These are the medians of seven runs of [NullVoxPopuli’s benchmark](https://github.com/NullVoxPopuli/disk-perf-git-and-pnpm/tree/076ac40da88dbdc37b3a5a8901934b5e7f67b223). We added the two phases within each run before taking the median. The Boxcrane VM used 8 vCPUs and 12 GiB of the Mac’s 24 GiB. The 5.4× result applies to this warm dependency workflow. VM startup and the first download are excluded.
+
+[All 21 runs (CSV)](benchmarks/git-pnpm/results.csv) · [Hardware, method and reproduction script](benchmarks/git-pnpm/README.md)
+
+</details>
+
+## Run your project in Linux
+
+Keep your editor on the Mac and give each agent an Ubuntu workspace. Fork a running workspace to try another approach, then review the changes as a Git patch.
+
+**[Build the workspace preview from source](engine/workspaces.md)** to get the `bx` commands below. The Homebrew release below ships the container dashboard.
+
+```sh
+# From a Git checkout on the Mac, after starting dev in the setup guide
+bx import dev .       # Copy the committed snapshot into Linux
+bx agent dev          # Start Codex, then detach with Ctrl-B, D
+bx diff dev           # Review the patch on the Mac
+```
+
+Boxcrane boots Linux through Apple’s Virtualization framework. You can also [open a disposable Alpine shell](engine/README.md).
+
+## Install
+
+The released terminal app for Apple's [`container`](https://github.com/apple/container) shows live containers, runs [Docker Compose files](#run-your-compose-files) and gives [coding agents](#give-your-agent-a-computer) throwaway sandboxes.
 
 [![CI](https://github.com/pzep1/boxcrane/actions/workflows/ci.yml/badge.svg)](https://github.com/pzep1/boxcrane/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/pzep1/boxcrane?color=3fb950)](https://github.com/pzep1/boxcrane/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-
-</div>
-
-**[Run coding agents in Ubuntu on your Mac](engine/workspaces.md)** · Source preview for Apple silicon
-
-Give each agent a Linux working tree, run Docker Compose and fork a running workspace for a second approach. Review the result as a Git patch. The Blood engine runs independently of Apple's container service. The Homebrew release below still uses it.
-
-```sh
-# After the one-time setup, from a Git checkout
-bx start dev --docker
-bx import dev .
-bx agent dev
-# Back on the Mac after detaching with Ctrl-B, D
-bx diff dev
-```
-
-For a disposable Alpine shell, see [the lightweight VM guide](engine/README.md).
-
-## Install
 
 ```sh
 brew install pzep1/tap/boxcrane
@@ -80,6 +101,8 @@ Containers, services, images, volumes, networks and machines are on the left wit
 | `?` | every key |
 
 Values that look like secrets stay hidden until you press `v`, so screenshots are safe to share.
+
+<img src="docs/media/yard.gif" alt="The Yard: every container is a stack of chips in its own colour" width="100%">
 
 **The Yard** is your fleet as a container port. Each container is a stack in its own colour. A chip is a fixed amount of memory, white chips are CPU at work, and the chips passing underneath are network traffic. In terminals that can show images, such as Ghostty and Kitty, the chips are pictures. Other terminals get a version made of characters.
 
