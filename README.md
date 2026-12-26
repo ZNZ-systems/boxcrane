@@ -4,7 +4,7 @@
 
 **Turn your Mac into a container port.**
 
-A terminal app for Apple's [`container`](https://github.com/apple/container). See your containers live, run your Compose files, and give coding agents throwaway Linux VMs to work in.
+A terminal app for Apple's [`container`](https://github.com/apple/container), in the spirit of lazydocker. See your containers live, run your Docker Compose files, and give coding agents throwaway Linux VMs to work in.
 
 **[Try it in your browser](https://pzep1.github.io/boxcrane)** · [Install](#install) · [For agents](#give-your-agent-a-computer) · [Compose](#run-your-compose-files) · [Configuration](docs/configuration.md)
 
@@ -95,7 +95,7 @@ boxcrane sandbox exec NAME -- 'make && make test'
 boxcrane sandbox snapshot NAME    # start others from this point
 ```
 
-- **Quick.** A new VM, one command and cleaning up take about 0.6 seconds on an M6 once the image is there.
+- **Quick.** A new VM, one command and cleaning up take about 0.7 seconds on an M6 once the image is there.
 - **Tidy.** Sandboxes delete themselves when their time is up.
 - **Careful.** Sandbox commands refuse to touch containers you made, and refuse to mount your home folder.
 - **Visible.** You see which agent made a sandbox, why, and every command it ran.

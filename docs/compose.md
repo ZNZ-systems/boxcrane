@@ -1,4 +1,6 @@
-# Compose
+# Run Docker Compose files with Apple container
+
+`container` has no Compose support of its own. boxcrane adds it.
 
 `boxcrane up` starts the project in the current folder or the nearest folder above it. The same project appears under Services in the app.
 

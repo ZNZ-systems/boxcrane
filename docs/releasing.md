@@ -9,7 +9,8 @@ The release workflow then:
 1. checks the tag and its access to the Homebrew tap, before changing anything,
 2. runs the tests, and builds and checks the Apple silicon binary,
 3. publishes a GitHub release with the archive and its checksum,
-4. points the formula in [pzep1/homebrew-tap](https://github.com/pzep1/homebrew-tap) at that archive.
+4. points the formula in [pzep1/homebrew-tap](https://github.com/pzep1/homebrew-tap) at that archive,
+5. adds `boxcrane.mcpb` to the release and lists it in the [MCP registry](https://registry.modelcontextprotocol.io) as `io.github.pzep1/boxcrane`.
 
 Every step can run again safely. If a run failed because of the workflow itself, fix the workflow on `main` and start it by hand for the same tag: `gh workflow run release.yml -f tag=v0.6.0`.
 
@@ -19,6 +20,10 @@ The tap is a separate repository. The workflow writes to it with a deploy key, s
 
 `.github/formula.sh VERSION SHA256` prints the formula. Edit the formula there, not in the tap.
 
-The website is `docs/index.html`. Every push to `main` publishes it, with the demo built from the current code by `web/build.sh`. To see it locally, run `web/build.sh` and then `python3 -m http.server -d docs`.
+The website is `docs/index.html`. Every push to `main` publishes it, with the demo built from the current code by `web/build.sh`. The guides in `docs/` become pages of it with `go run -C tools/site .`, which also writes the sitemap. To see it all locally, run both and then `python3 -m http.server -d docs`.
 
 The pictures and the video come from the demo fleet. After changing how something looks, run `go run ./tools/media`.
+
+## MCP registry
+
+The registry is where MCP clients and directories look for servers. An entry cannot be changed once a version is listed, only followed by a newer version. `.github/mcp.sh` makes the bundle and the entry, and `gh workflow run mcp.yml -f tag=v0.7.0` lists a release that is not there yet. GitHub proves who is publishing, so there is no key to look after.
