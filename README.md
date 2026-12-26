@@ -2,9 +2,11 @@
 
 # boxcrane
 
-**Apple containers, for you and your agents.**
+**Turn your Mac into a container port.**
 
-A fast terminal app for Apple's [`container`](https://github.com/apple/container), with working Compose and throwaway Linux VMs for coding agents.
+A terminal app for Apple's [`container`](https://github.com/apple/container). See your containers live, run your Compose files, and give coding agents throwaway Linux VMs to work in.
+
+[Website](https://pzep1.github.io/boxcrane) · [Install](#install) · [For agents](#give-your-agent-a-computer) · [Compose](#run-your-compose-files) · [Configuration](docs/configuration.md)
 
 <img src="docs/media/yard.gif" alt="The Yard: every container is a stack of chips in its own colour" width="100%">
 
@@ -26,13 +28,22 @@ Without Homebrew:
 curl -fsSL https://raw.githubusercontent.com/pzep1/boxcrane/main/install.sh | sh
 ```
 
-It needs an Apple silicon Mac and Apple's `container`. **To look around first, run `boxcrane --demo`.** That uses made-up containers and needs nothing else installed.
+**To look around first, run `boxcrane --demo`.** It uses made-up containers, so you can press anything.
+
+For real containers you need an Apple silicon Mac and Apple's `container`, which Homebrew installs along with boxcrane. Start its services once with `container system start`, then run `boxcrane`.
+
+<details>
+<summary>Coming from lazycontainer?</summary>
+
+boxcrane is the new name, since version 0.7.0. `brew update && brew upgrade` moves you over, and your settings, theme and Compose containers carry over. If an agent uses the MCP server, add it again under the new name.
+
+</details>
 
 ## See everything
 
 <img src="docs/media/overview.png" alt="Containers with live load on the left, the selected one on the right" width="100%">
 
-Run `boxcrane`. Containers, services, images, volumes, networks and machines are on the left with live load. The selected one is on the right: how to reach it, what it runs, its logs, stats, processes and environment.
+Containers, services, images, volumes, networks and machines are on the left with live load. The selected one is on the right: how to reach it, what it runs, its logs, stats, processes and environment.
 
 | Key | |
 | --- | --- |
@@ -60,13 +71,19 @@ Add it to Claude Code, or any agent that speaks MCP:
 claude mcp add boxcrane -- boxcrane mcp
 ```
 
+`boxcrane mcp --sandbox-only` keeps the agent to sandboxes, and `--read-only` lets it look but not change anything.
+
 Or use it from a shell:
 
 ```sh
-boxcrane sandbox run -- uname -a                        # new VM, one command, gone
+# a new VM, one command, gone
+boxcrane sandbox run -- uname -a
 boxcrane sandbox run --mount . --image python:3.13-slim -- python test.py
+
+# or one that stays for several commands
 boxcrane sandbox create --mount . --purpose "fix flaky test"
-boxcrane sandbox snapshot NAME                          # start others from this point
+boxcrane sandbox exec NAME -- 'make && make test'
+boxcrane sandbox snapshot NAME    # start others from this point
 ```
 
 - **Quick.** A new VM, one command and cleaning up take about 0.6 seconds on an M6 once the image is there.
@@ -95,5 +112,3 @@ Nine themes, your own commands, and a few settings. Pick a theme with `ctrl+p`, 
 Issues and pull requests are welcome. `go run ./cmd/boxcrane --demo` is all you need to start, and [CONTRIBUTING.md](CONTRIBUTING.md) has the rest.
 
 The Yard was inspired by [terminal-activity](https://github.com/govijr/terminal-activity), and the app by [lazydocker](https://github.com/jesseduffield/lazydocker). Licensed under the [MIT License](LICENSE). The bundled font, JetBrains Mono, has [its own license](internal/raster/fonts/OFL.txt).
-
-boxcrane was called lazycontainer until version 0.7.0.
