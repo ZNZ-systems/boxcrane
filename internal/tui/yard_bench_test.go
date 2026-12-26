@@ -6,7 +6,7 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/pzep1/lazycontainer/internal/demo"
+	"github.com/pzep1/boxcrane/internal/demo"
 )
 
 func benchYard(images bool) *Studio {

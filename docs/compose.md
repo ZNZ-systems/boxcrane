@@ -1,13 +1,13 @@
 # Compose
 
-`lazycontainer up` starts the project in the current folder or the nearest folder above it. The same project appears under Services in the app.
+`boxcrane up` starts the project in the current folder or the nearest folder above it. The same project appears under Services in the app.
 
 ```sh
-lazycontainer up                 # everything, dependencies first
-lazycontainer up api             # one service and what it depends on
-lazycontainer up --build         # build images again first
-lazycontainer down               # stop and remove containers and networks
-lazycontainer down --volumes     # delete the volumes and their data too
+boxcrane up                 # everything, dependencies first
+boxcrane up api             # one service and what it depends on
+boxcrane up --build         # build images again first
+boxcrane down               # stop and remove containers and networks
+boxcrane down --volumes     # delete the volumes and their data too
 ```
 
 Add `--json` for structured output.
@@ -28,8 +28,8 @@ Running `up` again starts what stopped, recreates what changed in the file, and 
 
 ## Worth knowing
 
-- lazycontainer only replaces or removes containers it made for this project. If another container has the name of a service, `up` stops and tells you, and `down` leaves it alone.
+- boxcrane only replaces or removes containers it made for this project. If another container has the name of a service, `up` stops and tells you, and `down` leaves it alone.
 - A service that others wait for with `service_completed_successfully`, such as a migration, runs again on every `up`.
 - Each container is a VM, so `cpus` is rounded up to a whole number.
-- Services find each other through a hosts file that lazycontainer keeps up to date and mounts read only at `/etc/hosts`. If a container gets a new address while lazycontainer is not running, `lazycontainer up` updates the others.
+- Services find each other through a hosts file that boxcrane keeps up to date and mounts read only at `/etc/hosts`. If a container gets a new address while boxcrane is not running, `boxcrane up` updates the others.
 - Volumes are disks with a `lost+found` folder in them, which PostgreSQL before 18 refuses to use. For those images the data goes into a `pgdata` subfolder, unless you set `PGDATA` yourself.

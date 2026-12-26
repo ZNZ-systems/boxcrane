@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pzep1/lazycontainer/internal/containercli"
-	"github.com/pzep1/lazycontainer/internal/ops"
+	"github.com/pzep1/boxcrane/internal/containercli"
+	"github.com/pzep1/boxcrane/internal/ops"
 )
 
 // CLI is a fake `container` binary. Containers are created by run, changed by
@@ -147,7 +147,7 @@ func (c *CLI) exec(ctx context.Context, streams ops.Streams, args ...string) (op
 	}
 	c.mu.Unlock()
 
-	if args[0] == "exec" && strings.Contains(args[len(args)-1], "LAZYCONTAINER_RUN=") {
+	if args[0] == "exec" && strings.Contains(args[len(args)-1], "BOXCRANE_RUN=") {
 		return ops.Output{}, nil // the clean-up after an interrupted command
 	}
 	if args[0] == "exec" && c.OnExec != nil {

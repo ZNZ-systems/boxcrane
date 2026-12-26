@@ -1,4 +1,4 @@
-<!-- Thanks for contributing to lazycontainer! -->
+<!-- Thanks for contributing to boxcrane! -->
 
 ## Summary
 

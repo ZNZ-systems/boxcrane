@@ -1,4 +1,4 @@
-# lazycontainer for agents
+# boxcrane for agents
 
 Apple containers on macOS. Every container is its own lightweight Linux VM.
 Add --json to any command for structured output.
@@ -7,14 +7,14 @@ Add --json to any command for structured output.
 
 One command, in a VM that is deleted afterwards:
 
-    lazycontainer sandbox run --json -- uname -a
-    lazycontainer sandbox run --json --image python:3.13-slim --mount . -- python test.py
+    boxcrane sandbox run --json -- uname -a
+    boxcrane sandbox run --json --image python:3.13-slim --mount . -- python test.py
 
 Several commands in the same VM:
 
-    lazycontainer sandbox create --json --mount . --purpose "fix flaky test"
-    lazycontainer sandbox exec NAME --json -- 'apt-get update && apt-get install -y jq'
-    lazycontainer sandbox rm NAME
+    boxcrane sandbox create --json --mount . --purpose "fix flaky test"
+    boxcrane sandbox exec NAME --json -- 'apt-get update && apt-get install -y jq'
+    boxcrane sandbox rm NAME
 
 - --mount . shares the current folder at /workspace, where commands start. Changes
   are real changes on the Mac. Add :ro to prevent that.
@@ -28,22 +28,22 @@ Several commands in the same VM:
 
 ## Look at containers
 
-    lazycontainer ps --json              instant
-    lazycontainer status --json          with CPU and memory, takes two seconds
-    lazycontainer logs NAME --tail 200 --grep 'error|warn'
-    lazycontainer diagnose NAME --json   start here when something is wrong
+    boxcrane ps --json              instant
+    boxcrane status --json          with CPU and memory, takes two seconds
+    boxcrane logs NAME --tail 200 --grep 'error|warn'
+    boxcrane diagnose NAME --json   start here when something is wrong
 
 ## Wait, do not sleep
 
-    lazycontainer wait NAME --port 5432 --timeout 30s
-    lazycontainer wait NAME --http /health
-    lazycontainer wait NAME --log 'ready to accept connections'
-    lazycontainer wait NAME --for stopped
+    boxcrane wait NAME --port 5432 --timeout 30s
+    boxcrane wait NAME --http /health
+    boxcrane wait NAME --log 'ready to accept connections'
+    boxcrane wait NAME --for stopped
 
 ## Compose
 
-    lazycontainer up --json              start compose.yaml in this folder
-    lazycontainer down --json            stop and remove its containers
+    boxcrane up --json              start compose.yaml in this folder
+    boxcrane down --json            stop and remove its containers
 
 ## Results
 
@@ -61,11 +61,11 @@ Everything else exits 0 on success. On failure, --json prints
     1  not_running, not_a_sandbox, failed
 
 The person at this Mac sees your sandboxes, and the commands you ran in them, by
-opening lazycontainer.
+opening boxcrane.
 
 ## Over MCP
 
-    claude mcp add lazycontainer -- lazycontainer mcp
+    claude mcp add boxcrane -- boxcrane mcp
 
 mcp --sandbox-only offers just the sandbox tools. mcp --read-only offers just the
 tools that change nothing.

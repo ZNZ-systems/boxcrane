@@ -16,7 +16,9 @@ const (
 	labelService = "com.docker.compose.service"
 	// labelConfig fingerprints the options a container was created with, so a
 	// changed file recreates it and an unchanged one does not.
-	labelConfig = "dev.lazycontainer.compose.config"
+	labelConfig = "dev.boxcrane.compose.config"
+	// labelConfigBefore is the same from when this was called lazycontainer.
+	labelConfigBefore = "dev.lazycontainer.compose.config"
 )
 
 // imageRef is the image a service runs: its own, or the tag its build gets.

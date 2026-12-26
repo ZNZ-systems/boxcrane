@@ -5,8 +5,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/pzep1/lazycontainer/internal/containercli"
-	"github.com/pzep1/lazycontainer/internal/ops"
+	"github.com/pzep1/boxcrane/internal/containercli"
+	"github.com/pzep1/boxcrane/internal/ops"
 )
 
 // section describes one resource kind in the sidebar.
@@ -37,7 +37,7 @@ var sections = []section{
 	},
 	{
 		kind: resourceServices, title: "Services", label: "services",
-		empty:  "No compose.yaml found in this folder. Start lazycontainer next to one to manage its services here.",
+		empty:  "No compose.yaml found in this folder. Start boxcrane next to one to manage its services here.",
 		count:  func(m Model) int { return len(m.filteredServiceIndexes()) },
 		total:  func(m Model) int { return len(m.project.Services) },
 		cursor: func(m Model) int { return m.serviceCursor },

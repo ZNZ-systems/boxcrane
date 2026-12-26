@@ -14,7 +14,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
 
-	"github.com/pzep1/lazycontainer/internal/raster"
+	"github.com/pzep1/boxcrane/internal/raster"
 )
 
 // Studio runs the interface without a terminal and takes pictures of it. The

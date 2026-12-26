@@ -17,12 +17,12 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/pzep1/lazycontainer/internal/activity"
-	"github.com/pzep1/lazycontainer/internal/appmeta"
-	"github.com/pzep1/lazycontainer/internal/compose"
-	"github.com/pzep1/lazycontainer/internal/config"
-	"github.com/pzep1/lazycontainer/internal/mcp"
-	"github.com/pzep1/lazycontainer/internal/ops"
+	"github.com/pzep1/boxcrane/internal/activity"
+	"github.com/pzep1/boxcrane/internal/appmeta"
+	"github.com/pzep1/boxcrane/internal/compose"
+	"github.com/pzep1/boxcrane/internal/config"
+	"github.com/pzep1/boxcrane/internal/mcp"
+	"github.com/pzep1/boxcrane/internal/ops"
 )
 
 // Env is what a command runs with. Tests replace all of it.
@@ -524,7 +524,7 @@ func runMCP(ctx context.Context, env *Env, args []string) error {
 		fmt.Fprintf(env.Stderr, "This speaks MCP on standard input, for an agent to start. To add it to Claude Code:\n\n  claude mcp add %s -- %s mcp\n", appmeta.Name, appmeta.Name)
 		return nil
 	}
-	server := mcp.New(env.Ops, mcp.Options{Version: env.Version, ReadOnly: *readOnly, SandboxOnly: *sandboxOnly})
+	server := mcp.New(env.Ops, mcp.Options{Version: env.Version, ReadOnly: *readOnly, SandboxOnly: *sandboxOnly, KeepOwner: OwnerIsSet()})
 	return server.Serve(ctx, env.Stdin, env.Stdout)
 }
 
@@ -549,9 +549,23 @@ func runGuide(_ context.Context, env *Env, args []string) error {
 	return nil
 }
 
+// setting reads an environment variable of ours, also under its earlier name. The
+// one that turns off recording must not stop working because of a new name.
+func setting(name string) string {
+	for _, prefix := range []string{"BOXCRANE_", "LAZYCONTAINER_"} {
+		if value := strings.TrimSpace(os.Getenv(prefix + name)); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+// OwnerIsSet reports whether the person chose a name for their sandboxes.
+func OwnerIsSet() bool { return setting("OWNER") != "" }
+
 // Owner guesses which agent is calling, so its sandboxes carry its name.
 func Owner() string {
-	if name := strings.TrimSpace(os.Getenv("LAZYCONTAINER_OWNER")); name != "" {
+	if name := setting("OWNER"); name != "" {
 		return name
 	}
 	agents := map[string]string{"CLAUDECODE": "claude-code", "CURSOR_AGENT": "cursor", "GEMINI_CLI": "gemini-cli", "CODEX_SANDBOX": "codex"}
@@ -581,7 +595,7 @@ func HostsDir() string {
 func NewOps() *ops.Ops {
 	o := ops.New("container")
 	o.Owner = Owner()
-	if journal, err := activity.Default(); err == nil && os.Getenv("LAZYCONTAINER_NO_ACTIVITY") == "" {
+	if journal, err := activity.Default(); err == nil && setting("NO_ACTIVITY") == "" {
 		o.Record = func(entry ops.Activity) { _ = journal.Append(entry) }
 	}
 	return o

@@ -1,4 +1,4 @@
-module github.com/pzep1/lazycontainer
+module github.com/pzep1/boxcrane
 
 go 1.26.4
 

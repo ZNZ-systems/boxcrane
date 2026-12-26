@@ -1,6 +1,6 @@
 # Configuration
 
-Press `o` in the app to create and open the config file. Changes apply as soon as you close the editor. The file is `~/Library/Application Support/lazycontainer/config.json`, and everything in it is optional.
+Press `o` in the app to create and open the config file. Changes apply as soon as you close the editor. The file is `~/Library/Application Support/boxcrane/config.json`, and everything in it is optional.
 
 ```json
 {
@@ -41,5 +41,5 @@ Each entry in `customCommands` runs `container` with the given `args`. Find them
 | Variable | Meaning |
 | --- | --- |
 | `NO_COLOR` | No colours. |
-| `LAZYCONTAINER_OWNER` | The name put on sandboxes you create. Otherwise it is guessed from the agent that is calling. |
-| `LAZYCONTAINER_NO_ACTIVITY` | Set to `1` to stop recording the commands run in sandboxes. The record is `activity.jsonl` next to the config file. It never leaves your Mac. |
+| `BOXCRANE_OWNER` | The name put on sandboxes you create. Otherwise it is guessed from the agent that is calling. |
+| `BOXCRANE_NO_ACTIVITY` | Set to `1` to stop recording the commands run in sandboxes. The record is `activity.jsonl` next to the config file. It never leaves your Mac. |

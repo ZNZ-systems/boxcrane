@@ -9,7 +9,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/pzep1/lazycontainer/internal/containercli"
+	"github.com/pzep1/boxcrane/internal/containercli"
 )
 
 // The Yard shows the fleet as a container port. Every running container is a

@@ -5,7 +5,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/pzep1/lazycontainer/internal/appmeta"
+	"github.com/pzep1/boxcrane/internal/appmeta"
 )
 
 type helpGroup struct {

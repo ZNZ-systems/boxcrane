@@ -17,7 +17,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/pzep1/lazycontainer/internal/containercli"
+	"github.com/pzep1/boxcrane/internal/containercli"
 )
 
 // Filenames are the Compose file names looked for in a directory, in order.

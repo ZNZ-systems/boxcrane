@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/pzep1/lazycontainer/internal/appmeta"
+	"github.com/pzep1/boxcrane/internal/appmeta"
 )
 
 func writeConfigAt(t *testing.T, path string, body string) {
@@ -19,7 +19,7 @@ func writeConfigAt(t *testing.T, path string, body string) {
 func TestDefaultPathPrefersNewConfigDirectory(t *testing.T) {
 	root := t.TempDir()
 	newPath := filepath.Join(root, appmeta.ConfigDir, "config.json")
-	legacyPath := filepath.Join(root, appmeta.LegacyConfigDir, "config.json")
+	legacyPath := filepath.Join(root, appmeta.LegacyConfigDirs[0], "config.json")
 
 	writeConfigAt(t, newPath, `{"commands": []}`)
 	writeConfigAt(t, legacyPath, `{"commands": []}`)
@@ -34,16 +34,19 @@ func TestDefaultPathPrefersNewConfigDirectory(t *testing.T) {
 }
 
 func TestDefaultPathUsesLegacyConfigDirectory(t *testing.T) {
-	root := t.TempDir()
-	legacyPath := filepath.Join(root, appmeta.LegacyConfigDir, "config.json")
-	writeConfigAt(t, legacyPath, `{"commands": []}`)
-
-	got, err := defaultPathFrom(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != legacyPath {
-		t.Fatalf("defaultPathFrom = %q, want %q", got, legacyPath)
+	for _, name := range appmeta.LegacyConfigDirs {
+		root := t.TempDir()
+		// The directory counts, even without a config file in it.
+		if err := os.MkdirAll(filepath.Join(root, name, "hosts"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		got, err := defaultPathFrom(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := filepath.Join(root, name, "config.json"); got != want {
+			t.Fatalf("defaultPathFrom = %q, want %q", got, want)
+		}
 	}
 }
 

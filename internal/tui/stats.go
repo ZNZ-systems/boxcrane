@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pzep1/lazycontainer/internal/containercli"
+	"github.com/pzep1/boxcrane/internal/containercli"
 )
 
 func (m *Model) recordStatHistory(stats []containercli.Stat, now time.Time) {

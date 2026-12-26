@@ -2,11 +2,12 @@ package appmeta
 
 const (
 	// Name is the CLI and TUI display name.
-	Name = "lazycontainer"
+	Name = "boxcrane"
 
 	// ConfigDir is the application support directory for new installs.
-	ConfigDir = "lazycontainer"
-
-	// LegacyConfigDir is the pre-v0.3.0 config directory, kept for lookup.
-	LegacyConfigDir = "lazycont"
+	ConfigDir = "boxcrane"
 )
+
+// LegacyConfigDirs are the directories from when this had other names, newest
+// first. Whoever has one keeps using it.
+var LegacyConfigDirs = []string{"lazycontainer", "lazycont"}

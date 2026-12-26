@@ -8,7 +8,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/pzep1/lazycontainer/internal/compose"
+	"github.com/pzep1/boxcrane/internal/compose"
 )
 
 // tabFetchedMsg carries the result of an asynchronous fetch for a fetched tab

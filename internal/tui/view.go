@@ -5,9 +5,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pzep1/lazycontainer/internal/appmeta"
-	"github.com/pzep1/lazycontainer/internal/containercli"
-	"github.com/pzep1/lazycontainer/internal/ops"
+	"github.com/pzep1/boxcrane/internal/appmeta"
+	"github.com/pzep1/boxcrane/internal/containercli"
+	"github.com/pzep1/boxcrane/internal/ops"
 )
 
 // statusLifetime is how long a message stays in the footer. After that the
@@ -416,7 +416,7 @@ func (m Model) setupLines(width int) []string {
 	if m.err != nil && strings.Contains(m.err.Error(), "executable file not found") {
 		return []string{
 			strongStyle.Render("Apple's container CLI is not installed"), "",
-			mutedStyle.Render("lazycontainer drives it, so it needs to be there first:"), "",
+			mutedStyle.Render("boxcrane drives it, so it needs to be there first:"), "",
 			"  " + textStyle.Render("brew install container"), "",
 			mutedStyle.Render("To look around without installing anything, quit and run:"), "",
 			"  " + textStyle.Render(appmeta.Name+" --demo"),

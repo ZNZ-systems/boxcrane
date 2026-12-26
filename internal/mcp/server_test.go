@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pzep1/lazycontainer/internal/ops"
-	"github.com/pzep1/lazycontainer/internal/ops/opstest"
+	"github.com/pzep1/boxcrane/internal/ops"
+	"github.com/pzep1/boxcrane/internal/ops/opstest"
 )
 
 type session struct {

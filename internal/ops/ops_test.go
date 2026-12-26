@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pzep1/lazycontainer/internal/containercli"
-	"github.com/pzep1/lazycontainer/internal/ops"
-	"github.com/pzep1/lazycontainer/internal/ops/opstest"
+	"github.com/pzep1/boxcrane/internal/containercli"
+	"github.com/pzep1/boxcrane/internal/ops"
+	"github.com/pzep1/boxcrane/internal/ops/opstest"
 )
 
 func wantCode(t *testing.T, err error, code string) {
@@ -43,7 +43,7 @@ func TestSandboxLifecycle(t *testing.T) {
 	call := strings.Join(cli.Called("run")[0], " ")
 	for _, want := range []string{
 		"--rm", "--volume " + real + ":/workspace:ro", "--workdir /workspace", "--network none", "--memory 2G",
-		"dev.lazycontainer.owner=tester", "dev.lazycontainer.purpose=a b", "sleep 600 &",
+		"dev.boxcrane.owner=tester", "dev.boxcrane.purpose=a b", "sleep 600 &",
 	} {
 		if !strings.Contains(call, want) {
 			t.Errorf("run is missing %q: %s", want, call)
@@ -342,7 +342,7 @@ func TestInterruptedCommandIsStoppedInside(t *testing.T) {
 	}
 	calls := cli.Called("exec")
 	mark := calls[0][2]
-	if last := calls[len(calls)-1]; len(calls) != 2 || last[len(last)-1] != mark || !strings.HasPrefix(mark, "LAZYCONTAINER_RUN=") {
+	if last := calls[len(calls)-1]; len(calls) != 2 || last[len(last)-1] != mark || !strings.HasPrefix(mark, "BOXCRANE_RUN=") {
 		t.Fatalf("nothing was stopped: %q", calls)
 	}
 }

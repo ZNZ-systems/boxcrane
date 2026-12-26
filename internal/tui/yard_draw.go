@@ -7,8 +7,8 @@ import (
 	"math"
 	"strings"
 
-	"github.com/pzep1/lazycontainer/internal/appmeta"
-	"github.com/pzep1/lazycontainer/internal/raster"
+	"github.com/pzep1/boxcrane/internal/appmeta"
+	"github.com/pzep1/boxcrane/internal/raster"
 )
 
 // Graphics says whether the terminal can show images, and how many pixels one

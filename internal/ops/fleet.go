@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pzep1/lazycontainer/internal/containercli"
+	"github.com/pzep1/boxcrane/internal/containercli"
 )
 
 // Container is the summary of one container.
@@ -307,7 +307,7 @@ func (o *Ops) Wait(ctx context.Context, req WaitRequest) (Wait, error) {
 		}
 		select {
 		case <-ctx.Done():
-			return Wait{}, fail(CodeTimeout, "See what it is doing with: lazycontainer diagnose "+req.Name,
+			return Wait{}, fail(CodeTimeout, "See what it is doing with: boxcrane diagnose "+req.Name,
 				"%s: gave up waiting for %s after %s", req.Name, result.Condition, timeout)
 		case <-time.After(pollEvery):
 		}

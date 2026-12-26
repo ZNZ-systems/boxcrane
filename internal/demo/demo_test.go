@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pzep1/lazycontainer/internal/containercli"
-	"github.com/pzep1/lazycontainer/internal/demo"
-	"github.com/pzep1/lazycontainer/internal/tui"
+	"github.com/pzep1/boxcrane/internal/containercli"
+	"github.com/pzep1/boxcrane/internal/demo"
+	"github.com/pzep1/boxcrane/internal/tui"
 )
 
 var _ tui.Client = (*demo.Client)(nil)

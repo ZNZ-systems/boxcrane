@@ -3,7 +3,7 @@
 You need Go 1.26 or newer. You do not need Apple's `container` for most work:
 
 ```sh
-go run ./cmd/lazycontainer --demo    # the whole interface on made-up containers
+go run ./cmd/boxcrane --demo    # the whole interface on made-up containers
 go test ./...
 ```
 
@@ -22,4 +22,4 @@ Before opening a pull request, run `gofmt -l .`, `go vet ./...` and `go test -ra
 
 If `container` changes its output, add what it prints now to `internal/containercli/testdata` and make the tests pass for old and new.
 
-After changing how something looks, update the README pictures with `go run ./tools/media`. After changing the agent guide, run `go run ./cmd/lazycontainer guide > docs/agents.md`.
+After changing how something looks, update the README pictures with `go run ./tools/media`. After changing the agent guide, run `go run ./cmd/boxcrane guide > docs/agent-guide.md`.

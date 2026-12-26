@@ -12,7 +12,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
-	"github.com/pzep1/lazycontainer/internal/demo"
+	"github.com/pzep1/boxcrane/internal/demo"
 )
 
 // demoStudio runs the interface on the demo fleet with a clock the test owns.

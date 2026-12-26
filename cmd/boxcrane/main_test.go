@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pzep1/lazycontainer/internal/appmeta"
-	appconfig "github.com/pzep1/lazycontainer/internal/config"
-	"github.com/pzep1/lazycontainer/internal/tui"
+	"github.com/pzep1/boxcrane/internal/appmeta"
+	appconfig "github.com/pzep1/boxcrane/internal/config"
+	"github.com/pzep1/boxcrane/internal/tui"
 )
 
 func TestRunPrintsVersion(t *testing.T) {
@@ -85,8 +85,8 @@ func TestRunRejectsTrailingArgument(t *testing.T) {
 }
 
 func TestConfigWarningIncludesPathWhenAvailable(t *testing.T) {
-	got := configWarning("/tmp/lazycontainer/config.json", errors.New("bad json"))
-	want := "config /tmp/lazycontainer/config.json: bad json"
+	got := configWarning("/tmp/boxcrane/config.json", errors.New("bad json"))
+	want := "config /tmp/boxcrane/config.json: bad json"
 	if got != want {
 		t.Fatalf("configWarning = %q, want %q", got, want)
 	}
@@ -149,21 +149,21 @@ func TestApplyConfigToOptionsMapsGUIAndLogs(t *testing.T) {
 }
 
 func TestEditorCommandAppendsConfigPath(t *testing.T) {
-	cmd, err := editorCommand("code --wait", "/tmp/lazycontainer/config.json")
+	cmd, err := editorCommand("code --wait", "/tmp/boxcrane/config.json")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cmd.Path != "code" {
 		t.Fatalf("Path = %q, want code", cmd.Path)
 	}
-	wantArgs := []string{"code", "--wait", "/tmp/lazycontainer/config.json"}
+	wantArgs := []string{"code", "--wait", "/tmp/boxcrane/config.json"}
 	if !reflect.DeepEqual(cmd.Args, wantArgs) {
 		t.Fatalf("Args mismatch\nwant: %#v\n got: %#v", wantArgs, cmd.Args)
 	}
 }
 
 func TestEditorCommandRequiresEditor(t *testing.T) {
-	if _, err := editorCommand(" ", "/tmp/lazycontainer/config.json"); err == nil || !strings.Contains(err.Error(), "editor is required") {
+	if _, err := editorCommand(" ", "/tmp/boxcrane/config.json"); err == nil || !strings.Contains(err.Error(), "editor is required") {
 		t.Fatalf("err = %v, want editor validation error", err)
 	}
 }
@@ -197,7 +197,7 @@ func TestQuietComesBeforeBubbleTea(t *testing.T) {
 	if err != nil {
 		t.Fatalf("%v\n%s", err, trace)
 	}
-	quiet := bytes.Index(trace, []byte("init github.com/pzep1/lazycontainer/internal/quiet "))
+	quiet := bytes.Index(trace, []byte("init github.com/pzep1/boxcrane/internal/quiet "))
 	library := bytes.Index(trace, []byte("init github.com/charmbracelet/bubbletea "))
 	if quiet < 0 || library < 0 || quiet > library {
 		t.Fatalf("quiet is initialised at %d, Bubble Tea at %d:\n%s", quiet, library, trace)

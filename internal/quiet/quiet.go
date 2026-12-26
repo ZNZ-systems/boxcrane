@@ -11,7 +11,7 @@
 // order of import path, each as soon as everything it imports is ready. This one
 // imports only the standard library, so it is ready early, and its path sorts
 // before github.com/rivo/uniseg, which the library has to wait for. Keep it that
-// way: a test in cmd/lazycontainer fails if the question comes back.
+// way: a test in cmd/boxcrane fails if the question comes back.
 package quiet
 
 import "os"
