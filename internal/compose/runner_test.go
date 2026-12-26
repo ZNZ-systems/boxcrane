@@ -3,83 +3,280 @@ package compose
 import (
 	"context"
 	"errors"
-	"reflect"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
+
+	"github.com/pzep1/lazycontainer/internal/containercli"
 )
 
-func runnerProject() Project {
-	return Project{
-		Name:     "shop",
-		Services: []Service{{Name: "web", Image: "nginx"}},
+// fakeCLI keeps track of containers and gives each start a new address, as the
+// real one does.
+type fakeCLI struct {
+	t          *testing.T
+	containers []containercli.Container
+	calls      []string
+	addresses  int
+	fail       func(args []string) error
+}
+
+func (f *fakeCLI) list(context.Context) ([]containercli.Container, error) {
+	return slices.Clone(f.containers), nil
+}
+
+func (f *fakeCLI) boot(c *containercli.Container, networks []string) {
+	f.addresses++
+	c.Status = containercli.ContainerStatus{State: "running"}
+	for i, network := range networks {
+		c.Status.Networks = append(c.Status.Networks, containercli.Network{
+			Network: network, IPv4Address: fmt.Sprintf("10.%d.0.%d/24", i, f.addresses+1), IPv4Gateway: fmt.Sprintf("10.%d.0.1", i),
+		})
 	}
 }
 
-func TestRunnerDownIsIdempotentOnNotFound(t *testing.T) {
-	p := runnerProject()
-	var calls [][]string
-	r := Runner{Project: p, Exec: func(_ context.Context, args []string) (string, error) {
-		calls = append(calls, args)
-		return "Error: container not found", errors.New("container not found")
-	}}
-	if err := r.DownService(context.Background(), p.Services[0]); err != nil {
-		t.Fatalf("teardown of an absent container should succeed, got %v", err)
-	}
-	want := [][]string{{"stop", "shop-web"}, {"delete", "--force", "shop-web"}}
-	if !reflect.DeepEqual(calls, want) {
-		t.Fatalf("down calls = %#v, want %#v", calls, want)
-	}
-}
-
-func TestRunnerDownSurfacesRealError(t *testing.T) {
-	p := runnerProject()
-	r := Runner{Project: p, Exec: func(_ context.Context, _ []string) (string, error) {
-		return "Error: permission denied", errors.New("permission denied")
-	}}
-	if err := r.DownService(context.Background(), p.Services[0]); err == nil {
-		t.Fatalf("a non-not-found teardown failure must be surfaced, not swallowed")
-	}
-}
-
-func TestRunnerUpSurfacesError(t *testing.T) {
-	p := runnerProject()
-	r := Runner{Project: p, Exec: func(_ context.Context, _ []string) (string, error) {
-		return "boom", errors.New("daemon unavailable")
-	}}
-	if err := r.UpService(context.Background(), p.Services[0]); err == nil {
-		t.Fatalf("bring-up must surface a run failure")
-	}
-}
-
-func TestRunnerRecreateSurfacesBringUpError(t *testing.T) {
-	p := runnerProject()
-	// Teardown reports not-found (idempotent); the run leg conflicts → recreate
-	// must surface the bring-up error rather than report success.
-	r := Runner{Project: p, Exec: func(_ context.Context, args []string) (string, error) {
-		if len(args) > 0 && args[0] == "run" {
-			return "name already in use", errors.New("conflict")
-		}
-		return "not found", errors.New("not found")
-	}}
-	if err := r.RecreateService(context.Background(), p.Services[0]); err == nil {
-		t.Fatalf("recreate must surface a bring-up failure")
-	}
-}
-
-func TestIsNotFoundClassification(t *testing.T) {
-	notFound := []string{"Error: container not found", "no such container", "does not exist", "container is not running"}
-	for _, msg := range notFound {
-		if !isNotFound(errors.New(msg), "") {
-			t.Fatalf("isNotFound(%q) should be true", msg)
+func (f *fakeCLI) exec(_ context.Context, args []string) (string, error) {
+	f.calls = append(f.calls, strings.Join(args, " "))
+	if f.fail != nil {
+		if err := f.fail(args); err != nil {
+			return "", err
 		}
 	}
-	if isNotFound(errors.New("permission denied"), "") {
-		t.Fatalf("a real error must not be classified as not-found")
+	name := args[len(args)-1]
+	index := slices.IndexFunc(f.containers, func(c containercli.Container) bool { return c.Name() == name })
+	switch args[0] {
+	case "run":
+		c := containercli.Container{Configuration: containercli.ContainerConfiguration{Labels: map[string]string{}}}
+		var networks []string
+		for i, arg := range args {
+			switch arg {
+			case "--name":
+				c.ID = args[i+1]
+			case "--label":
+				key, value, _ := strings.Cut(args[i+1], "=")
+				c.Configuration.Labels[key] = value
+			case "--network":
+				networks = append(networks, args[i+1])
+				c.Configuration.Networks = append(c.Configuration.Networks, containercli.Network{Network: args[i+1]})
+			}
+		}
+		f.boot(&c, networks)
+		f.containers = append(f.containers, c)
+	case "start", "stop", "delete":
+		if index < 0 {
+			return "", errors.New("container " + name + " not found")
+		}
+		switch args[0] {
+		case "start":
+			var networks []string
+			for _, network := range f.containers[index].Configuration.Networks {
+				networks = append(networks, network.Network)
+			}
+			f.boot(&f.containers[index], networks)
+		case "stop":
+			f.containers[index].Status = containercli.ContainerStatus{State: "stopped"}
+		case "delete":
+			f.containers = slices.Delete(f.containers, index, index+1)
+		}
 	}
-	if isNotFound(nil, "not found") {
-		t.Fatalf("a nil error is never not-found")
+	return "", nil
+}
+
+func (f *fakeCLI) runs() []string {
+	var out []string
+	for _, call := range f.calls {
+		if strings.HasPrefix(call, "run ") {
+			out = append(out, strings.Fields(call)[3])
+		}
 	}
-	// Markers may appear only in the command output, not the error string.
-	if !isNotFound(errors.New("exit status 1"), "no such container: shop-web") {
-		t.Fatalf("not-found marker in output should classify as not-found")
+	return out
+}
+
+const shop = `
+services:
+  web: { image: nginx, depends_on: [api], networks: [front] }
+  api: { image: api, depends_on: { db: { condition: service_healthy } }, networks: [front, back], extra_hosts: ["mac:host-gateway"] }
+  db: { image: postgres, networks: [back], healthcheck: { test: ["CMD", "ready"], interval: 1ms } }
+networks: { front: , back: { internal: true } }
+volumes: { data: }
+`
+
+func newRunner(t *testing.T, text string) (Runner, *fakeCLI, *[]string) {
+	t.Helper()
+	cli := &fakeCLI{t: t}
+	var steps []string
+	return Runner{
+		Project: parseTest(t, text, nil), Exec: cli.exec, List: cli.list, HostsDir: t.TempDir(),
+		Progress: func(service, step string) { steps = append(steps, service+": "+step) },
+	}, cli, &steps
+}
+
+func hostsOf(t *testing.T, r Runner, name string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(r.HostsDir, "shop", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestUpStartsInOrderWithNamesResolving(t *testing.T) {
+	r, cli, _ := newRunner(t, shop)
+	if err := r.Up(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	same(t, "started", cli.runs(), []string{"shop-db", "shop-api", "shop-web"})
+	if !slices.Contains(cli.calls, "network create --internal shop_back") || !slices.Contains(cli.calls, "exec shop-db ready") {
+		t.Fatalf("calls = %q", cli.calls)
+	}
+	api, web, db := hostsOf(t, r, "api"), hostsOf(t, r, "web"), hostsOf(t, r, "db")
+	for _, want := range []string{" db shop-db\n", " web shop-web\n", " mac\n", "host.docker.internal"} {
+		if !strings.Contains(api, want) {
+			t.Errorf("api cannot find%q:\n%s", want, api)
+		}
+	}
+	// Services that share no network must not see each other.
+	if strings.Contains(web, "db") || strings.Contains(db, "web") {
+		t.Errorf("web and db share no network:\n%s\n%s", web, db)
+	}
+}
+
+func TestAddressesAreKnownBeforeADependentStarts(t *testing.T) {
+	r, cli, _ := newRunner(t, shop)
+	seen := ""
+	cli.fail = func(args []string) error {
+		if args[0] == "run" && args[3] == "shop-api" {
+			seen = hostsOf(t, r, "api")
+		}
+		return nil
+	}
+	if err := r.Up(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(seen, "db shop-db") {
+		t.Fatalf("api started without knowing where db is:\n%s", seen)
+	}
+}
+
+func TestUpAgainChangesOnlyWhatChanged(t *testing.T) {
+	ctx := context.Background()
+	r, cli, steps := newRunner(t, shop)
+	if err := r.Up(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cli.calls, *steps = nil, nil
+	if err := r.Up(ctx); err != nil || len(cli.runs()) != 0 {
+		t.Fatalf("a second up ran %q, %v", cli.runs(), err)
+	}
+	if _, err := cli.exec(ctx, []string{"stop", "shop-db"}); err != nil {
+		t.Fatal(err)
+	}
+	*steps = nil
+	changed := parseTest(t, strings.Replace(shop, "image: nginx", "image: nginx:2", 1), nil)
+	r.Project = changed
+	if err := r.Up(ctx); err != nil {
+		t.Fatal(err)
+	}
+	same(t, "steps", *steps, []string{"db: started", "api: already running", "web: starting", "web: recreated"})
+	// db came back with a new address, and api has to learn it.
+	for _, c := range cli.containers {
+		if c.Name() == "shop-db" && !strings.Contains(hostsOf(t, r, "api"), c.IP()+" db") {
+			t.Fatalf("api has a stale address for db (%s):\n%s", c.IP(), hostsOf(t, r, "api"))
+		}
+	}
+}
+
+func TestHostsFileKeepsItsIdentity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hosts")
+	if err := writeHosts(path, "a long first version\n"); err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.Stat(path)
+	if err := writeHosts(path, "short\n"); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := os.Stat(path)
+	if !os.SameFile(before, after) {
+		t.Fatal("the file was replaced, so containers that mounted it would not see changes")
+	}
+	if data, _ := os.ReadFile(path); string(data) != "short\n" {
+		t.Fatalf("content = %q", data)
+	}
+}
+
+func TestUnhealthyDependencyStopsTheRest(t *testing.T) {
+	r, cli, _ := newRunner(t, strings.Replace(shop, "interval: 1ms", "interval: 1ms, timeout: 1ms, retries: 1", 1))
+	ctx, cancel := context.WithCancel(context.Background())
+	attempts := 0
+	cli.fail = func(args []string) error {
+		if args[0] != "exec" {
+			return nil
+		}
+		if attempts++; attempts == 3 {
+			cancel()
+		}
+		return errors.New("not ready")
+	}
+	if err := r.Up(ctx); err == nil {
+		t.Fatal("up succeeded without a healthy database")
+	}
+	same(t, "started", cli.runs(), []string{"shop-db"})
+}
+
+func TestFailuresAreReported(t *testing.T) {
+	r, cli, _ := newRunner(t, "services: { web: { build: ./app } }")
+	cli.fail = func(args []string) error {
+		if args[0] == "build" {
+			return errors.New("exit status 1")
+		}
+		return nil
+	}
+	var build *BuildError
+	if err := r.Up(context.Background()); !errors.As(err, &build) || build.Service != "web" {
+		t.Fatalf("err = %v", err)
+	}
+	if len(cli.runs()) != 0 {
+		t.Fatal("a container started from an image that failed to build")
+	}
+}
+
+func TestDown(t *testing.T) {
+	ctx := context.Background()
+	r, cli, steps := newRunner(t, shop)
+	if err := r.Up(ctx); err != nil {
+		t.Fatal(err)
+	}
+	*steps, cli.calls = nil, nil
+	if err := r.Down(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	same(t, "order", *steps, []string{"web: removed", "api: removed", "db: removed"})
+	if len(cli.containers) != 0 || slices.ContainsFunc(cli.calls, func(call string) bool { return strings.HasPrefix(call, "volume") }) {
+		t.Fatalf("left %v, calls %q", cli.containers, cli.calls)
+	}
+	if _, err := os.Stat(filepath.Join(r.HostsDir, "shop")); !os.IsNotExist(err) {
+		t.Error("the hosts files are still there")
+	}
+	if err := r.Down(ctx, false); err != nil {
+		t.Fatalf("a second down failed: %v", err)
+	}
+	cli.calls = nil
+	if err := r.Down(ctx, true); err != nil || !slices.Contains(cli.calls, "volume delete shop_data") {
+		t.Fatalf("volumes were not deleted when asked: %v %q", err, cli.calls)
+	}
+
+	if err := r.Up(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cli.fail = func(args []string) error {
+		if args[0] == "delete" {
+			return errors.New("permission denied")
+		}
+		return nil
+	}
+	if err := r.Down(ctx, false); err == nil {
+		t.Fatal("a real failure was swallowed")
 	}
 }

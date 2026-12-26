@@ -35,6 +35,9 @@ type Error struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
 	Hint    string `json:"hint,omitempty"`
+	// Output is the end of what the failed command printed, when the message
+	// alone does not explain it.
+	Output []string `json:"output,omitempty"`
 }
 
 func (e *Error) Error() string {
@@ -59,7 +62,8 @@ func AsError(err error) *Error {
 		return known
 	}
 	text := err.Error()
-	lower := strings.ToLower(text)
+	message := cleanMessage(text)
+	lower := strings.ToLower(message)
 	switch {
 	case errors.Is(err, exec.ErrNotFound) || strings.Contains(lower, "executable file not found"):
 		return fail(CodeCLIMissing, "Install it with: brew install container", "Apple's container CLI is not installed")
@@ -68,9 +72,9 @@ func AsError(err error) *Error {
 	case strings.Contains(lower, "container system start"), strings.Contains(lower, "xpc connection error"), strings.Contains(lower, "apiserver is not running"):
 		return fail(CodeServicesStopped, "Start them with: container system start", "The container services are not running")
 	case strings.Contains(lower, "not found"), strings.Contains(lower, "no such"):
-		return fail(CodeNotFound, "", "%s", cleanMessage(text))
+		return fail(CodeNotFound, "", "%s", message)
 	}
-	return fail(CodeFailed, "", "%s", cleanMessage(text))
+	return fail(CodeFailed, "", "%s", message)
 }
 
 // cleanMessage keeps the part of a CLI error a reader needs. The CLI nests

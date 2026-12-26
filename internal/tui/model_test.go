@@ -44,6 +44,9 @@ type fakeClient struct {
 	topID             string
 	commandArgs       []string
 	commandCalls      [][]string
+	streamed          [][]string
+	containers        []containercli.Container
+	streamErr         error
 	machineLogsID     string
 	machineLogsRead   int
 	machineShellID    string
@@ -130,6 +133,9 @@ func (f *fakeClient) SystemVersion(context.Context) ([]containercli.SystemVersio
 }
 
 func (f *fakeClient) Containers(context.Context) ([]containercli.Container, error) {
+	if f.containers != nil {
+		return f.containers, nil
+	}
 	return []containercli.Container{{
 		ID: "db",
 		Configuration: containercli.ContainerConfiguration{
@@ -293,6 +299,14 @@ func (f *fakeClient) Command(_ context.Context, args []string) (string, error) {
 	f.commandArgs = append([]string(nil), args...)
 	f.commandCalls = append(f.commandCalls, append([]string(nil), args...))
 	return "command output\n", nil
+}
+
+func (f *fakeClient) Stream(_ context.Context, args []string, emit func(string)) error {
+	f.commandArgs = append([]string(nil), args...)
+	f.commandCalls = append(f.commandCalls, append([]string(nil), args...))
+	f.streamed = append(f.streamed, args)
+	emit("working on it")
+	return f.streamErr
 }
 
 func (f *fakeClient) CommandProcess(args []string) (*exec.Cmd, error) {
@@ -1066,16 +1080,18 @@ func TestUpServiceRunsContainerRun(t *testing.T) {
 	if cmd == nil {
 		t.Fatalf("expected an up command")
 	}
-	updated.Update(cmd().(actionDoneMsg))
-
-	want := []string{"run", "--detach", "--name", "shop-web", "--publish", "8080:80", "nginx:latest"}
-	if !reflect.DeepEqual(client.commandArgs, want) {
-		t.Fatalf("up service command mismatch\nwant: %#v\n got: %#v", want, client.commandArgs)
+	_, said := finishJob(t, updated, cmd)
+	last := strings.Join(client.streamed[len(client.streamed)-1], " ")
+	if !strings.Contains(last, "run --detach --name shop-web") || !strings.HasSuffix(last, "--publish 8080:80 nginx:latest") {
+		t.Fatalf("ran %q", last)
+	}
+	if !strings.Contains(said, "web: started") {
+		t.Fatalf("progress is missing: %q", said)
 	}
 }
 
 func TestDownServiceRequiresConfirmationThenStopsAndRemoves(t *testing.T) {
-	client := &fakeClient{}
+	client := &fakeClient{containers: []containercli.Container{testContainerWithState("shop-web", "nginx", "running")}}
 	model := NewWithOptions(client, Options{LoadProject: func() (compose.Project, error) {
 		return composeTestProject(), nil
 	}})
@@ -2368,17 +2384,12 @@ func TestPullImagePromptRunsPullAndRefreshes(t *testing.T) {
 	if cmd == nil {
 		t.Fatalf("expected pull command")
 	}
-	output := cmd().(outputMsg)
-	if !strings.Contains(output.body, "pull output") {
-		t.Fatalf("expected pull output body, got %q", output.body)
+	updated, _ = finishJob(t, updated, cmd)
+	if want := []string{"image", "pull", "--progress", "plain", "docker.io/library/alpine:latest"}; !reflect.DeepEqual(client.streamed[0], want) {
+		t.Fatalf("ran %q, want %q", client.streamed[0], want)
 	}
-	updated, refresh := updated.Update(output)
-	if refresh == nil {
-		t.Fatalf("expected refresh after pull")
-	}
-
-	if client.pulled != "docker.io/library/alpine:latest" {
-		t.Fatalf("expected pulled image reference, got %q", client.pulled)
+	if !strings.Contains(updated.View(), "working on it") {
+		t.Fatalf("the output is not shown:\n%s", updated.View())
 	}
 }
 
@@ -2531,20 +2542,12 @@ func TestBuildImagePromptBuildsWithDefaultContext(t *testing.T) {
 	if cmd == nil {
 		t.Fatalf("expected build command")
 	}
-	output := cmd().(outputMsg)
-	if !strings.Contains(output.body, "build output") {
-		t.Fatalf("expected build output body, got %q", output.body)
+	updated, _ = finishJob(t, updated, cmd)
+	if want := []string{"build", "--progress", "plain", "--tag", "registry.example.com/app:dev", "."}; !reflect.DeepEqual(client.streamed[0], want) {
+		t.Fatalf("ran %q, want %q", client.streamed[0], want)
 	}
-	updated, refresh := updated.Update(output)
-	if refresh == nil {
-		t.Fatalf("expected refresh after build")
-	}
-
-	if client.buildTag != "registry.example.com/app:dev" {
-		t.Fatalf("expected build tag, got %q", client.buildTag)
-	}
-	if client.buildContext != "." {
-		t.Fatalf("expected default build context, got %q", client.buildContext)
+	if !strings.Contains(updated.View(), "working on it") {
+		t.Fatalf("the output is not shown:\n%s", updated.View())
 	}
 }
 
@@ -2561,20 +2564,12 @@ func TestBuildImagePromptBuildsWithProvidedContext(t *testing.T) {
 	if cmd == nil {
 		t.Fatalf("expected build command")
 	}
-	output := cmd().(outputMsg)
-	if !strings.Contains(output.body, "build output") {
-		t.Fatalf("expected build output body, got %q", output.body)
+	updated, _ = finishJob(t, updated, cmd)
+	if want := []string{"build", "--progress", "plain", "--tag", "registry.example.com/app:dev", "./services/api"}; !reflect.DeepEqual(client.streamed[0], want) {
+		t.Fatalf("ran %q, want %q", client.streamed[0], want)
 	}
-	updated, refresh := updated.Update(output)
-	if refresh == nil {
-		t.Fatalf("expected refresh after build")
-	}
-
-	if client.buildTag != "registry.example.com/app:dev" {
-		t.Fatalf("expected build tag, got %q", client.buildTag)
-	}
-	if client.buildContext != "./services/api" {
-		t.Fatalf("expected provided build context, got %q", client.buildContext)
+	if !strings.Contains(updated.View(), "working on it") {
+		t.Fatalf("the output is not shown:\n%s", updated.View())
 	}
 }
 
@@ -2632,17 +2627,12 @@ func TestPushSelectedImageUsesImageReference(t *testing.T) {
 	if cmd == nil {
 		t.Fatalf("expected push image command")
 	}
-	output := cmd().(outputMsg)
-	if !strings.Contains(output.body, "push output") {
-		t.Fatalf("expected push output body, got %q", output.body)
+	updated, _ = finishJob(t, updated, cmd)
+	if want := []string{"image", "push", "--progress", "plain", "registry.example.com/alpine:dev"}; !reflect.DeepEqual(client.streamed[0], want) {
+		t.Fatalf("ran %q, want %q", client.streamed[0], want)
 	}
-	updated, refresh := updated.Update(output)
-	if refresh == nil {
-		t.Fatalf("expected refresh after push")
-	}
-
-	if client.pushed != "registry.example.com/alpine:dev" {
-		t.Fatalf("expected pushed image reference, got %q", client.pushed)
+	if !strings.Contains(updated.View(), "working on it") {
+		t.Fatalf("the output is not shown:\n%s", updated.View())
 	}
 }
 
@@ -2886,6 +2876,28 @@ func switchToRegistries(t *testing.T, model tea.Model) tea.Model {
 func switchToSystem(t *testing.T, model tea.Model) tea.Model {
 	t.Helper()
 	return switchToResource(t, model, resourceSystem)
+}
+
+// finishJob runs a job to its end and returns the model and everything it said.
+func finishJob(t *testing.T, model tea.Model, cmd tea.Cmd) (tea.Model, string) {
+	t.Helper()
+	var said []string
+	for range 100 {
+		if cmd == nil {
+			t.Fatal("the job stopped without finishing")
+		}
+		msg, ok := cmd().(jobMsg)
+		if !ok {
+			t.Fatal("expected a job")
+		}
+		said = append(said, msg.lines...)
+		model, cmd = model.Update(msg)
+		if msg.done {
+			return model, strings.Join(said, "\n")
+		}
+	}
+	t.Fatal("the job never finished")
+	return nil, ""
 }
 
 // squash collapses runs of spaces so assertions check content, not padding.

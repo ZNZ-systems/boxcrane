@@ -1,13 +1,16 @@
 package containercli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -290,6 +293,43 @@ func (c *Client) Command(ctx context.Context, args []string) (string, error) {
 	}
 	output, err := c.runLong(ctx, args...)
 	return string(output), err
+}
+
+// Stream runs `container args...` and passes on each line of output, from both
+// streams, as it appears. Cancelling asks the CLI to stop before forcing it.
+func (c *Client) Stream(ctx context.Context, args []string, emit func(string)) error {
+	cmd := exec.CommandContext(ctx, c.binaryName(), args...)
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 3 * time.Second
+	reader, writer := io.Pipe()
+	cmd.Stdout, cmd.Stderr = writer, writer
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	finished := make(chan error, 1)
+	go func() {
+		err := cmd.Wait()
+		_ = writer.Close()
+		finished <- err
+	}()
+	last := ""
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	for scanner.Scan() {
+		if line := strings.TrimRight(scanner.Text(), " \r"); line != "" {
+			last = line
+			emit(line)
+		}
+	}
+	_, _ = io.Copy(io.Discard, reader) // a line longer than the buffer
+	err := <-finished
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil && last != "" {
+		return errors.New(strings.TrimPrefix(last, "Error: "))
+	}
+	return err
 }
 
 // CommandProcess builds an attachable `container <args>` command for custom

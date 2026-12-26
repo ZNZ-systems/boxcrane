@@ -136,10 +136,10 @@ func TestUpAndDown(t *testing.T) {
 	}
 	t.Chdir(dir)
 	o, _ := opstest.New()
-	if code, stdout, stderr := execute(t, o, "", "up"); code != 0 || stdout != "db: started\nweb: started\n" {
+	if code, stdout, stderr := execute(t, o, "", "up"); code != 0 || stdout != "db: starting\ndb: started\nweb: starting\nweb: started\n" {
 		t.Fatalf("up: %d %q %q", code, stdout, stderr)
 	}
-	if _, stdout, _ := execute(t, o, "", "up", "web"); stdout != "web: already running\n" {
+	if _, stdout, _ := execute(t, o, "", "up", "web"); stdout != "db: already running\nweb: already running\n" {
 		t.Fatalf("second up: %q", stdout)
 	}
 	if code, stdout, stderr := execute(t, o, "", "down"); code != 0 || stdout != "web: removed\ndb: removed\n" {

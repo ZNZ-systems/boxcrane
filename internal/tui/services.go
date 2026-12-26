@@ -5,6 +5,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/pzep1/lazycontainer/internal/compose"
 	"github.com/pzep1/lazycontainer/internal/containercli"
+	"strings"
 )
 
 // handleServiceKey owns the keys specific to the Services pane so the global
@@ -33,73 +34,82 @@ func (m Model) handleServiceKey(key string) (tea.Model, tea.Cmd, bool) {
 		return model, cmd, true
 	case "s":
 		model, cmd := m.serviceLifecycle("starting", "started", func(ctx context.Context, r compose.Runner, s compose.Service) error {
-			return r.StartService(ctx, s)
+			return r.Start(ctx, s)
 		})
 		return model, cmd, true
 	case "x":
 		model, cmd := m.serviceLifecycle("stopping", "stopped", func(ctx context.Context, r compose.Runner, s compose.Service) error {
-			return r.StopService(ctx, s)
+			return r.Stop(ctx, s)
 		})
 		return model, cmd, true
 	case "ctrl+r":
 		model, cmd := m.serviceLifecycle("restarting", "restarted", func(ctx context.Context, r compose.Runner, s compose.Service) error {
-			return r.RestartService(ctx, s)
+			return r.Restart(ctx, s)
 		})
 		return model, cmd, true
 	}
 	return m, nil, false
 }
 
-// composeRunner builds a typed runner that owns compose execution semantics
-// (idempotent teardown, surfaced bring-up errors) against the live client.
+// composeRunner acts on the project through the live client.
 func (m Model) composeRunner() compose.Runner {
-	return compose.Runner{Project: m.project, Exec: m.client.Command}
+	return compose.Runner{Project: m.project, Exec: m.client.Command, List: m.client.Containers, HostsDir: m.hostsDir}
 }
 
-// runComposeOp runs a typed compose operation in the background, reporting the
-// done message on success or surfacing the error.
-func (m Model) runComposeOp(done string, op func(context.Context, compose.Runner) error) tea.Cmd {
+// runCompose performs a project operation as a job, so image pulls and builds
+// can be watched.
+func (m Model) runCompose(title string, busy string, act func(context.Context, compose.Runner) error) (tea.Model, tea.Cmd) {
 	runner := m.composeRunner()
-	return func() tea.Msg {
-		if err := op(context.Background(), runner); err != nil {
-			return actionDoneMsg{err: err}
+	warnings := m.project.Warnings
+	return m.startJob(title, busy, func(ctx context.Context, emit func(string)) error {
+		for _, warning := range warnings {
+			emit("note: " + warning)
 		}
-		return actionDoneMsg{message: done}
-	}
+		runner.Progress = func(service string, step string) { emit(service + ": " + step) }
+		runner.Exec = func(ctx context.Context, args []string) (string, error) {
+			if args[0] == "exec" { // a health check, repeated until it passes
+				return m.client.Command(ctx, args)
+			}
+			var output []string
+			err := m.client.Stream(ctx, args, func(line string) {
+				output = append(output, line)
+				emit("  " + line)
+			})
+			return strings.Join(output, "\n"), err
+		}
+		return act(ctx, runner)
+	})
 }
+
 func (m Model) upServiceSelected() (tea.Model, tea.Cmd) {
 	service, ok := m.selectedService()
 	if !ok {
-		m.statusLine = m.emptyMessage(sectionFor(resourceServices))
 		return m, nil
 	}
-	m.busy = "bringing up " + service.Name
-	m.statusLine = m.busy
-	return m, m.runComposeOp("brought up "+service.Name, func(ctx context.Context, r compose.Runner) error {
-		return r.UpService(ctx, service)
+	return m.runCompose("Up "+service.Name, "bringing up "+service.Name, func(ctx context.Context, r compose.Runner) error {
+		return r.Up(ctx, service.Name)
 	})
 }
+
 func (m Model) upProjectSelected() (tea.Model, tea.Cmd) {
-	if m.active != resourceServices || len(m.project.Services) == 0 {
+	if len(m.project.Services) == 0 {
 		return m, nil
 	}
-	m.busy = "bringing up project " + m.project.Name
-	m.statusLine = m.busy
-	return m, m.runComposeOp("brought up project "+m.project.Name, func(ctx context.Context, r compose.Runner) error {
-		return r.UpAll(ctx)
+	return m.runCompose("Up "+m.project.Name, "bringing up "+m.project.Name, func(ctx context.Context, r compose.Runner) error {
+		return r.Up(ctx)
 	})
 }
+
 func (m Model) recreateServiceSelected() (tea.Model, tea.Cmd) {
 	service, ok := m.selectedService()
 	if !ok {
 		return m, nil
 	}
-	m.busy = "recreating " + service.Name
-	m.statusLine = m.busy
-	return m, m.runComposeOp("recreated "+service.Name, func(ctx context.Context, r compose.Runner) error {
-		return r.RecreateService(ctx, service)
+	return m.runCompose("Recreate "+service.Name, "recreating "+service.Name, func(ctx context.Context, r compose.Runner) error {
+		return r.Recreate(ctx, service)
 	})
 }
+
 func (m Model) downServiceSelected() (tea.Model, tea.Cmd) {
 	service, ok := m.selectedService()
 	if !ok {
@@ -108,7 +118,7 @@ func (m Model) downServiceSelected() (tea.Model, tea.Cmd) {
 	m.confirm = &pendingConfirm{
 		label: "Take service " + service.Name + " down (stop & remove)?",
 		run: func(ctx context.Context, m Model) (string, error) {
-			return "took down service " + service.Name, m.composeRunner().DownService(ctx, service)
+			return "took down service " + service.Name, m.composeRunner().Down(ctx, false, service.Name)
 		},
 	}
 	return m, nil
@@ -122,7 +132,7 @@ func (m Model) downProjectSelected() (tea.Model, tea.Cmd) {
 	m.confirm = &pendingConfirm{
 		label: "Take the whole project down (stop & remove all)?",
 		run: func(ctx context.Context, m Model) (string, error) {
-			return "took down project " + name, m.composeRunner().DownAll(ctx)
+			return "took down project " + name, m.composeRunner().Down(ctx, false)
 		},
 	}
 	return m, nil

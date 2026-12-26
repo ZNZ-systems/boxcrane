@@ -47,6 +47,8 @@ type Client interface {
 	Exec(context.Context, string, string) (string, error)
 	Top(context.Context, string) (string, error)
 	Command(context.Context, []string) (string, error)
+	// Stream runs a command and passes on each line of output as it appears.
+	Stream(context.Context, []string, func(string)) error
 	CommandProcess([]string) (*exec.Cmd, error)
 	MachineShellCommand(string) (*exec.Cmd, error)
 	CreateMachine(context.Context, string, string) error
@@ -216,6 +218,9 @@ type Options struct {
 	LoadProject func() (compose.Project, error)
 	// LoadActivity returns the commands agents ran in sandboxes, oldest first.
 	LoadActivity func() []ops.Activity
+	// HostsDir is where Compose projects keep the files that let services find
+	// each other by name.
+	HostsDir string
 	// Graphics describes what the terminal can draw.
 	Graphics Graphics
 	// StartInYard opens the Yard first.
@@ -312,6 +317,9 @@ type Model struct {
 	loadActivity    func() []ops.Activity
 	activity        []ops.Activity
 	graphics        Graphics
+	job             *job // the latest long-running operation, while it runs
+	jobCount        int
+	hostsDir        string
 	yard            *yard // nil unless the Yard is open
 	startInYard     bool
 	logsTail        int
@@ -414,6 +422,7 @@ func NewWithOptions(client Client, opts Options) Model {
 		loadProject:     opts.LoadProject,
 		loadActivity:    opts.LoadActivity,
 		graphics:        opts.Graphics,
+		hostsDir:        opts.HostsDir,
 		startInYard:     opts.StartInYard,
 		customCommands:  commands,
 		configPath:      opts.ConfigPath,
@@ -497,6 +506,8 @@ func (m Model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleStats(msg)
 	case statsTickMsg:
 		return m.handleStatsTick()
+	case jobMsg:
+		return m.handleJob(msg)
 	case yardTickMsg:
 		return m.handleYardTick(time.Time(msg))
 	case outputMsg:
@@ -690,6 +701,12 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	if keyRune(msg) == "/" {
 		return m.startFiltering(), nil
+	}
+
+	if m.job != nil && key == "x" && m.bufferKind == bufOutput && m.panelTitle == m.job.title {
+		m.job.cancel()
+		m.busy = "stopping"
+		return m, nil
 	}
 
 	// The Services pane owns a handful of keys (lifecycle, up/down, recreate);
@@ -1169,12 +1186,9 @@ func (m Model) pushSelectedImage() (tea.Model, tea.Cmd) {
 		m.statusLine = "push cancelled"
 		return m, nil
 	}
-	m.busy = "pushing " + reference
-	m.statusLine = "pushing " + reference
-	return m, func() tea.Msg {
-		body, err := m.client.PushImage(context.Background(), reference)
-		return outputMsg{title: "Push " + reference, body: commandOutputBody(body), err: err, refresh: true}
-	}
+	return m.startJob("Push "+reference, "pushing "+reference, func(ctx context.Context, emit func(string)) error {
+		return m.client.Stream(ctx, []string{"image", "push", "--progress", "plain", reference}, emit)
+	})
 }
 
 func (m Model) setDefaultMachine() (tea.Model, tea.Cmd) {

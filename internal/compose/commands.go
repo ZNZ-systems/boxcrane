@@ -1,162 +1,191 @@
 package compose
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
-// imageRef is the image a service runs: its explicit image, or — for a
-// build-only service — the project-scoped tag BuildArgs builds it as.
+const (
+	labelProject = "com.docker.compose.project"
+	labelService = "com.docker.compose.service"
+	// labelConfig fingerprints the options a container was created with, so a
+	// changed file recreates it and an unchanged one does not.
+	labelConfig = "dev.lazycontainer.compose.config"
+)
+
+// imageRef is the image a service runs: its own, or the tag its build gets.
 func (p Project) imageRef(service Service) string {
-	if image := strings.TrimSpace(service.Image); image != "" {
-		return image
+	if service.Image != "" {
+		return service.Image
 	}
 	return p.ContainerNameFor(service)
 }
 
-// needsBuild reports whether a service must be built before it can run (it has a
-// build context and no prebuilt image).
-func (s Service) needsBuild() bool {
-	return strings.TrimSpace(s.Image) == "" && strings.TrimSpace(s.Build) != ""
-}
-
-// BuildArgs returns the `container build` invocation for a service with a build
-// context, or nil when the service uses a prebuilt image.
+// BuildArgs returns the `container build` invocation for a service, or nil when
+// it uses a ready-made image.
 func (p Project) BuildArgs(service Service) []string {
-	if strings.TrimSpace(service.Build) == "" {
+	if service.Build == "" {
 		return nil
 	}
 	args := []string{"build", "--tag", p.imageRef(service)}
-	if dockerfile := strings.TrimSpace(service.Dockerfile); dockerfile != "" {
-		// Compose resolves `dockerfile` relative to `context`, but
-		// `container build --file` resolves relative to the working directory,
-		// so join them to point at the real file.
-		args = append(args, "--file", filepath.Join(service.Build, dockerfile))
+	if service.Dockerfile != "" {
+		// Compose looks for the file in the context, the CLI in the working
+		// directory.
+		file := service.Dockerfile
+		if !filepath.IsAbs(file) {
+			file = filepath.Join(service.Build, file)
+		}
+		args = append(args, "--file", file)
 	}
-	args = append(args, service.Build)
-	return args
+	if service.BuildTarget != "" {
+		args = append(args, "--target", service.BuildTarget)
+	}
+	for _, value := range service.BuildArgs {
+		args = append(args, "--build-arg", value)
+	}
+	return append(args, service.Build)
 }
 
-// RunArgs returns the `container run --detach` invocation that creates and
-// starts a service's container.
-func (p Project) RunArgs(service Service) []string {
+// RunArgs returns the `container run` invocation that creates and starts a
+// service's container. hosts is the file with its neighbours' addresses, if any.
+func (p Project) RunArgs(service Service, hosts string) []string {
 	args := []string{"run", "--detach", "--name", p.ContainerNameFor(service)}
-	for _, port := range service.Ports {
-		args = append(args, "--publish", port)
+	options := p.options(service)
+	sum := sha256.Sum256([]byte(strings.Join(options, "\x00")))
+	args = append(args,
+		"--label", labelProject+"="+p.Name,
+		"--label", labelService+"="+service.Name,
+		"--label", labelConfig+"="+hex.EncodeToString(sum[:8]),
+	)
+	if hosts != "" {
+		args = append(args, "--volume", hosts+":/etc/hosts:ro")
 	}
-	for _, env := range service.Environment {
-		args = append(args, "--env", env)
+	return append(args, options...)
+}
+
+// Fingerprint is the value of labelConfig a service would get now.
+func (p Project) Fingerprint(service Service) string {
+	sum := sha256.Sum256([]byte(strings.Join(p.options(service), "\x00")))
+	return hex.EncodeToString(sum[:8])
+}
+
+func (p Project) options(service Service) []string {
+	var args []string
+	each := func(flag string, values []string) {
+		for _, value := range values {
+			args = append(args, flag, value)
+		}
 	}
-	for _, file := range service.EnvFiles {
-		args = append(args, "--env-file", file)
+	one := func(flag string, value string) {
+		if value != "" {
+			args = append(args, flag, value)
+		}
 	}
-	for _, volume := range service.Volumes {
-		args = append(args, "--volume", volume)
+	if service.NetworkMode == "none" {
+		args = append(args, "--network", "none")
 	}
 	for _, network := range service.Networks {
-		args = append(args, "--network", network)
+		name := network
+		if known, ok := p.Networks[network]; ok {
+			name = known.Name
+		}
+		args = append(args, "--network", name)
+	}
+	each("--publish", service.Ports)
+	each("--env-file", service.EnvFiles)
+	each("--env", service.Environment)
+	each("--volume", service.Volumes)
+	each("--tmpfs", service.Tmpfs)
+	each("--label", service.Labels)
+	each("--dns", service.DNS)
+	each("--cap-add", service.CapAdd)
+	each("--cap-drop", service.CapDrop)
+	one("--workdir", service.WorkingDir)
+	one("--user", service.User)
+	one("--memory", service.Memory)
+	one("--shm-size", service.ShmSize)
+	one("--platform", service.Platform)
+	if service.CPUs > 0 {
+		args = append(args, "--cpus", strconv.Itoa(service.CPUs))
+	}
+	if service.Init {
+		args = append(args, "--init")
+	}
+	if service.ReadOnly {
+		args = append(args, "--read-only")
+	}
+	// The CLI takes one word as the entrypoint. The rest lead the arguments.
+	var leading []string
+	if len(service.Entrypoint) > 0 {
+		args = append(args, "--entrypoint", service.Entrypoint[0])
+		leading = service.Entrypoint[1:]
 	}
 	args = append(args, p.imageRef(service))
-	args = append(args, service.Command...)
-	return args
+	args = append(args, leading...)
+	return append(args, service.Command...)
 }
 
-// UpArgs returns the invocations to bring a single service up: build first when
-// the service has a build context and no image, then run --detach.
-func (p Project) UpArgs(service Service) [][]string {
-	var steps [][]string
-	if service.needsBuild() {
-		if build := p.BuildArgs(service); build != nil {
-			steps = append(steps, build)
-		}
-	}
-	steps = append(steps, p.RunArgs(service))
-	return steps
-}
-
-// DownArgs returns the invocations to take a single service down: stop then
-// force-remove its container.
-func (p Project) DownArgs(service Service) [][]string {
-	name := p.ContainerNameFor(service)
-	return [][]string{
-		{"stop", name},
-		{"delete", "--force", name},
-	}
-}
-
-// StartArgs / StopArgs start and stop an existing service container.
-func (p Project) StartArgs(service Service) []string {
-	return []string{"start", p.ContainerNameFor(service)}
-}
-
-func (p Project) StopArgs(service Service) []string {
-	return []string{"stop", p.ContainerNameFor(service)}
-}
-
-// RestartArgs stops then starts a service container (Apple has no native
-// restart verb).
-func (p Project) RestartArgs(service Service) [][]string {
-	name := p.ContainerNameFor(service)
-	return [][]string{
-		{"stop", name},
-		{"start", name},
-	}
-}
-
-// UpAll returns every invocation to bring the whole project up, services in
-// dependency order so a service's dependencies start first.
-func (p Project) UpAll() [][]string {
-	var steps [][]string
-	for _, service := range p.Ordered() {
-		steps = append(steps, p.UpArgs(service)...)
-	}
-	return steps
-}
-
-// DownAll returns every invocation to take the whole project down, in reverse
-// dependency order so dependents stop before their dependencies.
-func (p Project) DownAll() [][]string {
-	ordered := p.Ordered()
-	var steps [][]string
-	for i := len(ordered) - 1; i >= 0; i-- {
-		steps = append(steps, p.DownArgs(ordered[i])...)
-	}
-	return steps
-}
-
-// Ordered returns services topologically sorted by depends_on so
-// dependencies come first. It is stable (preserves file order among
-// independent services) and tolerant of cycles or unknown deps (it falls back
-// to file order rather than dropping a service).
+// Ordered returns the services with dependencies before dependents. Services
+// that do not depend on each other keep their order in the file, and a cycle is
+// broken rather than followed.
 func (p Project) Ordered() []Service {
-	index := make(map[string]int, len(p.Services))
-	for i, service := range p.Services {
-		index[service.Name] = i
-	}
-	visited := make(map[string]bool, len(p.Services))
-	onStack := make(map[string]bool, len(p.Services))
-	ordered := make([]Service, 0, len(p.Services))
-
+	visited := map[string]bool{}
+	var ordered []Service
 	var visit func(name string)
 	visit = func(name string) {
-		if visited[name] || onStack[name] {
-			return // already placed, or a cycle — break it
+		if visited[name] {
+			return
 		}
-		idx, ok := index[name]
-		if !ok {
-			return // dependency on an unknown service: ignore
-		}
-		onStack[name] = true
-		for _, dep := range p.Services[idx].DependsOn {
-			visit(dep)
-		}
-		onStack[name] = false
 		visited[name] = true
-		ordered = append(ordered, p.Services[idx])
+		service, ok := p.Service(name)
+		if !ok {
+			return
+		}
+		for _, dependency := range service.DependsOn {
+			visit(dependency)
+		}
+		ordered = append(ordered, service)
 	}
-
 	for _, service := range p.Services {
 		visit(service.Name)
 	}
 	return ordered
+}
+
+// Select returns the named services and everything they depend on, in start
+// order. Without names it returns all of them except those behind a profile.
+func (p Project) Select(names ...string) []Service {
+	wanted := map[string]bool{}
+	var want func(name string)
+	want = func(name string) {
+		if wanted[name] {
+			return
+		}
+		wanted[name] = true
+		if service, ok := p.Service(name); ok {
+			for _, dependency := range service.DependsOn {
+				want(dependency)
+			}
+		}
+	}
+	if len(names) == 0 {
+		for _, service := range p.Services {
+			if len(service.Profiles) == 0 {
+				want(service.Name)
+			}
+		}
+	}
+	for _, name := range names {
+		want(name)
+	}
+	var out []Service
+	for _, service := range p.Ordered() {
+		if wanted[service.Name] {
+			out = append(out, service)
+		}
+	}
+	return out
 }
