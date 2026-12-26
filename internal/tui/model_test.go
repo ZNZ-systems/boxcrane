@@ -11,8 +11,8 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/pzep1/lazycont/internal/compose"
-	"github.com/pzep1/lazycont/internal/containercli"
+	"github.com/pzep1/lazycontainer/internal/compose"
+	"github.com/pzep1/lazycontainer/internal/containercli"
 )
 
 type fakeClient struct {
@@ -1849,8 +1849,8 @@ func TestCustomCommandReportsMissingSelectedPlaceholder(t *testing.T) {
 		t.Fatalf("expected no command")
 	}
 	state := updated.(Model)
-	if state.statusLine != "custom command needs selected container" {
-		t.Fatalf("statusLine = %q", state.statusLine)
+	if state.promptNote != "this command needs a selected container" {
+		t.Fatalf("promptNote = %q", state.promptNote)
 	}
 	if len(client.commandArgs) != 0 {
 		t.Fatalf("command unexpectedly ran: %#v", client.commandArgs)
@@ -1987,8 +1987,8 @@ func TestInitStartsRefreshAndAutoRefreshTimer(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected batch init message, got %T", msg)
 	}
-	if len(batch) != 2 {
-		t.Fatalf("expected refresh and auto-refresh commands, got %d", len(batch))
+	if len(batch) != 4 {
+		t.Fatalf("expected refresh, stats and both timers, got %d commands", len(batch))
 	}
 }
 
@@ -1999,8 +1999,8 @@ func TestAutoRefreshTickRefreshesWhenIdleAndReschedules(t *testing.T) {
 	if cmd == nil {
 		t.Fatalf("expected auto-refresh batch command")
 	}
-	if updated.(Model).busy != "refreshing" {
-		t.Fatalf("expected refreshing busy state, got %q", updated.(Model).busy)
+	if !updated.(Model).refreshing || updated.(Model).busy != "" {
+		t.Fatalf("expected a silent background refresh, got busy %q", updated.(Model).busy)
 	}
 	msg := cmd()
 	batch, ok := msg.(tea.BatchMsg)
@@ -2505,15 +2505,15 @@ func TestCreateContainerStillAcceptsBareName(t *testing.T) {
 }
 
 func TestParseContainerLaunchInputRejectsUnknownAssignment(t *testing.T) {
-	if _, ok := parseContainerLaunchInput("name=web madeup=value"); ok {
+	if _, err := parseContainerLaunchInput("name=web madeup=value"); err == nil {
 		t.Fatalf("expected unknown launch assignment to be rejected")
 	}
 }
 
 func TestParseContainerLaunchInputKeepsProgressValue(t *testing.T) {
-	options, ok := parseContainerLaunchInput("--progress plain --name web")
-	if !ok {
-		t.Fatalf("expected launch options to parse")
+	options, err := parseContainerLaunchInput("--progress plain --name web")
+	if err != nil {
+		t.Fatalf("expected launch options to parse: %v", err)
 	}
 	wantFlags := []string{"--progress", "plain", "--name", "web"}
 	if !reflect.DeepEqual(options.Flags, wantFlags) {

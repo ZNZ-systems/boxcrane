@@ -6,7 +6,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"github.com/pzep1/lazycont/internal/appmeta"
+	"github.com/pzep1/lazycontainer/internal/appmeta"
 )
 
 // helpLines returns the grouped keybinding reference shown in the help overlay.

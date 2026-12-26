@@ -4,8 +4,8 @@ import (
 	"context"
 	"fmt"
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/pzep1/lazycont/internal/compose"
-	"github.com/pzep1/lazycont/internal/containercli"
+	"github.com/pzep1/lazycontainer/internal/compose"
+	"github.com/pzep1/lazycontainer/internal/containercli"
 )
 
 // handleServiceKey owns the keys specific to the Services pane so the global

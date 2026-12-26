@@ -6,7 +6,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/pzep1/lazycont/internal/containercli"
+	"github.com/pzep1/lazycontainer/internal/containercli"
 )
 
 func TestStartStreamReadsLinesInOrder(t *testing.T) {
@@ -26,7 +26,7 @@ func TestStartStreamReadsLinesInOrder(t *testing.T) {
 		if msg.done {
 			break
 		}
-		lines = append(lines, msg.line)
+		lines = append(lines, msg.lines...)
 		readCmd = readStream(msg.gen, stream.ch)
 	}
 

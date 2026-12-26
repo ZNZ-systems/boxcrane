@@ -8,7 +8,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 
-	"github.com/pzep1/lazycont/internal/containercli"
+	"github.com/pzep1/lazycontainer/internal/containercli"
 )
 
 func TestActionsMenuOpensAndDispatchesSelection(t *testing.T) {

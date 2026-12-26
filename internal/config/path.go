@@ -4,7 +4,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/pzep1/lazycont/internal/appmeta"
+	"github.com/pzep1/lazycontainer/internal/appmeta"
 )
 
 func configPath(dir, name string) string {

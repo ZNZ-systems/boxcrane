@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -13,9 +12,9 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
-	"github.com/pzep1/lazycont/internal/appmeta"
-	"github.com/pzep1/lazycont/internal/compose"
-	"github.com/pzep1/lazycont/internal/containercli"
+	"github.com/pzep1/lazycontainer/internal/appmeta"
+	"github.com/pzep1/lazycontainer/internal/compose"
+	"github.com/pzep1/lazycontainer/internal/containercli"
 )
 
 type Client interface {
@@ -277,10 +276,12 @@ type Model struct {
 	showHelp     bool
 	helpOffset   int
 	filter       string
-	filterInput  string
+	filterInput  lineInput
+	filterBefore string // restored when filtering is cancelled
 	filtering    bool
 	prompt       promptKind
-	promptInput  string
+	promptInput  lineInput
+	promptNote   string // validation error or completion candidates
 	promptTarget string
 
 	busy        string
@@ -290,6 +291,12 @@ type Model struct {
 	confirm     *pendingConfirm
 
 	autoRefresh     bool
+	refreshing      bool // a background refresh is in flight
+	refreshCount    int
+	refreshFailed   bool // m.err came from a refresh and clears on the next good one
+	statsInFlight   int
+	statsAt         time.Time
+	loaded          bool // the first snapshot has arrived
 	refreshInterval time.Duration
 	customCommands  []CustomCommand
 	configPath      string
@@ -303,31 +310,6 @@ type Model struct {
 	screenMode      screenMode
 	sidePanelWidth  float64
 	ignore          []string
-}
-
-type snapshotMsg struct {
-	system           containercli.SystemStatus
-	containers       []containercli.Container
-	images           []containercli.Image
-	volumes          []containercli.Volume
-	networks         []containercli.NetworkResource
-	machines         []containercli.Machine
-	registries       []containercli.RegistryLogin
-	builder          containercli.BuilderStatus
-	systemUsage      containercli.SystemDiskUsage
-	systemVersions   []containercli.SystemVersion
-	systemDNS        []containercli.SystemDNSDomain
-	systemProperties []containercli.SystemProperty
-	// systemDNSOK / systemPropsOK record whether the best-effort fetch
-	// succeeded, so a transient failure leaves the last-known values in place
-	// rather than blanking the System pane.
-	systemDNSOK   bool
-	systemPropsOK bool
-	project       compose.Project
-	projectErr    error
-	stats         []containercli.Stat
-	err           error
-	updated       time.Time
 }
 
 type outputMsg struct {
@@ -357,9 +339,6 @@ type configEditedMsg struct {
 	err  error
 }
 
-type autoRefreshMsg time.Time
-
-const defaultRefreshInterval = 5 * time.Second
 const maxStatHistorySamples = 120
 
 type statHistorySample struct {
@@ -472,7 +451,7 @@ func parseScreenMode(value string) screenMode {
 }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(m.refreshCmd(), m.autoRefreshCmd())
+	return tea.Batch(m.refreshCmd(), m.autoRefreshCmd(), m.statsCmd(), statsTickCmd())
 }
 
 func (m Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
@@ -482,39 +461,11 @@ func (m Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		return m, nil
 	case snapshotMsg:
-		m.busy = ""
-		m.system = msg.system
-		m.containers = msg.containers
-		m.images = msg.images
-		m.volumes = msg.volumes
-		m.networks = msg.networks
-		m.machines = msg.machines
-		m.registries = msg.registries
-		m.builder = msg.builder
-		m.systemUsage = msg.systemUsage
-		m.systemVersions = msg.systemVersions
-		// Keep the last-known DNS/properties when a best-effort fetch failed, so
-		// a transient error doesn't flicker the System pane to empty.
-		if msg.systemDNSOK {
-			m.systemDNS = msg.systemDNS
-		}
-		if msg.systemPropsOK {
-			m.systemProperties = msg.systemProperties
-		}
-		m.project = msg.project
-		m.projectErr = msg.projectErr
-		m.stats = msg.stats
-		m.recordStatHistory(msg.stats, msg.updated)
-		m.pruneStatHistory(msg.containers)
-		m.err = msg.err
-		m.lastUpdated = msg.updated
-		m.clampCursors()
-		if msg.err != nil {
-			m.statusLine = msg.err.Error()
-		} else {
-			m.statusLine = "refreshed"
-		}
-		return m, nil
+		return m.handleSnapshot(msg)
+	case statsMsg:
+		return m.handleStats(msg)
+	case statsTickMsg:
+		return m.handleStatsTick()
 	case outputMsg:
 		m.busy = ""
 		m.err = msg.err
@@ -544,7 +495,8 @@ func (m Model) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			// tab / log stream rather than stranding it on "Loading…".
 			m.busy = ""
 			m.statusLine = msg.err.Error()
-			return m, m.ensureMainPanelCmd()
+			cmd := m.ensureMainPanelCmd()
+			return m, cmd
 		}
 		m.busy = "refreshing"
 		m.bufferKind = bufNone
@@ -689,7 +641,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		if m.filter != "" {
 			m.filter = ""
-			m.filterInput = ""
+			m.filterInput = lineInput{}
 			m.clampCursors()
 			m.resetPanel()
 			m.statusLine = "filter cleared"
@@ -759,10 +711,10 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "u":
 		m.autoRefresh = !m.autoRefresh
 		if m.autoRefresh {
-			m.statusLine = "auto-refresh on"
+			m.statusLine = "live updates on"
 			return m, m.autoRefreshCmd()
 		}
-		m.statusLine = "auto-refresh off"
+		m.statusLine = "live updates paused"
 		return m, nil
 	case "o":
 		return m.openConfigSelected()
@@ -886,220 +838,6 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) startPullPrompt() Model {
-	m.prompt = promptPullImage
-	m.promptInput = ""
-	m.promptTarget = ""
-	m.statusLine = "pull image"
-	return m
-}
-
-func (m Model) startRunPrompt() (tea.Model, tea.Cmd) {
-	if m.active != resourceImages {
-		return m, nil
-	}
-	image, ok := m.selectedImage()
-	if !ok {
-		return m, nil
-	}
-	m.prompt = promptRunImage
-	m.promptInput = ""
-	m.promptTarget = image.Name()
-	m.statusLine = "run image " + image.Name()
-	return m, nil
-}
-
-func (m Model) startCreateContainerPrompt() (tea.Model, tea.Cmd) {
-	if m.active != resourceImages {
-		return m, nil
-	}
-	image, ok := m.selectedImage()
-	if !ok {
-		return m, nil
-	}
-	m.prompt = promptCreateContainer
-	m.promptInput = ""
-	m.promptTarget = image.Name()
-	m.statusLine = "create container from " + image.Name()
-	return m, nil
-}
-
-func (m Model) startBuildPrompt() Model {
-	m.prompt = promptBuildImage
-	m.promptInput = ""
-	m.promptTarget = ""
-	m.statusLine = "build image"
-	return m
-}
-
-func (m Model) startTagPrompt() (tea.Model, tea.Cmd) {
-	if m.active != resourceImages {
-		return m, nil
-	}
-	image, ok := m.selectedImage()
-	if !ok {
-		return m, nil
-	}
-	m.prompt = promptTagImage
-	m.promptInput = ""
-	m.promptTarget = image.Name()
-	m.statusLine = "tag image " + image.Name()
-	return m, nil
-}
-
-func (m Model) startSaveImagePrompt() (tea.Model, tea.Cmd) {
-	if m.active != resourceImages {
-		return m, nil
-	}
-	image, ok := m.selectedImage()
-	if !ok {
-		return m, nil
-	}
-	reference := image.Name()
-	m.prompt = promptSaveImage
-	m.promptInput = defaultImageArchivePath(reference)
-	m.promptTarget = reference
-	m.statusLine = "save image " + reference
-	return m, nil
-}
-
-func (m Model) startLoadImagePrompt() (tea.Model, tea.Cmd) {
-	if m.active != resourceImages {
-		return m, nil
-	}
-	m.prompt = promptLoadImage
-	m.promptInput = ""
-	m.promptTarget = ""
-	m.statusLine = "load image archive"
-	return m, nil
-}
-
-func (m Model) startRegistryLoginPrompt() (tea.Model, tea.Cmd) {
-	if m.active != resourceRegistries {
-		return m, nil
-	}
-	m.prompt = promptRegistryLogin
-	m.promptInput = ""
-	m.promptTarget = ""
-	m.statusLine = "registry login"
-	return m, nil
-}
-
-func (m Model) startCopyPrompt() (tea.Model, tea.Cmd) {
-	if m.active != resourceContainers {
-		return m, nil
-	}
-	container, ok := m.selectedContainer()
-	if !ok {
-		return m, nil
-	}
-	id := container.Name()
-	m.prompt = promptCopy
-	m.promptInput = ""
-	m.promptTarget = id
-	m.statusLine = "copy files for " + id
-	return m, nil
-}
-
-func (m Model) startExportPrompt() (tea.Model, tea.Cmd) {
-	if m.active != resourceContainers {
-		return m, nil
-	}
-	container, ok := m.selectedContainer()
-	if !ok {
-		return m, nil
-	}
-	id := container.Name()
-	m.prompt = promptExportContainer
-	m.promptInput = defaultContainerExportPath(id)
-	m.promptTarget = id
-	m.statusLine = "export container " + id
-	return m, nil
-}
-
-func (m Model) startExecPrompt() (tea.Model, tea.Cmd) {
-	if m.active != resourceContainers {
-		return m, nil
-	}
-	container, ok := m.selectedContainer()
-	if !ok {
-		return m, nil
-	}
-	id := container.Name()
-	if container.State() != "running" {
-		m.statusLine = "start " + id + " before running commands"
-		return m, nil
-	}
-	m.prompt = promptExecCommand
-	m.promptInput = ""
-	m.promptTarget = id
-	m.statusLine = "exec command in " + id
-	return m, nil
-}
-
-func (m Model) startContainerCommandPrompt() Model {
-	m.prompt = promptContainerCommand
-	m.promptInput = ""
-	m.promptTarget = ""
-	m.statusLine = "container command"
-	return m
-}
-
-func (m Model) startCustomCommandPrompt() (tea.Model, tea.Cmd) {
-	if len(m.customCommands) == 0 {
-		m.statusLine = "no custom commands configured"
-		return m, nil
-	}
-	m.prompt = promptCustomCommand
-	m.promptInput = ""
-	m.promptTarget = ""
-	m.statusLine = "custom command"
-	return m, nil
-}
-
-func (m Model) startCreateMachinePrompt() (tea.Model, tea.Cmd) {
-	if m.active != resourceMachines {
-		return m, nil
-	}
-	m.prompt = promptCreateMachine
-	m.promptInput = ""
-	m.promptTarget = ""
-	m.statusLine = "create machine"
-	return m, nil
-}
-
-func (m Model) startSetMachinePrompt() (tea.Model, tea.Cmd) {
-	if m.active != resourceMachines {
-		return m, nil
-	}
-	machine, ok := m.selectedMachine()
-	if !ok {
-		return m, nil
-	}
-	id := machine.Name()
-	m.prompt = promptSetMachine
-	m.promptInput = ""
-	m.promptTarget = id
-	m.statusLine = "configure machine " + id
-	return m, nil
-}
-
-func (m Model) startCreateResourcePrompt() (tea.Model, tea.Cmd) {
-	switch m.active {
-	case resourceVolumes:
-		m.prompt = promptCreateVolume
-		m.promptInput = ""
-		m.promptTarget = ""
-		m.statusLine = "create volume"
-	case resourceNetworks:
-		m.prompt = promptCreateNetwork
-		m.promptInput = ""
-		m.promptTarget = ""
-		m.statusLine = "create network"
-	}
-	return m, nil
-}
-
 // bootLogsSelected shows the VM boot logs for the selected container or
 // machine in the output buffer — an Apple-specific diagnostic since each
 // container/machine boots its own lightweight VM.
@@ -1159,755 +897,6 @@ func (m Model) containerBootLogsCmd(id string, lines int) tea.Cmd {
 	}
 }
 
-func (m Model) startFiltering() Model {
-	m.filtering = true
-	m.filterInput = m.filter
-	m.statusLine = "filtering"
-	return m
-}
-
-func keyRune(msg tea.KeyMsg) string {
-	if msg.Type != tea.KeyRunes {
-		return ""
-	}
-	return string(msg.Runes)
-}
-
-func (m Model) handleFilterKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
-	case "ctrl+c":
-		return m, tea.Quit
-	case "enter":
-		m.filtering = false
-		m.filter = strings.TrimSpace(m.filterInput)
-		m.clampCursors()
-		m.resetPanel()
-		if m.filter == "" {
-			m.statusLine = "filter cleared"
-		} else {
-			m.statusLine = "filter applied"
-		}
-		return m, nil
-	case "esc":
-		m.filtering = false
-		m.filterInput = m.filter
-		m.statusLine = "filter cancelled"
-		return m, nil
-	case "backspace", "ctrl+h":
-		if len(m.filterInput) > 0 {
-			m.filterInput = m.filterInput[:len(m.filterInput)-1]
-		}
-		return m, nil
-	case "ctrl+u":
-		m.filterInput = ""
-		return m, nil
-	}
-
-	if msg.Type == tea.KeyRunes {
-		m.filterInput += string(msg.Runes)
-	}
-	return m, nil
-}
-
-func (m Model) handlePromptKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch msg.String() {
-	case "ctrl+c":
-		return m, tea.Quit
-	case "enter":
-		return m.applyPrompt()
-	case "esc":
-		m.prompt = promptNone
-		m.promptInput = ""
-		m.promptTarget = ""
-		m.statusLine = "cancelled"
-		return m, nil
-	case "backspace", "ctrl+h":
-		if len(m.promptInput) > 0 {
-			m.promptInput = m.promptInput[:len(m.promptInput)-1]
-		}
-		return m, nil
-	case "ctrl+u":
-		m.promptInput = ""
-		return m, nil
-	}
-
-	if msg.Type == tea.KeyRunes {
-		m.promptInput += string(msg.Runes)
-	}
-	return m, nil
-}
-
-func (m Model) applyPrompt() (tea.Model, tea.Cmd) {
-	switch m.prompt {
-	case promptPullImage:
-		reference := strings.TrimSpace(m.promptInput)
-		m.prompt = promptNone
-		m.promptInput = ""
-		if reference == "" {
-			m.statusLine = "pull cancelled"
-			return m, nil
-		}
-		m.busy = "pulling " + reference
-		m.statusLine = "pulling " + reference
-		return m, func() tea.Msg {
-			body, err := m.client.PullImage(context.Background(), reference)
-			return outputMsg{title: "Pull " + reference, body: commandOutputBody(body), err: err, refresh: true}
-		}
-	case promptRunImage:
-		image := m.promptTarget
-		options, ok := parseContainerLaunchInput(m.promptInput)
-		m.prompt = promptNone
-		m.promptInput = ""
-		m.promptTarget = ""
-		if strings.TrimSpace(image) == "" || !ok {
-			m.statusLine = "run cancelled"
-			return m, nil
-		}
-		m.busy = "running " + image
-		m.statusLine = "running " + image
-		return m, func() tea.Msg {
-			err := m.client.RunImage(context.Background(), image, options)
-			message := "started container from " + image
-			if name := containerLaunchName(options); name != "" {
-				message = "started " + name
-			}
-			return actionDoneMsg{message: message, err: err}
-		}
-	case promptCreateContainer:
-		image := m.promptTarget
-		options, ok := parseContainerLaunchInput(m.promptInput)
-		m.prompt = promptNone
-		m.promptInput = ""
-		m.promptTarget = ""
-		if strings.TrimSpace(image) == "" || !ok {
-			m.statusLine = "container create cancelled"
-			return m, nil
-		}
-		m.busy = "creating container from " + image
-		m.statusLine = "creating container from " + image
-		return m, func() tea.Msg {
-			err := m.client.CreateContainer(context.Background(), image, options)
-			message := "created container from " + image
-			if name := containerLaunchName(options); name != "" {
-				message = "created container " + name
-			}
-			return actionDoneMsg{message: message, err: err}
-		}
-	case promptBuildImage:
-		tag, contextDir := parseBuildImageInput(m.promptInput)
-		m.prompt = promptNone
-		m.promptInput = ""
-		m.promptTarget = ""
-		if tag == "" {
-			m.statusLine = "build cancelled"
-			return m, nil
-		}
-		m.busy = "building " + tag
-		m.statusLine = "building " + tag
-		return m, func() tea.Msg {
-			body, err := m.client.BuildImage(context.Background(), tag, contextDir)
-			return outputMsg{title: "Build " + tag, body: commandOutputBody(body), err: err, refresh: true}
-		}
-	case promptTagImage:
-		source := m.promptTarget
-		target := strings.TrimSpace(m.promptInput)
-		m.prompt = promptNone
-		m.promptInput = ""
-		m.promptTarget = ""
-		if strings.TrimSpace(source) == "" || target == "" {
-			m.statusLine = "tag cancelled"
-			return m, nil
-		}
-		m.busy = "tagging " + source
-		m.statusLine = "tagging " + source
-		return m, func() tea.Msg {
-			err := m.client.TagImage(context.Background(), source, target)
-			return actionDoneMsg{message: "tagged image " + target, err: err}
-		}
-	case promptCopy:
-		container := m.promptTarget
-		source, destination, ok := parseCopyInput(m.promptInput, container)
-		m.prompt = promptNone
-		m.promptInput = ""
-		m.promptTarget = ""
-		if strings.TrimSpace(container) == "" || !ok {
-			m.statusLine = "copy cancelled"
-			return m, nil
-		}
-		m.busy = "copying files for " + container
-		m.statusLine = "copying files for " + container
-		return m, func() tea.Msg {
-			err := m.client.Copy(context.Background(), source, destination)
-			return actionDoneMsg{message: "copied files for " + container, err: err}
-		}
-	case promptExportContainer:
-		container := m.promptTarget
-		outputPath := strings.TrimSpace(m.promptInput)
-		m.prompt = promptNone
-		m.promptInput = ""
-		m.promptTarget = ""
-		if strings.TrimSpace(container) == "" || outputPath == "" {
-			m.statusLine = "export cancelled"
-			return m, nil
-		}
-		m.busy = "exporting " + container
-		m.statusLine = "exporting " + container
-		return m, func() tea.Msg {
-			err := m.client.ExportContainer(context.Background(), container, outputPath)
-			return actionDoneMsg{message: "exported " + container + " to " + outputPath, err: err}
-		}
-	case promptExecCommand:
-		container := m.promptTarget
-		command := strings.TrimSpace(m.promptInput)
-		m.prompt = promptNone
-		m.promptInput = ""
-		m.promptTarget = ""
-		if strings.TrimSpace(container) == "" || command == "" {
-			m.statusLine = "exec cancelled"
-			return m, nil
-		}
-		m.busy = "running command in " + container
-		m.statusLine = "running command in " + container
-		return m, func() tea.Msg {
-			body, err := m.client.Exec(context.Background(), container, command)
-			if strings.TrimSpace(body) == "" && err == nil {
-				body = "Command completed with no output."
-			}
-			return outputMsg{title: "Exec " + container, body: body, err: err}
-		}
-	case promptContainerCommand:
-		input := m.promptInput
-		args, ok := splitPromptArgs(input)
-		m.prompt = promptNone
-		m.promptInput = ""
-		m.promptTarget = ""
-		if !ok || len(args) == 0 {
-			m.statusLine = "container command cancelled"
-			return m, nil
-		}
-		title := "container " + strings.Join(args, " ")
-		m.busy = "running " + title
-		m.statusLine = "running " + title
-		return m, func() tea.Msg {
-			body, err := m.client.Command(context.Background(), args)
-			if strings.TrimSpace(body) == "" && err == nil {
-				body = "Command completed with no output."
-			}
-			return outputMsg{title: title, body: body, err: err}
-		}
-	case promptCustomCommand:
-		input := m.promptInput
-		m.prompt = promptNone
-		m.promptInput = ""
-		m.promptTarget = ""
-		command, ok := m.customCommandByInput(input)
-		if !ok {
-			m.statusLine = "custom command not found"
-			return m, nil
-		}
-		title := "Custom " + command.Name
-		args, missing, ok := m.expandCustomCommandArgs(command.Args)
-		if !ok {
-			m.statusLine = "custom command needs selected " + missing
-			return m, nil
-		}
-		m.busy = "running " + title
-		m.statusLine = "running " + title
-		if command.Attach {
-			cmd, err := m.client.CommandProcess(args)
-			if err != nil {
-				m.busy = ""
-				m.err = err
-				m.statusLine = err.Error()
-				return m, nil
-			}
-			return m, tea.ExecProcess(cmd, func(err error) tea.Msg {
-				return actionDoneMsg{message: "ran " + title, err: err}
-			})
-		}
-		return m, func() tea.Msg {
-			body, err := m.client.Command(context.Background(), args)
-			return outputMsg{title: title, body: commandOutputBody(body), err: err}
-		}
-	case promptSaveImage:
-		reference := m.promptTarget
-		outputPath := strings.TrimSpace(m.promptInput)
-		m.prompt = promptNone
-		m.promptInput = ""
-		m.promptTarget = ""
-		if strings.TrimSpace(reference) == "" || outputPath == "" {
-			m.statusLine = "image save cancelled"
-			return m, nil
-		}
-		m.busy = "saving image " + reference
-		m.statusLine = "saving image " + reference
-		return m, func() tea.Msg {
-			body, err := m.client.SaveImage(context.Background(), reference, outputPath)
-			return outputMsg{title: "Save " + reference, body: commandOutputBody(body), err: err, refresh: true}
-		}
-	case promptLoadImage:
-		inputPath := strings.TrimSpace(m.promptInput)
-		m.prompt = promptNone
-		m.promptInput = ""
-		m.promptTarget = ""
-		if inputPath == "" {
-			m.statusLine = "image load cancelled"
-			return m, nil
-		}
-		m.busy = "loading image archive"
-		m.statusLine = "loading image archive"
-		return m, func() tea.Msg {
-			body, err := m.client.LoadImage(context.Background(), inputPath)
-			return outputMsg{title: "Load " + inputPath, body: commandOutputBody(body), err: err, refresh: true}
-		}
-	case promptRegistryLogin:
-		server, username, ok := parseRegistryLoginInput(m.promptInput)
-		m.prompt = promptNone
-		m.promptInput = ""
-		m.promptTarget = ""
-		if !ok {
-			m.statusLine = "registry login cancelled"
-			return m, nil
-		}
-		cmd, err := m.client.RegistryLoginCommand(server, username)
-		if err != nil {
-			m.err = err
-			m.statusLine = err.Error()
-			return m, nil
-		}
-		m.busy = "logging in to registry " + server
-		m.statusLine = "logging in to registry " + server
-		return m, tea.ExecProcess(cmd, func(err error) tea.Msg {
-			return actionDoneMsg{message: "logged in registry " + server, err: err}
-		})
-	case promptCreateVolume:
-		name, size, ok := parseCreateResourceInput(m.promptInput)
-		m.prompt = promptNone
-		m.promptInput = ""
-		m.promptTarget = ""
-		if !ok {
-			m.statusLine = "volume create cancelled"
-			return m, nil
-		}
-		m.busy = "creating volume " + name
-		m.statusLine = "creating volume " + name
-		return m, func() tea.Msg {
-			err := m.client.CreateVolume(context.Background(), name, size)
-			return actionDoneMsg{message: "created volume " + name, err: err}
-		}
-	case promptCreateNetwork:
-		name, subnet, ok := parseCreateResourceInput(m.promptInput)
-		m.prompt = promptNone
-		m.promptInput = ""
-		m.promptTarget = ""
-		if !ok {
-			m.statusLine = "network create cancelled"
-			return m, nil
-		}
-		m.busy = "creating network " + name
-		m.statusLine = "creating network " + name
-		return m, func() tea.Msg {
-			err := m.client.CreateNetwork(context.Background(), name, subnet)
-			return actionDoneMsg{message: "created network " + name, err: err}
-		}
-	case promptCreateMachine:
-		image, name, ok := parseCreateMachineInput(m.promptInput)
-		m.prompt = promptNone
-		m.promptInput = ""
-		m.promptTarget = ""
-		if !ok {
-			m.statusLine = "machine create cancelled"
-			return m, nil
-		}
-		m.busy = "creating machine"
-		m.statusLine = "creating machine from " + image
-		return m, func() tea.Msg {
-			err := m.client.CreateMachine(context.Background(), image, name)
-			message := "created machine from " + image
-			if name != "" {
-				message = "created machine " + name
-			}
-			return actionDoneMsg{message: message, err: err}
-		}
-	case promptSetMachine:
-		machine := m.promptTarget
-		settings := parseMachineSettingsInput(m.promptInput)
-		m.prompt = promptNone
-		m.promptInput = ""
-		m.promptTarget = ""
-		if strings.TrimSpace(machine) == "" || len(settings) == 0 {
-			m.statusLine = "machine configure cancelled"
-			return m, nil
-		}
-		m.busy = "configuring machine " + machine
-		m.statusLine = "configuring machine " + machine
-		return m, func() tea.Msg {
-			err := m.client.SetMachine(context.Background(), machine, settings)
-			return actionDoneMsg{message: "configured machine " + machine, err: err}
-		}
-	default:
-		return m, nil
-	}
-}
-
-func parseBuildImageInput(input string) (string, string) {
-	trimmed := strings.TrimSpace(input)
-	fields := strings.Fields(trimmed)
-	if len(fields) == 0 {
-		return "", ""
-	}
-	tag := fields[0]
-	contextDir := strings.TrimSpace(strings.TrimPrefix(trimmed, tag))
-	if contextDir == "" {
-		contextDir = "."
-	}
-	return tag, contextDir
-}
-
-func parseContainerLaunchInput(input string) (containercli.ContainerLaunchOptions, bool) {
-	tokens, ok := splitPromptArgs(input)
-	if !ok {
-		return containercli.ContainerLaunchOptions{}, false
-	}
-	options := containercli.ContainerLaunchOptions{}
-	for idx := 0; idx < len(tokens); idx++ {
-		token := tokens[idx]
-		if token == "--" {
-			options.Arguments = append(options.Arguments, tokens[idx+1:]...)
-			return options, true
-		}
-		if name, value, ok := splitLaunchAssignment(token); ok {
-			if name == "name" {
-				options.Name = value
-				continue
-			}
-			if flag, ok := launchAssignmentFlag(name); ok {
-				options.Flags = append(options.Flags, flag, value)
-				continue
-			}
-		}
-		if strings.Contains(token, "=") && !strings.HasPrefix(token, "-") {
-			return containercli.ContainerLaunchOptions{}, false
-		}
-		if flag, ok := launchBooleanFlag(token); ok {
-			options.Flags = append(options.Flags, flag)
-			continue
-		}
-		if launchFlagNeedsValue(token) {
-			if idx+1 >= len(tokens) || tokens[idx+1] == "--" {
-				return containercli.ContainerLaunchOptions{}, false
-			}
-			options.Flags = append(options.Flags, token, tokens[idx+1])
-			idx++
-			continue
-		}
-		if strings.HasPrefix(token, "-") {
-			options.Flags = append(options.Flags, token)
-			continue
-		}
-		if options.Name == "" {
-			options.Name = token
-			continue
-		}
-		return containercli.ContainerLaunchOptions{}, false
-	}
-	return options, true
-}
-
-func splitPromptArgs(input string) ([]string, bool) {
-	var tokens []string
-	var current strings.Builder
-	var quote rune
-	escaped := false
-	inToken := false
-
-	for _, r := range input {
-		if escaped {
-			current.WriteRune(r)
-			escaped = false
-			inToken = true
-			continue
-		}
-		if r == '\\' {
-			escaped = true
-			inToken = true
-			continue
-		}
-		if quote != 0 {
-			if r == quote {
-				quote = 0
-				continue
-			}
-			current.WriteRune(r)
-			inToken = true
-			continue
-		}
-		switch r {
-		case '\'', '"':
-			quote = r
-			inToken = true
-		case ' ', '\t', '\n', '\r':
-			if inToken {
-				tokens = append(tokens, current.String())
-				current.Reset()
-				inToken = false
-			}
-		default:
-			current.WriteRune(r)
-			inToken = true
-		}
-	}
-	if escaped {
-		current.WriteRune('\\')
-	}
-	if quote != 0 {
-		return nil, false
-	}
-	if inToken {
-		tokens = append(tokens, current.String())
-	}
-	return tokens, true
-}
-
-func splitLaunchAssignment(token string) (string, string, bool) {
-	if strings.HasPrefix(token, "-") {
-		return "", "", false
-	}
-	name, value, ok := strings.Cut(token, "=")
-	if !ok || strings.TrimSpace(name) == "" || strings.TrimSpace(value) == "" {
-		return "", "", false
-	}
-	return strings.ToLower(strings.TrimSpace(name)), value, true
-}
-
-func launchAssignmentFlag(name string) (string, bool) {
-	flags := map[string]string{
-		"a":                        "--arch",
-		"arch":                     "--arch",
-		"c":                        "--cpus",
-		"cap-add":                  "--cap-add",
-		"cap-drop":                 "--cap-drop",
-		"cidfile":                  "--cidfile",
-		"cpus":                     "--cpus",
-		"cwd":                      "--workdir",
-		"dns":                      "--dns",
-		"dns-domain":               "--dns-domain",
-		"dns-option":               "--dns-option",
-		"dns-search":               "--dns-search",
-		"e":                        "--env",
-		"entrypoint":               "--entrypoint",
-		"env":                      "--env",
-		"env-file":                 "--env-file",
-		"gid":                      "--gid",
-		"init-image":               "--init-image",
-		"k":                        "--kernel",
-		"kernel":                   "--kernel",
-		"l":                        "--label",
-		"label":                    "--label",
-		"m":                        "--memory",
-		"max-concurrent-downloads": "--max-concurrent-downloads",
-		"memory":                   "--memory",
-		"mount":                    "--mount",
-		"network":                  "--network",
-		"os":                       "--os",
-		"p":                        "--publish",
-		"platform":                 "--platform",
-		"progress":                 "--progress",
-		"publish":                  "--publish",
-		"publish-socket":           "--publish-socket",
-		"runtime":                  "--runtime",
-		"scheme":                   "--scheme",
-		"shm-size":                 "--shm-size",
-		"tmpfs":                    "--tmpfs",
-		"u":                        "--user",
-		"uid":                      "--uid",
-		"ulimit":                   "--ulimit",
-		"user":                     "--user",
-		"v":                        "--volume",
-		"volume":                   "--volume",
-		"w":                        "--workdir",
-		"workdir":                  "--workdir",
-	}
-	flag, ok := flags[name]
-	return flag, ok
-}
-
-func launchBooleanFlag(token string) (string, bool) {
-	flags := map[string]string{
-		"detach":         "--detach",
-		"init":           "--init",
-		"interactive":    "--interactive",
-		"no-dns":         "--no-dns",
-		"read-only":      "--read-only",
-		"remove":         "--remove",
-		"rm":             "--rm",
-		"rosetta":        "--rosetta",
-		"ssh":            "--ssh",
-		"tty":            "--tty",
-		"virtualization": "--virtualization",
-	}
-	flag, ok := flags[strings.ToLower(token)]
-	return flag, ok
-}
-
-func launchFlagNeedsValue(token string) bool {
-	if strings.Contains(token, "=") {
-		return false
-	}
-	flags := map[string]struct{}{
-		"-a":                         {},
-		"-c":                         {},
-		"-e":                         {},
-		"-k":                         {},
-		"-l":                         {},
-		"-m":                         {},
-		"-p":                         {},
-		"-u":                         {},
-		"-v":                         {},
-		"-w":                         {},
-		"--arch":                     {},
-		"--cap-add":                  {},
-		"--cap-drop":                 {},
-		"--cidfile":                  {},
-		"--cpus":                     {},
-		"--cwd":                      {},
-		"--dns":                      {},
-		"--dns-domain":               {},
-		"--dns-option":               {},
-		"--dns-search":               {},
-		"--entrypoint":               {},
-		"--env":                      {},
-		"--env-file":                 {},
-		"--gid":                      {},
-		"--init-image":               {},
-		"--kernel":                   {},
-		"--label":                    {},
-		"--max-concurrent-downloads": {},
-		"--memory":                   {},
-		"--mount":                    {},
-		"--name":                     {},
-		"--network":                  {},
-		"--os":                       {},
-		"--platform":                 {},
-		"--progress":                 {},
-		"--publish":                  {},
-		"--publish-socket":           {},
-		"--runtime":                  {},
-		"--scheme":                   {},
-		"--shm-size":                 {},
-		"--tmpfs":                    {},
-		"--uid":                      {},
-		"--ulimit":                   {},
-		"--user":                     {},
-		"--volume":                   {},
-		"--workdir":                  {},
-	}
-	_, ok := flags[token]
-	return ok
-}
-
-func containerLaunchName(options containercli.ContainerLaunchOptions) string {
-	for idx, flag := range options.Flags {
-		if flag == "--name" && idx+1 < len(options.Flags) {
-			return strings.TrimSpace(options.Flags[idx+1])
-		}
-		if strings.HasPrefix(flag, "--name=") {
-			return strings.TrimSpace(strings.TrimPrefix(flag, "--name="))
-		}
-	}
-	if strings.TrimSpace(options.Name) != "" {
-		return strings.TrimSpace(options.Name)
-	}
-	return ""
-}
-
-func parseCopyInput(input string, container string) (string, string, bool) {
-	fields := strings.Fields(strings.TrimSpace(input))
-	if len(fields) != 2 || strings.TrimSpace(container) == "" {
-		return "", "", false
-	}
-	return expandSelectedContainerPath(fields[0], container), expandSelectedContainerPath(fields[1], container), true
-}
-
-func expandSelectedContainerPath(path string, container string) string {
-	if strings.HasPrefix(path, ":") {
-		return strings.TrimSpace(container) + path
-	}
-	return path
-}
-
-func parseCreateMachineInput(input string) (string, string, bool) {
-	fields := strings.Fields(strings.TrimSpace(input))
-	if len(fields) == 0 || len(fields) > 2 {
-		return "", "", false
-	}
-	name := ""
-	if len(fields) == 2 {
-		name = fields[1]
-	}
-	return fields[0], name, true
-}
-
-func parseCreateResourceInput(input string) (string, string, bool) {
-	fields := strings.Fields(strings.TrimSpace(input))
-	if len(fields) == 0 || len(fields) > 2 {
-		return "", "", false
-	}
-	option := ""
-	if len(fields) == 2 {
-		option = fields[1]
-	}
-	return fields[0], option, true
-}
-
-func parseMachineSettingsInput(input string) []string {
-	fields := strings.Fields(strings.TrimSpace(input))
-	settings := make([]string, 0, len(fields))
-	for _, field := range fields {
-		if strings.Contains(field, "=") {
-			settings = append(settings, field)
-		}
-	}
-	return settings
-}
-
-func parseRegistryLoginInput(input string) (string, string, bool) {
-	fields := strings.Fields(strings.TrimSpace(input))
-	if len(fields) == 0 || len(fields) > 2 {
-		return "", "", false
-	}
-	username := ""
-	if len(fields) == 2 {
-		username = fields[1]
-	}
-	return fields[0], username, true
-}
-
-func defaultContainerExportPath(id string) string {
-	name := strings.TrimSpace(id)
-	if name == "" {
-		return "container.tar"
-	}
-	replacer := strings.NewReplacer("/", "_", "\\", "_", ":", "_", " ", "_")
-	return replacer.Replace(name) + ".tar"
-}
-
-func defaultImageArchivePath(reference string) string {
-	name := strings.TrimSpace(reference)
-	if name == "" {
-		return "image.tar"
-	}
-	replacer := strings.NewReplacer("/", "_", "\\", "_", ":", "_", " ", "_", "@", "_")
-	return replacer.Replace(name) + ".tar"
-}
-
-func commandOutputBody(body string) string {
-	if strings.TrimSpace(body) == "" {
-		return "Command completed with no output."
-	}
-	return body
-}
-
 func (m Model) handleConfirmKey(key string) (tea.Model, tea.Cmd) {
 	switch key {
 	case "y", "Y", "enter":
@@ -1921,150 +910,6 @@ func (m Model) handleConfirmKey(key string) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	return m, nil
-}
-
-func (m Model) refreshCmd() tea.Cmd {
-	return func() tea.Msg {
-		ctx := context.Background()
-		var errs []error
-		msg := snapshotMsg{updated: time.Now()}
-
-		if status, err := m.client.SystemStatus(ctx); err != nil {
-			errs = append(errs, err)
-		} else {
-			msg.system = status
-		}
-		if usage, err := m.client.SystemDiskUsage(ctx); err != nil {
-			errs = append(errs, err)
-		} else {
-			msg.systemUsage = usage
-		}
-		if versions, err := m.client.SystemVersion(ctx); err != nil {
-			errs = append(errs, err)
-		} else {
-			msg.systemVersions = versions
-		}
-		// DNS domains and system properties are best-effort: they are newer
-		// subcommands, so an error (older CLI) must not surface as a failure. The
-		// OK flags let the snapshot handler keep the last-known values on a
-		// transient error instead of clobbering them with an empty slice.
-		if domains, err := m.client.SystemDNS(ctx); err == nil {
-			msg.systemDNS = domains
-			msg.systemDNSOK = true
-		}
-		if properties, err := m.client.SystemProperties(ctx); err == nil {
-			msg.systemProperties = properties
-			msg.systemPropsOK = true
-		}
-		// Re-read the Compose file each refresh so edits apply live.
-		if m.loadProject != nil {
-			msg.project, msg.projectErr = m.loadProject()
-		}
-		if containers, err := m.client.Containers(ctx); err != nil {
-			errs = append(errs, err)
-		} else {
-			sort.Slice(containers, func(i, j int) bool {
-				if containers[i].State() == containers[j].State() {
-					return containers[i].Name() < containers[j].Name()
-				}
-				return containers[i].State() == "running"
-			})
-			msg.containers = containers
-		}
-		if images, err := m.client.Images(ctx); err != nil {
-			errs = append(errs, err)
-		} else {
-			sort.Slice(images, func(i, j int) bool {
-				return images[i].Name() < images[j].Name()
-			})
-			msg.images = images
-		}
-		if volumes, err := m.client.Volumes(ctx); err != nil {
-			errs = append(errs, err)
-		} else {
-			sort.Slice(volumes, func(i, j int) bool {
-				return volumes[i].Name() < volumes[j].Name()
-			})
-			msg.volumes = volumes
-		}
-		if networks, err := m.client.Networks(ctx); err != nil {
-			errs = append(errs, err)
-		} else {
-			sort.Slice(networks, func(i, j int) bool {
-				return networks[i].Name() < networks[j].Name()
-			})
-			msg.networks = networks
-		}
-		if machines, err := m.client.Machines(ctx); err != nil {
-			errs = append(errs, err)
-		} else {
-			sort.Slice(machines, func(i, j int) bool {
-				if machines[i].Default != machines[j].Default {
-					return machines[i].Default
-				}
-				if machines[i].State() != machines[j].State() {
-					return machines[i].State() == "running"
-				}
-				return machines[i].Name() < machines[j].Name()
-			})
-			msg.machines = machines
-		}
-		if registries, err := m.client.Registries(ctx); err != nil {
-			errs = append(errs, err)
-		} else {
-			sort.Slice(registries, func(i, j int) bool {
-				return registries[i].Name() < registries[j].Name()
-			})
-			msg.registries = registries
-		}
-		if builder, err := m.client.BuilderStatus(ctx); err != nil {
-			errs = append(errs, err)
-		} else {
-			msg.builder = builder
-		}
-		if stats, err := m.client.Stats(ctx); err == nil {
-			msg.stats = stats
-		}
-		msg.err = joinErrors(errs)
-		return msg
-	}
-}
-
-func (m Model) autoRefreshCmd() tea.Cmd {
-	if !m.autoRefresh {
-		return nil
-	}
-	interval := m.refreshInterval
-	if interval <= 0 {
-		interval = defaultRefreshInterval
-	}
-	return tea.Tick(interval, func(t time.Time) tea.Msg {
-		return autoRefreshMsg(t)
-	})
-}
-
-func (m Model) refreshWithActiveTab(nextTick tea.Cmd) tea.Cmd {
-	cmds := []tea.Cmd{m.refreshCmd()}
-	if cmd := m.forceFetchActiveTabCmd(); cmd != nil {
-		cmds = append(cmds, cmd)
-	}
-	if nextTick != nil {
-		cmds = append(cmds, nextTick)
-	}
-	return tea.Batch(cmds...)
-}
-
-func (m Model) handleAutoRefresh() (tea.Model, tea.Cmd) {
-	nextTick := m.autoRefreshCmd()
-	if !m.autoRefresh {
-		return m, nil
-	}
-	if m.busy != "" || m.confirm != nil || m.prompt != promptNone || m.filtering {
-		return m, nextTick
-	}
-	m.busy = "refreshing"
-	m.statusLine = "auto refreshing"
-	return m, m.refreshWithActiveTab(nextTick)
 }
 
 // inspectSelected jumps the main panel to the Inspect tab (falling back to the
@@ -2599,13 +1444,20 @@ func (m Model) View() string {
 	if m.showHelp {
 		return m.renderHelpOverlay()
 	}
-	if m.menu != nil {
-		return m.renderMenuOverlay()
+	screen := m.renderScreen()
+	switch {
+	case m.menu != nil:
+		return m.renderMenuOverlay(screen)
+	case m.bulkMenu != nil:
+		return m.renderBulkMenuOverlay(screen)
+	case m.prompt != promptNone:
+		return m.renderPrompt(screen)
 	}
-	if m.bulkMenu != nil {
-		return m.renderBulkMenuOverlay()
-	}
+	return screen
+}
 
+// renderScreen draws the main two-pane screen without any popup.
+func (m Model) renderScreen() string {
 	top := m.renderTopBar()
 	footer := m.renderFooter()
 	overview := m.renderOverview()
@@ -2673,15 +1525,10 @@ func (m Model) fleetStats() (cpuMean float64, memTotal float64, n int) {
 // the top bar and the body. It returns "" when the terminal is too short or an
 // overlay is open, so callers can omit the row and reclaim its height.
 func (m Model) renderOverview() string {
-	if m.width < 60 || m.height < 18 || m.menu != nil || m.showHelp {
+	if m.width < 60 || m.height < 18 || m.showHelp {
 		return ""
 	}
-	running := 0
-	for _, c := range m.containers {
-		if c.State() == "running" {
-			running++
-		}
-	}
+	running := m.runningCount()
 	segs := []string{
 		fmt.Sprintf("%d ctr (%d up)", len(m.containers), running),
 		fmt.Sprintf("%d img", len(m.images)),
@@ -2703,6 +1550,7 @@ func applyTheme(border string, activeColor string, selectedBg string) {
 	if b, ok := borderForName(border); ok {
 		panelStyle = panelStyle.Border(b)
 		activePanelStyle = panelStyle.BorderForeground(colorActive)
+		popupStyle = popupStyle.Border(b)
 	}
 	if strings.TrimSpace(activeColor) != "" {
 		colorActive = lipgloss.Color(activeColor)
@@ -2711,6 +1559,7 @@ func applyTheme(border string, activeColor string, selectedBg string) {
 		sidebarBarStyle = sidebarBarStyle.Foreground(colorActive)
 		sidebarActiveStyle = sidebarActiveStyle.Foreground(colorActive)
 		keyHintStyle = keyHintStyle.Foreground(colorActive)
+		popupStyle = popupStyle.BorderForeground(colorActive)
 	}
 	if strings.TrimSpace(selectedBg) != "" {
 		selectedStyle = selectedStyle.Background(lipgloss.Color(selectedBg))
@@ -2780,6 +1629,13 @@ var (
 	sidebarHeaderStyle = lipgloss.NewStyle().Foreground(colorText).Bold(true)
 	keyHintStyle       = lipgloss.NewStyle().Foreground(colorActive).Bold(true)
 	topNameStyle       = lipgloss.NewStyle().Foreground(colorActive).Bold(true)
+
+	cursorStyle   = lipgloss.NewStyle().Reverse(true)
+	backdropStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("240"))
+	popupStyle    = lipgloss.NewStyle().
+			Border(lipgloss.RoundedBorder()).
+			BorderForeground(colorActive).
+			Padding(0, 1)
 )
 
 // statusDot returns a colored ● reflecting a resource/service state.
@@ -2825,15 +1681,8 @@ func (m Model) renderFooter() string {
 		line := stoppedStyle.Render(m.confirm.label) + mutedStyle.Render("  ") + keyHints([][2]string{{"y/enter", "confirm"}, {"n/esc", "cancel"}})
 		return footerStyle.Width(m.width).Render(truncate(line, m.width-2))
 	}
-	if m.prompt != promptNone {
-		return footerStyle.Width(m.width).Foreground(colorActive).Render(truncate(m.promptLine(), m.width-2))
-	}
 	if m.filtering {
-		value := m.filterInput
-		if value == "" {
-			value = " "
-		}
-		line := keyHintStyle.Render("/") + " " + value + "  " + keyHints([][2]string{{"enter", "apply"}, {"esc", "cancel"}, {"ctrl+u", "clear"}})
+		line := keyHintStyle.Render("/") + " " + m.filterInput.view(m.width/2) + "  " + keyHints([][2]string{{"enter", "apply"}, {"esc", "cancel"}, {"ctrl+u", "clear"}})
 		return footerStyle.Width(m.width).Render(truncate(line, m.width-2))
 	}
 
@@ -2930,47 +1779,6 @@ func (m Model) autoRefreshLabel() string {
 		return "u auto:on "
 	}
 	return "u auto:off"
-}
-
-func (m Model) promptLine() string {
-	switch m.prompt {
-	case promptPullImage:
-		return "pull image: " + m.promptInput + "  enter pull, esc cancel"
-	case promptRunImage:
-		return "run opts for " + m.promptTarget + ": " + m.promptInput + "  name=web p=8080:80 env=K=V -- cmd, esc cancel"
-	case promptCreateContainer:
-		return "create opts for " + m.promptTarget + ": " + m.promptInput + "  name=web p=8080:80 env=K=V -- cmd, esc cancel"
-	case promptBuildImage:
-		return "build image tag [context-dir]: " + m.promptInput + "  enter build, context defaults ., esc cancel"
-	case promptTagImage:
-		return "new tag for " + m.promptTarget + ": " + m.promptInput + "  enter tag, esc cancel"
-	case promptCopy:
-		return "copy for " + m.promptTarget + " src dest (:path is selected container): " + m.promptInput + "  enter copy, esc cancel"
-	case promptCreateMachine:
-		return "machine image [name]: " + m.promptInput + "  enter create, name optional, esc cancel"
-	case promptSetMachine:
-		return "machine settings for " + m.promptTarget + ": " + m.promptInput + "  enter set, e.g. cpus=4 memory=8G home-mount=ro, esc cancel"
-	case promptExportContainer:
-		return "export " + m.promptTarget + " to tar path: " + m.promptInput + "  enter export, ctrl+u clear, esc cancel"
-	case promptExecCommand:
-		return "exec in " + m.promptTarget + ": " + m.promptInput + "  enter run, esc cancel"
-	case promptContainerCommand:
-		return "container command: " + m.promptInput + "  enter run, e.g. image list --format json, esc cancel"
-	case promptCustomCommand:
-		return "custom command: " + m.promptInput + "  enter run by number/name, " + m.customCommandChoices() + ", esc cancel"
-	case promptSaveImage:
-		return "save " + m.promptTarget + " to tar path: " + m.promptInput + "  enter save, ctrl+u clear, esc cancel"
-	case promptLoadImage:
-		return "load image archive path: " + m.promptInput + "  enter load, esc cancel"
-	case promptCreateVolume:
-		return "volume name [size]: " + m.promptInput + "  enter create, esc cancel"
-	case promptCreateNetwork:
-		return "network name [subnet]: " + m.promptInput + "  enter create, esc cancel"
-	case promptRegistryLogin:
-		return "registry server [username]: " + m.promptInput + "  enter login, esc cancel"
-	default:
-		return ""
-	}
 }
 
 func (m Model) customCommandChoices() string {
@@ -3349,36 +2157,6 @@ func (m Model) isIgnored(fields ...string) bool {
 	return false
 }
 
-func renderTextWindow(body string, width int, height int, offset *int) []string {
-	rawLines := strings.Split(strings.ReplaceAll(body, "\r\n", "\n"), "\n")
-	lines := make([]string, 0, len(rawLines))
-	for _, line := range rawLines {
-		lines = append(lines, truncate(strings.ReplaceAll(line, "\t", "    "), width))
-	}
-	if len(lines) == 0 {
-		lines = []string{""}
-	}
-	maxOffset := len(lines) - height
-	if maxOffset < 0 {
-		maxOffset = 0
-	}
-	if *offset > maxOffset {
-		*offset = maxOffset
-	}
-	if *offset < 0 {
-		*offset = 0
-	}
-	end := *offset + height
-	if end > len(lines) {
-		end = len(lines)
-	}
-	visible := append([]string(nil), lines[*offset:end]...)
-	for len(visible) < height {
-		visible = append(visible, "")
-	}
-	return visible
-}
-
 func (m Model) panelPageSize() int {
 	return panelTextHeight(m.height - 2)
 }
@@ -3427,57 +2205,6 @@ func colorState(line string, state string) string {
 	default:
 		return line
 	}
-}
-
-func fitColumns(left string, right string, width int) string {
-	if width <= 0 {
-		return ""
-	}
-	left = stripNewline(left)
-	right = stripNewline(right)
-	if len(left)+len(right)+1 > width {
-		remaining := width - len(right) - 1
-		if remaining < width/3 {
-			remaining = width / 3
-		}
-		left = truncate(left, remaining)
-	}
-	spaces := width - len(left) - len(right)
-	if spaces < 1 {
-		spaces = 1
-	}
-	line := left + strings.Repeat(" ", spaces) + right
-	return truncate(line, width)
-}
-
-func truncate(value string, width int) string {
-	value = stripNewline(value)
-	if width <= 0 {
-		return ""
-	}
-	if len(value) <= width {
-		return value
-	}
-	if width <= 3 {
-		return value[:width]
-	}
-	return value[:width-3] + "..."
-}
-
-func stripNewline(value string) string {
-	value = strings.ReplaceAll(value, "\n", " ")
-	value = strings.ReplaceAll(value, "\r", " ")
-	return value
-}
-
-// padLeft right-aligns value in a field of width columns (space-padded on the
-// left) so right-aligned, live-updating columns keep a constant width as their
-// contents gain or lose characters. It never truncates.
-func padLeft(value string, width int) string {
-	if len(value) >= width {
-		return value
-	}
-	return strings.Repeat(" ", width-len(value)) + value
 }
 
 func emptyDash(value string) string {

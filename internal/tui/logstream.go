@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"os/exec"
 	"strings"
+	"sync"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -16,17 +18,23 @@ const maxLogLines = 5000
 // messages from a previous stream are dropped after the user moves on.
 type logStream struct {
 	gen  int
-	ch   chan logStreamMsg
+	ch   chan string
 	stop func()
 }
 
-// logStreamMsg carries one streamed log line, or a terminal done/err marker.
+// logStreamMsg carries a batch of streamed log lines, or a terminal done/err
+// marker.
 type logStreamMsg struct {
-	gen  int
-	line string
-	done bool
-	err  error
+	gen   int
+	lines []string
+	done  bool
+	err   error
 }
+
+// logBatchWindow is how long to gather lines before redrawing. A container that
+// logs thousands of lines a second then costs a few dozen redraws, not
+// thousands.
+const logBatchWindow = 25 * time.Millisecond
 
 // startStream starts cmd, pipes its combined stdout+stderr through a scanner,
 // and returns a handle plus the initial read command. The caller is responsible
@@ -41,33 +49,57 @@ func startStream(gen int, cmd *exec.Cmd) (*logStream, tea.Cmd) {
 		return nil, doneStreamCmd(gen, err)
 	}
 
-	ch := make(chan logStreamMsg, 256)
+	ch := make(chan string, 1024)
+	quit := make(chan struct{})
 	go func() {
 		scanner := bufio.NewScanner(stdout)
 		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		defer close(ch)
+		// Always reap the process, including when the reader has gone away.
+		defer func() { _ = cmd.Wait() }()
 		for scanner.Scan() {
-			ch <- logStreamMsg{gen: gen, line: scanner.Text()}
+			select {
+			case ch <- sanitizeLine(scanner.Text()):
+			case <-quit:
+				return
+			}
 		}
-		_ = cmd.Wait()
-		close(ch)
 	}()
 
+	var once sync.Once
 	stop := func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
+		once.Do(func() {
+			close(quit)
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		})
 	}
 	return &logStream{gen: gen, ch: ch, stop: stop}, readStream(gen, ch)
 }
 
-// readStream returns a command that blocks for the next line on ch.
-func readStream(gen int, ch chan logStreamMsg) tea.Cmd {
+// readStream returns a command that waits for output on ch and returns every line
+// that arrives within the batch window.
+func readStream(gen int, ch chan string) tea.Cmd {
 	return func() tea.Msg {
-		msg, ok := <-ch
+		line, ok := <-ch
 		if !ok {
 			return logStreamMsg{gen: gen, done: true}
 		}
-		return msg
+		lines := []string{line}
+		window := time.After(logBatchWindow)
+		for len(lines) < maxLogLines {
+			select {
+			case line, ok := <-ch:
+				if !ok {
+					return logStreamMsg{gen: gen, lines: lines}
+				}
+				lines = append(lines, line)
+			case <-window:
+				return logStreamMsg{gen: gen, lines: lines}
+			}
+		}
+		return logStreamMsg{gen: gen, lines: lines}
 	}
 }
 
@@ -155,7 +187,7 @@ func (m Model) handleLogStream(msg logStreamMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
-	m.logLines = append(m.logLines, msg.line)
+	m.logLines = append(m.logLines, msg.lines...)
 	if len(m.logLines) > maxLogLines {
 		m.logLines = m.logLines[len(m.logLines)-maxLogLines:]
 	}

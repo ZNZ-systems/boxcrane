@@ -2,7 +2,7 @@ package tui
 
 import (
 	"fmt"
-	"github.com/pzep1/lazycont/internal/containercli"
+	"github.com/pzep1/lazycontainer/internal/containercli"
 	"sort"
 	"strings"
 	"time"
@@ -134,6 +134,12 @@ func statHistorySampleFromStat(stat containercli.Stat, now time.Time) (statHisto
 		// masquerade as a real reading and pin the graph to 0%).
 		sample.cpuTimeUsec = cpuUsec
 		sample.hasCPUTime = true
+		// Recent releases also report a ready-made ratio. It is averaged over two
+		// seconds, so it only fills in until a finer delta can be derived.
+		if ratio, ok := statNumber(stat, "cpuUtilization"); ok {
+			sample.cpuPercent = ratio * 100
+			sample.hasCPU = true
+		}
 	} else if cpuPercent, ok := firstStatNumber(stat, "cpuPercent", "cpuPercentage", "cpuPercentUsage"); ok {
 		// No cumulative counter: trust a ready-made percentage (non-Apple runtimes).
 		sample.cpuPercent = cpuPercent

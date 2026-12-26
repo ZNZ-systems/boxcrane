@@ -29,7 +29,7 @@ func (m Model) volumeInUseCount(name string) int {
 	n := 0
 	for _, c := range m.containers {
 		for _, mount := range c.Configuration.Mounts {
-			if mount.Source == name {
+			if mount.VolumeName() == name || mount.Source == name {
 				n++
 				break
 			}

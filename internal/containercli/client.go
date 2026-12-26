@@ -69,7 +69,7 @@ func (c *Client) SystemDNS(ctx context.Context) ([]SystemDNSDomain, error) {
 
 // SystemProperties lists host-level container subsystem properties.
 func (c *Client) SystemProperties(ctx context.Context) ([]SystemProperty, error) {
-	var properties []SystemProperty
+	var properties SystemProperties
 	err := c.runJSON(ctx, &properties, "system", "property", "list", "--format", "json")
 	return properties, err
 }

@@ -5,7 +5,7 @@ import (
 	"math"
 	"strings"
 
-	"github.com/pzep1/lazycont/internal/containercli"
+	"github.com/pzep1/lazycontainer/internal/containercli"
 )
 
 // graphBlocks are the eighth-height block runes used to draw column graphs with

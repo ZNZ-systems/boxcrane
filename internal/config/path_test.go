@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/pzep1/lazycont/internal/appmeta"
+	"github.com/pzep1/lazycontainer/internal/appmeta"
 )
 
 func writeConfigAt(t *testing.T, path string, body string) {
