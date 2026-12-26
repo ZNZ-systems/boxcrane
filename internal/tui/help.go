@@ -27,6 +27,7 @@ func helpGroups() []helpGroup {
 			{"esc", "clear the filter, close output"},
 		}},
 		{"Everywhere", [][2]string{
+			{"y", "the Yard, your fleet as a container port"},
 			{"space", "actions for the selection"},
 			{"B", "actions for all of them at once"},
 			{":", "run any container command"},

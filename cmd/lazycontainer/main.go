@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -20,7 +21,9 @@ import (
 	"github.com/pzep1/lazycontainer/internal/compose"
 	appconfig "github.com/pzep1/lazycontainer/internal/config"
 	"github.com/pzep1/lazycontainer/internal/containercli"
+	"github.com/pzep1/lazycontainer/internal/demo"
 	"github.com/pzep1/lazycontainer/internal/ops"
+	"github.com/pzep1/lazycontainer/internal/term"
 	"github.com/pzep1/lazycontainer/internal/tui"
 )
 
@@ -32,7 +35,7 @@ func main() {
 
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		return runTUI(stderr)
+		return runTUI(stderr, false, false)
 	}
 	unexpected := args[0]
 	switch args[0] {
@@ -47,6 +50,15 @@ func run(args []string, stdout, stderr io.Writer) int {
 			printUsage(stdout)
 		}
 		return 0
+	}
+	switch args[0] {
+	case demo.LogsArgument:
+		if len(args) == 2 {
+			demo.PrintLogs(args[1])
+		}
+		return 0
+	case "--demo", "yard":
+		return runView(args, stdout, stderr)
 	}
 	if cli.Has(args[0]) {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -65,8 +77,10 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, `%[1]s: Apple containers, for you and your agents
 
 Usage:
-  %[1]s            open the interface
-  %[1]s COMMAND    run one of the commands below
+  %[1]s             open the interface
+  %[1]s yard        open it on the Yard, your fleet as a container port
+  %[1]s --demo      try it with made-up containers, nothing to install
+  %[1]s COMMAND     run one of the commands below
 
 Commands:
 `, appmeta.Name)
@@ -78,16 +92,99 @@ Options:
 `)
 }
 
-func runTUI(stderr io.Writer) int {
-	client := containercli.New("container")
+// runView handles --demo and yard, which can be combined, and the options that
+// save a picture instead of opening the interface.
+func runView(args []string, stdout, stderr io.Writer) int {
+	set := flag.NewFlagSet(appmeta.Name, flag.ContinueOnError)
+	set.SetOutput(io.Discard)
+	pretend := set.Bool("demo", false, "")
+	shot := set.String("shot", "", "")
+	size := set.String("size", "150x42", "")
+	yard := false
+	for len(args) > 0 {
+		if args[0] == "yard" {
+			yard, args = true, args[1:]
+			continue
+		}
+		if err := set.Parse(args); err != nil || (set.NArg() > 0 && set.Arg(0) != "yard") {
+			if errors.Is(err, flag.ErrHelp) {
+				fmt.Fprintf(stdout, "Usage: %s yard [--demo] [--shot FILE.png [--size 150x42]]\n", appmeta.Name)
+				return 0
+			}
+			problem := fmt.Sprintf("unexpected argument %q", set.Arg(0))
+			if err != nil {
+				problem = strings.Replace(err.Error(), ": -", ": --", 1)
+			}
+			fmt.Fprintf(stderr, "%s: %s\n", appmeta.Name, problem)
+			return 2
+		}
+		args = set.Args()
+	}
+	if *shot == "" {
+		return runTUI(stderr, *pretend, yard)
+	}
+	var width, height int
+	if n, err := fmt.Sscanf(*size, "%dx%d", &width, &height); err != nil || n != 2 || width < 60 || height < 16 || width > 500 || height > 200 {
+		fmt.Fprintf(stderr, "%s: --size looks like 150x42, from 60x16 to 500x200\n", appmeta.Name)
+		return 2
+	}
+	if err := takeShot(*shot, *pretend, yard, width, height); err != nil {
+		fmt.Fprintf(stderr, "%s: %v\n", appmeta.Name, err)
+		return 1
+	}
+	fmt.Fprintln(stdout, *shot)
+	return 0
+}
+
+// takeShot runs the interface out of sight for long enough to have something to
+// show, then saves a picture of it.
+func takeShot(path string, pretend bool, yard bool, width, height int) error {
+	client, opts := interfaceFor(pretend)
+	fake, _ := client.(*demo.Client)
+	now := time.Now()
+	if fake != nil {
+		fake.Now = func() time.Time { return now }
+	}
+	studio := tui.NewStudio(client, opts, width, height, now)
+	seconds := 4
+	if fake != nil {
+		seconds = 70 // costs nothing when time is pretend too
+	}
+	if yard {
+		studio.Press("y")
+	}
+	for range seconds {
+		if fake != nil {
+			now = now.Add(time.Second)
+		} else {
+			time.Sleep(200 * time.Millisecond) // measuring takes the rest
+		}
+		studio.Advance(time.Second)
+	}
+	file, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	return errors.Join(studio.WritePNG(file, 18, 38), file.Close())
+}
+
+// interfaceFor builds the client and options for the real CLI or the demo.
+func interfaceFor(pretend bool) (tui.Client, tui.Options) {
 	opts := tui.Options{}
 	cfg, path, err := appconfig.LoadDefault()
 	if err != nil {
 		opts.StartupWarning = configWarning(path, err)
 	} else {
-		opts.CustomCommands = customCommands(cfg)
 		applyConfigToOptions(&opts, cfg)
 	}
+	if pretend {
+		opts.Ignore = nil
+		opts.LoadProject = demo.Project
+		activity := demo.Activity()
+		opts.LoadActivity = func() []ops.Activity { return activity }
+		return demo.New(), opts
+	}
+	opts.CustomCommands = customCommands(cfg)
 	opts.ConfigPath = path
 	opts.OpenConfigCommand = openConfigCommand
 	opts.LoadConfigCommands = loadConfigCommands
@@ -100,8 +197,22 @@ func runTUI(stderr io.Writer) int {
 			return entries
 		}
 	}
+	return containercli.New("container"), opts
+}
+
+func runTUI(stderr io.Writer, pretend bool, yard bool) int {
+	client, opts := interfaceFor(pretend)
+	opts.StartInYard = yard
+	opts.Graphics = tui.Graphics{
+		Images:   term.SupportsImages(os.Stdin, os.Stdout),
+		CellSize: func() (int, int) { return term.CellSize(os.Stdout) },
+	}
 	program := tea.NewProgram(tui.NewWithOptions(client, opts), tea.WithAltScreen(), tea.WithMouseCellMotion())
-	if _, err := program.Run(); err != nil {
+	_, err := program.Run()
+	if opts.Graphics.Images {
+		fmt.Fprint(os.Stdout, tui.ClearImages())
+	}
+	if err != nil {
 		fmt.Fprintf(stderr, "%s: %v\n", appmeta.Name, err)
 		return 1
 	}

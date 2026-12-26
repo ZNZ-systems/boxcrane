@@ -385,7 +385,7 @@ func (m Model) containerRow(c containercli.Container, alias string, width int, s
 	right := mutedStyle.Render(padLeft(cpu, 5) + padLeft(memory, 9))
 	if width >= 46 {
 		values, _ := historyValues(m.statHistoryForContainer(c.Name()), func(s statHistorySample) (float64, bool) { return s.cpuPercent, s.hasCPU })
-		right = sparkline(values, 12, sparkScale(values), tintRamp(color)) + right
+		right = sparkline(values, 10, sparkScale(values), tintRamp(color)) + right
 	}
 	left := lipglossFg(color).Render("● ") + style.Render(name)
 	if label, ok := ops.SandboxOf(c); ok && label.Owner != "" {

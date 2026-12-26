@@ -233,11 +233,20 @@ func (m Model) handleSnapshot(msg snapshotMsg) (tea.Model, tea.Cmd) {
 		m.err = nil
 		m.refreshFailed = false
 		m.statusLine = "reconnected"
-	case m.busy == "refreshing" || m.statusLine == "starting":
+	case m.statusLine == "starting":
+		m.statusLine = ""
+	case m.busy == "refreshing":
 		m.statusLine = "refreshed"
 	}
 	if m.busy == "refreshing" {
 		m.busy = ""
+	}
+	if m.startInYard && len(m.containers) > 0 {
+		m.startInYard = false
+		return m.openYard()
+	}
+	if m.yard != nil {
+		return m, nil
 	}
 	cmd := m.ensureMainPanelCmd()
 	return m, cmd

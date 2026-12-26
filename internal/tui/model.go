@@ -216,6 +216,10 @@ type Options struct {
 	LoadProject func() (compose.Project, error)
 	// LoadActivity returns the commands agents ran in sandboxes, oldest first.
 	LoadActivity func() []ops.Activity
+	// Graphics describes what the terminal can draw.
+	Graphics Graphics
+	// StartInYard opens the Yard first.
+	StartInYard bool
 }
 
 type CustomCommand struct {
@@ -307,6 +311,9 @@ type Model struct {
 	loadProject     func() (compose.Project, error)
 	loadActivity    func() []ops.Activity
 	activity        []ops.Activity
+	graphics        Graphics
+	yard            *yard // nil unless the Yard is open
+	startInYard     bool
 	logsTail        int
 	logsSince       string
 	screenMode      screenMode
@@ -406,6 +413,8 @@ func NewWithOptions(client Client, opts Options) Model {
 		projectErr:      projectErr,
 		loadProject:     opts.LoadProject,
 		loadActivity:    opts.LoadActivity,
+		graphics:        opts.Graphics,
+		startInYard:     opts.StartInYard,
 		customCommands:  commands,
 		configPath:      opts.ConfigPath,
 		openConfig:      opts.OpenConfigCommand,
@@ -488,6 +497,8 @@ func (m Model) update(message tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleStats(msg)
 	case statsTickMsg:
 		return m.handleStatsTick()
+	case yardTickMsg:
+		return m.handleYardTick(time.Time(msg))
 	case outputMsg:
 		m.busy = ""
 		m.err = msg.err
@@ -646,8 +657,13 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.filtering {
 		return m.handleFilterKey(msg)
 	}
+	if m.yard != nil {
+		return m.handleYardKey(msg)
+	}
 
 	switch key {
+	case "y":
+		return m.openYard()
 	case "ctrl+c", "q":
 		m.stopStream()
 		return m, tea.Quit
