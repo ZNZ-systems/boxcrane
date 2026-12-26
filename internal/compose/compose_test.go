@@ -279,3 +279,47 @@ func TestLoadUsesDotEnvAndFindsTheFileFromBelow(t *testing.T) {
 		t.Errorf("the environment should win over .env: %q", p.Services[0].Image)
 	}
 }
+
+func TestAFolderWithoutAUsableNameNeedsOne(t *testing.T) {
+	none := func(string) (string, bool) { return "", false }
+	if _, err := parse([]byte("services: { db: { image: x } }"), "/srv/日本", none); err == nil || !strings.Contains(err.Error(), "name:") {
+		t.Fatalf("err = %v", err)
+	}
+	if p, err := parse([]byte("name: shop\nservices: { db: { image: x } }"), "/srv/日本", none); err != nil || p.Name != "shop" {
+		t.Fatalf("a name in the file should be enough: %v", err)
+	}
+}
+
+func TestSelfMergeEnds(t *testing.T) {
+	_, _ = parse([]byte("services: &s\n  a: { image: x }\n  <<: *s\n"), "/srv/shop", func(string) (string, bool) { return "", false })
+}
+
+func TestFingerprintCoversEnvFilesAndPassedVariables(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.env")
+	write := func(content string) {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("A=1")
+	t.Setenv("LC_PASSED", "one")
+	p := parseTest(t, "services: { a: { image: x, env_file: "+path+", environment: [LC_PASSED] } }", nil)
+	before := p.Fingerprint(p.Services[0])
+	write("A=2")
+	changed := p.Fingerprint(p.Services[0])
+	t.Setenv("LC_PASSED", "two")
+	if before == changed || changed == p.Fingerprint(p.Services[0]) {
+		t.Fatal("a changed value would not recreate the container")
+	}
+}
+
+func TestVolumesUsedWithoutDeclaringThem(t *testing.T) {
+	p := parseTest(t, `
+services:
+  a: { image: x, volumes: ["data:/data", "/scratch", { type: bind, source: conf, target: /conf }] }
+`, nil)
+	same(t, "volumes", p.Services[0].Volumes, []string{"shop_data:/data", "shop_a_scratch:/scratch", "/srv/shop/conf:/conf"})
+	if len(p.Volumes) != 2 {
+		t.Fatalf("down --volumes would miss some: %v", p.Volumes)
+	}
+}

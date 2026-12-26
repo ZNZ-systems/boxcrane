@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -61,14 +62,15 @@ func commands() []command {
 	}
 }
 
-// Has reports whether name is one of the commands here.
-func Has(name string) bool {
+// Handles reports whether these arguments are for this package: one of its
+// commands, or anything that asks for JSON.
+func Handles(args []string) bool {
 	for _, c := range commands() {
-		if c.name == name {
+		if len(args) > 0 && c.name == args[0] {
 			return true
 		}
 	}
-	return false
+	return wantsJSON(args)
 }
 
 // Usage prints the command list.
@@ -88,7 +90,13 @@ func (e exitStatus) Error() string { return fmt.Sprintf("exit status %d", int(e)
 // Run executes one command and returns the process exit code.
 func Run(ctx context.Context, env *Env, args []string) int {
 	asJSON := wantsJSON(args)
-	var err error = &ops.Error{Code: ops.CodeInvalid, Message: "unknown command"}
+	if len(args) > 1 && strings.HasPrefix(args[0], "-") { // --json before the command
+		args = append(append([]string{args[1]}, args[0]), args[2:]...)
+	}
+	var err error = &ops.Error{Code: ops.CodeInvalid, Message: "unknown command", Hint: "See: " + appmeta.Name + " --help"}
+	if len(args) > 0 {
+		err = &ops.Error{Code: ops.CodeInvalid, Message: fmt.Sprintf("unexpected argument %q", args[0]), Hint: "See: " + appmeta.Name + " --help"}
+	}
 	for _, c := range commands() {
 		if len(args) > 0 && c.name == args[0] {
 			err = c.run(ctx, env, args[1:])
@@ -120,11 +128,12 @@ func Run(ctx context.Context, env *Env, args []string) int {
 // the format the caller asked for.
 func wantsJSON(args []string) bool {
 	for _, arg := range args {
-		switch arg {
-		case "--":
+		if arg == "--" {
 			return false
-		case "--json", "-json", "--json=true":
-			return true
+		}
+		if name, value, given := strings.Cut(strings.TrimLeft(arg, "-"), "="); name == "json" && strings.HasPrefix(arg, "-") {
+			on, err := strconv.ParseBool(value)
+			return !given || err == nil && on
 		}
 	}
 	return false
@@ -529,10 +538,14 @@ func runGuide(_ context.Context, env *Env, args []string) error {
 	if err := none(rest); err != nil {
 		return err
 	}
+	text := guide
 	if *skill {
-		fmt.Fprint(env.Stdout, skillHeader)
+		text = skillHeader + guide
 	}
-	fmt.Fprint(env.Stdout, guide)
+	if *f.json {
+		return env.print(map[string]string{"guide": text})
+	}
+	fmt.Fprint(env.Stdout, text)
 	return nil
 }
 

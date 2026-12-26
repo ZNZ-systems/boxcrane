@@ -280,3 +280,72 @@ func TestDown(t *testing.T) {
 		t.Fatal("a real failure was swallowed")
 	}
 }
+
+func TestOtherPeoplesContainersAreLeftAlone(t *testing.T) {
+	ctx := context.Background()
+	r, cli, steps := newRunner(t, "services: { web: { image: nginx, container_name: precious } }")
+	cli.containers = []containercli.Container{{ID: "precious", Status: containercli.ContainerStatus{State: "running"}}}
+	if err := r.Up(ctx); err == nil || !strings.Contains(err.Error(), "did not create") {
+		t.Fatalf("up took over a container: %v", err)
+	}
+	if err := r.Recreate(ctx, r.Project.Services[0]); err == nil {
+		t.Fatal("recreate replaced a container")
+	}
+	if err := r.Down(ctx, true); err != nil || len(cli.containers) != 1 {
+		t.Fatalf("down removed it: %v %q", err, *steps)
+	}
+}
+
+func TestFailedRebuildKeepsTheOldContainer(t *testing.T) {
+	ctx := context.Background()
+	r, cli, _ := newRunner(t, "services: { web: { build: ./app } }")
+	if err := r.Up(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cli.fail = func(args []string) error {
+		if args[0] == "build" {
+			return errors.New("exit status 1")
+		}
+		return nil
+	}
+	r.Rebuild = true
+	if err := r.Up(ctx); err == nil {
+		t.Fatal("the failed build was not reported")
+	}
+	if len(cli.containers) != 1 || cli.containers[0].State() != "running" {
+		t.Fatalf("what was running is gone: %+v", cli.containers)
+	}
+}
+
+func TestAMigrationHasToSucceed(t *testing.T) {
+	const text = `
+services:
+  app: { image: app, depends_on: { migrate: { condition: service_completed_successfully } } }
+  migrate: { image: app, command: migrate }
+`
+	ctx := context.Background()
+	r, cli, steps := newRunner(t, text)
+	if err := r.Up(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if call := cli.calls[1]; strings.Contains(call, "--detach") {
+		t.Fatalf("nobody would see how the migration ended: %s", call)
+	}
+	if !slices.Contains(*steps, "migrate: finished") {
+		t.Fatalf("steps = %q", *steps)
+	}
+
+	r, cli, _ = newRunner(t, text)
+	cli.fail = func(args []string) error {
+		if args[0] == "run" && slices.Contains(args, "migrate") {
+			return errors.New("exit status 7")
+		}
+		return nil
+	}
+	if err := r.Up(ctx); err == nil || !strings.Contains(err.Error(), "migrate") {
+		t.Fatalf("the app started after a failed migration: %v", err)
+	}
+	if slices.ContainsFunc(cli.calls, func(call string) bool { return strings.Contains(call, "--name shop-app") }) {
+		t.Fatal("the app was started")
+	}
+}

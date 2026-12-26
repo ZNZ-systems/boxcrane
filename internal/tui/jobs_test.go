@@ -84,3 +84,33 @@ func TestClosingFollowedLogsStopsThem(t *testing.T) {
 		t.Fatalf("left behind: busy %q, err %v", state.busy, state.err)
 	}
 }
+
+func TestReplacedJobRunsToItsEnd(t *testing.T) {
+	finished := make(chan struct{})
+	first, firstCmd := jobModel(t, func(_ context.Context, emit func(string)) error {
+		for range 5000 {
+			emit("line")
+		}
+		close(finished)
+		return nil
+	})
+	model, _ := first.(Model).startJob("Pull redis", "pulling redis", func(ctx context.Context, _ func(string)) error {
+		<-ctx.Done()
+		return nil
+	})
+	defer model.(Model).job.cancel()
+	for cmd := firstCmd; ; {
+		msg, ok := cmd().(jobMsg)
+		if !ok {
+			t.Fatal("the first job is no longer read")
+		}
+		model, cmd = model.Update(msg)
+		if msg.done {
+			break
+		}
+	}
+	<-finished
+	if model.(Model).job.title != "Pull redis" {
+		t.Fatal("the first job ended the second")
+	}
+}

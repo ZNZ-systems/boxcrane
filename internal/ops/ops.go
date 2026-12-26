@@ -196,7 +196,16 @@ func (o *Ops) containers(ctx context.Context) ([]containercli.Container, error) 
 	if err != nil {
 		return nil, AsError(err)
 	}
-	return list, nil
+	kept := list[:0:0]
+	for _, c := range list {
+		if Overdue(c, o.Now()) {
+			if _, err := o.command(ctx, nil, "delete", "--force", c.Name()); err == nil {
+				continue
+			}
+		}
+		kept = append(kept, c)
+	}
+	return kept, nil
 }
 
 // find looks a container up by its exact name.

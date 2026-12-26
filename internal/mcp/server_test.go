@@ -55,9 +55,9 @@ func (s *session) read() map[string]any {
 func TestHandshakeAndTools(t *testing.T) {
 	o, _ := opstest.New()
 	s := start(t, o, Options{Version: "1.2.3"})
-	s.send(`{"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"some-agent"}}}`)
+	s.send(`{"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"some-agent"}}}`)
 	result := s.read()["result"].(map[string]any)
-	if result["protocolVersion"] != "2025-03-26" || o.Owner != "some-agent" {
+	if result["protocolVersion"] != "2025-06-18" || o.Owner != "some-agent" {
 		t.Fatalf("handshake: %v, owner %q", result, o.Owner)
 	}
 	s.send(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)
@@ -185,5 +185,19 @@ func TestBadMessages(t *testing.T) {
 		if answer["error"] == nil || answer["error"].(map[string]any)["code"] != code {
 			t.Errorf("%s: %v, want code %v", message, answer, code)
 		}
+	}
+}
+
+func TestServeStopsWhenAsked(t *testing.T) {
+	o, _ := opstest.New()
+	in, _ := io.Pipe() // never closed, like an agent that is still there
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- New(o, Options{}).Serve(ctx, in, io.Discard) }()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the server ignored the request to stop")
 	}
 }

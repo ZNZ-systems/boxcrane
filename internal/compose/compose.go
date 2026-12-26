@@ -9,12 +9,15 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/pzep1/lazycontainer/internal/containercli"
 )
 
 // Filenames are the Compose file names looked for in a directory, in order.
@@ -30,6 +33,8 @@ type Project struct {
 	Volumes  map[string]Volume
 	// Warnings lists what the file asks for that will not happen.
 	Warnings []string
+
+	implicit map[string]Volume // used by a service without being declared
 }
 
 type Network struct {
@@ -106,6 +111,13 @@ func (p Project) ContainerNameFor(service Service) string {
 		return service.Name
 	}
 	return p.Name + "-" + service.Name
+}
+
+// Owns reports whether a container was made for a service of this project. A
+// container that merely has the name of one is somebody else's.
+func (p Project) Owns(service Service, c containercli.Container) bool {
+	labels := c.Configuration.Labels
+	return c.Name() == p.ContainerNameFor(service) && labels[labelProject] == p.Name && labels[labelService] == service.Name
 }
 
 // Service looks up a service by name.
@@ -197,7 +209,7 @@ func parse(data []byte, dir string, lookup Variables) (Project, error) {
 	if err := yaml.Unmarshal(data, &document); err != nil {
 		return Project{}, err
 	}
-	project := Project{Dir: dir, Networks: map[string]Network{}, Volumes: map[string]Volume{}}
+	project := Project{Dir: dir, Networks: map[string]Network{}, Volumes: map[string]Volume{}, implicit: map[string]Volume{}}
 	if len(document.Content) == 0 {
 		return project, nil
 	}
@@ -209,6 +221,10 @@ func parse(data []byte, dir string, lookup Variables) (Project, error) {
 	project.Name = projectName(text(top["name"]), dir)
 	if dir == "" && text(top["name"]) == "" {
 		project.Name = ""
+	} else if project.Name == "" {
+		// Without a name, containers and volumes would get names as plain as "db",
+		// which could belong to anything.
+		return Project{}, fmt.Errorf("the project has no usable name. Add one at the top of the file, such as name: shop")
 	}
 	for _, key := range []string{"include", "secrets", "configs"} {
 		if top[key] != nil {
@@ -245,6 +261,9 @@ func parse(data []byte, dir string, lookup Variables) (Project, error) {
 			return Project{}, fmt.Errorf("service %s: %w", entry.key, err)
 		}
 		project.Services = append(project.Services, service)
+	}
+	for key, volume := range project.implicit {
+		project.Volumes[key] = volume
 	}
 	for _, service := range project.Services {
 		for _, name := range service.DependsOn {
@@ -287,10 +306,19 @@ var unsupported = map[string]string{
 	"restart": "containers do not come back by themselves",
 }
 
+var validName = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`)
+
 func (p *Project) decodeService(name string, node *yaml.Node) (Service, error) {
 	f := fields(node)
 	if f == nil {
 		return Service{}, fmt.Errorf("it is empty")
+	}
+	// Names end up in file names and commands.
+	if !validName.MatchString(name) {
+		return Service{}, fmt.Errorf("a service name uses letters, digits, dots, dashes and underscores")
+	}
+	if container := text(f["container_name"]); container != "" && !validName.MatchString(container) {
+		return Service{}, fmt.Errorf("container_name %q is not a valid name", container)
 	}
 	s := Service{
 		Name:          name,
@@ -468,7 +496,9 @@ func healthcheck(node *yaml.Node) (*Healthcheck, error) {
 			if err != nil {
 				return nil, fmt.Errorf("healthcheck %s: %w", key, err)
 			}
-			*target = duration
+			if duration > 0 { // zero means the default, as in Docker
+				*target = duration
+			}
 		}
 	}
 	if value := text(f["retries"]); value != "" {
@@ -574,9 +604,9 @@ func expandRange(value string) ([]string, error) {
 func (p *Project) decodeVolumes(service string, node *yaml.Node, s *Service) ([]string, error) {
 	var out []string
 	for _, item := range items(node) {
-		source, target, readOnly := "", "", false
+		source, target, readOnly, bind := "", "", false, false
 		if f := fields(item); f != nil {
-			source, target, readOnly = text(f["source"]), text(f["target"]), text(f["read_only"]) == "true"
+			source, target, readOnly, bind = text(f["source"]), text(f["target"]), text(f["read_only"]) == "true", text(f["type"]) == "bind"
 			if text(f["type"]) == "tmpfs" {
 				s.Tmpfs = append(s.Tmpfs, target)
 				continue
@@ -598,8 +628,10 @@ func (p *Project) decodeVolumes(service string, node *yaml.Node, s *Service) ([]
 		}
 		switch {
 		case source == "":
-			source = p.scoped(service + "_" + strings.Trim(strings.ReplaceAll(target, "/", "_"), "_"))
-		case strings.ContainsAny(source[:1], "./~"):
+			key := service + "_" + strings.Trim(strings.ReplaceAll(target, "/", "_"), "_")
+			source = p.scoped(key)
+			p.implicit[key] = Volume{Name: source}
+		case bind || strings.ContainsAny(source[:1], "./~"):
 			source = p.path(source)
 		default:
 			volume, ok := p.Volumes[source]
@@ -608,6 +640,7 @@ func (p *Project) decodeVolumes(service string, node *yaml.Node, s *Service) ([]
 					return nil, fmt.Errorf("volume %s is not defined", source)
 				}
 				volume = Volume{Name: p.scoped(source)}
+				p.implicit[source] = volume
 			}
 			source = volume.Name
 		}

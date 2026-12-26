@@ -1091,7 +1091,9 @@ func TestUpServiceRunsContainerRun(t *testing.T) {
 }
 
 func TestDownServiceRequiresConfirmationThenStopsAndRemoves(t *testing.T) {
-	client := &fakeClient{containers: []containercli.Container{testContainerWithState("shop-web", "nginx", "running")}}
+	backing := testContainerWithState("shop-web", "nginx", "running")
+	backing.Configuration.Labels = map[string]string{"com.docker.compose.project": "shop", "com.docker.compose.service": "web"}
+	client := &fakeClient{containers: []containercli.Container{backing}}
 	model := NewWithOptions(client, Options{LoadProject: func() (compose.Project, error) {
 		return composeTestProject(), nil
 	}})

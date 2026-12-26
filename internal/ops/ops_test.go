@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/user"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -100,8 +102,15 @@ func TestSandboxRejectsDangerousAndInvalidRequests(t *testing.T) {
 		"second without path": {Mounts: []string{t.TempDir(), t.TempDir()}},
 		"too long":            {TTL: 48 * time.Hour},
 		"flag as name":        {Name: "--privileged"},
+		"another letter case": {Mounts: []string{strings.ToLower(home)}},
+		"the data volume":     {Mounts: []string{"/System/Volumes/Data" + home}},
 		"bad env":             {Env: []string{"NOVALUE"}},
 	} {
+		if len(req.Mounts) == 1 && filepath.IsAbs(req.Mounts[0]) && name != "missing folder" {
+			if _, err := os.Stat(req.Mounts[0]); err != nil {
+				continue // this system has no such second name for the folder
+			}
+		}
 		o, cli := opstest.New()
 		if _, err := o.CreateSandbox(context.Background(), req); err == nil {
 			t.Errorf("%s was accepted", name)
@@ -304,4 +313,142 @@ func TestControl(t *testing.T) {
 	}
 	_, err := o.Control(ctx, "web", "delete")
 	wantCode(t, err, ops.CodeInvalid)
+}
+
+func TestHomeIsProtectedWhateverHomeSays(t *testing.T) {
+	account, err := user.Current()
+	if err != nil {
+		t.Skip("no user database")
+	}
+	for _, value := range []string{"", "/tmp"} {
+		t.Setenv("HOME", value)
+		o, _ := opstest.New()
+		if _, err := o.CreateSandbox(context.Background(), ops.SandboxRequest{Mounts: []string{account.HomeDir}}); err == nil {
+			t.Errorf("the home folder was mounted with HOME=%q", value)
+		}
+	}
+}
+
+func TestInterruptedCommandIsStoppedInside(t *testing.T) {
+	ctx := context.Background()
+	o, cli := opstest.New()
+	sandbox, _ := o.CreateSandbox(ctx, ops.SandboxRequest{})
+	cli.OnExec = func(ctx context.Context, _ string, _ []string) (ops.Output, error) {
+		<-ctx.Done()
+		return ops.Output{}, ctx.Err()
+	}
+	if _, err := o.ExecSandbox(ctx, ops.ExecRequest{Name: sandbox.Name, Command: []string{"x"}, Timeout: time.Millisecond}); err != nil {
+		t.Fatal(err)
+	}
+	calls := cli.Called("exec")
+	mark := calls[0][2]
+	if last := calls[len(calls)-1]; len(calls) != 2 || last[len(last)-1] != mark || !strings.HasPrefix(mark, "LAZYCONTAINER_RUN=") {
+		t.Fatalf("nothing was stopped: %q", calls)
+	}
+}
+
+func TestEndlessOutputStaysSmall(t *testing.T) {
+	ctx := context.Background()
+	o, cli := opstest.New()
+	sandbox, _ := o.CreateSandbox(ctx, ops.SandboxRequest{})
+	real := o.Exec
+	o.Exec = func(ctx context.Context, streams ops.Streams, args ...string) (ops.Output, error) {
+		if args[0] != "exec" {
+			return real(ctx, streams, args...)
+		}
+		chunk := []byte(strings.Repeat("y\n", 32*1024))
+		for range 2000 { // 128 MB
+			_, _ = streams.Out.Write(chunk)
+		}
+		return ops.Output{}, nil
+	}
+	_ = cli
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	result, err := o.ExecSandbox(ctx, ops.ExecRequest{Name: sandbox.Name, Command: []string{"yes"}})
+	runtime.ReadMemStats(&after)
+	if err != nil || !result.Truncated || len(result.Stdout) > 70*1024 {
+		t.Fatalf("kept %d bytes, %v", len(result.Stdout), err)
+	}
+	if used := after.TotalAlloc - before.TotalAlloc; used > 16<<20 {
+		t.Fatalf("used %d MB to keep 64 KB", used>>20)
+	}
+}
+
+func TestCancelledCreateLeavesNothing(t *testing.T) {
+	o, cli := opstest.New()
+	real := o.Exec
+	ctx, cancel := context.WithCancel(context.Background())
+	o.Exec = func(c context.Context, streams ops.Streams, args ...string) (ops.Output, error) {
+		out, err := real(c, streams, args...)
+		if args[0] == "run" { // the container exists by the time the caller gives up
+			cancel()
+			return out, context.Canceled
+		}
+		return out, err
+	}
+	if _, err := o.CreateSandbox(ctx, ops.SandboxRequest{}); err == nil {
+		t.Fatal("expected an error")
+	}
+	if left, _ := cli.Containers(context.Background()); len(left) != 0 {
+		t.Fatalf("left behind: %s", left[0].Name())
+	}
+}
+
+func TestOverdueSandboxesAreRemovedFromOutside(t *testing.T) {
+	ctx := context.Background()
+	o, _ := opstest.New(opstest.Container("mine", "stopped"))
+	sandbox, _ := o.CreateSandbox(ctx, ops.SandboxRequest{TTL: time.Minute})
+	if list, _ := o.List(ctx); len(list) != 2 {
+		t.Fatalf("a current sandbox was removed: %+v", list)
+	}
+	o.Now = func() time.Time { return time.Now().Add(2 * time.Minute) }
+	list, err := o.List(ctx)
+	if err != nil || len(list) != 1 || list[0].Name != "mine" {
+		t.Fatalf("%s outlived its time, or something else was removed: %+v %v", sandbox.Name, list, err)
+	}
+}
+
+func TestStoppedSandboxAndBadRequests(t *testing.T) {
+	ctx := context.Background()
+	o, cli := opstest.New()
+	sandbox, _ := o.CreateSandbox(ctx, ops.SandboxRequest{})
+	_, err := o.ExecSandbox(ctx, ops.ExecRequest{Name: sandbox.Name, Command: []string{"env"}, Env: []string{"AWS_SECRET_ACCESS_KEY"}})
+	wantCode(t, err, ops.CodeInvalid) // a bare name would copy the value from the Mac
+	if _, err := cli.Command(ctx, []string{"stop", sandbox.Name}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = o.ReadFile(ctx, sandbox.Name, "/x", 0)
+	wantCode(t, err, ops.CodeNotRunning)
+	wantCode(t, o.WriteFile(ctx, sandbox.Name, "/x", strings.NewReader("")), ops.CodeNotRunning)
+}
+
+func TestSnapshotNeverReplacesAnImage(t *testing.T) {
+	ctx := context.Background()
+	o, cli := opstest.New()
+	sandbox, _ := o.CreateSandbox(ctx, ops.SandboxRequest{})
+	real := o.Exec
+	o.Exec = func(ctx context.Context, streams ops.Streams, args ...string) (ops.Output, error) {
+		if args[0] == "image" {
+			return ops.Output{}, nil // it exists
+		}
+		return real(ctx, streams, args...)
+	}
+	_, err := o.SnapshotSandbox(ctx, sandbox.Name, "production:latest")
+	wantCode(t, err, ops.CodeInvalid)
+	if len(cli.Called("commit")) != 0 {
+		t.Fatal("the image was replaced")
+	}
+}
+
+func TestWaitHTTPIgnoresProxiesAndRedirects(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://127.0.0.1:1/nowhere", http.StatusFound)
+	}))
+	defer server.Close()
+	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
+	o, _ := opstest.New(listening(t, server.URL))
+	if _, err := o.Wait(context.Background(), ops.WaitRequest{Name: "web", HTTP: "/", Timeout: time.Second}); err != nil {
+		t.Fatalf("a server that redirects is up: %v", err)
+	}
 }

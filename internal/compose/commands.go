@@ -3,7 +3,10 @@ package compose
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -52,13 +55,16 @@ func (p Project) BuildArgs(service Service) []string {
 // RunArgs returns the `container run` invocation that creates and starts a
 // service's container. hosts is the file with its neighbours' addresses, if any.
 func (p Project) RunArgs(service Service, hosts string) []string {
-	args := []string{"run", "--detach", "--name", p.ContainerNameFor(service)}
+	args := []string{"run"}
+	if !p.runsToCompletion(service) {
+		args = append(args, "--detach")
+	}
+	args = append(args, "--name", p.ContainerNameFor(service))
 	options := p.options(service)
-	sum := sha256.Sum256([]byte(strings.Join(options, "\x00")))
 	args = append(args,
 		"--label", labelProject+"="+p.Name,
 		"--label", labelService+"="+service.Name,
-		"--label", labelConfig+"="+hex.EncodeToString(sum[:8]),
+		"--label", labelConfig+"="+p.Fingerprint(service),
 	)
 	if hosts != "" {
 		args = append(args, "--volume", hosts+":/etc/hosts:ro")
@@ -66,10 +72,32 @@ func (p Project) RunArgs(service Service, hosts string) []string {
 	return append(args, options...)
 }
 
+// runsToCompletion reports whether another service waits for this one to finish,
+// as with a database migration. The CLI does not remember how a container ended,
+// so such a service is run in the foreground, where its exit code is seen.
+func (p Project) runsToCompletion(service Service) bool {
+	return slices.ContainsFunc(p.Services, func(other Service) bool { return other.Conditions[service.Name] == conditionCompleted })
+}
+
 // Fingerprint is the value of labelConfig a service would get now.
+// It covers what the options point at too: the contents of env files, and
+// variables passed on from the Mac.
 func (p Project) Fingerprint(service Service) string {
-	sum := sha256.Sum256([]byte(strings.Join(p.options(service), "\x00")))
-	return hex.EncodeToString(sum[:8])
+	hash := sha256.New()
+	add := func(value string) { fmt.Fprintf(hash, "%d:%s", len(value), value) }
+	for _, option := range p.options(service) {
+		add(option)
+	}
+	for _, path := range service.EnvFiles {
+		data, _ := os.ReadFile(path)
+		add(string(data))
+	}
+	for _, entry := range service.Environment {
+		if !strings.Contains(entry, "=") {
+			add(os.Getenv(entry))
+		}
+	}
+	return hex.EncodeToString(hash.Sum(nil)[:8])
 }
 
 func (p Project) options(service Service) []string {

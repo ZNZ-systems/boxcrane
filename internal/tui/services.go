@@ -189,12 +189,11 @@ func (m Model) selectedService() (compose.Service, bool) {
 	return m.project.Services[indexes[m.serviceCursor]], true
 }
 
-// serviceContainer returns the live container backing a service, matched by the
-// service's container name, if one exists.
+// serviceContainer returns the container that was made for a service, if there is
+// one.
 func (m Model) serviceContainer(service compose.Service) (containercli.Container, bool) {
-	name := m.project.ContainerNameFor(service)
 	for _, container := range m.containers {
-		if container.Name() == name {
+		if m.project.Owns(service, container) {
 			return container, true
 		}
 	}

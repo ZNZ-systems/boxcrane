@@ -1,6 +1,7 @@
 package compose
 
 import (
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -24,10 +25,17 @@ type pair struct {
 
 // pairs lists a mapping in order. Keys written out win over merged ones.
 func pairs(node *yaml.Node) []pair {
+	return mergedPairs(node, nil)
+}
+
+// mergedPairs keeps track of the mappings it is inside of, because a file can
+// merge a mapping into itself.
+func mergedPairs(node *yaml.Node, inside []*yaml.Node) []pair {
 	node = resolve(node)
-	if node == nil || node.Kind != yaml.MappingNode {
+	if node == nil || node.Kind != yaml.MappingNode || slices.Contains(inside, node) {
 		return nil
 	}
+	inside = append(inside[:len(inside):len(inside)], node)
 	var out, merged []pair
 	seen := map[string]bool{}
 	for i := 0; i+1 < len(node.Content); i += 2 {
@@ -38,7 +46,7 @@ func pairs(node *yaml.Node) []pair {
 				sources = list.Content
 			}
 			for _, source := range sources {
-				merged = append(merged, pairs(source)...)
+				merged = append(merged, mergedPairs(source, inside)...)
 			}
 			continue
 		}
