@@ -102,6 +102,20 @@ Stopping ends all processes, including detached agents. It keeps files. Removing
 
 Use trusted workloads. The guest user has passwordless sudo, Docker access when enabled and outbound networking through NAT, including access to reachable LAN services. SSH and Boxcrane tunnels bind only to loopback. Other services started inside the VM choose their own bind addresses.
 
+## Build Boxcrane in a workspace
+
+From this repository on the Mac, use a fresh machine to work on the Blood CLI. The optional helper installs Clang, LLD and Blood 0.0.23 inside Linux and adds Blood to the guest user's Bash path. It checks the upstream installer against a pinned hash.
+
+```sh
+bx start build --cpus 4 --memory 4096
+engine/blood-tools.sh build
+bx import build .
+bx run build -- bash -ec 'cd blood && blood pkg fetch && blood check && blood test && blood build -o /tmp/boxcrane'
+bx exec build -- /tmp/boxcrane --version
+```
+
+The signed virtualization host and the macOS-only tests still require the Mac.
+
 ## Verify on hardware
 
 ```sh
