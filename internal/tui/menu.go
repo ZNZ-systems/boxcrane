@@ -4,6 +4,7 @@ import (
 	"context"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // menuItem is one selectable action in the actions menu, paired with the
@@ -147,7 +148,6 @@ func (m Model) openActionMenu() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.menu = &actionMenu{title: title, items: items}
-	m.statusLine = "actions menu"
 	return m, nil
 }
 
@@ -158,7 +158,6 @@ func (m Model) handleMenuKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case "esc", "q", " ", "space":
 		m.menu = nil
-		m.statusLine = "menu closed"
 		return m, nil
 	case "up", "k":
 		if m.menu.cursor > 0 {
@@ -202,7 +201,7 @@ func (m Model) menuItemForKey(msg tea.KeyMsg) (menuItem, bool) {
 func (m Model) renderMenuOverlay(base string) string {
 	rows := make([]string, 0, len(m.menu.items))
 	for _, item := range m.menu.items {
-		rows = append(rows, padRight(item.key, 8)+item.label)
+		rows = append(rows, keyHintStyle.Render(padRight(item.key, 9))+mutedStyle.Render(item.label))
 	}
 	return m.renderListPopup(base, m.menu.title, rows, m.menu.cursor, [][2]string{{"↑/↓", "move"}, {"enter", "run"}, {"esc", "close"}})
 }
@@ -210,20 +209,20 @@ func (m Model) renderMenuOverlay(base string) string {
 // renderListPopup draws a selectable list as a popup, scrolling when the list is
 // taller than the terminal.
 func (m Model) renderListPopup(base string, title string, rows []string, cursor int, hints [][2]string) string {
-	width := cellWidth(title) + 8
+	width := max(cellWidth(title), cellWidth(keyHints(hints)))
 	for _, row := range rows {
-		width = max(width, cellWidth(row)+8)
+		width = max(width, cellWidth(row)+2)
 	}
-	width = clamp(max(width, 40), 24, m.width-4)
-	inner := width - 4
-	height := clamp(m.height-10, 1, len(rows))
+	width += 6
+	inner := m.popupInner(width)
+	height := clamp(m.height-10, 1, max(len(rows), 1))
 	start := visibleStart(cursor, height, len(rows))
 	lines := make([]string, 0, height+2)
 	for i := start; i < min(start+height, len(rows)); i++ {
 		if i == cursor {
-			lines = append(lines, selectedStyle.Width(inner).Render(truncate("▸ "+rows[i], inner)))
+			lines = append(lines, strongStyle.Render("▸ ")+strongStyle.Render(truncate(ansi.Strip(rows[i]), inner-2)))
 		} else {
-			lines = append(lines, truncate("  "+rows[i], inner))
+			lines = append(lines, "  "+truncate(rows[i], inner-2))
 		}
 	}
 	lines = append(lines, "", keyHints(hints))
@@ -299,7 +298,6 @@ func (m Model) openBulkMenu() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.bulkMenu = &bulkMenuState{title: title, items: items}
-	m.statusLine = "bulk actions menu"
 	return m, nil
 }
 
@@ -310,7 +308,6 @@ func (m Model) handleBulkMenuKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case "esc", "q", "B", " ", "space":
 		m.bulkMenu = nil
-		m.statusLine = "menu closed"
 		return m, nil
 	case "up", "k":
 		if m.bulkMenu.cursor > 0 {
@@ -339,7 +336,7 @@ func (m Model) handleBulkMenuKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m Model) renderBulkMenuOverlay(base string) string {
 	rows := make([]string, 0, len(m.bulkMenu.items))
 	for _, item := range m.bulkMenu.items {
-		rows = append(rows, item.label)
+		rows = append(rows, mutedStyle.Render(item.label))
 	}
 	return m.renderListPopup(base, m.bulkMenu.title, rows, m.bulkMenu.cursor, [][2]string{{"↑/↓", "move"}, {"enter", "run"}, {"esc", "close"}})
 }

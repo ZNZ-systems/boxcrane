@@ -2,7 +2,6 @@ package tui
 
 import (
 	"context"
-	"fmt"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/pzep1/lazycontainer/internal/compose"
 	"github.com/pzep1/lazycontainer/internal/containercli"
@@ -71,7 +70,7 @@ func (m Model) runComposeOp(done string, op func(context.Context, compose.Runner
 func (m Model) upServiceSelected() (tea.Model, tea.Cmd) {
 	service, ok := m.selectedService()
 	if !ok {
-		m.statusLine = m.emptyServiceMessage()
+		m.statusLine = m.emptyMessage(sectionFor(resourceServices))
 		return m, nil
 	}
 	m.busy = "bringing up " + service.Name
@@ -194,49 +193,19 @@ func (m Model) serviceState(service compose.Service) string {
 	}
 	return "—"
 }
-func (m Model) renderServiceList(width int, height int) []string {
-	if len(m.project.Services) == 0 {
-		return []string{mutedStyle.Render(m.emptyServiceMessage())}
+
+// serviceRow shows a Compose service with the live load of its container.
+func (m Model) serviceRow(service compose.Service, width int, selected bool) string {
+	if container, ok := m.serviceContainer(service); ok {
+		return m.containerRow(container, service.Name, width, selected)
 	}
-	indexes := m.filteredServiceIndexes()
-	if len(indexes) == 0 {
-		return []string{mutedStyle.Render(m.emptyListMessage("services"))}
+	style := mutedStyle
+	if selected {
+		style = strongStyle
 	}
-	rows := []string{mutedStyle.Render(fitColumns("service", "state", width))}
-	start := visibleStart(m.serviceCursor, height-1, len(indexes))
-	end := start + height - 1
-	if end > len(indexes) {
-		end = len(indexes)
-	}
-	for idx := start; idx < end; idx++ {
-		service := m.project.Services[indexes[idx]]
-		state := m.serviceState(service)
-		name := truncate(service.Name, 22)
-		summary := state
-		if c, ok := m.serviceContainer(service); ok {
-			if s := m.statListSummary(c.Name()); s != "" {
-				summary = fmt.Sprintf("%s  %s", state, s)
-			}
-		}
-		line := fitColumns(name, summary, width)
-		if idx == m.serviceCursor {
-			line = selectedStyle.Width(width).Render(truncate(line, width))
-		} else {
-			line = colorState(line, state)
-		}
-		rows = append(rows, line)
-	}
-	return rows
+	return sideColumns(faintStyle.Render("○ ")+style.Render(service.Name), faintStyle.Render("not created"), width)
 }
 
-// emptyServiceMessage explains the Services pane when no Compose file is found
-// or it failed to parse.
-func (m Model) emptyServiceMessage() string {
-	if m.projectErr != nil {
-		return "compose error: " + m.projectErr.Error()
-	}
-	return "No compose.yaml found. Add one to manage a service stack here."
-}
 func (m Model) filteredServiceIndexes() []int {
 	filter := activeFilter(m.filter)
 	indexes := make([]int, 0, len(m.project.Services))

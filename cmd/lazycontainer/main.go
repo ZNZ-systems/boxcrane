@@ -183,7 +183,7 @@ func customCommands(cfg appconfig.Config) []tui.CustomCommand {
 func applyConfigToOptions(opts *tui.Options, cfg appconfig.Config) {
 	opts.ScreenMode = cfg.GUI.ScreenMode
 	opts.SidePanelWidth = cfg.GUI.SidePanelWidth
-	opts.BorderStyle = cfg.GUI.Border
+	opts.Theme = cfg.GUI.Theme.Name
 	opts.ActiveColor = cfg.GUI.Theme.ActiveBorderColor
 	opts.SelectedBgColor = cfg.GUI.Theme.SelectedLineBgColor
 	opts.LogsTail = cfg.Logs.Tail

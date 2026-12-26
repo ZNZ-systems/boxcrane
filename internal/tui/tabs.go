@@ -3,7 +3,6 @@ package tui
 import (
 	"context"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
@@ -28,9 +27,9 @@ type tabFetchedMsg struct {
 func tabsFor(kind resourceKind) []mainTab {
 	switch kind {
 	case resourceContainers:
-		return []mainTab{tabConfig, tabLogs, tabStats, tabEnv, tabPorts, tabMounts, tabHealth, tabTop, tabInspect}
+		return []mainTab{tabConfig, tabLogs, tabStats, tabTop, tabInspect}
 	case resourceServices:
-		return []mainTab{tabConfig, tabLogs, tabInspect}
+		return []mainTab{tabConfig, tabLogs, tabStats, tabTop, tabInspect}
 	case resourceImages, resourceVolumes, resourceNetworks:
 		return []mainTab{tabConfig, tabInspect}
 	case resourceMachines:
@@ -45,21 +44,13 @@ func tabsFor(kind resourceKind) []mainTab {
 func (t mainTab) label() string {
 	switch t {
 	case tabConfig:
-		return "Config"
+		return "Overview"
 	case tabLogs:
 		return "Logs"
 	case tabStats:
 		return "Stats"
-	case tabEnv:
-		return "Env"
-	case tabPorts:
-		return "Ports"
-	case tabMounts:
-		return "Mounts"
-	case tabHealth:
-		return "Health"
 	case tabTop:
-		return "Top"
+		return "Processes"
 	case tabInspect:
 		return "Inspect"
 	default:
@@ -117,7 +108,6 @@ func (m *Model) cycleTab(delta int) tea.Cmd {
 	m.tabIndex[m.active] = idx
 	m.bufferKind = bufNone
 	m.panelOffset = 0
-	m.statusLine = "tab: " + tabs[idx].label()
 	return m.ensureMainPanelCmd()
 }
 
@@ -135,7 +125,6 @@ func (m *Model) activateTab(tab mainTab) tea.Cmd {
 	m.tabIndex[m.active] = target
 	m.bufferKind = bufNone
 	m.panelOffset = 0
-	m.statusLine = strings.ToLower(tabs[target].label())
 	return m.ensureMainPanelCmd()
 }
 
@@ -295,16 +284,6 @@ func (m Model) tabContent(now time.Time) (string, string) {
 	switch tab {
 	case tabConfig:
 		return m.configTabContent(now)
-	case tabEnv:
-		return m.envTabContent()
-	case tabStats:
-		return m.statsTabContent()
-	case tabPorts:
-		return m.portsTabContent()
-	case tabMounts:
-		return m.mountsTabContent()
-	case tabHealth:
-		return m.healthTabContent(now)
 	case tabLogs:
 		return m.logsTabContent()
 	case tabInspect, tabTop:
@@ -341,7 +320,7 @@ func (m Model) configTabContent(now time.Time) (string, string) {
 	case resourceServices:
 		service, ok := m.selectedService()
 		if !ok {
-			return "Config", m.emptyServiceMessage()
+			return "Config", m.emptyMessage(sectionFor(resourceServices))
 		}
 		return "Config " + service.Name, strings.Join(m.serviceDetailLines(service), "\n")
 	case resourceImages:
@@ -400,7 +379,7 @@ func (m Model) systemDetailLines() []string {
 		}
 	}
 	if len(m.systemProperties) > 0 {
-		lines = append(lines, "", "Properties")
+		lines = append(lines, "", "Settings")
 		for _, property := range m.systemProperties {
 			lines = append(lines, "  "+property.Display())
 		}
@@ -456,23 +435,6 @@ func (m Model) serviceDetailLines(service compose.Service) []string {
 	return lines
 }
 
-func (m Model) envTabContent() (string, string) {
-	container, ok := m.selectedContainer()
-	if !ok {
-		return "Env", "No container selected."
-	}
-	env := container.Configuration.InitProcess.Environment
-	if len(env) == 0 {
-		return "Env " + container.Name(), "No environment variables."
-	}
-	lines := make([]string, 0, len(env))
-	for _, entry := range env {
-		lines = append(lines, "  "+entry)
-	}
-	sort.Strings(lines)
-	return "Env " + container.Name(), strings.Join(lines, "\n")
-}
-
 // handleTabFetched stores a fetched tab result, dropping it if the user has
 // since navigated away or changed selection.
 func (m Model) handleTabFetched(msg tabFetchedMsg) (tea.Model, tea.Cmd) {
@@ -496,168 +458,5 @@ func (m Model) handleTabFetched(msg tabFetchedMsg) (tea.Model, tea.Cmd) {
 	m.panelTitle = msg.title
 	m.panelBody = msg.body
 	m.clampPanelOffset()
-	m.statusLine = "loaded " + strings.ToLower(msg.title)
 	return m, nil
-}
-
-func (m Model) statsTabContent() (string, string) {
-	container, ok := m.selectedContainer()
-	if !ok {
-		return "Stats", "No container selected."
-	}
-	name := container.Name()
-	width := m.panelContentWidth()
-	const graphHeight = 6
-	samples := m.statHistoryForContainer(name)
-
-	var lines []string
-	addGraph := func(caption string, scaleMax float64, format func(float64) string, valueFor func(statHistorySample) (float64, bool)) {
-		values, ok := historyValues(samples, valueFor)
-		if !ok {
-			return
-		}
-		if len(lines) > 0 {
-			lines = append(lines, "")
-		}
-		lines = append(lines, graphSection(caption, values, width, graphHeight, scaleMax, format)...)
-	}
-	addGraph("CPU %", 100, formatPercentValue, func(s statHistorySample) (float64, bool) {
-		if s.hasCPU {
-			return s.cpuPercent, true
-		}
-		return 0, false
-	})
-	addGraph("Memory", 0, formatBytesValue, func(s statHistorySample) (float64, bool) {
-		if s.hasMemory {
-			return s.memoryBytes, true
-		}
-		return 0, false
-	})
-	addGraph("Network", 0, formatRateValue, func(s statHistorySample) (float64, bool) {
-		if s.hasNetwork {
-			return s.networkRate, true
-		}
-		return 0, false
-	})
-	addGraph("Block IO", 0, formatRateValue, func(s statHistorySample) (float64, bool) {
-		if s.hasBlock {
-			return s.blockRate, true
-		}
-		return 0, false
-	})
-
-	if summary := m.currentStatSummary(name); len(summary) > 0 {
-		if len(lines) > 0 {
-			lines = append(lines, "")
-		}
-		lines = append(lines, "Current")
-		lines = append(lines, summary...)
-	}
-
-	if len(lines) == 0 {
-		return "Stats " + name, "No stats available (is the container running?)."
-	}
-	return "Stats " + name, strings.Join(lines, "\n")
-}
-
-// portsTabContent lists a selected container's published port mappings, built
-// from already-loaded configuration (no fetch needed).
-func (m Model) portsTabContent() (string, string) {
-	container, ok := m.selectedContainer()
-	if !ok {
-		return "Ports", "No container selected."
-	}
-	ports := container.Configuration.PublishedPorts
-	if len(ports) == 0 {
-		return "Ports " + container.Name(), "No published ports."
-	}
-	lines := make([]string, 0, len(ports))
-	for _, p := range ports {
-		host := p.HostAddress
-		if host == "" {
-			host = "0.0.0.0"
-		}
-		proto := p.Proto
-		if proto == "" {
-			proto = "tcp"
-		}
-		lines = append(lines, fmt.Sprintf("  %s:%d -> %d/%s", host, p.HostPort, p.ContainerPort, proto))
-	}
-	return "Ports " + container.Name(), strings.Join(lines, "\n")
-}
-
-// mountsTabContent lists a selected container's mounts (source -> destination,
-// with rw/ro), from already-loaded configuration.
-func (m Model) mountsTabContent() (string, string) {
-	container, ok := m.selectedContainer()
-	if !ok {
-		return "Mounts", "No container selected."
-	}
-	mounts := container.Configuration.Mounts
-	if len(mounts) == 0 {
-		return "Mounts " + container.Name(), "No mounts."
-	}
-	lines := make([]string, 0, len(mounts))
-	for _, mt := range mounts {
-		mode := "rw"
-		for _, opt := range mt.Options {
-			if opt == "ro" || opt == "readonly" {
-				mode = "ro"
-			}
-		}
-		src := emptyDash(mt.Source)
-		if volume := mt.VolumeName(); volume != "" {
-			src = "volume " + volume
-		}
-		lines = append(lines, fmt.Sprintf("  %s -> %s  (%s)", src, emptyDash(mt.Destination), mode))
-	}
-	return "Mounts " + container.Name(), strings.Join(lines, "\n")
-}
-
-// healthTabContent shows a selected container's status overview. Apple's
-// container runtime has no docker-style health checks, so this reports the real
-// state, uptime, and resource attachment rather than inventing a check result.
-func (m Model) healthTabContent(now time.Time) (string, string) {
-	container, ok := m.selectedContainer()
-	if !ok {
-		return "Health", "No container selected."
-	}
-	lines := []string{
-		"  State:    " + container.State(),
-		"  Started:  " + emptyDash(container.StartedAgo(now)),
-		"  Image:    " + emptyDash(container.ImageName()),
-		"  Platform: " + container.Platform(),
-		"  Runtime:  " + emptyDash(container.Configuration.RuntimeHandler),
-		fmt.Sprintf("  Ports:    %d published", len(container.Configuration.PublishedPorts)),
-		fmt.Sprintf("  Mounts:   %d", len(container.Configuration.Mounts)),
-		fmt.Sprintf("  Networks: %d attached", len(container.Status.Networks)),
-	}
-	return "Health " + container.Name(), strings.Join(lines, "\n")
-}
-
-// currentStatSummary returns the current-value summary lines for a container's
-// most recent stats sample, folding in the live (derived) CPU% when available.
-func (m Model) currentStatSummary(name string) []string {
-	derived, hasDerived := m.derivedCPUPercent(name)
-	for _, stat := range m.stats {
-		if statMatches(stat, name) {
-			if hasDerived {
-				stat = withDerivedCPU(stat, derived)
-			}
-			return stat.SummaryLines()
-		}
-	}
-	return nil
-}
-
-// panelContentWidth estimates the usable text width of the main panel.
-func (m Model) panelContentWidth() int {
-	if m.width <= 0 {
-		return 40
-	}
-	w := m.width - m.sidebarWidth() - 4
-	if w < 12 {
-		w = 12
-	}
-	return w
 }

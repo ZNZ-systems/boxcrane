@@ -124,15 +124,14 @@ func TestApplyConfigToOptionsMapsGUIAndLogs(t *testing.T) {
 		GUI: appconfig.GUI{
 			SidePanelWidth: 0.4,
 			ScreenMode:     "half",
-			Border:         "double",
-			Theme:          appconfig.Theme{ActiveBorderColor: "201", SelectedLineBgColor: "57"},
+			Theme:          appconfig.Theme{Name: "nord", ActiveBorderColor: "201", SelectedLineBgColor: "57"},
 		},
 		Logs:              appconfig.Logs{Tail: 500, Since: "10m"},
 		RefreshIntervalMs: 2000,
 	}
 	var opts tui.Options
 	applyConfigToOptions(&opts, cfg)
-	if opts.ScreenMode != "half" || opts.SidePanelWidth != 0.4 || opts.BorderStyle != "double" {
+	if opts.ScreenMode != "half" || opts.SidePanelWidth != 0.4 || opts.Theme != "nord" {
 		t.Fatalf("gui mapping mismatch: %#v", opts)
 	}
 	if opts.ActiveColor != "201" || opts.SelectedBgColor != "57" {

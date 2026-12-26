@@ -67,15 +67,13 @@ func TestLeavingLogsTabStopsStream(t *testing.T) {
 }
 
 func TestScrollDetachesAndEndReattachesAutoscroll(t *testing.T) {
-	model := New(&fakeClient{})
-	state := withTab(model, resourceContainers, tabLogs)
+	state := withTab(fleetModel(t, 100, 24), resourceContainers, tabLogs)
 	state.logFollow = true
 	state.logLines = make([]string, 200)
 	for i := range state.logLines {
 		state.logLines[i] = "line"
 	}
-	state.width = 100
-	state.height = 24
+	state.panelOffset = state.maxPanelOffset()
 
 	state.scrollPanel(-5)
 	if state.logFollow {
