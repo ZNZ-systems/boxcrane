@@ -20,13 +20,13 @@ blood build -o boxcrane && ./boxcrane --help
 | MCP server, all 13 tools | done |
 | Activity journal, clean-up of overdue sandboxes | done |
 | Compose: `up` and `down` | done |
-| Interface | one screen: the containers at the start, no live load, logs or actions |
+| Interface | live load, logs, actions and resource views |
 | `events` | not started |
-| Themes, configuration, command palette, search | not started |
+| Themes, configuration, command palette, search | implemented |
 | The Yard, pictures in the terminal | not started |
 | Demo in the browser | not started, and not yet known to work |
 
-## Against the Go version
+## Earlier measurements before the live interface
 
 Measured on an M6 with macOS 27.2 and `container` 1.8.0, both versions taking turns, medians. Go is release 0.7.0.
 

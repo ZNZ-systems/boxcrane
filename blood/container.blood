@@ -107,6 +107,9 @@ pub struct Ran {
 pub shareable service Cli default Cli.Live {
     /// Runs it, looking at `halted` now and then.
     fn start(call: Call, halted: () -> bool) -> Ran fails { Failure };
+    /// Runs it and hands over whole lines of both streams as they come. Answers the
+    /// exit code, or -1 when it was given up on.
+    fn stream(args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64 fails { Failure };
 }
 
 /// Runs one command for as long as somebody waits for it.
@@ -238,16 +241,68 @@ priv fn launch(call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, s
     }
 }
 
+/// Text that arrives in pieces, cut into lines.
+priv struct Cutter { rest: str = "", ready: Vec<str> = [] }
+
+priv fn Cutter.add(mut l: Cutter, data: [u8]) {
+    let parts = std.sys.decode_utf8_lossy(data.to_vec()).split("\n")
+    for i in 0..parts.len() {
+        l.rest.push(parts[i])
+        if i + 1 < parts.len() {
+            // A progress bar redraws its line; the latest state is the line.
+            let shown = l.rest.trim_end().split("\r")
+            l.ready.push(shown[shown.len() - 1].clone())
+            l.rest = ""
+        }
+    }
+}
+
+priv fn pour(args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("container")
+    command.args = args.clone()
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })?
+    let chunk = std.bytes.Bytes.new()
+    let streams: [Cutter; 2] = [Cutter {}, Cutter {}]
+    let open: [bool; 2] = [true, true]
+    while open[0] || open[1] {
+        if halted() {
+            child.abort()
+            return -1
+        }
+        for i in 0..2u64 {
+            if !open[i] { continue }
+            chunk.clear()
+            let wait = if i == 1 && open[0] { 0 } else { 2 * SLICE_NS }
+            let n: Option<u64> = try {
+                .Some(if i == 1 { child.read_stderr_within(mut chunk, wait)? } else { child.read_stdout_within(mut chunk, wait)? })
+            } catch { std.sys.IoError { kind, .. } if kind is .TimedOut => .None, _ => .Some(0) }
+            if n is .Some(got) {
+                if got == 0 {
+                    open[i] = false
+                    if !streams[i].rest.is_empty() { streams[i].add(b"\n") }
+                } else { streams[i].add(chunk.view_of()) }
+            }
+            if !streams[i].ready.is_empty() {
+                lines(streams[i].ready)
+                streams[i].ready = []
+            }
+        }
+    }
+    exit_code(child.wait()?)
+}
+
+priv fn unusable(kind: std.sys.IoKind) -> Failure {
+    if kind is .NotFound {
+        Failure { code: "cli_missing", message: "Apple's container CLI is not installed", hint: "Install it with: brew install container" }
+    } else { failed("the container CLI could not be run") }
+}
+
 pub layer Cli.Live: Cli needs { std.sys.Process, std.sys.Clock } {
     fn start(call: Call, halted: () -> bool) -> Ran fails { Failure } {
-        launch(call, halted) catch {
-            std.sys.IoError { kind, .. } if kind is .NotFound => fail Failure {
-                code: "cli_missing",
-                message: "Apple's container CLI is not installed",
-                hint: "Install it with: brew install container",
-            },
-            std.sys.IoError { .. } => fail failed("the container CLI could not be run"),
-        }
+        launch(call, halted) catch { std.sys.IoError { kind, .. } => fail unusable(kind) }
+    }
+    fn stream(args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64 fails { Failure } {
+        pour(args, lines, halted) catch { std.sys.IoError { kind, .. } => fail unusable(kind) }
     }
 }
 
