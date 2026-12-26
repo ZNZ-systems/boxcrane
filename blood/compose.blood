@@ -1,0 +1,575 @@
+/// A Compose file as boxcrane understands it, and the `container` commands its
+/// services become.
+namespace boxcrane
+
+pub struct Network {
+    pub key: str
+    /// As the CLI knows it.
+    pub name: str
+    pub external: bool = false
+    pub internal: bool = false
+    pub subnet: str = ""
+}
+
+pub struct Volume {
+    pub key: str
+    pub name: str
+    pub external: bool = false
+}
+
+/// A command that succeeds once a service is ready for use. Times in milliseconds.
+pub struct Healthcheck {
+    pub probe: Vec<str>
+    pub interval: u64 = 30_000
+    pub timeout: u64 = 30_000
+    pub start_period: u64 = 0
+    pub retries: u64 = 3
+}
+
+pub struct Service {
+    pub name: str
+    pub image: str = ""
+    /// The build context: a folder.
+    pub build: str = ""
+    pub dockerfile: str = ""
+    pub build_args: Vec<str> = []
+    pub build_target: str = ""
+    pub container_name: str = ""
+    pub ports: Vec<str> = []
+    /// "KEY=VALUE", or "KEY" to pass the Mac's value on.
+    pub environment: Vec<str> = []
+    pub env_files: Vec<str> = []
+    pub volumes: Vec<str> = []
+    pub tmpfs: Vec<str> = []
+    /// Keys of the project's networks.
+    pub networks: Vec<str> = []
+    pub no_network: bool = false
+    pub extra_hosts: Vec<str> = []
+    pub entrypoint: Vec<str> = []
+    pub command: Vec<str> = []
+    pub working_dir: str = ""
+    pub user: str = ""
+    pub cpus: u64 = 0
+    pub memory: str = ""
+    pub shm_size: str = ""
+    pub platform: str = ""
+    pub init: bool = false
+    pub read_only: bool = false
+    pub cap_add: Vec<str> = []
+    pub cap_drop: Vec<str> = []
+    pub labels: Vec<str> = []
+    pub dns: Vec<str> = []
+    pub depends_on: Vec<str> = []
+    /// What it waits for a dependency to be, when that is more than started.
+    pub conditions: Vec<(str, str)> = []
+    pub healthcheck: Option<Healthcheck> = .None
+    pub profiles: Vec<str> = []
+}
+
+pub struct Project {
+    pub name: str = ""
+    pub file: str = ""
+    pub dir: str = ""
+    pub services: Vec<Service> = []
+    pub networks: Vec<Network> = []
+    pub volumes: Vec<Volume> = []
+    /// What the file asks for that will not happen.
+    pub warnings: Vec<str> = []
+}
+
+const HEALTHY: str = "service_healthy"
+const COMPLETED: str = "service_completed_successfully"
+
+pub const LABEL_PROJECT: str = "com.docker.compose.project"
+pub const LABEL_SERVICE: str = "com.docker.compose.service"
+/// Fingerprints the options a container was made with, so that a changed file
+/// replaces it and an unchanged one does not.
+pub const LABEL_CONFIG: str = "dev.boxcrane.compose.config"
+/// The same, from when this was called lazycontainer.
+pub const LABEL_CONFIG_BEFORE: str = "dev.lazycontainer.compose.config"
+
+pub fn Project.service(p: Project, name: str) -> Option<Service> {
+    for s in p.services { if s.name == name { return .Some(s.clone()) } }
+    .None
+}
+
+pub fn Project.network(p: Project, key: str) -> Option<Network> {
+    for n in p.networks { if n.key == key { return .Some(n.clone()) } }
+    .None
+}
+
+/// A service's container: container_name, or "<project>-<service>".
+pub fn Project.container_of(p: Project, s: Service) -> str {
+    if !s.container_name.is_empty() { s.container_name.clone() } else if p.name.is_empty() { s.name.clone() } else { "${p.name}-${s.name}" }
+}
+
+/// Whether a container was made for a service of this project. One that merely has
+/// the name is somebody else's.
+pub fn Project.owns(p: Project, s: Service, c: RawContainer) -> bool {
+    c.name() == p.container_of(s) && label(c, LABEL_PROJECT) == p.name && label(c, LABEL_SERVICE) == s.name
+}
+
+/// How a name from the file appears outside it.
+priv fn Project.scoped(p: Project, name: str) -> str { if p.name.is_empty() { name.clone() } else { "${p.name}_$name" } }
+
+const FILES: [str; 4] = ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"]
+
+/// Finds a Compose file in `dir` or the folders above it, up to the home folder.
+pub fn discover(dir: str) -> Option<str> needs { std.sys.Fs, Account } {
+    let folder = dir.clone()
+    loop {
+        for name in FILES {
+            let path = std.path.join(folder, name)
+            if (try std.sys.Fs.stat(std.sys.Fs.resolve(path) ?? path.clone())) is .Ok(s) && !(s.kind is .Dir) { return .Some(path) }
+        }
+        let up = std.path.parent(folder) ?? "/"
+        if up == folder || folder == "/" || folder == Account.stated_home() { return .None }
+        folder = up
+    }
+}
+
+/// Reads a Compose file. Variables come from the environment, then from .env next
+/// to the file.
+pub fn load_project(path: str) -> Project needs { std.sys.Fs, Variables, Account } fails { Failure } {
+    let file = std.path.parent(path) ?? "."
+    let base = last_part(path)
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => fail failed("cannot read $path") }
+    let reading = Reading { dotenv: read_env(std.sys.Fs.read_text("$file/.env") ?? "") }
+    let p = parse_project(text, file, mut reading) catch { f => fail failed("$base: ${f.message}") }
+    p.file = path.clone()
+    for name in ["compose.override.yaml", "compose.override.yml", "docker-compose.override.yml", "docker-compose.override.yaml"] {
+        if std.sys.Fs.exists("$file/$name") ?? false { reading.warn("$name is not read") }
+    }
+    p.warnings = reading.warnings.clone()
+    p
+}
+
+/// Lowercase letters, digits, dashes and underscores, not starting with the last two.
+priv fn project_name(value: str) -> str {
+    let lower = value.lower()
+    let out = ""
+    for i in 0..lower.len() {
+        let c = lower.byte(i)
+        let plain = c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+        if plain || (c == '-' || c == '_') && !out.is_empty() { out.push(lower[i..i + 1]) }
+    }
+    out
+}
+
+/// Names end up in file names and commands.
+priv fn usable(name: str) -> bool {
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
+        if !plain && (i == 0 || c != '.' && c != '-') { return false }
+    }
+    !name.is_empty()
+}
+
+pub fn parse_project(text: str, dir: str, mut r: Reading) -> Project needs { std.sys.Fs, Variables, Account } fails { Failure } {
+    let top = read_yaml(text, mut r)?
+    let p = Project { dir: dir.clone() }
+    if top is .Null { return p }
+    let given = top.get("name").text()
+    p.name = project_name(if given.is_empty() { last_part(dir) } else { given })
+    if p.name.is_empty() {
+        // Without a name, containers and volumes would get names as plain as "db",
+        // which could belong to anything.
+        fail invalid("the project has no usable name. Add one at the top of the file, such as name: shop")
+    }
+    for key in ["include", "secrets", "configs"] { if top.has(key) { r.warn("$key is not supported") } }
+
+    for entry in top.get("networks").pairs() {
+        let (external, name) = outside(entry, p.scoped(entry.key))
+        let config = entry.value.get("ipam").get("config").items()
+        p.networks.push(Network {
+            key: entry.key.clone(), name, external, internal: entry.value.get("internal").text() == "true",
+            subnet: if config.is_empty() { "" } else { config[0].get("subnet").text() },
+        })
+    }
+    for entry in top.get("volumes").pairs() {
+        let (external, name) = outside(entry, p.scoped(entry.key))
+        p.volumes.push(Volume { key: entry.key.clone(), name, external })
+    }
+    let declared = !p.volumes.is_empty()
+
+    let services = top.get("services")
+    if top.has("services") && !services.is_table() { fail invalid("services must be a mapping") }
+    for entry in services.pairs() {
+        let s = read_service(mut p, entry, declared, mut r) catch { f => fail invalid("service ${entry.key}: ${f.message}") }
+        p.services.push(move s)
+    }
+    for s in p.services {
+        for name in s.depends_on {
+            if p.service(name).is_none() { fail invalid("service ${s.name} depends on $name, which does not exist") }
+        }
+    }
+    p
+}
+
+priv fn last_part(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// Whether a network or volume belongs to somebody else, and its name.
+priv fn outside(entry: Pair, scoped: str) -> (bool, str) {
+    let flag = entry.value.get("external")
+    let external = entry.value.has("external") && flag.text() != "false"
+    let nested = flag.get("name").text()
+    let name = if nested.is_empty() { entry.value.get("name").text() } else { nested }
+    if !name.is_empty() { (external, name) } else if external { (true, entry.key.clone()) } else { (false, scoped.clone()) }
+}
+
+priv fn first_of(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a.clone() } }
+
+/// Leaving these out changes how a service behaves, so it should not be a surprise.
+const UNSUPPORTED: [str; 12] = ["privileged", "devices", "gpus", "pid", "ipc", "links", "extends", "secrets", "configs", "sysctls", "security_opt", "restart"]
+
+priv fn read_service(mut p: Project, entry: Pair, declared: bool, mut r: Reading) -> Service needs { std.sys.Fs, Account } fails { Failure } {
+    let f = entry.value.clone()
+    let name = entry.key.clone()
+    if !f.is_table() { fail invalid("it is empty") }
+    if !usable(name) { fail invalid("a service name uses letters, digits, dots, dashes and underscores") }
+    let container_name = f.get("container_name").text()
+    if !container_name.is_empty() && !usable(container_name) { fail invalid("container_name \"$container_name\" is not a valid name") }
+    let s = Service {
+        name: name.clone(), container_name,
+        image: f.get("image").text(), working_dir: f.get("working_dir").text(), user: f.get("user").text(), platform: f.get("platform").text(),
+        init: f.get("init").text() == "true", read_only: f.get("read_only").text() == "true",
+        cap_add: f.get("cap_add").texts(), cap_drop: f.get("cap_drop").texts(), tmpfs: f.get("tmpfs").texts(), dns: f.get("dns").texts(),
+        profiles: f.get("profiles").texts(), labels: f.get("labels").assignments(), environment: f.get("environment").assignments(),
+        entrypoint: f.get("entrypoint").words(), command: f.get("command").words(), shm_size: size_for_cli(f.get("shm_size").text()),
+    }
+    for key in UNSUPPORTED {
+        let value = f.get(key).text()
+        if !f.has(key) || value == "no" || value == "false" { continue }
+        r.warn(if key == "restart" { "$name: restart is ignored, containers do not come back by themselves" } else { "$name: $key is not supported" })
+    }
+    r.warnings.sort()
+
+    if f.has("build") {
+        let options = f.get("build")
+        s.build = options.text()
+        if options.is_table() {
+            s.build = first_of(options.get("context").text(), ".")
+            s.dockerfile = options.get("dockerfile").text()
+            s.build_target = options.get("target").text()
+            s.build_args = options.get("args").assignments()
+        }
+        s.build = p.path(s.build)
+    }
+    if s.image.is_empty() && s.build.is_empty() { fail invalid("it needs an image or a build") }
+
+    s.ports = read_ports(name, f.get("ports"), mut r)?
+    read_volumes(mut p, mut s, f.get("volumes"), declared)?
+    for item in f.get("env_file").many() {
+        let path = p.path(if item.is_table() { item.get("path").text() } else { item.text() })
+        if item.get("required").text() == "false" && !(std.sys.Fs.exists(path) ?? false) { continue }
+        s.env_files.push(path)
+    }
+
+    let deploy = f.get("deploy")
+    let limits = deploy.get("resources").get("limits")
+    s.memory = size_for_cli(first_of(f.get("mem_limit").text(), limits.get("memory").text()))
+    let cpus = first_of(f.get("cpus").text(), limits.get("cpus").text())
+    if !cpus.is_empty() {
+        let value = std.num.parse_f64(cpus) catch { std.Malformed { .. } => fail invalid("cpus is not a number: $cpus") }
+        // A VM has whole CPUs.
+        let whole = value.to_u64()
+        s.cpus = std.num.max(if value > whole.to_f64() { whole + 1 } else { whole }, 1)
+    }
+    let replicas = deploy.get("replicas").text()
+    if !replicas.is_empty() && replicas != "1" { r.warn("$name: one container runs, not $replicas") }
+
+    let mode = f.get("network_mode").text()
+    if mode == "none" {
+        s.no_network = true
+    } else {
+        if !mode.is_empty() { r.warn("$name: network_mode $mode is not supported") }
+        s.networks = if mode.is_empty() { f.get("networks").names() } else { [] }
+        if s.networks.is_empty() { s.networks = ["default"] }
+        let known = !p.networks.filter({ n => n.key != "default" }).is_empty()
+        for key in s.networks {
+            if p.network(key).is_some() { continue }
+            if key != "default" && known { fail invalid("network $key is not defined") }
+            p.networks.push(Network { key: key.clone(), name: p.scoped(key) })
+        }
+    }
+    for item in f.get("extra_hosts").assignments() {
+        let at = item.find("=") ?? (item.find(":") ?? item.len())
+        s.extra_hosts.push("${item[0..at]}:${if at < item.len() { item[at + 1..item.len()].clone() } else { "" }}")
+    }
+
+    s.depends_on = f.get("depends_on").names()
+    for dependency in f.get("depends_on").pairs() {
+        let condition = dependency.value.get("condition").text()
+        if !condition.is_empty() && condition != "service_started" { s.conditions.push((dependency.key.clone(), condition)) }
+    }
+    s.healthcheck = read_healthcheck(f.get("healthcheck"))?
+    adapt_postgres(mut s)
+    s
+}
+
+/// Volumes here are ext4 disks with a lost+found folder in them, and PostgreSQL
+/// before version 18 refuses to start in a folder that is not empty.
+priv fn adapt_postgres(mut s: Service) {
+    let data = "/var/lib/postgresql/data"
+    if !s.image.contains("postgres") && !s.image.contains("postgis") && !s.image.contains("pgvector") { return }
+    if s.environment.find_index({ e => e.starts_with("PGDATA=") }).is_some() { return }
+    for volume in s.volumes {
+        if !volume.starts_with("/") && (volume.ends_with(":$data") || volume.ends_with(":$data:ro")) {
+            s.environment.push("PGDATA=$data/pgdata")
+            return
+        }
+    }
+}
+
+priv fn read_healthcheck(f: Node) -> Option<Healthcheck> fails { Failure } {
+    if !f.is_table() || f.get("disable").text() == "true" { return .None }
+    let given = f.get("test")
+    let probe: Vec<str> = []
+    if given is .Text(script) { probe = ["/bin/sh", "-c", script.clone()] } else {
+        let words = given.texts()
+        if words.len() > 1 && words[0] == "CMD" { probe = words.slice(1, words.len()) }
+        if words.len() > 1 && words[0] == "CMD-SHELL" { probe = ["/bin/sh", "-c", words[1].clone()] }
+    }
+    if probe.is_empty() { return .None }
+    let check = Healthcheck { probe }
+    check.interval = check_time(f, "interval", check.interval)?
+    check.timeout = check_time(f, "timeout", check.timeout)?
+    check.start_period = check_time(f, "start_period", check.start_period)?
+    let retries = f.get("retries").text()
+    if !retries.is_empty() {
+        check.retries = std.num.parse_u64(retries) catch { std.Malformed { .. } | std.Overflow { .. } => fail invalid("healthcheck retries is not a number: $retries") }
+    }
+    .Some(check)
+}
+
+/// Zero means the default, as in Docker.
+priv fn check_time(f: Node, key: str, otherwise: u64) -> u64 fails { Failure } {
+    let text = f.get(key).text()
+    if text.is_empty() { return otherwise }
+    let .Some(ms) = parse_duration(text) else { fail invalid("healthcheck $key is not a duration: $text") }
+    if ms == 0 { otherwise } else { ms }
+}
+
+/// Makes a path from the file absolute.
+priv fn Project.path(p: Project, value: str) -> str needs { Account } {
+    if value == "~" || value.starts_with("~/") { return "${Account.stated_home()}${value[1..value.len()]}" }
+    if value.is_empty() || value.starts_with("/") || value.contains("://") { return value.clone() }
+    std.path.normalize(std.path.join(p.dir, value))
+}
+
+priv fn read_ports(service: str, node: Node, mut r: Reading) -> Vec<str> fails { Failure } {
+    let out: Vec<str> = []
+    for item in node.items() {
+        let value = item.text()
+        let protocol = ""
+        if item.is_table() {
+            value = item.get("target").text()
+            let published = item.get("published").text()
+            let address = item.get("host_ip").text()
+            if !published.is_empty() { value = "$published:$value" }
+            if !address.is_empty() { value = "$address:$value" }
+            protocol = item.get("protocol").text()
+        }
+        if (try value.find("/")) is .Ok(at) {
+            protocol = value[at + 1..value.len()].clone()
+            value = value[0..at].clone()
+        }
+        if !value.contains(":") {
+            r.warn("$service: port $value is published as $value, not on a random port")
+            value = "$value:$value"
+        }
+        let suffix = if protocol.is_empty() || protocol == "tcp" { "" } else { "/$protocol" }
+        for mapping in expand_range(value)? { out.push("$mapping$suffix") }
+    }
+    out
+}
+
+priv fn span(text: str, whole: str) -> (u64, u64) fails { Failure } {
+    let parts = text.split("-")
+    let low: Option<u64> = try std.num.parse_u64(parts[0])
+    let .Some(from) = low else { fail invalid("bad port \"$whole\"") }
+    if parts.len() == 1 { return (from, from) }
+    let high: Option<u64> = try std.num.parse_u64(text[parts[0].len() + 1..text.len()])
+    if high is .Some(to) && to >= from { return (from, to) }
+    fail invalid("bad port range \"$whole\"")
+}
+
+/// Turns "3000-3002:4000-4002" into three mappings.
+pub fn expand_range(value: str) -> Vec<str> fails { Failure } {
+    let parts = value.split(":")
+    let target = parts[parts.len() - 1].clone()
+    let host = parts[parts.len() - 2].clone()
+    let prefix = value[0..value.len() - target.len() - host.len() - 1].clone()
+    let (host_from, host_to) = span(host, value)?
+    let (from, to) = span(target, value)?
+    if host_to - host_from != to - from { fail invalid("the port ranges in \"$value\" have different lengths") }
+    ["$prefix${host_from + n}:${from + n}" for n in 0..to - from + 1]
+}
+
+priv fn read_volumes(mut p: Project, mut s: Service, node: Node, declared: bool) needs { Account } fails { Failure } {
+    for item in node.items() {
+        let source = ""
+        let target = ""
+        let read_only = false
+        let bind = false
+        if item.is_table() {
+            source = item.get("source").text()
+            target = item.get("target").text()
+            read_only = item.get("read_only").text() == "true"
+            bind = item.get("type").text() == "bind"
+            if item.get("type").text() == "tmpfs" {
+                s.tmpfs.push(target)
+                continue
+            }
+        } else {
+            let parts = item.text().split(":")
+            target = parts[std.num.min(parts.len(), 2) - 1].clone()
+            if parts.len() > 1 { source = parts[0].clone() }
+            for i in 2..std.num.max(parts.len(), 2) { for option in parts[i].split(",") { if option == "ro" { read_only = true } } }
+        }
+        if target.is_empty() { fail invalid("a volume has no path inside the container") }
+        if source.is_empty() {
+            let inside = target.replace("/", "_").clone()
+            while inside.ends_with("_") { inside = inside[0..inside.len() - 1].clone() }
+            while inside.starts_with("_") { inside = inside[1..inside.len()].clone() }
+            let key = "${s.name}_$inside"
+            source = p.scoped(key)
+            p.volumes.push(Volume { key, name: source.clone() })
+        } else if bind || source.starts_with(".") || source.starts_with("/") || source.starts_with("~") {
+            source = p.path(source)
+        } else {
+            let known = p.volumes.find_index { v => v.key == source }
+            if known is .Some(i) { source = p.volumes[i].name.clone() } else {
+                if declared { fail invalid("volume $source is not defined") }
+                p.volumes.push(Volume { key: source.clone(), name: p.scoped(source) })
+                source = p.scoped(source)
+            }
+        }
+        s.volumes.push("$source:$target${if read_only { ":ro" } else { "" }}")
+    }
+}
+
+/// Converts "512m", "1gb" and "1073741824" to what the CLI accepts.
+pub fn size_for_cli(given: str) -> str {
+    let value = given.trim().upper()
+    if value.is_empty() { return "" }
+    let bytes: Option<u64> = try std.num.parse_u64(value)
+    if bytes is .Some(n) { return "${std.num.max(n / 1_048_576, 1)}M" }
+    if value.ends_with("B") && value.len() > 2 {
+        value = value[0..value.len() - 1].clone()
+        if value.ends_with("I") { value = value[0..value.len() - 1].clone() }
+    }
+    value
+}
+
+/// The image a service runs: its own, or the tag its build gets.
+priv fn Project.image_of(p: Project, s: Service) -> str { if s.image.is_empty() { p.container_of(s) } else { s.image.clone() } }
+
+pub fn Project.build_args(p: Project, s: Service) -> Vec<str> {
+    let args: Vec<str> = ["build", "--tag", p.image_of(s)]
+    if !s.dockerfile.is_empty() {
+        // Compose looks for the file in the context, the CLI in the working folder.
+        args.append_move(["--file", if s.dockerfile.starts_with("/") { s.dockerfile.clone() } else { std.path.normalize(std.path.join(s.build, s.dockerfile)) }])
+    }
+    if !s.build_target.is_empty() { args.append_move(["--target", s.build_target.clone()]) }
+    for value in s.build_args { args.append_move(["--build-arg", value.clone()]) }
+    args.push(s.build.clone())
+    args
+}
+
+/// Creates and starts a service's container. `hosts` is the file with its
+/// neighbours' addresses, if any.
+pub fn Project.run_args(p: Project, s: Service, hosts: str) -> Vec<str> needs { std.sys.Fs, Variables } {
+    let args: Vec<str> = ["run"]
+    if !p.runs_to_completion(s) { args.push("--detach") }
+    args.append_move([
+        "--name", p.container_of(s), "--label", "$LABEL_PROJECT=${p.name}", "--label", "$LABEL_SERVICE=${s.name}",
+        "--label", "$LABEL_CONFIG=${p.fingerprint(s)}",
+    ])
+    if !hosts.is_empty() { args.append_move(["--volume", "$hosts:/etc/hosts:ro"]) }
+    args.append_move(p.options(s))
+    args
+}
+
+/// Whether another service waits for this one to finish, as with a database
+/// migration. The CLI does not remember how a container ended, so such a service
+/// runs in the foreground, where its exit code is seen.
+pub fn Project.runs_to_completion(p: Project, s: Service) -> bool {
+    for other in p.services {
+        for (name, condition) in other.conditions { if name == s.name && condition == COMPLETED { return true } }
+    }
+    false
+}
+
+/// What LABEL_CONFIG would say now. It covers what the options point at too: the
+/// contents of env files, and variables passed on from the Mac.
+pub fn Project.fingerprint(p: Project, s: Service) -> str needs { std.sys.Fs, Variables } {
+    let all = std.bytes.Bytes.new()
+    for option in p.options(s) { all.push_str("${option.len()}:$option") }
+    for path in s.env_files {
+        let data = std.sys.Fs.read(path) ?? []
+        all.push_str("${data.len()}:")
+        all.push_bytes(data)
+    }
+    for entry in s.environment {
+        if entry.contains("=") { continue }
+        let value = Variables.get(entry) ?? ""
+        all.push_str("${value.len()}:$value")
+    }
+    let sum = std.crypto.sha256(all.view_of())
+    let digits = std.bytes.Bytes.new()
+    for i in 0..8 { digits.push_hex(sum[i].to_u64(), 2, .Lower) }
+    std.bytes.Bytes.into_str_lossy(move digits)
+}
+
+priv fn Project.options(p: Project, s: Service) -> Vec<str> {
+    let args: Vec<str> = []
+    if s.no_network { args.append_move(["--network", "none"]) }
+    for key in s.networks { args.append_move(["--network", if p.network(key) is .Some(n) { n.name.clone() } else { key.clone() }]) }
+    for (flag, values) in [
+        ("--publish", s.ports.clone()), ("--env-file", s.env_files.clone()), ("--env", s.environment.clone()), ("--volume", s.volumes.clone()),
+        ("--tmpfs", s.tmpfs.clone()), ("--label", s.labels.clone()), ("--dns", s.dns.clone()), ("--cap-add", s.cap_add.clone()), ("--cap-drop", s.cap_drop.clone()),
+    ] { for value in values { args.append_move([flag.clone(), value.clone()]) } }
+    for (flag, value) in [
+        ("--workdir", s.working_dir.clone()), ("--user", s.user.clone()), ("--memory", s.memory.clone()), ("--shm-size", s.shm_size.clone()), ("--platform", s.platform.clone()),
+    ] { if !value.is_empty() { args.append_move([flag.clone(), value.clone()]) } }
+    if s.cpus > 0 { args.append_move(["--cpus", "${s.cpus}"]) }
+    if s.init { args.push("--init") }
+    if s.read_only { args.push("--read-only") }
+    // The CLI takes one word as the entrypoint. The rest lead the arguments.
+    if !s.entrypoint.is_empty() { args.append_move(["--entrypoint", s.entrypoint[0].clone()]) }
+    args.push(p.image_of(s))
+    if s.entrypoint.len() > 1 { args.append_cloned(s.entrypoint.slice(1, s.entrypoint.len())) }
+    args.append_cloned(s.command)
+    args
+}
+
+/// Dependencies before dependents. Services that do not depend on each other keep
+/// their order in the file, and a circle is broken rather than followed.
+pub fn Project.ordered(p: Project) -> Vec<Service> {
+    let out: Vec<Service> = []
+    let visited: Set<str> = Set.new()
+    for s in p.services { visit(p, s.name, mut visited, mut out) }
+    out
+}
+
+priv fn visit(p: Project, name: str, mut visited: Set<str>, mut out: Vec<Service>) {
+    if !visited.insert(name.clone()) { return }
+    let .Some(s) = p.service(name) else { return }
+    for dependency in s.depends_on { visit(p, dependency, mut visited, mut out) }
+    out.push(s)
+}
+
+/// The named services and everything they depend on, in start order. Without names,
+/// all of them except those behind a profile.
+pub fn Project.select(p: Project, names: Vec<str>) -> Vec<Service> {
+    let wanted: Set<str> = Set.new()
+    let chosen: Vec<Service> = []
+    for s in p.services { if names.is_empty() && s.profiles.is_empty() { visit(p, s.name, mut wanted, mut chosen) } }
+    for name in names { visit(p, name, mut wanted, mut chosen) }
+    p.ordered().filter { s => wanted.contains(s.name) }
+}

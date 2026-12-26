@@ -5,12 +5,14 @@ namespace boxcrane
 pub const VERSION: str = "0.8.0-blood"
 
 /// Commands in the order `--help` shows them: name, arguments, what it does.
-const COMMANDS: [(str, str, str); 8] = [
+const COMMANDS: [(str, str, str); 10] = [
     ("status", "", "services, containers with live load, and disk use"),
     ("ps", "", "containers, without load figures (instant)"),
     ("logs", "NAME", "output of a container: --tail N, --grep REGEX, --boot"),
     ("wait", "NAME", "block until --for running|stopped, --port N, --http PATH or --log REGEX"),
     ("diagnose", "NAME", "find out why a container misbehaves"),
+    ("up", "[SERVICE...]", "start the compose.yaml in this folder"),
+    ("down", "[SERVICE...]", "stop and remove its containers"),
     ("sandbox", "COMMAND", "throwaway Linux VMs for running code"),
     ("mcp", "", "serve these operations to an agent over MCP"),
     ("guide", "", "how to use all this, written for agents"),
@@ -169,7 +171,7 @@ priv struct Removed { removed: Vec<str> }
 priv struct GuideAnswer { guide: str }
 
 /// Runs one command and answers with the process's exit status.
-pub fn run(args: Vec<str>, who: Person) -> u8 needs { Cli, Halt, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, Account, Journal, Reach, std.tasks.Tasks } fails { Failure } {
+pub fn run(args: Vec<str>, who: Person) -> u8 needs { Cli, Halt, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, Account, Journal, Reach, Variables, std.tasks.Tasks } fails { Failure } {
     let rest = args.slice(1, args.len())
     match args[0] {
         "status" => {
@@ -221,6 +223,7 @@ pub fn run(args: Vec<str>, who: Person) -> u8 needs { Cli, Halt, std.sys.Stdio, 
             let d = diagnose(one_name(g.arguments, "a container name")?)?
             if g.on("json") { say_json(d)? } else { say(diagnosis_text(d))? }
         },
+        "up" | "down" => run_project(args[0], rest)?,
         "sandbox" => return run_sandbox_command(rest, who)?,
         "guide" => {
             let .Some(g) = options(rest, "guide", "[--skill]", [json_flag(), Flag { name: "skill", help: "print it as a SKILL.md file" }])? else { return 0 }
@@ -235,6 +238,42 @@ pub fn run(args: Vec<str>, who: Person) -> u8 needs { Cli, Halt, std.sys.Stdio, 
         },
     }
     0
+}
+
+@derive(std.Json)
+priv struct ServiceResult { service: str, container: str, result: str }
+
+@derive(std.Json)
+priv struct ProjectResult {
+    project: str
+    services: Vec<ServiceResult>
+    @std.Json(omit_empty: true)
+    warnings: Vec<str> = []
+}
+
+priv fn run_project(verb: str, args: Vec<str>) needs { Cli, Halt, std.sys.Stdio, std.sys.Clock, std.sys.Fs, Account, Variables, std.tasks.Tasks } fails { Failure } {
+    let option = if verb == "up" { Flag { name: "build", help: "build images again first" } } else {
+        Flag { name: "volumes", help: "delete the project's volumes and everything in them too" }
+    }
+    let .Some(g) = options(args, verb, "[SERVICE...] [--json]", [json_flag(), option])? else { return }
+    let here = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => fail failed("there is no current folder") }
+    let .Some(path) = discover(here) else { fail Failure { code: "not_found", message: "there is no compose.yaml in $here" } }
+    let project = load_project(path)?
+    for name in g.arguments {
+        if project.service(name).is_none() { fail Failure { code: "not_found", message: "no service named \"$name\" in ${project.file}" } }
+    }
+    let json = g.on("json")
+    if !json { for warning in project.warnings { std.sys.Stdio.eprintln("note: $warning") } }
+    let plan = Plan { project, hosts: "${settings_folder(Account.stated_home())}/hosts", rebuild: g.on("build") }
+    let done = provide { Steps.Say(json) } { if verb == "up" { up(plan, g.arguments)? } else { down(plan, g.arguments, g.on("volumes"))? } }
+    if !json { return }
+    let answer = ProjectResult { project: plan.project.name.clone(), services: [], warnings: plan.project.warnings.clone() }
+    for s in plan.project.ordered() {
+        for (name, result) in done {
+            if name == s.name { answer.services.push(ServiceResult { service: name.clone(), container: plan.project.container_of(s), result: result.clone() }) }
+        }
+    }
+    say_json(answer)?
 }
 
 pub fn diagnosis_text(d: Diagnosis) -> str {
