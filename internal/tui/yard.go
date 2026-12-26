@@ -352,7 +352,7 @@ type yardChip struct {
 
 // scene lists everything in the drawing, back to front.
 func (y *yard) scene(g yardGrid) []yardChip {
-	var chips []yardChip
+	var empty, chips []yardChip
 	t := y.clock
 	ground := float64(yardRailRows + g.levels - 1)
 
@@ -366,7 +366,7 @@ func (y *yard) scene(g yardGrid) []yardChip {
 			if n >= len(bay.births) {
 				if slot.seed%100 < 26 {
 					chip.fill = yardDim
-					chips = append(chips, chip)
+					empty = append(empty, chip)
 				}
 				continue
 			}
@@ -389,7 +389,8 @@ func (y *yard) scene(g yardGrid) []yardChip {
 		}
 		chips = append(chips, y.traffic(bay, left, ground+2, float64(g.bayWidth), t)...)
 	}
-	return append(chips, y.craneChips(g, t)...)
+	// Empty places go first, so falling chips pass in front of them.
+	return append(append(empty, chips...), y.craneChips(g, t)...)
 }
 
 // flicker is noise from 0 to 1 that changes gradually with time.

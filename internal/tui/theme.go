@@ -119,9 +119,17 @@ func themeByName(name string) (Theme, bool) {
 	return Theme{}, false
 }
 
-// defaultTheme follows the terminal: light backgrounds get the light variant.
+// lightTerminal is what the terminal said about its background.
+var lightTerminal bool
+
+// SetLightTerminal chooses which default theme fits the terminal.
+func SetLightTerminal(light bool) {
+	lightTerminal = light
+	lipgloss.SetHasDarkBackground(!light)
+}
+
 func defaultTheme() Theme {
-	if !lipgloss.HasDarkBackground() {
+	if lightTerminal {
 		return themes[1]
 	}
 	return themes[0]

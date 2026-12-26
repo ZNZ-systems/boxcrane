@@ -254,7 +254,7 @@ func (m Model) renderMain(l layout) []string {
 		return setup
 	}
 	if l.titleY >= 0 {
-		lines = append(lines, truncate(m.mainTitle(), l.mainW), "")
+		lines = append(lines, truncate(m.mainTitle(l.mainW), l.mainW), "")
 	}
 	lines = append(lines, m.renderTabs(l.mainW), "")
 	content := m.panel(l.mainW, l.textH)
@@ -263,7 +263,7 @@ func (m Model) renderMain(l layout) []string {
 }
 
 // mainTitle names the selection. Containers wear their identity colour.
-func (m Model) mainTitle() string {
+func (m Model) mainTitle(width int) string {
 	if m.bufferKind == bufOutput {
 		return strongStyle.Render(m.panelTitle)
 	}
@@ -273,14 +273,14 @@ func (m Model) mainTitle() string {
 		if !isContainer {
 			return strongStyle.Render("Containers")
 		}
-		return m.containerTitle(container, container.Name())
+		return m.containerTitle(container, container.Name(), width)
 	case resourceServices:
 		service, ok := m.selectedService()
 		if !ok {
 			return strongStyle.Render("Services")
 		}
 		if container, ok := m.serviceContainer(service); ok {
-			return m.containerTitle(container, service.Name)
+			return m.containerTitle(container, service.Name, width)
 		}
 		return strongStyle.Render(service.Name) + "  " + mutedStyle.Render("not created")
 	case resourceImages:
@@ -298,7 +298,7 @@ func (m Model) mainTitle() string {
 	return strongStyle.Render(sectionFor(m.active).title)
 }
 
-func (m Model) containerTitle(c containercli.Container, name string) string {
+func (m Model) containerTitle(c containercli.Container, name string, width int) string {
 	now := effectiveNow(m.lastUpdated)
 	if c.State() != "running" {
 		return chip(name, theme.Faint) + "  " + mutedStyle.Render(c.State())
@@ -319,7 +319,11 @@ func (m Model) containerTitle(c containercli.Container, name string) string {
 	for _, port := range c.Configuration.PublishedPorts {
 		facts = append(facts, fmt.Sprintf(":%d", port.HostPort))
 	}
-	return chip(name, m.colorOf(c.Name())) + "  " + mutedStyle.Render(strings.Join(facts, "   "))
+	title := chip(name, m.colorOf(c.Name()))
+	for len(facts) > 1 && cellWidth(title)+2+cellWidth(strings.Join(facts, "   ")) > width {
+		facts = facts[:len(facts)-1]
+	}
+	return title + "  " + mutedStyle.Render(strings.Join(facts, "   "))
 }
 
 func (m Model) selectionTitle() string {

@@ -20,6 +20,8 @@ What you expected to happen.
 - lazycontainer version (`lazycontainer --version`):
 - macOS version:
 - `container --version`:
+- terminal app:
+- does it also happen with `lazycontainer --demo`?
 
 **Logs / screenshots**
 Any relevant output from the status line, an error, or a terminal screenshot.
