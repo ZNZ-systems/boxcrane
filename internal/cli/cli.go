@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"text/tabwriter"
@@ -18,6 +19,7 @@ import (
 	"github.com/pzep1/lazycontainer/internal/activity"
 	"github.com/pzep1/lazycontainer/internal/appmeta"
 	"github.com/pzep1/lazycontainer/internal/compose"
+	"github.com/pzep1/lazycontainer/internal/config"
 	"github.com/pzep1/lazycontainer/internal/mcp"
 	"github.com/pzep1/lazycontainer/internal/ops"
 )
@@ -29,6 +31,8 @@ type Env struct {
 	Stderr  io.Writer
 	Ops     *ops.Ops
 	Version string
+	// HostsDir is where Compose projects keep their hosts files.
+	HostsDir string
 	// StdinTTY and StdoutTTY report whether a person is at the other end.
 	StdinTTY  bool
 	StdoutTTY bool
@@ -104,6 +108,9 @@ func Run(ctx context.Context, env *Env, args []string) int {
 		fmt.Fprintf(env.Stderr, "%s: %s\n", appmeta.Name, known.Message)
 		if known.Hint != "" {
 			fmt.Fprintf(env.Stderr, "%s\n", known.Hint)
+		}
+		for _, line := range known.Output {
+			fmt.Fprintf(env.Stderr, "  %s\n", line)
 		}
 	}
 	return ops.ExitCode(err)
@@ -422,15 +429,21 @@ type serviceResult struct {
 }
 
 func runUp(ctx context.Context, env *Env, args []string) error {
-	return runProject(ctx, env, args, "up", "started", compose.Runner.UpService)
+	return runProject(ctx, env, args, "up")
 }
 
 func runDown(ctx context.Context, env *Env, args []string) error {
-	return runProject(ctx, env, args, "down", "removed", compose.Runner.DownService)
+	return runProject(ctx, env, args, "down")
 }
 
-func runProject(ctx context.Context, env *Env, args []string, verb string, done string, act func(compose.Runner, context.Context, compose.Service) error) error {
+func runProject(ctx context.Context, env *Env, args []string, verb string) error {
 	f := newFlags(env, verb, "[SERVICE...] [--json]")
+	var volumes, rebuild bool
+	if verb == "down" {
+		f.BoolVar(&volumes, "volumes", false, "delete the project's volumes and everything in them too")
+	} else {
+		f.BoolVar(&rebuild, "build", false, "build images again first")
+	}
 	names, err := f.parse(args)
 	if err != nil {
 		return err
@@ -439,58 +452,52 @@ func runProject(ctx context.Context, env *Env, args []string, verb string, done 
 	if err != nil {
 		return err
 	}
-	services := project.Ordered()
-	if verb == "down" {
-		for i, j := 0, len(services)-1; i < j; i, j = i+1, j-1 {
-			services[i], services[j] = services[j], services[i]
-		}
-	}
-	wanted := map[string]bool{}
 	for _, name := range names {
 		if _, ok := project.Service(name); !ok {
 			return &ops.Error{Code: ops.CodeNotFound, Message: fmt.Sprintf("no service named %q in %s", name, project.File)}
 		}
-		wanted[name] = true
 	}
-	running := map[string]bool{}
+	last := map[string]string{}
+	runner := compose.Runner{
+		Project: project, Exec: env.Ops.Client.Command, List: env.Ops.Client.Containers, HostsDir: env.HostsDir, Rebuild: rebuild,
+		Progress: func(service string, step string) {
+			if compose.Final(step) {
+				last[service] = step
+			}
+			if !*f.json {
+				fmt.Fprintf(env.Stdout, "%s: %s\n", service, step)
+			}
+		},
+	}
+	if !*f.json {
+		for _, warning := range project.Warnings {
+			fmt.Fprintf(env.Stderr, "note: %s\n", warning)
+		}
+	}
 	if verb == "up" {
-		if list, err := env.Ops.List(ctx); err != nil {
-			return err
-		} else {
-			for _, c := range list {
-				running[c.Name] = c.State == "running"
-			}
+		err = runner.Up(ctx, names...)
+	} else {
+		err = runner.Down(ctx, volumes, names...)
+	}
+	var build *compose.BuildError
+	if errors.As(err, &build) {
+		lines := strings.Split(strings.TrimSpace(build.Output), "\n")
+		return &ops.Error{Code: ops.CodeFailed, Message: build.Error(), Output: lines[max(len(lines)-20, 0):]}
+	}
+	if err != nil || !*f.json {
+		return err
+	}
+	answer := struct {
+		Project  string          `json:"project"`
+		Services []serviceResult `json:"services"`
+		Warnings []string        `json:"warnings,omitempty"`
+	}{Project: project.Name, Services: []serviceResult{}, Warnings: project.Warnings}
+	for _, service := range project.Ordered() {
+		if result, ok := last[service.Name]; ok {
+			answer.Services = append(answer.Services, serviceResult{Service: service.Name, Container: project.ContainerNameFor(service), Result: result})
 		}
 	}
-	runner := compose.Runner{Project: project, Exec: env.Ops.Client.Command}
-	results := []serviceResult{}
-	for _, service := range services {
-		if len(wanted) > 0 && !wanted[service.Name] {
-			continue
-		}
-		result := serviceResult{Service: service.Name, Container: project.ContainerNameFor(service), Result: done}
-		state, exists := running[result.Container]
-		switch {
-		case state:
-			result.Result = "already running"
-		case exists: // a stopped container from an earlier run
-			if err := runner.StartService(ctx, service); err != nil {
-				return err
-			}
-		default:
-			if err := act(runner, ctx, service); err != nil {
-				return err
-			}
-		}
-		results = append(results, result)
-		if !*f.json {
-			fmt.Fprintf(env.Stdout, "%s: %s\n", service.Name, result.Result)
-		}
-	}
-	if *f.json {
-		return env.print(results)
-	}
-	return nil
+	return env.print(answer)
 }
 
 func runMCP(ctx context.Context, env *Env, args []string) error {
@@ -546,6 +553,15 @@ func Owner() string {
 		}
 	}
 	return os.Getenv("USER")
+}
+
+// HostsDir is the default place for the hosts files of Compose projects.
+func HostsDir() string {
+	path, err := config.DefaultPath()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(path), "hosts")
 }
 
 // NewOps connects operations to the real CLI and the activity journal.

@@ -1,65 +1,111 @@
-// Package compose gives lazycontainer a lazydocker-style "services" experience
-// on top of Apple's `container` CLI, which has no native compose support. It
-// parses a Compose file and translates each service into the individual
-// `container` commands needed to bring it up, take it down, and inspect it —
-// the orchestration lives here, not in the CLI.
+// Package compose runs Compose files on Apple's `container` CLI, which has no
+// Compose support of its own. It reads the file, turns each service into
+// `container` commands, and takes care of what lies between them: networks,
+// start order, health checks, and services finding each other by name.
 package compose
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
 
-// Filenames are the Compose file names looked for in a directory, in priority
-// order (matching docker compose's resolution).
-var Filenames = []string{
-	"compose.yaml",
-	"compose.yml",
-	"docker-compose.yaml",
-	"docker-compose.yml",
-}
+// Filenames are the Compose file names looked for in a directory, in order.
+var Filenames = []string{"compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"}
 
-// Project is a parsed Compose file: a named, ordered set of services.
+// Project is a parsed Compose file.
 type Project struct {
 	Name     string
 	File     string
+	Dir      string // relative paths in the file start here
 	Services []Service
+	Networks map[string]Network
+	Volumes  map[string]Volume
+	// Warnings lists what the file asks for that will not happen.
+	Warnings []string
 }
 
-// Service is one Compose service reduced to the fields lazycontainer can drive
-// through `container run`.
+type Network struct {
+	Name     string // as the CLI knows it
+	External bool
+	Internal bool
+	Subnet   string
+}
+
+type Volume struct {
+	Name     string
+	External bool
+}
+
+// Service is one Compose service.
 type Service struct {
 	Name          string
 	Image         string
-	Build         string // build context directory, when the image must be built
+	Build         string // context directory
 	Dockerfile    string
+	BuildArgs     []string
+	BuildTarget   string
 	ContainerName string
 	Ports         []string // "published:target[/proto]"
-	Environment   []string // "KEY=VALUE"
+	Environment   []string // "KEY=VALUE", or "KEY" to pass the Mac's value on
 	EnvFiles      []string
-	Volumes       []string // "source:target[:mode]"
-	Networks      []string
+	Volumes       []string // "source:target[:ro]"
+	Tmpfs         []string
+	Networks      []string // keys of Project.Networks
+	NetworkMode   string   // "none", or empty
+	ExtraHosts    []string // "name:address"
+	Entrypoint    []string
 	Command       []string
+	WorkingDir    string
+	User          string
+	CPUs          int
+	Memory        string
+	ShmSize       string
+	Platform      string
+	Init          bool
+	ReadOnly      bool
+	CapAdd        []string
+	CapDrop       []string
+	Labels        []string
+	DNS           []string
 	DependsOn     []string
+	Conditions    map[string]string // by dependency; empty means "started"
+	Healthcheck   *Healthcheck
+	Profiles      []string
 	Restart       string
 }
 
-// ContainerNameFor returns the container name a service's container is created
-// with: its explicit container_name, else "<project>-<service>" (mirroring
-// docker compose's default naming so lists line up).
+// Healthcheck is a command that succeeds once a service is ready for use.
+type Healthcheck struct {
+	Test        []string
+	Interval    time.Duration
+	Timeout     time.Duration
+	StartPeriod time.Duration
+	Retries     int
+}
+
+const (
+	conditionHealthy   = "service_healthy"
+	conditionCompleted = "service_completed_successfully"
+)
+
+// ContainerNameFor returns the name of a service's container: container_name, or
+// "<project>-<service>".
 func (p Project) ContainerNameFor(service Service) string {
 	if name := strings.TrimSpace(service.ContainerName); name != "" {
 		return name
 	}
-	project := strings.TrimSpace(p.Name)
-	if project == "" {
+	if p.Name == "" {
 		return service.Name
 	}
-	return project + "-" + service.Name
+	return p.Name + "-" + service.Name
 }
 
 // Service looks up a service by name.
@@ -72,277 +118,528 @@ func (p Project) Service(name string) (Service, bool) {
 	return Service{}, false
 }
 
-// Discover finds a Compose file in dir, returning its path and whether one
-// exists.
+// Discover finds a Compose file in dir or the folders above it, as `docker
+// compose` does. It stops at the home folder.
 func Discover(dir string) (string, bool) {
-	for _, name := range Filenames {
-		path := filepath.Join(dir, name)
-		if info, err := os.Stat(path); err == nil && !info.IsDir() {
-			return path, true
+	home, _ := os.UserHomeDir()
+	for {
+		for _, name := range Filenames {
+			path := filepath.Join(dir, name)
+			if info, err := os.Stat(path); err == nil && !info.IsDir() {
+				return path, true
+			}
 		}
+		parent := filepath.Dir(dir)
+		if parent == dir || dir == home {
+			return "", false
+		}
+		dir = parent
 	}
-	return "", false
 }
 
-// Load reads and parses a Compose file. The project name defaults to the file's
-// parent directory (matching docker compose) when the file omits `name`.
+// Load reads a Compose file. Variables come from the environment, then from .env
+// next to the file.
 func Load(path string) (Project, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Project{}, err
 	}
-	project, err := Parse(data)
+	dir := filepath.Dir(path)
+	dotenv := readEnvFile(filepath.Join(dir, ".env"))
+	lookup := func(name string) (string, bool) {
+		if value, ok := os.LookupEnv(name); ok {
+			return value, true
+		}
+		value, ok := dotenv[name]
+		return value, ok
+	}
+	project, err := parse(data, dir, lookup)
 	if err != nil {
-		return Project{}, fmt.Errorf("parse %s: %w", path, err)
+		return Project{}, fmt.Errorf("%s: %w", filepath.Base(path), err)
 	}
 	project.File = path
-	if strings.TrimSpace(project.Name) == "" {
-		project.Name = defaultProjectName(path)
+	for _, name := range []string{"compose.override.yaml", "compose.override.yml", "docker-compose.override.yml", "docker-compose.override.yaml"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+			project.warn("%s is not read", name)
+		}
 	}
 	return project, nil
 }
 
-func defaultProjectName(path string) string {
-	dir := filepath.Base(filepath.Dir(path))
-	dir = strings.TrimSpace(dir)
-	if dir == "" || dir == "." || dir == string(filepath.Separator) {
-		return "compose"
-	}
-	// Compose normalizes the project name to lowercase with limited punctuation.
-	return strings.ToLower(dir)
-}
-
-type rawFile struct {
-	Name     string    `yaml:"name"`
-	Services yaml.Node `yaml:"services"`
-}
-
-// Parse decodes Compose YAML into a Project, preserving service order.
+// Parse decodes Compose YAML without a file: no .env, and relative paths stay
+// relative.
 func Parse(data []byte) (Project, error) {
-	var file rawFile
-	if err := yaml.Unmarshal(data, &file); err != nil {
+	return parse(data, "", os.LookupEnv)
+}
+
+func (p *Project) warn(format string, args ...any) {
+	if message := fmt.Sprintf(format, args...); !slices.Contains(p.Warnings, message) {
+		p.Warnings = append(p.Warnings, message)
+	}
+}
+
+func projectName(value string, dir string) string {
+	if value == "" {
+		value = filepath.Base(dir)
+	}
+	// Names may hold lowercase letters, digits, dashes and underscores.
+	value = strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_' {
+			return r
+		}
+		return -1
+	}, strings.ToLower(value))
+	return strings.TrimLeft(value, "-_")
+}
+
+func parse(data []byte, dir string, lookup Variables) (Project, error) {
+	var document yaml.Node
+	if err := yaml.Unmarshal(data, &document); err != nil {
 		return Project{}, err
 	}
-	project := Project{Name: strings.TrimSpace(file.Name)}
-	if file.Services.Kind == 0 {
+	project := Project{Dir: dir, Networks: map[string]Network{}, Volumes: map[string]Volume{}}
+	if len(document.Content) == 0 {
 		return project, nil
 	}
-	if file.Services.Kind != yaml.MappingNode {
+	missing := func(name string) { project.warn("the variable %s is not set, so it is empty", name) }
+	if err := interpolateNode(document.Content[0], lookup, missing); err != nil {
+		return Project{}, err
+	}
+	top := fields(document.Content[0])
+	project.Name = projectName(text(top["name"]), dir)
+	if dir == "" && text(top["name"]) == "" {
+		project.Name = ""
+	}
+	for _, key := range []string{"include", "secrets", "configs"} {
+		if top[key] != nil {
+			project.warn("%s is not supported", key)
+		}
+	}
+
+	for _, entry := range pairs(top["networks"]) {
+		options := fields(entry.value)
+		network := Network{Name: project.scoped(entry.key), Internal: text(options["internal"]) == "true"}
+		network.External, network.Name = external(options, entry.key, network.Name)
+		if ipam := items(fields(options["ipam"])["config"]); len(ipam) > 0 {
+			network.Subnet = text(fields(ipam[0])["subnet"])
+		}
+		project.Networks[entry.key] = network
+	}
+	for _, entry := range pairs(top["volumes"]) {
+		options := fields(entry.value)
+		volume := Volume{Name: project.scoped(entry.key)}
+		volume.External, volume.Name = external(options, entry.key, volume.Name)
+		project.Volumes[entry.key] = volume
+	}
+
+	services := top["services"]
+	if services == nil {
+		return project, nil
+	}
+	if resolve(services).Kind != yaml.MappingNode {
 		return Project{}, fmt.Errorf("services must be a mapping")
 	}
-	// A mapping node stores [key, value, key, value, ...]; iterate pairs so
-	// services keep their file order.
-	for i := 0; i+1 < len(file.Services.Content); i += 2 {
-		name := file.Services.Content[i].Value
-		service, err := decodeService(name, file.Services.Content[i+1])
+	for _, entry := range pairs(services) {
+		service, err := project.decodeService(entry.key, entry.value)
 		if err != nil {
-			return Project{}, fmt.Errorf("service %q: %w", name, err)
+			return Project{}, fmt.Errorf("service %s: %w", entry.key, err)
 		}
 		project.Services = append(project.Services, service)
 	}
+	for _, service := range project.Services {
+		for _, name := range service.DependsOn {
+			if _, ok := project.Service(name); !ok {
+				return Project{}, fmt.Errorf("service %s depends on %s, which does not exist", service.Name, name)
+			}
+		}
+	}
 	return project, nil
 }
 
-type rawService struct {
-	Image         string    `yaml:"image"`
-	Build         yaml.Node `yaml:"build"`
-	ContainerName string    `yaml:"container_name"`
-	Ports         yaml.Node `yaml:"ports"`
-	Environment   yaml.Node `yaml:"environment"`
-	EnvFile       yaml.Node `yaml:"env_file"`
-	Volumes       yaml.Node `yaml:"volumes"`
-	Networks      yaml.Node `yaml:"networks"`
-	Command       yaml.Node `yaml:"command"`
-	DependsOn     yaml.Node `yaml:"depends_on"`
-	Restart       string    `yaml:"restart"`
+// scoped is how a name from the file appears outside it.
+func (p *Project) scoped(name string) string {
+	if p.Name == "" {
+		return name
+	}
+	return p.Name + "_" + name
 }
 
-func decodeService(name string, node *yaml.Node) (Service, error) {
-	var raw rawService
-	if err := node.Decode(&raw); err != nil {
+func external(options map[string]*yaml.Node, key string, scoped string) (bool, string) {
+	name := text(options["name"])
+	flag := options["external"]
+	isExternal := flag != nil && text(flag) != "false"
+	if nested := text(fields(flag)["name"]); nested != "" {
+		name = nested
+	}
+	switch {
+	case name != "":
+		return isExternal, name
+	case isExternal:
+		return true, key
+	}
+	return false, scoped
+}
+
+// unsupported options change how a service behaves, so leaving them out should
+// not be a surprise.
+var unsupported = map[string]string{
+	"privileged": "", "devices": "", "gpus": "", "pid": "", "ipc": "", "links": "", "extends": "", "secrets": "", "configs": "", "sysctls": "", "security_opt": "",
+	"restart": "containers do not come back by themselves",
+}
+
+func (p *Project) decodeService(name string, node *yaml.Node) (Service, error) {
+	f := fields(node)
+	if f == nil {
+		return Service{}, fmt.Errorf("it is empty")
+	}
+	s := Service{
+		Name:          name,
+		Image:         text(f["image"]),
+		ContainerName: text(f["container_name"]),
+		Restart:       text(f["restart"]),
+		WorkingDir:    text(f["working_dir"]),
+		User:          text(f["user"]),
+		Platform:      text(f["platform"]),
+		Init:          text(f["init"]) == "true",
+		ReadOnly:      text(f["read_only"]) == "true",
+		CapAdd:        texts(f["cap_add"]),
+		CapDrop:       texts(f["cap_drop"]),
+		Tmpfs:         texts(f["tmpfs"]),
+		DNS:           texts(f["dns"]),
+		Profiles:      texts(f["profiles"]),
+		Labels:        assignments(f["labels"]),
+		Environment:   assignments(f["environment"]),
+		Entrypoint:    command(f["entrypoint"]),
+		Command:       command(f["command"]),
+		ShmSize:       size(text(f["shm_size"])),
+	}
+	for key, reason := range unsupported {
+		value := text(f[key])
+		if f[key] == nil || value == "no" || value == "false" {
+			continue
+		}
+		if reason != "" {
+			p.warn("%s: %s is ignored, %s", name, key, reason)
+		} else {
+			p.warn("%s: %s is not supported", name, key)
+		}
+	}
+	slices.Sort(p.Warnings)
+
+	if build := f["build"]; build != nil {
+		options := fields(build)
+		s.Build = text(build)
+		if options != nil {
+			s.Build = text(options["context"])
+			if s.Build == "" {
+				s.Build = "."
+			}
+			s.Dockerfile = text(options["dockerfile"])
+			s.BuildTarget = text(options["target"])
+			s.BuildArgs = assignments(options["args"])
+		}
+		s.Build = p.path(s.Build)
+	}
+	if s.Image == "" && s.Build == "" {
+		return Service{}, fmt.Errorf("it needs an image or a build")
+	}
+
+	var err error
+	if s.Ports, err = p.decodePorts(name, f["ports"]); err != nil {
 		return Service{}, err
 	}
-	service := Service{
-		Name:          name,
-		Image:         strings.TrimSpace(raw.Image),
-		ContainerName: strings.TrimSpace(raw.ContainerName),
-		Restart:       strings.TrimSpace(raw.Restart),
-		Ports:         decodePorts(raw.Ports),
-		Environment:   decodeEnvironment(raw.Environment),
-		EnvFiles:      decodeStringList(raw.EnvFile),
-		Volumes:       decodeVolumes(raw.Volumes),
-		Networks:      decodeKeysOrList(raw.Networks),
-		Command:       decodeCommand(raw.Command),
-		DependsOn:     decodeKeysOrList(raw.DependsOn),
+	if s.Volumes, err = p.decodeVolumes(name, f["volumes"], &s); err != nil {
+		return Service{}, err
 	}
-	service.Build, service.Dockerfile = decodeBuild(raw.Build)
-	return service, nil
-}
-
-// decodeStringList accepts a scalar string or a sequence of strings.
-func decodeStringList(node yaml.Node) []string {
-	switch node.Kind {
-	case yaml.ScalarNode:
-		if v := strings.TrimSpace(node.Value); v != "" {
-			return []string{v}
+	for _, item := range oneOrMany(f["env_file"]) {
+		path, required := text(item), true
+		if options := fields(item); options != nil {
+			path, required = text(options["path"]), text(options["required"]) != "false"
 		}
-	case yaml.SequenceNode:
-		out := make([]string, 0, len(node.Content))
-		for _, item := range node.Content {
-			if v := strings.TrimSpace(item.Value); v != "" {
-				out = append(out, v)
-			}
+		path = p.path(path)
+		if _, err := os.Stat(path); err != nil && !required {
+			continue
 		}
-		return out
+		s.EnvFiles = append(s.EnvFiles, path)
 	}
-	return nil
-}
 
-// decodeKeysOrList accepts a sequence of names or a mapping whose keys are the
-// names (used for networks and depends_on).
-func decodeKeysOrList(node yaml.Node) []string {
-	switch node.Kind {
-	case yaml.SequenceNode:
-		return decodeStringList(node)
-	case yaml.MappingNode:
-		out := make([]string, 0, len(node.Content)/2)
-		for i := 0; i+1 < len(node.Content); i += 2 {
-			if v := strings.TrimSpace(node.Content[i].Value); v != "" {
-				out = append(out, v)
-			}
+	limits := fields(fields(fields(f["deploy"])["resources"])["limits"])
+	s.Memory = size(first(text(f["mem_limit"]), text(limits["memory"])))
+	if cpus := first(text(f["cpus"]), text(limits["cpus"])); cpus != "" {
+		value, err := strconv.ParseFloat(cpus, 64)
+		if err != nil {
+			return Service{}, fmt.Errorf("cpus is not a number: %s", cpus)
 		}
-		return out
+		s.CPUs = max(int(math.Ceil(value)), 1) // a VM has whole CPUs
 	}
-	return nil
-}
+	if replicas := text(fields(f["deploy"])["replicas"]); replicas != "" && replicas != "1" {
+		p.warn("%s: one container runs, not %s", name, replicas)
+	}
 
-// decodeEnvironment accepts a sequence of "KEY=VALUE" or a mapping of KEY:
-// VALUE, normalizing both to "KEY=VALUE".
-func decodeEnvironment(node yaml.Node) []string {
-	switch node.Kind {
-	case yaml.SequenceNode:
-		return decodeStringList(node)
-	case yaml.MappingNode:
-		out := make([]string, 0, len(node.Content)/2)
-		for i := 0; i+1 < len(node.Content); i += 2 {
-			key := strings.TrimSpace(node.Content[i].Value)
-			if key == "" {
+	switch mode := text(f["network_mode"]); mode {
+	case "":
+		s.Networks = names(f["networks"])
+		if len(s.Networks) == 0 {
+			s.Networks = []string{"default"}
+		}
+		for _, network := range s.Networks {
+			if _, ok := p.Networks[network]; ok {
 				continue
 			}
-			out = append(out, key+"="+node.Content[i+1].Value)
+			if network != "default" && len(p.Networks) > 0 {
+				return Service{}, fmt.Errorf("network %s is not defined", network)
+			}
+			p.Networks[network] = Network{Name: p.scoped(network)}
 		}
-		return out
+	case "none":
+		s.NetworkMode = mode
+	default:
+		p.warn("%s: network_mode %s is not supported", name, mode)
+		s.Networks = []string{"default"}
+		if _, ok := p.Networks["default"]; !ok {
+			p.Networks["default"] = Network{Name: p.scoped("default")}
+		}
 	}
-	return nil
+	for _, entry := range assignments(f["extra_hosts"]) {
+		host, address, ok := strings.Cut(entry, "=")
+		if !ok {
+			host, address, _ = strings.Cut(entry, ":")
+		}
+		s.ExtraHosts = append(s.ExtraHosts, host+":"+address)
+	}
+
+	s.DependsOn = names(f["depends_on"])
+	for _, entry := range pairs(f["depends_on"]) {
+		if condition := text(fields(entry.value)["condition"]); condition != "" && condition != "service_started" {
+			if s.Conditions == nil {
+				s.Conditions = map[string]string{}
+			}
+			s.Conditions[entry.key] = condition
+		}
+	}
+	if s.Healthcheck, err = healthcheck(f["healthcheck"]); err != nil {
+		return Service{}, err
+	}
+	p.adaptPostgres(&s)
+	return s, nil
 }
 
-// decodePorts accepts short ("8080:80", "8080:80/udp") or long-form
-// ({target, published, protocol}) entries, normalizing to "published:target[/proto]".
-func decodePorts(node yaml.Node) []string {
-	if node.Kind != yaml.SequenceNode {
-		return nil
+// adaptPostgres works around a difference that breaks a very common setup.
+// Volumes here are ext4 disks with a lost+found folder in them, and PostgreSQL
+// before version 18 refuses to start in a folder that is not empty.
+func (p *Project) adaptPostgres(s *Service) {
+	const data = "/var/lib/postgresql/data"
+	if !strings.Contains(s.Image, "postgres") && !strings.Contains(s.Image, "postgis") && !strings.Contains(s.Image, "pgvector") {
+		return
 	}
-	out := make([]string, 0, len(node.Content))
-	for _, item := range node.Content {
-		switch item.Kind {
-		case yaml.ScalarNode:
-			if v := strings.TrimSpace(item.Value); v != "" {
-				out = append(out, v)
-			}
-		case yaml.MappingNode:
-			var long struct {
-				Target    string `yaml:"target"`
-				Published string `yaml:"published"`
-				Protocol  string `yaml:"protocol"`
-			}
-			if err := item.Decode(&long); err != nil {
-				continue
-			}
-			target := strings.TrimSpace(long.Target)
-			if target == "" {
-				continue
-			}
-			mapping := target
-			if published := strings.TrimSpace(long.Published); published != "" {
-				mapping = published + ":" + target
-			}
-			if proto := strings.TrimSpace(long.Protocol); proto != "" {
-				mapping += "/" + proto
-			}
-			out = append(out, mapping)
+	if slices.ContainsFunc(s.Environment, func(e string) bool { return strings.HasPrefix(e, "PGDATA=") }) {
+		return
+	}
+	for _, volume := range s.Volumes {
+		source, target, _ := strings.Cut(volume, ":")
+		if strings.TrimSuffix(target, ":ro") == data && !strings.HasPrefix(source, "/") {
+			s.Environment = append(s.Environment, "PGDATA="+data+"/pgdata")
 		}
 	}
-	return out
 }
 
-// decodeVolumes accepts short ("src:dst[:mode]") or long-form
-// ({source, target, read_only}) entries, normalizing to "src:dst[:ro]".
-func decodeVolumes(node yaml.Node) []string {
-	if node.Kind != yaml.SequenceNode {
-		return nil
+func healthcheck(node *yaml.Node) (*Healthcheck, error) {
+	f := fields(node)
+	if f == nil || text(f["disable"]) == "true" {
+		return nil, nil
 	}
-	out := make([]string, 0, len(node.Content))
-	for _, item := range node.Content {
-		switch item.Kind {
-		case yaml.ScalarNode:
-			if v := strings.TrimSpace(item.Value); v != "" {
-				out = append(out, v)
-			}
-		case yaml.MappingNode:
-			var long struct {
-				Source   string `yaml:"source"`
-				Target   string `yaml:"target"`
-				ReadOnly bool   `yaml:"read_only"`
-			}
-			if err := item.Decode(&long); err != nil {
-				continue
-			}
-			target := strings.TrimSpace(long.Target)
-			if target == "" {
-				continue
-			}
-			mount := target
-			if source := strings.TrimSpace(long.Source); source != "" {
-				mount = source + ":" + target
-			}
-			if long.ReadOnly {
-				mount += ":ro"
-			}
-			out = append(out, mount)
+	check := Healthcheck{Interval: 30 * time.Second, Timeout: 30 * time.Second, Retries: 3}
+	if test := resolve(f["test"]); test != nil && test.Kind == yaml.ScalarNode {
+		check.Test = []string{"/bin/sh", "-c", test.Value}
+	} else if words := texts(f["test"]); len(words) > 1 {
+		switch words[0] {
+		case "CMD":
+			check.Test = words[1:]
+		case "CMD-SHELL":
+			check.Test = []string{"/bin/sh", "-c", words[1]}
 		}
 	}
-	return out
+	if len(check.Test) == 0 {
+		return nil, nil
+	}
+	for key, target := range map[string]*time.Duration{"interval": &check.Interval, "timeout": &check.Timeout, "start_period": &check.StartPeriod} {
+		if value := text(f[key]); value != "" {
+			duration, err := time.ParseDuration(value)
+			if err != nil {
+				return nil, fmt.Errorf("healthcheck %s: %w", key, err)
+			}
+			*target = duration
+		}
+	}
+	if value := text(f["retries"]); value != "" {
+		retries, err := strconv.Atoi(value)
+		if err != nil {
+			return nil, fmt.Errorf("healthcheck retries is not a number: %s", value)
+		}
+		check.Retries = retries
+	}
+	return &check, nil
 }
 
-// decodeCommand accepts a sequence (exec form) or a scalar string (split on
-// whitespace, a pragmatic approximation of shell form).
-func decodeCommand(node yaml.Node) []string {
-	switch node.Kind {
-	case yaml.SequenceNode:
-		return decodeStringList(node)
-	case yaml.ScalarNode:
-		if v := strings.TrimSpace(node.Value); v != "" {
-			return strings.Fields(v)
+// path makes a path from the file absolute.
+func (p *Project) path(value string) string {
+	if value == "~" || strings.HasPrefix(value, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			return home + value[1:]
 		}
 	}
-	return nil
+	if value == "" || p.Dir == "" || filepath.IsAbs(value) || strings.Contains(value, "://") {
+		return value
+	}
+	return filepath.Join(p.Dir, value)
 }
 
-// decodeBuild accepts a scalar context path or a long-form
-// {context, dockerfile}, returning (context, dockerfile).
-func decodeBuild(node yaml.Node) (string, string) {
-	switch node.Kind {
-	case yaml.ScalarNode:
-		return strings.TrimSpace(node.Value), ""
-	case yaml.MappingNode:
-		var long struct {
-			Context    string `yaml:"context"`
-			Dockerfile string `yaml:"dockerfile"`
+func (p *Project) decodePorts(service string, node *yaml.Node) ([]string, error) {
+	var out []string
+	for _, item := range items(node) {
+		value, protocol := text(item), ""
+		if f := fields(item); f != nil {
+			value = text(f["target"])
+			if published := text(f["published"]); published != "" {
+				value = published + ":" + value
+			}
+			if ip := text(f["host_ip"]); ip != "" {
+				value = ip + ":" + value
+			}
+			protocol = text(f["protocol"])
 		}
-		if err := node.Decode(&long); err != nil {
-			return "", ""
+		if spec, proto, ok := strings.Cut(value, "/"); ok {
+			value, protocol = spec, proto
 		}
-		return strings.TrimSpace(long.Context), strings.TrimSpace(long.Dockerfile)
+		if !strings.Contains(value, ":") {
+			p.warn("%s: port %s is published as %s, not on a random port", service, value, value)
+			value += ":" + value
+		}
+		suffix := ""
+		if protocol != "" && protocol != "tcp" {
+			suffix = "/" + protocol
+		}
+		mappings, err := expandRange(value)
+		if err != nil {
+			return nil, err
+		}
+		for _, mapping := range mappings {
+			out = append(out, mapping+suffix)
+		}
 	}
-	return "", ""
+	return out, nil
+}
+
+// expandRange turns "3000-3002:4000-4002" into three mappings.
+func expandRange(value string) ([]string, error) {
+	i := strings.LastIndexByte(value, ':')
+	host, target := value[:i], value[i+1:]
+	prefix := ""
+	if j := strings.LastIndexByte(host, ':'); j >= 0 {
+		prefix, host = host[:j+1], host[j+1:]
+	}
+	span := func(text string) (int, int, error) {
+		low, high, isRange := strings.Cut(text, "-")
+		from, err := strconv.Atoi(low)
+		if err != nil {
+			return 0, 0, fmt.Errorf("bad port %q", value)
+		}
+		if !isRange {
+			return from, from, nil
+		}
+		to, err := strconv.Atoi(high)
+		if err != nil || to < from {
+			return 0, 0, fmt.Errorf("bad port range %q", value)
+		}
+		return from, to, nil
+	}
+	hostFrom, hostTo, err := span(host)
+	if err != nil {
+		return nil, err
+	}
+	targetFrom, targetTo, err := span(target)
+	if err != nil {
+		return nil, err
+	}
+	if hostTo-hostFrom != targetTo-targetFrom {
+		return nil, fmt.Errorf("the port ranges in %q have different lengths", value)
+	}
+	var out []string
+	for n := 0; n <= hostTo-hostFrom; n++ {
+		out = append(out, fmt.Sprintf("%s%d:%d", prefix, hostFrom+n, targetFrom+n))
+	}
+	return out, nil
+}
+
+func (p *Project) decodeVolumes(service string, node *yaml.Node, s *Service) ([]string, error) {
+	var out []string
+	for _, item := range items(node) {
+		source, target, readOnly := "", "", false
+		if f := fields(item); f != nil {
+			source, target, readOnly = text(f["source"]), text(f["target"]), text(f["read_only"]) == "true"
+			if text(f["type"]) == "tmpfs" {
+				s.Tmpfs = append(s.Tmpfs, target)
+				continue
+			}
+		} else {
+			parts := strings.Split(text(item), ":")
+			switch len(parts) {
+			case 1:
+				target = parts[0]
+			default:
+				source, target = parts[0], parts[1]
+				for _, option := range strings.Split(strings.Join(parts[2:], ","), ",") {
+					readOnly = readOnly || option == "ro"
+				}
+			}
+		}
+		if target == "" {
+			return nil, fmt.Errorf("a volume has no path inside the container")
+		}
+		switch {
+		case source == "":
+			source = p.scoped(service + "_" + strings.Trim(strings.ReplaceAll(target, "/", "_"), "_"))
+		case strings.ContainsAny(source[:1], "./~"):
+			source = p.path(source)
+		default:
+			volume, ok := p.Volumes[source]
+			if !ok {
+				if len(p.Volumes) > 0 {
+					return nil, fmt.Errorf("volume %s is not defined", source)
+				}
+				volume = Volume{Name: p.scoped(source)}
+			}
+			source = volume.Name
+		}
+		mount := source + ":" + target
+		if readOnly {
+			mount += ":ro"
+		}
+		out = append(out, mount)
+	}
+	return out, nil
+}
+
+// size converts "512m", "1gb" and "1073741824" to what the CLI accepts.
+func size(value string) string {
+	value = strings.ToUpper(strings.TrimSpace(value))
+	if value == "" {
+		return ""
+	}
+	if n, err := strconv.ParseInt(value, 10, 64); err == nil {
+		return strconv.FormatInt(max(n>>20, 1), 10) + "M"
+	}
+	if strings.HasSuffix(value, "B") && len(value) > 2 {
+		value = strings.TrimSuffix(strings.TrimSuffix(value, "B"), "I")
+	}
+	return value
+}
+
+func first(values ...string) string {
+	for _, value := range values {
+		if value != "" {
+			return value
+		}
+	}
+	return ""
 }

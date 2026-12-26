@@ -64,7 +64,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		return cli.Run(ctx, &cli.Env{
-			Stdin: os.Stdin, Stdout: stdout, Stderr: stderr, Ops: cli.NewOps(), Version: version,
+			Stdin: os.Stdin, Stdout: stdout, Stderr: stderr, Ops: cli.NewOps(), Version: version, HostsDir: cli.HostsDir(),
 			StdinTTY: cli.IsTerminal(os.Stdin), StdoutTTY: cli.IsTerminal(os.Stdout),
 		}, args)
 	}
@@ -191,6 +191,7 @@ func interfaceFor(pretend bool) (tui.Client, tui.Options) {
 	opts.ReloadConfig = reloadConfig
 	opts.OpenLinkCommand = openLinkCommand
 	opts.LoadProject = loadProject
+	opts.HostsDir = cli.HostsDir()
 	if journal, err := activity.Default(); err == nil {
 		opts.LoadActivity = func() []ops.Activity {
 			entries, _ := journal.Recent("", 1000)

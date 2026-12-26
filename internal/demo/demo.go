@@ -608,6 +608,36 @@ func (c *Client) Exec(context.Context, string, string) (string, error)      { re
 func (c *Client) MachineShellCommand(string) (*exec.Cmd, error)             { return nil, errDemo }
 func (c *Client) ShellCommand(string, string) (*exec.Cmd, error)            { return nil, errDemo }
 
+// Stream pretends to pull, build or push, with a bit of a wait.
+func (c *Client) Stream(ctx context.Context, args []string, emit func(string)) error {
+	if len(args) == 0 {
+		return errDemo
+	}
+	target := args[len(args)-1]
+	steps := []string{"Resolving " + target, "Fetching 1 of 3 layers", "Fetching 2 of 3 layers", "Fetching 3 of 3 layers", "Unpacking"}
+	switch {
+	case args[0] == "build":
+		for i, arg := range args {
+			if arg == "--tag" && i+1 < len(args) {
+				target = args[i+1]
+			}
+		}
+		steps = []string{"#1 load build definition from Dockerfile", "#2 load metadata for the base image", "#3 COPY . /app", "#4 RUN make", "#5 exporting to image"}
+	case args[0] != "image" || len(args) < 2 || args[1] != "pull":
+		return errDemo
+	}
+	for _, step := range steps {
+		emit(step)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(400 * time.Millisecond):
+		}
+	}
+	_, err := c.PullImage(ctx, target)
+	return err
+}
+
 func (c *Client) Top(_ context.Context, name string) (string, error) {
 	return "PID   USER     TIME  COMMAND\n    1 app       0:42 " + name + "\n   17 app       0:08 " + name + ": worker 1\n   18 app       0:07 " + name + ": worker 2", nil
 }

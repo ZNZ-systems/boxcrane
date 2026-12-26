@@ -378,9 +378,9 @@ func (m Model) submitPrompt(kind promptKind, target string, value string) (tea.M
 	client := m.client
 	switch kind {
 	case promptPullImage:
-		model, cmd := m.runOutput("Pull "+value, "pulling "+value, func(ctx context.Context) (string, error) {
-			return client.PullImage(ctx, value)
-		}, true)
+		model, cmd := m.startJob("Pull "+value, "pulling "+value, func(ctx context.Context, emit func(string)) error {
+			return client.Stream(ctx, []string{"image", "pull", "--progress", "plain", value}, emit)
+		})
 		return model, cmd, nil
 
 	case promptRunImage, promptCreateContainer:
@@ -402,9 +402,9 @@ func (m Model) submitPrompt(kind promptKind, target string, value string) (tea.M
 
 	case promptBuildImage:
 		tag, contextDir := parseBuildImageInput(value)
-		model, cmd := m.runOutput("Build "+tag, "building "+tag, func(ctx context.Context) (string, error) {
-			return client.BuildImage(ctx, tag, expandHome(contextDir))
-		}, true)
+		model, cmd := m.startJob("Build "+tag, "building "+tag, func(ctx context.Context, emit func(string)) error {
+			return client.Stream(ctx, []string{"build", "--progress", "plain", "--tag", tag, expandHome(contextDir)}, emit)
+		})
 		return model, cmd, nil
 
 	case promptTagImage:

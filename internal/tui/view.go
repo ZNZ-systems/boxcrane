@@ -339,6 +339,9 @@ const tabGap = 3
 
 func (m Model) renderTabs(width int) string {
 	if m.bufferKind == bufOutput {
+		if m.job != nil && m.panelTitle == m.job.title {
+			return faintStyle.Render("esc leaves it running   x stops it")
+		}
 		return faintStyle.Render("esc returns")
 	}
 	if s := sectionFor(m.active); !s.single && s.count(m) == 0 {

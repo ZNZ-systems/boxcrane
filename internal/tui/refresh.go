@@ -96,7 +96,7 @@ func (m Model) snapshotCmd(includeSlow bool) tea.Cmd {
 		systemDNS:        m.systemDNS,
 		systemProperties: m.systemProperties,
 	}
-	loadProject, loadActivity := m.loadProject, m.loadActivity
+	loadProject, loadActivity, hostsDir := m.loadProject, m.loadActivity, m.hostsDir
 	return func() tea.Msg {
 		ctx := context.Background()
 
@@ -149,6 +149,8 @@ func (m Model) snapshotCmd(includeSlow bool) tea.Cmd {
 		// Re-read the Compose file each time so edits apply live.
 		if loadProject != nil {
 			msg.project, msg.projectErr = loadProject()
+			// Addresses change when containers restart, here or elsewhere.
+			_ = compose.Runner{Project: msg.project, HostsDir: hostsDir}.SyncHosts(msg.containers)
 		}
 		if loadActivity != nil && slices.ContainsFunc(msg.containers, isSandbox) {
 			msg.activity = loadActivity()
