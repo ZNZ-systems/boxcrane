@@ -1,0 +1,514 @@
+/// A made-up fleet of containers so people can try boxcrane without installing
+/// Apple's container CLI. Implements the `Cli` service and reacts to real actions.
+namespace boxcrane
+
+@derive(Copy)
+priv struct DemoLoad {
+    cpu: f64 = 0.0
+    cpu_swing: f64 = 0.0
+    memory: f64 = 0.0
+    receive: f64 = 0.0
+    send: f64 = 0.0
+    read: f64 = 0.0
+    write: f64 = 0.0
+    processes: i64 = 0
+    period: f64 = 15.0
+}
+
+priv struct DemoItem {
+    container: RawContainer
+    load: DemoLoad = DemoLoad {}
+    cpu_usec: f64 = 0.0
+    receive: f64 = 0.0
+    send: f64 = 0.0
+    read: f64 = 0.0
+    write: f64 = 0.0
+}
+
+pub struct DemoWorld {
+    items: Vec<DemoItem> = []
+    images: Vec<RawImageItem> = []
+    volumes: Vec<RawVolumeItem> = []
+    networks: Vec<RawNetworkItem> = []
+    machines: Vec<std.json.Value> = []
+    stopped: bool = false
+    builder: bool = false
+    started_ns: u64 = 0
+    last_ns: u64 = 0
+    next_ip: u64 = 10
+}
+
+const DEMO_MB: i64 = 1_048_576
+const DEMO_GB: i64 = 1_073_741_824
+
+@overflow(wrap)
+priv fn fnv_hash(s: str) -> u64 {
+    let h: u64 = 14_695_981_039_346_656_037
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 1_099_511_628_211
+    }
+    h
+}
+
+priv fn wave(seed: u64, t: f64, period: f64) -> f64 {
+    let phase = (seed % 1000).to_f64() / 159.0
+    0.55 * std.f64.sin(std.f64.TAU * t / period + phase)
+        + 0.30 * std.f64.sin(std.f64.TAU * t / (period * 0.37) + phase * 2.0)
+        + 0.15 * std.f64.sin(std.f64.TAU * t / (period * 0.13) + phase * 3.0)
+}
+
+priv fn demo_stamp(wall: std.time.Timestamp, delta_s: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: wall.ns + delta_s * 1_000_000_000 })
+}
+
+priv fn make_demo_container(mut w: DemoWorld, name: str, image: str, created: str, state: str, memory: i64, ports: Vec<RawPort>, mounts: Vec<RawMount>, proc: RawProcess, labels: Map<str, str>) -> RawContainer {
+    let networks: Vec<RawAddress> = []
+    let started = ""
+    if state == "running" {
+        w.next_ip += 1
+        started = created.clone()
+        networks.push(RawAddress { network: "default", gateway: "192.168.64.1", ipv4: "192.168.64.${w.next_ip}/24" })
+    }
+    RawContainer {
+        id: name.clone(),
+        configuration: RawConfiguration {
+            id: name.clone(),
+            creation_date: created.clone(),
+            image: RawImage { reference: image.clone() },
+            platform: RawMachine { os: "linux", architecture: "arm64", variant: "v8" },
+            resources: RawResources { cpus: 4, memory_in_bytes: memory },
+            published_ports: ports.clone(),
+            mounts: mounts.clone(),
+            init_process: proc.clone(),
+            labels: labels.clone(),
+        },
+        status: RawStatus { state: state.clone(), started_date: started, networks },
+    }
+}
+
+priv fn volume_mount(name: str, dest: str) -> RawMount {
+    let kind = std.json.decode<std.json.Value>("{\"volume\":{\"name\":${std.json.encode(name)}}}") ?? std.json.Value.Null
+    RawMount { destination: dest.clone(), source: "/volumes/$name/volume.img", kind }
+}
+
+priv fn add_demo_item(mut w: DemoWorld, wall: std.time.Timestamp, name: str, image: str, age_s: i64, state: str, memory: i64, load: DemoLoad, ports: Vec<RawPort>, mounts: Vec<RawMount>, proc: RawProcess, labels: Map<str, str>) {
+    let created = demo_stamp(wall, 0 - age_s)
+    let c = make_demo_container(mut w, name, image, created, state, memory, ports, mounts, proc, labels)
+    let it = DemoItem { container: move c, load }
+    if state == "running" {
+        let up = std.f64.min(age_s.to_f64(), 40_000.0)
+        it.cpu_usec = load.cpu * 10_000.0 * up
+        it.receive = load.receive * up
+        it.send = load.send * up
+        it.read = load.read * up
+        it.write = load.write * up
+    }
+    w.items.push(move it)
+}
+
+priv fn demo_image(name: str, bytes: i64, created: str) -> RawImageItem {
+    let h = fnv_hash(name)
+    let digest = "sha256:000000000000000000000000000000000000000000000000${h}"
+    RawImageItem {
+        id: digest[7..digest.len()].clone(),
+        configuration: RawImageHead { name: name.clone(), creation_date: created.clone(), descriptor: RawDescriptor { digest: digest.clone(), size: bytes } },
+        variants: [RawVariant { digest: digest.clone(), size: bytes, platform: RawPlatform { os: "linux", architecture: "arm64", variant: "v8" } }],
+    }
+}
+
+/// Creates the default demo shop fleet.
+pub fn DemoWorld.new(wall: std.time.Timestamp, mono_ns: u64) -> DemoWorld {
+    let w = DemoWorld { started_ns: mono_ns, last_ns: mono_ns, next_ip: 10 }
+    let shop_web_labels: Map<str, str> = Map.new()
+    shop_web_labels.insert("com.docker.compose.project", "shop")
+    shop_web_labels.insert("com.docker.compose.service", "web")
+    add_demo_item(mut w, wall, "web", "ghcr.io/harbor/shop-web:2.14", 3 * 3600, "running", DEMO_GB,
+        DemoLoad { cpu: 34.0, cpu_swing: 18.0, memory: 286.0 * DEMO_MB.to_f64(), receive: 210_000.0, send: 940_000.0, processes: 12, period: 19.0 },
+        [RawPort { host_port: 8080, container_port: 3000, proto: "tcp" }], [],
+        RawProcess { executable: "node", arguments: ["server.js"], working_directory: "/app", environment: ["NODE_ENV=production", "API_URL=http://api:8000", "SESSION_SECRET=not-a-real-secret"] },
+        shop_web_labels)
+
+    let shop_api_labels: Map<str, str> = Map.new()
+    shop_api_labels.insert("com.docker.compose.project", "shop")
+    shop_api_labels.insert("com.docker.compose.service", "api")
+    add_demo_item(mut w, wall, "api", "ghcr.io/harbor/shop-api:2.14", 3 * 3600, "running", 2 * DEMO_GB,
+        DemoLoad { cpu: 71.0, cpu_swing: 34.0, memory: 412.0 * DEMO_MB.to_f64(), receive: 640_000.0, send: 380_000.0, processes: 24, period: 13.0 },
+        [RawPort { host_port: 8000, container_port: 8000, proto: "tcp" }], [],
+        RawProcess { executable: "/app/api", arguments: ["--listen", "0.0.0.0:8000"], working_directory: "/app", environment: ["DATABASE_URL=postgres://postgres:5432/shop", "REDIS_URL=redis://redis:6379", "STRIPE_API_KEY=not-a-real-key", "LOG_LEVEL=info"] },
+        shop_api_labels)
+
+    add_demo_item(mut w, wall, "worker", "ghcr.io/harbor/shop-worker:2.14", 3 * 3600, "running", 2 * DEMO_GB,
+        DemoLoad { cpu: 58.0, cpu_swing: 52.0, memory: 198.0 * DEMO_MB.to_f64(), receive: 90_000.0, send: 60_000.0, processes: 8, period: 7.0 },
+        [], [], RawProcess { executable: "/app/worker", working_directory: "/app" }, Map.new())
+
+    add_demo_item(mut w, wall, "postgres", "docker.io/library/postgres:18", 26 * 3600, "running", 4 * DEMO_GB,
+        DemoLoad { cpu: 18.0, cpu_swing: 12.0, memory: 524.0 * DEMO_MB.to_f64(), receive: 190_000.0, send: 720_000.0, read: 1_800_000.0, write: 3_100_000.0, processes: 14, period: 23.0 },
+        [RawPort { host_port: 5432, container_port: 5432, proto: "tcp" }],
+        [volume_mount("pgdata", "/var/lib/postgresql/data")],
+        RawProcess { executable: "docker-entrypoint.sh", arguments: ["postgres"], working_directory: "/", environment: ["POSTGRES_DB=shop", "POSTGRES_PASSWORD=not-a-real-password"] },
+        Map.new())
+
+    add_demo_item(mut w, wall, "redis", "docker.io/library/redis:8-alpine", 26 * 3600, "running", 512 * DEMO_MB,
+        DemoLoad { cpu: 6.0, cpu_swing: 3.0, memory: 64.0 * DEMO_MB.to_f64(), receive: 120_000.0, send: 150_000.0, write: 40_000.0, processes: 5, period: 11.0 },
+        [], [volume_mount("redis-data", "/data")],
+        RawProcess { executable: "redis-server", working_directory: "/data" }, Map.new())
+
+    add_demo_item(mut w, wall, "grafana", "docker.io/grafana/grafana:13.0", 5 * 86_400, "running", DEMO_GB,
+        DemoLoad { cpu: 3.0, cpu_swing: 2.0, memory: 142.0 * DEMO_MB.to_f64(), receive: 12_000.0, send: 48_000.0, processes: 19, period: 31.0 },
+        [RawPort { host_port: 3001, container_port: 3000, proto: "tcp" }], [],
+        RawProcess { executable: "/run.sh", working_directory: "/usr/share/grafana" }, Map.new())
+
+    let sbx_labels: Map<str, str> = Map.new()
+    sbx_labels.insert(LABEL_SANDBOX.clone(), "true")
+    sbx_labels.insert(LABEL_OWNER.clone(), "claude-code")
+    sbx_labels.insert(LABEL_PURPOSE.clone(), "fix the flaky checkout test")
+    sbx_labels.insert(LABEL_EXPIRES.clone(), demo_stamp(wall, 49 * 60))
+    add_demo_item(mut w, wall, "sbx-swift-otter", "docker.io/library/python:3.14-slim", 11 * 60, "running", 2 * DEMO_GB,
+        DemoLoad { cpu: 42.0, cpu_swing: 58.0, memory: 96.0 * DEMO_MB.to_f64(), receive: 30_000.0, send: 4_000.0, write: 800_000.0, processes: 4, period: 9.0 },
+        [], [RawMount { destination: "/workspace", source: "/Users/you/shop" }],
+        RawProcess { executable: "sleep", arguments: ["3600"], working_directory: "/workspace" }, sbx_labels)
+
+    add_demo_item(mut w, wall, "migrate", "ghcr.io/harbor/shop-api:2.14", 3 * 3600, "stopped", DEMO_GB,
+        DemoLoad {}, [], [], RawProcess { executable: "/app/migrate", working_directory: "/app" }, Map.new())
+
+    for (name, mb, age_d) in [
+        ("docker.io/grafana/grafana:13.0", 188i64, 9i64),
+        ("docker.io/library/postgres:18", 164i64, 12i64),
+        ("docker.io/library/python:3.14-slim", 46i64, 6i64),
+        ("docker.io/library/redis:8-alpine", 18i64, 20i64),
+        ("ghcr.io/harbor/shop-api:2.14", 71i64, 1i64),
+        ("ghcr.io/harbor/shop-web:2.14", 124i64, 1i64),
+        ("ghcr.io/harbor/shop-worker:2.14", 88i64, 1i64),
+        ("ghcr.io/harbor/shop-api:2.13", 70i64, 8i64),
+    ] {
+        w.images.push(demo_image(name, mb * DEMO_MB, demo_stamp(wall, 0 - age_d * 86_400)))
+    }
+    for (name, gb) in [("pgdata", 20i64), ("redis-data", 2i64), ("old-uploads", 8i64)] {
+        w.volumes.push(RawVolumeItem {
+            id: name.clone(),
+            configuration: RawVolumeHead { name: name.clone(), driver: "local", format: "ext4", size_in_bytes: gb * DEMO_GB, creation_date: demo_stamp(wall, -26 * 3600) },
+        })
+    }
+    w.networks.push(RawNetworkItem {
+        id: "default",
+        configuration: RawNetworkHead { name: "default", mode: "nat", plugin: "container-network-vmnet", creation_date: demo_stamp(wall, -40 * 86_400) },
+        status: RawNetworkStatus { gateway: "192.168.64.1", subnet: "192.168.64.0/24" },
+    })
+    w
+}
+
+/// Pre-populates 60 seconds of demo load history so charts and the Yard open full.
+pub fn seed_demo_history(mut s: State, demo: Shared<Mutex<DemoWorld>>, now_ns: u64) {
+    let base_ns = if now_ns > 60_000_000_000 { now_ns - 60_000_000_000 } else { 0 }
+    for step in 0..60u64 {
+        let at_ns = base_ns + step * 1_000_000_000
+        let loads = demo.with_mutex { mut w => w.sample_at(at_ns) }
+        s.measure(loads, at_ns)
+    }
+}
+
+priv fn DemoWorld.advance(mut w: DemoWorld, now_ns: u64) -> f64 {
+    let step = if now_ns > w.last_ns { (now_ns - w.last_ns).to_f64() / 1.0e9 } else { 0.0 }
+    if step > 0.0 {
+        w.last_ns = now_ns
+        let t = if now_ns > w.started_ns { (now_ns - w.started_ns).to_f64() / 1.0e9 } else { 0.0 }
+        for it in mut w.items {
+            if !it.container.running() { continue }
+            let seed = fnv_hash(it.container.name())
+            let busy = 1.0 + 0.7 * wave(seed + 7, t, it.load.period * 0.8)
+            let cpu = std.f64.max(it.load.cpu + it.load.cpu_swing * wave(seed, t, it.load.period), 0.2)
+            it.cpu_usec = it.cpu_usec + cpu * 10_000.0 * step
+            it.receive = it.receive + it.load.receive * busy * step
+            it.send = it.send + it.load.send * busy * step
+            it.read = it.read + it.load.read * busy * step
+            it.write = it.write + it.load.write * busy * step
+        }
+    }
+    if now_ns > w.started_ns { (now_ns - w.started_ns).to_f64() / 1.0e9 } else { 0.0 }
+}
+
+priv fn DemoWorld.sample_at(mut w: DemoWorld, at_ns: u64) -> Vec<RawUsage> {
+    let t = w.advance(at_ns)
+    let out: Vec<RawUsage> = []
+    for it in w.items {
+        if !it.container.running() { continue }
+        let name = it.container.name()
+        let mem = it.load.memory * (1.0 + 0.06 * wave(fnv_hash(name) + 3, t, it.load.period * 2.3))
+        out.push(RawUsage {
+            id: name,
+            cpu_usage_usec: .Some(it.cpu_usec),
+            cpu_utilization: .Some(it.load.cpu / 100.0),
+            memory_usage_bytes: .Some(mem),
+            network_rx_bytes: .Some(it.receive),
+            network_tx_bytes: .Some(it.send),
+            block_read_bytes: .Some(it.read),
+            block_write_bytes: .Some(it.write),
+            num_processes: .Some(it.load.processes),
+        })
+    }
+    out
+}
+
+priv fn demo_log_line(name: str, n: u64, wall: std.time.Timestamp) -> str {
+    let seed = fnv_hash("$name$n")
+    let stamp = std.time.format_rfc3339(wall)
+    let clock = if stamp.len() >= 19 { stamp[11..19].clone() } else { "00:00:00" }
+    let routes = ["/", "/products", "/products/184", "/cart", "/checkout", "/api/orders", "/api/stock", "/health"]
+    let route = routes[seed % 8]
+    if name.contains("postgres") {
+        let lines = [
+            "LOG:  checkpoint starting: time",
+            "LOG:  checkpoint complete: wrote 412 buffers (2.5%)",
+            "LOG:  automatic vacuum of table \"shop.public.orders\"",
+            "LOG:  duration: 184.220 ms  statement: SELECT * FROM orders WHERE status = 'open'",
+        ]
+        return "$clock UTC [58] ${lines[seed % 4]}"
+    }
+    if name.contains("redis") {
+        let lines = [
+            "* 100 changes in 300 seconds. Saving...",
+            "* Background saving started by pid 212",
+            "* DB saved on disk",
+            "* Background saving terminated with success",
+        ]
+        return "1:M $clock ${lines[n % 4]}"
+    }
+    if name.contains("grafana") {
+        let lines = ["Completed cleanup jobs", "Update check succeeded", "Alert rule evaluated", "Dashboard provisioned"]
+        return "$clock level=info msg=\"${lines[seed % 4]}\" duration=${3 + seed % 60}ms"
+    }
+    if name.starts_with("migrate") { return "$clock applied migration ${n + 1}" }
+    if name.contains("worker") {
+        if seed % 17 == 0 { return "$clock WARN  job ${40_000 + n} is slow, still running after 5s" }
+        return "$clock INFO  job ${40_000 + n} done in ${20 + seed % 900}ms queue=emails"
+    }
+    if seed % 29 == 0 { return "$clock ERROR $route failed: upstream timed out after 3000ms" }
+    "$clock INFO  GET $route 200 ${2 + seed % 80}ms"
+}
+
+priv fn demo_guess_load(name: str) -> DemoLoad {
+    let seed = fnv_hash(name)
+    DemoLoad {
+        cpu: (4 + seed % 40).to_f64(),
+        cpu_swing: (seed % 20).to_f64(),
+        memory: (40 + seed % 260).to_f64() * DEMO_MB.to_f64(),
+        receive: (seed % 90_000).to_f64(),
+        send: (seed % 120_000).to_f64(),
+        processes: (1 + seed % 9).to_i64(),
+        period: (8 + seed % 17).to_f64(),
+    }
+}
+
+priv fn DemoWorld.find_index(w: DemoWorld, name: str) -> Option<u64> {
+    for i in 0..w.items.len() { if w.items[i].container.name() == name { return .Some(i) } }
+    .None
+}
+
+priv fn DemoWorld.set_state(mut w: DemoWorld, name: str, running: bool, wall: std.time.Timestamp, mono_ns: u64) -> Ran {
+    let _ = w.advance(mono_ns)
+    let .Some(i) = w.find_index(name) else { return Ran { code: 1, err: "Error: container $name not found" } }
+    if running {
+        w.next_ip += 1
+        w.items[i].container.status = RawStatus {
+            state: "running",
+            started_date: demo_stamp(wall, 0),
+            networks: [RawAddress { network: "default", gateway: "192.168.64.1", ipv4: "192.168.64.${w.next_ip}/24" }],
+        }
+        if w.items[i].load.memory == 0.0 { w.items[i].load = demo_guess_load(name) }
+    } else {
+        w.items[i].container.status.state = "stopped"
+        w.items[i].container.status.networks = []
+    }
+    Ran { code: 0 }
+}
+
+priv fn DemoWorld.answer(mut w: DemoWorld, args: Vec<str>, wall: std.time.Timestamp, mono_ns: u64) -> Ran {
+    if args.is_empty() { return Ran { code: 1, err: "Error: empty command" } }
+    let target = args[args.len() - 1].clone()
+    match args[0] {
+        "system" => {
+            if args.len() > 1 && args[1] == "start" {
+                w.stopped = false
+                return Ran { code: 0 }
+            }
+            if args.len() > 1 && args[1] == "stop" {
+                w.stopped = true
+                return Ran { code: 0 }
+            }
+            if w.stopped { return Ran { code: 1, err: "Error: apiserver is not running" } }
+            if args.len() > 1 && args[1] == "status" {
+                return Ran { code: 0, out: "{\"status\":\"running\",\"apiServerVersion\":\"1.8.0\",\"paths\":{\"appRoot\":\"/demo\",\"installRoot\":\"/opt/homebrew/\"}}" }
+            }
+            if args.len() > 1 && args[1] == "df" {
+                return Ran { code: 0, out: "{\"containers\":{\"sizeInBytes\":3221225472,\"reclaimable\":220200960},\"images\":{\"sizeInBytes\":806354944,\"reclaimable\":73400320},\"volumes\":{\"sizeInBytes\":6442450944,\"reclaimable\":943718400}}" }
+            }
+            if args.len() > 1 && args[1] == "version" {
+                return Ran { code: 0, out: "[{\"appName\":\"container\",\"version\":\"1.8.0\"},{\"appName\":\"container-apiserver\",\"version\":\"1.8.0\"}]" }
+            }
+            if args.len() > 1 && args[1] == "property" {
+                return Ran { code: 0, out: "{\"container.cpus\":\"4\",\"container.memory\":\"1gb\"}" }
+            }
+            Ran { code: 0, out: "[]" }
+        },
+        "list" => {
+            if w.stopped { return Ran { code: 1, err: "Error: apiserver is not running" } }
+            let raw = [it.container.clone() for it in w.items]
+            Ran { code: 0, out: std.json.encode(raw) }
+        },
+        "stats" => {
+            if w.stopped { return Ran { code: 1, err: "Error: apiserver is not running" } }
+            Ran { code: 0, out: std.json.encode(w.sample_at(mono_ns)) }
+        },
+        "start" => w.set_state(target, true, wall, mono_ns),
+        "stop" | "kill" => {
+            if args.contains("--all") {
+                for it in mut w.items {
+                    it.container.status.state = "stopped"
+                    it.container.status.networks = []
+                }
+                return Ran { code: 0 }
+            }
+            w.set_state(target, false, wall, mono_ns)
+        },
+        "delete" => {
+            let .Some(i) = w.find_index(target) else { return Ran { code: 1, err: "Error: container $target not found" } }
+            let _ = try w.items.remove(i)
+            Ran { code: 0 }
+        },
+        "prune" => {
+            w.items = w.items.filter { it => it.container.running() }
+            Ran { code: 0 }
+        },
+        "run" | "create" => {
+            let name = "demo-${w.items.len() + 1}"
+            let image = target.clone()
+            for i in 0..args.len() {
+                if args[i] == "--name" && i + 1 < args.len() { name = args[i + 1].clone() }
+            }
+            if w.find_index(name).is_some() { return Ran { code: 1, err: "Error: container $name already exists" } }
+            let state = if args[0] == "run" { "running" } else { "stopped" }
+            let c = make_demo_container(mut w, name.clone(), image, demo_stamp(wall, 0), state, DEMO_GB, [], [], RawProcess { executable: "/bin/sh", working_directory: "/" }, Map.new())
+            w.items.push(DemoItem { container: move c, load: demo_guess_load(name) })
+            Ran { code: 0 }
+        },
+        "image" => {
+            if args.len() > 1 && args[1] == "list" { return Ran { code: 0, out: std.json.encode(w.images) } }
+            if args.len() > 1 && args[1] == "pull" {
+                w.images.push(demo_image(target.clone(), (20 + (fnv_hash(target) % 200).to_i64()) * DEMO_MB, demo_stamp(wall, 0)))
+                return Ran { code: 0, out: "Pulled $target\n" }
+            }
+            if args.len() > 1 && args[1] == "delete" {
+                w.images = w.images.filter { img => img.configuration.name != target && short_image(img.configuration.name) != target }
+                return Ran { code: 0 }
+            }
+            if args.len() > 1 && args[1] == "prune" { return Ran { code: 0 } }
+            if args.len() > 1 && args[1] == "inspect" {
+                for img in w.images {
+                    if img.configuration.name == target || short_image(img.configuration.name) == target {
+                        return Ran { code: 0, out: std.json.encode_pretty(img) }
+                    }
+                }
+                return Ran { code: 1, err: "Error: image $target not found" }
+            }
+            Ran { code: 0 }
+        },
+        "volume" => {
+            if args.len() > 1 && args[1] == "list" { return Ran { code: 0, out: std.json.encode(w.volumes) } }
+            if args.len() > 1 && args[1] == "create" {
+                w.volumes.push(RawVolumeItem { id: target.clone(), configuration: RawVolumeHead { name: target, driver: "local", format: "ext4", size_in_bytes: 10 * DEMO_GB, creation_date: demo_stamp(wall, 0) } })
+                return Ran { code: 0 }
+            }
+            if args.len() > 1 && args[1] == "delete" {
+                w.volumes = w.volumes.filter { v => v.configuration.name != target }
+                return Ran { code: 0 }
+            }
+            if args.len() > 1 && args[1] == "inspect" {
+                for v in w.volumes { if v.configuration.name == target { return Ran { code: 0, out: std.json.encode_pretty(v) } } }
+                return Ran { code: 1, err: "Error: volume $target not found" }
+            }
+            Ran { code: 0 }
+        },
+        "network" => {
+            if args.len() > 1 && args[1] == "list" { return Ran { code: 0, out: std.json.encode(w.networks) } }
+            if args.len() > 1 && args[1] == "create" {
+                w.networks.push(RawNetworkItem { id: target.clone(), configuration: RawNetworkHead { name: target, mode: "nat", plugin: "container-network-vmnet", creation_date: demo_stamp(wall, 0) } })
+                return Ran { code: 0 }
+            }
+            if args.len() > 1 && args[1] == "delete" {
+                if target == "default" { return Ran { code: 1, err: "Error: the default network cannot be deleted" } }
+                w.networks = w.networks.filter { n => n.configuration.name != target }
+                return Ran { code: 0 }
+            }
+            if args.len() > 1 && args[1] == "inspect" {
+                for n in w.networks { if n.configuration.name == target { return Ran { code: 0, out: std.json.encode_pretty(n) } } }
+                return Ran { code: 1, err: "Error: network $target not found" }
+            }
+            Ran { code: 0 }
+        },
+        "machine" => {
+            if args.len() > 1 && args[1] == "list" { return Ran { code: 0, out: std.json.encode(w.machines) } }
+            Ran { code: 0, out: "[]" }
+        },
+        "registry" => {
+            if args.len() > 1 && args[1] == "list" { return Ran { code: 0, out: "[{\"server\":\"ghcr.io\",\"username\":\"you\"}]" } }
+            Ran { code: 1, err: "Error: this is a demo" }
+        },
+        "builder" => {
+            if args.len() > 1 && args[1] == "start" { w.builder = true; return Ran { code: 0 } }
+            if args.len() > 1 && (args[1] == "stop" || args[1] == "delete") { w.builder = false; return Ran { code: 0 } }
+            Ran { code: 0, out: if w.builder { "{\"status\":{\"state\":\"running\"},\"configuration\":{\"image\":{\"reference\":\"buildkit\"}}}" } else { "null" } }
+        },
+        "inspect" => {
+            let .Some(i) = w.find_index(target) else { return Ran { code: 1, err: "Error: container $target not found" } }
+            Ran { code: 0, out: std.json.encode_pretty(w.items[i].container) }
+        },
+        "exec" => {
+            if args.len() >= 3 && args[2] == "ps" {
+                let name = args[1].clone()
+                return Ran { code: 0, out: "PID   USER     TIME  COMMAND\n    1 app       0:42 $name\n   17 app       0:08 $name: worker 1\n   18 app       0:07 $name: worker 2\n" }
+            }
+            Ran { code: 1, err: "Error: this is a demo, so there is nothing real to do that with" }
+        },
+        "logs" => {
+            if args.contains("--boot") {
+                return Ran { code: 0, out: "[    0.000000] Linux version 6.18.71 (demo)\n[    0.041233] Memory: 1048576K available\n[    0.118420] virtio_net virtio0 eth0: link up\n[    0.203911] Run /sbin/vminitd as init process\n" }
+            }
+            let out = ""
+            for i in 0..40u64 { out.push("${demo_log_line(target, i, wall)}\n") }
+            Ran { code: 0, out }
+        },
+        _ => Ran { code: 1, err: "Error: this is a demo, so there is nothing real to do that with" },
+    }
+}
+
+pub layer Cli.Demo(move demo: Shared<Mutex<DemoWorld>>): Cli needs { std.sys.Clock } {
+    fn start(call: Call, halted: () -> bool) -> Ran fails { Failure } {
+        let _ = halted()
+        let wall = std.sys.Clock.wall()
+        let mono = std.sys.Clock.now()
+        demo.with_mutex { mut w => w.answer(call.args, wall, mono) }
+    }
+    fn stream(args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64 fails { Failure } {
+        if !args.is_empty() && args[0] == "logs" && args.contains("--follow") {
+            let target = args[args.len() - 1].clone()
+            let initial: Vec<str> = []
+            let wall = std.sys.Clock.wall()
+            for i in 0..40u64 { initial.push(demo_log_line(target, i, wall)) }
+            lines(initial)
+            let n: u64 = 40
+            while !halted() {
+                std.sys.Clock.sleep(std.time.millis(350))
+                if halted() { return -1 }
+                lines([demo_log_line(target, n, std.sys.Clock.wall())])
+                n += 1
+            }
+            return -1
+        }
+        let wall = std.sys.Clock.wall()
+        let mono = std.sys.Clock.now()
+        let ran = demo.with_mutex { mut w => w.answer(args, wall, mono) }
+        let out = "${ran.out}${ran.err}"
+        if !out.is_empty() { lines(out.lines()) }
+        ran.code
+    }
+}

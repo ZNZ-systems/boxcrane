@@ -1,0 +1,432 @@
+/// The command line. Each command reads its options, asks one operation and prints
+/// the answer: a table or a few lines for a person, JSON with `--json`.
+namespace boxcrane
+
+/// Commands in the order `--help` shows them: name, arguments, what it does.
+const COMMANDS: [(str, str, str); 13] = [
+    ("machine", "COMMAND", "persistent Ubuntu workspaces for agents"),
+    ("vm", "[-- COMMAND]", "boot Linux directly on Apple silicon"),
+    ("status", "", "services, containers with live load, and disk use"),
+    ("ps", "", "containers, without load figures (instant)"),
+    ("logs", "NAME", "output of a container: --tail N, --grep REGEX, --boot"),
+    ("wait", "NAME", "block until --for running|stopped, --port N, --http PATH or --log REGEX"),
+    ("diagnose", "NAME", "find out why a container misbehaves"),
+    ("events", "", "stream container changes, one JSON object per line"),
+    ("up", "[SERVICE...]", "start the compose.yaml in this folder"),
+    ("down", "[SERVICE...]", "stop and remove its containers"),
+    ("sandbox", "COMMAND", "throwaway Linux VMs for running code"),
+    ("mcp", "", "serve these operations to an agent over MCP"),
+    ("guide", "", "how to use all this, written for agents"),
+]
+
+const SANDBOX_COMMANDS: [(str, str, str); 9] = [
+    ("run", "-- COMMAND", "run one command in a fresh sandbox, then delete it"),
+    ("create", "", "start a sandbox and keep it until it expires"),
+    ("exec", "NAME -- COMMAND", "run a command in a sandbox"),
+    ("shell", "[NAME]", "open a shell, in a new sandbox if none is named"),
+    ("write", "NAME PATH", "write standard input to a file"),
+    ("read", "NAME PATH", "print a file"),
+    ("snapshot", "NAME [IMAGE]", "save it as an image to start others from"),
+    ("list", "", "sandboxes that exist now"),
+    ("rm", "NAME... | --all | --mine", "delete sandboxes"),
+]
+
+priv fn command_table(commands: [(str, str, str)]) -> str {
+    let rows: Vec<Vec<str>> = []
+    for (name, arguments, summary) in commands { rows.push(["  ${"$name $arguments".trim()}", summary.clone()]) }
+    table(rows)
+}
+
+pub fn usage() -> str {
+    "boxcrane: Linux VMs and Apple containers\n\nUsage:\n  boxcrane [--demo]        open the live interface (or with made-up containers)\n  boxcrane yard [--demo]   open directly in the Yard\n  boxcrane COMMAND         run one of the commands below\n\nCommands:\n${command_table(COMMANDS)}\nOptions:\n  --demo       try the interface with made-up containers\n  --help       show this help, or a command's options after its name\n  --version    print the version\n"
+}
+
+/// Who asks and what they are sitting at.
+pub struct Person {
+    pub owner: str = ""
+    pub keep_owner: bool = false
+    pub in_tty: bool = false
+    pub out_tty: bool = false
+}
+
+pub fn say(text: str) needs { std.sys.Stdio } fails { Failure } {
+    std.sys.Stdio.write_out_no_sigpipe(text) catch { std.sys.IoError { .. } => fail failed("could not write the answer") }
+}
+
+priv fn say_json<T: std.Json>(value: T) needs { std.sys.Stdio } fails { Failure } {
+    let out = std.bytes.Bytes.new()
+    std.json.encode_pretty_into(value, std.json.PrettyOptions {}, mut out)
+    out.push_byte('\n')
+    say(std.bytes.Bytes.into_str_lossy(move out))?
+}
+
+priv fn dash(value: str) -> str { if value.is_empty() { "-" } else { value.clone() } }
+
+/// 175.6 MB.
+pub fn size(bytes: i64) -> str {
+    let units = ["B", "KB", "MB", "GB", "TB"]
+    let value = bytes.to_f64()
+    let unit: u64 = 0
+    while value >= 1000.0 && unit < 4 {
+        value = value / 1024.0
+        unit += 1
+    }
+    if unit == 0 { return "$bytes B" }
+    "${one_decimal(value)} ${units[unit]}"
+}
+
+priv fn one_decimal(value: f64) -> str {
+    let tenths = (value * 10.0 + 0.5).to_i64()
+    "${tenths / 10}.${tenths % 10}"
+}
+
+pub fn containers_table(containers: Vec<Container>, load: bool) -> str {
+    let rows: Vec<Vec<str>> = [["NAME", "STATE", "IMAGE", "ADDRESS", "PORTS"]]
+    if load { rows[0].append_move(["CPU", "MEMORY"]) }
+    for c in containers {
+        let ports = std.text.join(["${p.host}→${p.container}" for p in c.ports], ",")
+        let row: Vec<str> = [c.name.clone(), c.state.clone(), c.image.clone(), dash(c.address), dash(ports)]
+        if load {
+            row.push(if c.cpu_percent is .Some(cpu) { "${one_decimal(cpu)}%" } else { "-" })
+            row.push(if c.memory_bytes is .Some(memory) { size(memory) } else { "-" })
+        }
+        rows.push(move row)
+    }
+    table(rows)
+}
+
+priv fn json_flag() -> Flag { Flag { name: "json", help: "answer in JSON" } }
+
+priv fn create_flags() -> Vec<Flag> {
+    [
+        json_flag(),
+        Flag { name: "image", value: "IMAGE", help: "start from this IMAGE" },
+        Flag { name: "name", value: "NAME", help: "call it NAME instead of picking one" },
+        Flag { name: "mount", value: "HOST[:PATH][:ro]", help: "share a folder, HOST[:PATH][:ro]; the first goes to /workspace. Repeatable" },
+        Flag { name: "env", value: "KEY=VALUE", help: "set an environment variable, KEY=VALUE. Repeatable" },
+        Flag { name: "cpus", value: "N", help: "give it N CPUs" },
+        Flag { name: "memory", value: "2G", help: "give it this much memory, for example 2G" },
+        Flag { name: "ttl", value: "LONG", help: "delete it after this LONG, at most 24h" },
+        Flag { name: "offline", help: "no network at all" },
+        Flag { name: "purpose", value: "WORDS", help: "a few WORDS on what it is for, shown in the UI" },
+    ]
+}
+
+priv fn create_request(g: Given) -> SandboxRequest fails { Failure } {
+    SandboxRequest {
+        name: g.text("name"), image: g.text("image", DEFAULT_IMAGE), mounts: g.all("mount"), env: g.all("env"),
+        cpus: g.number("cpus", 0)?, memory: g.text("memory"), ttl_ms: g.duration("ttl", 3_600_000)?,
+        offline: g.on("offline"), purpose: g.text("purpose"),
+    }
+}
+
+priv fn one_name(arguments: Vec<str>, what: str) -> str fails { Failure } {
+    if arguments.is_empty() { fail invalid("$what is required") }
+    if arguments.len() > 1 { fail invalid("unexpected argument \"${arguments[1]}\"") }
+    arguments[0].clone()
+}
+
+priv fn none(arguments: Vec<str>) fails { Failure } {
+    if !arguments.is_empty() { fail invalid("unexpected argument \"${arguments[0]}\"") }
+}
+
+/// Reads options, or prints the help and answers `.None`.
+priv fn options(args: Vec<str>, command: str, usage: str, known: Vec<Flag>) -> Option<Given> needs { std.sys.Stdio } fails { Failure } {
+    let given = read_options(args, known, command)?
+    if !given.help { return .Some(given) }
+    say(help_text(command, usage, known))?
+    .None
+}
+
+/// A single argument with shell syntax is run by a shell, so both `-- ls -la` and
+/// `-- 'cd x && make'` do what they look like. Output is kept for JSON and passed
+/// straight through otherwise.
+priv fn exec_request(command: Vec<str>, json: bool, timeout_ms: u64, who: Person) -> ExecRequest {
+    let out = ExecRequest { timeout_ms, pass: !json, input: if who.in_tty { .Nothing } else { .Ours } }
+    if command.len() == 1 {
+        for i in 0..command[0].len() {
+            if " \t\n|&;<>()$$`".contains(command[0][i..i + 1]) {
+                out.script = command[0].clone()
+                return out
+            }
+        }
+    }
+    out.command = command.clone()
+    out
+}
+
+priv fn finish_exec(result: ExecResult, json: bool) -> u8 needs { std.sys.Stdio } fails { Failure } {
+    if json { say_json(result)? } else if result.timed_out.is_some() {
+        std.sys.Stdio.eprintln("boxcrane: the command was stopped because it ran out of time")
+    }
+    if result.exit_code < 0 || result.exit_code > 255 { 1 } else { result.exit_code.to_u8() }
+}
+
+@derive(std.Json)
+priv struct WroteAnswer { path: str, sandbox: str }
+
+@derive(std.Json)
+priv struct Removed { removed: Vec<str> }
+
+@derive(std.Json)
+priv struct GuideAnswer { guide: str }
+
+/// Runs one command and answers with the process's exit status.
+pub fn run(args: Vec<str>, who: Person) -> u8 needs { Cli, Halt, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, Account, Journal, Reach, Variables, std.tasks.Tasks } fails { Failure } {
+    let rest = args.slice(1, args.len())
+    match args[0] {
+        "vm" => say(vm_help())?,
+        "machine" => say(machine_help())?,
+        "status" => {
+            let .Some(g) = options(rest, "status", "[--json]", [json_flag()])? else { return 0 }
+            none(g.arguments)?
+            let s = status()?
+            if g.on("json") {
+                say_json(s)?
+            } else {
+                say("services ${s.services}, container ${s.version}, disk ${size(s.disk_bytes)} (${size(s.disk_freeable_bytes)} can be freed)\n\n${containers_table(s.containers, true)}")?
+            }
+        },
+        "ps" => {
+            let .Some(g) = options(rest, "ps", "[--json]", [json_flag()])? else { return 0 }
+            none(g.arguments)?
+            let found = list()?
+            if g.on("json") { say_json(found)? } else { say(containers_table(found, false))? }
+        },
+        "logs" => {
+            let .Some(g) = options(rest, "logs", "NAME [--tail N] [--grep REGEX] [--boot] [--json]", [
+                json_flag(),
+                Flag { name: "tail", value: "N", help: "read the last N lines" },
+                Flag { name: "grep", value: "REGEX", help: "keep only lines matching this REGEX" },
+                Flag { name: "boot", help: "show the virtual machine's boot log" },
+            ])? else { return 0 }
+            let name = one_name(g.arguments, "a container name")?
+            let found = logs(LogsRequest { name, tail: g.number("tail", 100)?, grep: g.text("grep"), boot: g.on("boot") })?
+            if g.on("json") { say_json(found)? } else if !found.lines.is_empty() { say("${std.text.join(found.lines, "\n")}\n")? }
+        },
+        "wait" => {
+            let .Some(g) = options(rest, "wait", "NAME [--for running|stopped | --port N | --http PATH | --log REGEX] [--timeout 60s] [--json]", [
+                json_flag(),
+                Flag { name: "for", value: "STATE", help: "wait for this STATE: running or stopped" },
+                Flag { name: "port", value: "N", help: "wait until container port N accepts connections" },
+                Flag { name: "http", value: "PATH", help: "wait until PATH answers with a status below 500" },
+                Flag { name: "log", value: "REGEX", help: "wait for a log line matching this REGEX" },
+                Flag { name: "timeout", value: "LONG", help: "give up after this LONG" },
+            ])? else { return 0 }
+            let name = one_name(g.arguments, "a container name")?
+            let port = g.number("port", 0)?
+            if port > 65_535 { fail invalid("there is no port $port") }
+            let met = wait(WaitRequest {
+                name, state: g.text("for"), port: port.to_u16(), http: g.text("http"), log: g.text("log"), timeout_ms: g.duration("timeout", 60_000)?,
+            })?
+            if g.on("json") { say_json(met)? } else { say("${met.name}: ${met.condition} after ${one_decimal(met.elapsed_ms.to_f64() / 1000.0)}s\n")? }
+        },
+        "diagnose" => {
+            let .Some(g) = options(rest, "diagnose", "NAME [--json]", [json_flag()])? else { return 0 }
+            let d = diagnose(one_name(g.arguments, "a container name")?)?
+            if g.on("json") { say_json(d)? } else { say(diagnosis_text(d))? }
+        },
+        "events" => {
+            let .Some(g) = options(rest, "events", "[--for 30s]", [
+                json_flag(),
+                Flag { name: "for", value: "LONG", help: "stop after this LONG; without it, run until interrupted" },
+            ])? else { return 0 }
+            none(g.arguments)?
+            let for_ms = g.duration("for", 0)?
+            events(for_ms, 1000, { ev => let _ = try say("${std.json.encode(ev)}\n") })?
+        },
+        "up" | "down" => run_project(args[0], rest)?,
+        "sandbox" => return run_sandbox_command(rest, who)?,
+        "guide" => {
+            let .Some(g) = options(rest, "guide", "[--skill]", [json_flag(), Flag { name: "skill", help: "print it as a SKILL.md file" }])? else { return 0 }
+            none(g.arguments)?
+            let text = if g.on("skill") { "$SKILL_HEADER$GUIDE" } else { GUIDE.clone() }
+            if g.on("json") { say_json(GuideAnswer { guide: text })? } else { say(text)? }
+        },
+        _ => {
+            if wants_json(args) { fail invalid("unexpected argument \"${args[0]}\"", "See: boxcrane --help") }
+            std.sys.Stdio.eprintln("boxcrane: unexpected argument \"${args[0]}\"\n${usage()}")
+            return 2
+        },
+    }
+    0
+}
+
+@derive(std.Json)
+priv struct ServiceResult { service: str, container: str, result: str }
+
+@derive(std.Json)
+priv struct ProjectResult {
+    project: str
+    services: Vec<ServiceResult>
+    @std.Json(omit_empty: true)
+    warnings: Vec<str> = []
+}
+
+priv fn run_project(verb: str, args: Vec<str>) needs { Cli, Halt, std.sys.Stdio, std.sys.Clock, std.sys.Fs, Account, Variables, std.tasks.Tasks } fails { Failure } {
+    let option = if verb == "up" { Flag { name: "build", help: "build images again first" } } else {
+        Flag { name: "volumes", help: "delete the project's volumes and everything in them too" }
+    }
+    let .Some(g) = options(args, verb, "[SERVICE...] [--json]", [json_flag(), option])? else { return }
+    let here = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => fail failed("there is no current folder") }
+    let .Some(path) = discover(here) else { fail Failure { code: "not_found", message: "there is no compose.yaml in $here" } }
+    let project = load_project(path)?
+    for name in g.arguments {
+        if project.service(name).is_none() { fail Failure { code: "not_found", message: "no service named \"$name\" in ${project.file}" } }
+    }
+    let json = g.on("json")
+    if !json { for warning in project.warnings { std.sys.Stdio.eprintln("note: $warning") } }
+    let plan = Plan { project, hosts: "${settings_folder(Account.stated_home())}/hosts", rebuild: g.on("build") }
+    let done = provide { Steps.Say(json) } { if verb == "up" { up(plan, g.arguments)? } else { down(plan, g.arguments, g.on("volumes"))? } }
+    if !json { return }
+    let answer = ProjectResult { project: plan.project.name.clone(), services: [], warnings: plan.project.warnings.clone() }
+    for s in plan.project.ordered() {
+        for (name, result) in done {
+            if name == s.name { answer.services.push(ServiceResult { service: name.clone(), container: plan.project.container_of(s), result: result.clone() }) }
+        }
+    }
+    say_json(answer)?
+}
+
+pub fn diagnosis_text(d: Diagnosis) -> str {
+    let out = "${d.container.name} is ${d.container.state}\n\n"
+    for f in d.findings {
+        let level = f.level.clone()
+        while level.len() < 8 { level.push(" ") }
+        out.push("$level ${f.message}\n")
+        if !f.hint.is_empty() { out.push("         ${f.hint}\n") }
+    }
+    for (title, lines) in [("last output", d.logs.clone()), ("boot log", d.boot_log.clone())] {
+        if lines.is_empty() { continue }
+        out.push("\n$title\n")
+        for line in last(lines, 10) { out.push("  $line\n") }
+    }
+    out
+}
+
+priv fn run_sandbox_command(args: Vec<str>, who: Person) -> u8 needs { Cli, Halt, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, Account, Journal, std.tasks.Tasks } fails { Failure } {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+        say("Throwaway Linux VMs for running code. Each one deletes itself when its time is up.\n\nUsage: boxcrane sandbox COMMAND\n\n${command_table(SANDBOX_COMMANDS)}")?
+        return 0
+    }
+    let rest = args.slice(1, args.len())
+    let json = json_flag()
+    let timeout = Flag { name: "timeout", value: "LONG", help: "stop the command after this LONG" }
+    match args[0] {
+        "run" => {
+            let known = create_flags()
+            known.push(timeout.clone())
+            let .Some(g) = options(rest, "sandbox run", "[--mount .] [--image IMAGE] [--timeout 2m] [--offline] [--json] -- COMMAND", known)? else { return 0 }
+            let limit = g.duration("timeout", 120_000)?
+            if limit == 0 { fail invalid("--timeout must be longer than zero") }
+            let create = create_request(g)?
+            // The VM only has to outlive its one command.
+            create.ttl_ms = std.num.min(limit + 60_000, DAY_MS)
+            let command = g.arguments.clone()
+            command.append_cloned(g.after)
+            let request = exec_request(command, g.on("json"), limit, who)
+            return finish_exec(run_sandbox(create, move request, who.owner)?, g.on("json"))?
+        },
+        "create" => {
+            let .Some(g) = options(rest, "sandbox create", "[--mount .] [--image IMAGE] [--ttl 1h] [--offline] [--json]", create_flags())? else { return 0 }
+            none(g.arguments)?
+            let made = create_sandbox(create_request(g)?, who.owner)?
+            if g.on("json") { say_json(made)? } else { say("${made.name}\n")? }
+        },
+        "exec" => {
+            let .Some(g) = options(rest, "sandbox exec", "NAME [--timeout 2m] [--workdir PATH] [--env KEY=VALUE] [--json] -- COMMAND", [
+                json, timeout.clone(),
+                Flag { name: "workdir", value: "PATH", help: "run it in this folder, PATH" },
+                Flag { name: "env", value: "KEY=VALUE", help: "set an environment variable, KEY=VALUE. Repeatable" },
+            ])? else { return 0 }
+            if g.arguments.is_empty() { fail invalid("a sandbox name is required") }
+            let command = g.arguments.slice(1, g.arguments.len())
+            command.append_cloned(g.after)
+            let request = exec_request(command, g.on("json"), g.duration("timeout", 120_000)?, who)
+            request.name = g.arguments[0].clone()
+            request.workdir = g.text("workdir")
+            request.env = g.all("env")
+            return finish_exec(exec_sandbox(request, who.owner)?, g.on("json"))?
+        },
+        "shell" => {
+            let .Some(g) = options(rest, "sandbox shell", "[NAME] [--mount .] [--image IMAGE]", create_flags())? else { return 0 }
+            if !who.in_tty || !who.out_tty { fail invalid("a shell needs a terminal", "Use: boxcrane sandbox exec NAME -- COMMAND") }
+            return shell(g, who)?
+        },
+        "write" => {
+            let .Some(g) = options(rest, "sandbox write", "NAME PATH < FILE", [json])? else { return 0 }
+            if g.arguments.len() != 2 { fail invalid("needs a sandbox name and a path") }
+            if who.in_tty { fail invalid("give the content on standard input") }
+            write_file(g.arguments[0], g.arguments[1], .Ours)?
+            if g.on("json") { say_json(WroteAnswer { path: g.arguments[1].clone(), sandbox: g.arguments[0].clone() })? }
+        },
+        "read" => {
+            let .Some(g) = options(rest, "sandbox read", "NAME PATH [--max-bytes N] [--json]", [
+                json, Flag { name: "max-bytes", value: "N", help: "read at most N bytes" },
+            ])? else { return 0 }
+            if g.arguments.len() != 2 { fail invalid("needs a sandbox name and a path") }
+            let got = read_file(g.arguments[0], g.arguments[1], g.number("max-bytes", 1_048_576)?)?
+            if g.on("json") {
+                say_json(ReadAnswer { content: got.content.clone(), path: g.arguments[1].clone(), sandbox: g.arguments[0].clone(), truncated: got.truncated })?
+            } else { say(got.content)? }
+        },
+        "snapshot" => {
+            let .Some(g) = options(rest, "sandbox snapshot", "NAME [IMAGE] [--json]", [json])? else { return 0 }
+            if g.arguments.is_empty() || g.arguments.len() > 2 { fail invalid("needs a sandbox name and at most one image name") }
+            let image = snapshot_sandbox(g.arguments[0], if g.arguments.len() == 2 { g.arguments[1].clone() } else { "" })?
+            if g.on("json") { say_json(SnapshotAnswer { image, sandbox: g.arguments[0].clone() })? } else { say("$image\n")? }
+        },
+        "list" => {
+            let .Some(g) = options(rest, "sandbox list", "[--json]", [json])? else { return 0 }
+            none(g.arguments)?
+            let found = sandboxes()?
+            if g.on("json") { say_json(found)? } else { say(sandboxes_table(found, std.sys.Clock.wall()))? }
+        },
+        "rm" => {
+            let .Some(g) = options(rest, "sandbox rm", "NAME... | --all | --mine", [
+                json,
+                Flag { name: "all", help: "delete every sandbox, whoever made it" },
+                Flag { name: "mine", help: "delete the sandboxes this owner made" },
+            ])? else { return 0 }
+            let removed = remove(g, who.owner)?
+            if g.on("json") { say_json(Removed { removed })? } else { for name in removed { say("$name\n")? } }
+        },
+        _ => fail invalid("unknown sandbox command \"${args[0]}\""),
+    }
+    0
+}
+
+pub fn sandboxes_table(found: Vec<Container>, now: std.time.Timestamp) -> str {
+    let rows: Vec<Vec<str>> = [["NAME", "OWNER", "IMAGE", "EXPIRES IN", "PURPOSE"]]
+    for c in found {
+        let .Some(label) = c.sandbox else { continue }
+        let left = "-"
+        if (try std.time.parse_rfc3339(label.expires_at)) is .Ok(at) {
+            let minutes = (at.ns - now.ns + 30_000_000_000) / 60_000_000_000
+            left = if minutes <= 0 { "" } else if minutes >= 60 { "${minutes / 60}h${minutes % 60}m" } else { "${minutes}m" }
+        }
+        rows.push([c.name.clone(), dash(label.owner), c.image.clone(), left, dash(label.purpose)])
+    }
+    table(rows)
+}
+
+priv fn remove(g: Given, owner: str) -> Vec<str> needs { Cli, Halt, std.sys.Clock } fails { Failure } {
+    let all = g.on("all")
+    let mine = g.on("mine")
+    if all && mine || (all || mine) == !g.arguments.is_empty() { fail invalid("name the sandboxes to delete, or use --all or --mine") }
+    if mine && owner.is_empty() { fail invalid("cannot tell who you are. Set BOXCRANE_OWNER") }
+    if all || mine { return delete_sandboxes(if mine { owner.clone() } else { "" })? }
+    for name in g.arguments { delete_sandbox(name)? }
+    g.arguments.clone()
+}
+
+priv fn shell(g: Given, who: Person) -> u8 needs { Cli, Halt, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, Account, Journal, std.tasks.Tasks } fails { Failure } {
+    let ours = g.arguments.is_empty()
+    let name = if ours { create_sandbox(create_request(g)?, who.owner)?.name.clone() } else { one_name(g.arguments, "a sandbox name")? }
+    if ours { std.sys.Stdio.eprintln("$name, gone when you leave") }
+    defer if ours { discard(name) }
+    let result = exec_sandbox(ExecRequest {
+        name: name.clone(), script: "command -v bash >/dev/null && exec bash; exec sh", tty: true, timeout_ms: DAY_MS, input: .Ours, pass: true,
+    }, who.owner)?
+    if result.exit_code < 0 || result.exit_code > 255 { 1 } else { result.exit_code.to_u8() }
+}

@@ -1,0 +1,93 @@
+namespace boxcrane
+
+test "the whole picture" {
+    let w = world(World { containers: [FakeContainer { name: "zed", state: "stopped" }, web()] })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        let s = status()?
+        assert s.services == "running" && s.version == "1.8.0" && s.disk_bytes == 1000 && s.disk_freeable_bytes == 400
+        assert s.containers[0].name == "web" && s.containers[0].cpu_percent == .Some(25.4) && s.containers[0].process_count == .Some(3)
+        assert s.containers[0].ports[0].url == "http://localhost:8080"
+        assert s.containers[1].cpu_percent is .None
+    }
+}
+
+test "failures of the CLI get stable codes" {
+    for (said, code) in [("Error: XPC connection error: x", "services_stopped"), ("Error: apiserver is not running", "services_stopped"), ("Error: no such thing", "not_found"), ("odd", "failed"), ("", "failed")] {
+        assert complaint(said).code == code
+    }
+    let w = world(World { broken: "Error: XPC connection error" })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } { assert (try list()) is .Err(f) && f.exit() == 5 }
+}
+
+test "waiting" {
+    let w = world(World { containers: [web(), FakeContainer { name: "off", state: "stopped" }, FakeContainer { name: "talks", logs: "one\nready now\n" }] })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        assert wait(WaitRequest { name: "web" })?.condition == "running"
+        assert wait(WaitRequest { name: "off", state: "stopped" })?.detail == "stopped"
+        assert wait(WaitRequest { name: "gone", state: "stopped" })?.detail == "removed"
+        assert wait(WaitRequest { name: "talks", log: "^ready" })?.detail == "ready now"
+        assert wait(WaitRequest { name: "web", port: 80 })?.detail == "10.0.0.2:80"
+        assert wait(WaitRequest { name: "web", http: "ok" })?.detail == "http://10.0.0.2:80/ok answered 204 No Content"
+        assert (try wait(WaitRequest { name: "web", http: "/bad", timeout_ms: 600 })) is .Err(f) && f.code == "timeout" && f.message.ends_with("after 600ms")
+        assert (try wait(WaitRequest { name: "web", port: 1, log: "x" })) is .Err(f) && f.code == "invalid"
+        assert (try wait(WaitRequest { name: "talks", http: "/" })) is .Err(f) && f.message.contains("publishes no ports")
+        assert (try wait(WaitRequest { name: "gone" })) is .Err(f) && f.code == "not_found"
+    }
+}
+
+test "diagnosing" {
+    let bad = FakeContainer { name: "bad", state: "stopped", logs: "fine\nFATAL: exec format error\n", boot: "a\nOut of memory: Killed process 7\n" }
+    let w = world(World { containers: [web(), bad, FakeContainer { name: "shy", port: 81 }] })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        let d = diagnose("bad")?
+        assert [f.level.clone() for f in d.findings] == ["warning", "problem", "problem", "problem"]
+        assert d.boot_log.len() == 2
+        let up = diagnose("web")?
+        assert up.findings[0].message == "It is using 95% of its memory" && up.findings[1].level == "ok"
+        assert diagnose("shy")?.findings[0].message.starts_with("Nothing accepts connections on port 81")
+    }
+}
+
+test "starting and stopping does only what is needed" {
+    let w = world(World { containers: [web()] })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        assert control("web", "start")?.state == "running"
+        assert control("web", "stop")?.state == "stopped"
+        assert control("web", "restart")?.state == "running"
+        assert (try control("web", "jump")) is .Err(f) && f.code == "invalid"
+    }
+    w.with_mutex { mut x => assert x.called("start") == 1 && x.called("stop") == 1 }
+}
+
+test "durations read and print the way Go does it" {
+    for (text, ms) in [("90s", 90_000u64), ("1h30m", 5_400_000u64), ("1.5s", 1500u64), ("300ms", 300u64), ("0", 0u64)] { assert parse_duration(text) == .Some(ms) }
+    for text in ["", "5", "s", "1x", "1.2.3s", "-1s"] { assert parse_duration(text) is .None }
+    for (ms, text) in [(60_000u64, "1m0s"), (1500u64, "1.5s"), (700u64, "700ms"), (3_600_000u64, "1h0m0s"), (1050u64, "1.05s")] { assert duration(ms) == text }
+}
+
+test "events detect created, started, stopped and removed containers" {
+    let before: Map<str, Container> = Map.new()
+    before.insert("gone", Container { name: "gone", state: "running", image: "alpine" })
+    before.insert("web", Container { name: "web", state: "running", image: "nginx", started_at: "t1" })
+    let after: Map<str, Container> = Map.new()
+    let web_stopped = Container { name: "web", state: "stopped", image: "nginx", started_at: "t1" }
+    let api_new = Container { name: "api", state: "running", image: "api:1", started_at: "t2" }
+    after.insert("web", web_stopped.clone())
+    after.insert("api", api_new.clone())
+    let got = diff_events(before, after, [api_new, web_stopped], "2026-01-01T00:00:00Z")
+    assert got.len() == 4
+    assert got[0].kind == "removed" && got[0].container == "gone"
+    assert got[1].kind == "created" && got[1].container == "api"
+    assert got[2].kind == "started" && got[2].container == "api"
+    assert got[3].kind == "stopped" && got[3].container == "web"
+    let w = world(World { containers: [web()] })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()), std.sys.Stdio.Capture } {
+        assert run(["events", "--for", "10ms"], Person {})? == 0
+    }
+}

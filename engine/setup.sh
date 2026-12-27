@@ -41,5 +41,5 @@ fetch alpine.tar.gz https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64
   "${mkfs%/*}/e2fsck" -fn alpine.img
   mv alpine.img "$out/alpine.img"
 )
-(cd ../blood && blood pkg fetch && blood build -o "$out/boxcrane")
+(cd .. && blood pkg fetch && blood build --release -o "$out/boxcrane")
 echo 'Ready. Run engine/out/boxcrane vm'

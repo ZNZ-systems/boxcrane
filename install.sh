@@ -5,6 +5,7 @@ set -eu
 
 repo="pzep1/boxcrane"
 dir="${BOXCRANE_INSTALL_DIR:-$HOME/.local/bin}"
+runtime="${BOXCRANE_RUNTIME_DIR:-$HOME/.local/share/boxcrane/release}"
 
 fail() { echo "boxcrane: $1" >&2; exit 1; }
 
@@ -20,10 +21,14 @@ curl -fsSL "$base/$archive" -o "$tmp/$archive" || fail "the download failed"
 curl -fsSL "$base/$archive.sha256" -o "$tmp/$archive.sha256" || fail "the checksum could not be downloaded"
 (cd "$tmp" && shasum -a 256 -c "$archive.sha256" >/dev/null 2>&1) || fail "the download is damaged: its checksum does not match"
 
-mkdir "$tmp/out"
-tar -xzf "$tmp/$archive" -C "$tmp/out" boxcrane
-mkdir -p "$dir"
-mv -f "$tmp/out/boxcrane" "$dir/boxcrane"
+mkdir -p "$tmp/out" "$runtime" "$dir"
+tar -xzf "$tmp/$archive" -C "$tmp/out"
+for file in boxcrane boxcrane-vm ramdisk ubuntu-start; do
+  if [ -e "$tmp/out/$file" ]; then
+    mv -f "$tmp/out/$file" "$runtime/$file"
+  fi
+done
+ln -sf "$runtime/boxcrane" "$dir/boxcrane"
 echo "Installed $("$dir/boxcrane" --version) to $dir"
 
 case ":$PATH:" in

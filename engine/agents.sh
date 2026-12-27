@@ -7,7 +7,7 @@ out="$PWD/out"
 if [[ -f "$out/kernel" && -x "$out/boxcrane" ]]; then
   ./build.sh
   export PATH="$HOME/.blood/bin:$PATH"
-  (cd ../blood && blood pkg fetch && blood build -o "$out/boxcrane")
+  (cd .. && blood pkg fetch && blood build --release -o "$out/boxcrane")
 else
   ./setup.sh
 fi
