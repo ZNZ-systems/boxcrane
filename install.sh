@@ -1,6 +1,6 @@
 #!/bin/sh
-# Installs the latest boxcrane release (boxcrane, bx, boxcrane-vm, ramdisk,
-# ubuntu-start, and bundled agent skills) to ~/.local/bin, or $BOXCRANE_INSTALL_DIR.
+# Installs the latest boxcrane release (boxcrane, bx, boxcrane-vm, its library,
+# ramdisk, ubuntu-start, and bundled agent skills) to ~/.local/bin, or $BOXCRANE_INSTALL_DIR.
 set -eu
 
 repo="pzep1/boxcrane"
@@ -23,7 +23,7 @@ curl -fsSL "$base/$archive.sha256" -o "$tmp/$archive.sha256" || fail "the checks
 
 mkdir -p "$tmp/out" "$runtime" "$dir"
 tar -xzf "$tmp/$archive" -C "$tmp/out"
-for file in boxcrane bx boxcrane-vm ramdisk ubuntu-start; do
+for file in boxcrane bx boxcrane-vm libboxcrane.dylib ramdisk ubuntu-start; do
   if [ -e "$tmp/out/$file" ]; then
     mv -f "$tmp/out/$file" "$runtime/$file"
   fi

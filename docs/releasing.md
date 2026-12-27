@@ -7,7 +7,7 @@ git tag v0.8.0 && git push origin v0.8.0
 The release workflow runs on Apple silicon (`macos-15` in GitHub Actions, and `depot-macos-15` in `.depot/workflows/release.yml` for Depot CI) and:
 
 1. checks the tag and its access to the Homebrew tap, before changing anything,
-2. runs `blood check && blood test` and builds the release `boxcrane` CLI, `bx` wrapper, signed `boxcrane-vm` host, arm64 Linux `ramdisk`, and bundled agent skills,
+2. runs `blood check && blood test` and builds the release `boxcrane` CLI, `bx` wrapper, signed `boxcrane-vm` host and its `libboxcrane.dylib`, arm64 Linux `ramdisk`, and bundled agent skills,
 3. publishes a GitHub release with the archive and its checksum,
 4. points the formula in [pzep1/homebrew-tap](https://github.com/pzep1/homebrew-tap) at that archive,
 5. adds `boxcrane.mcpb` to the release and lists it in the [MCP registry](https://registry.modelcontextprotocol.io) as `io.github.pzep1/boxcrane`.

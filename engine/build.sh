@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the engine into engine/out: the program for the Mac, signed so that it may
-# start VMs, and the ramdisk with the program that runs inside them.
+# start VMs, its library, and the ramdisk with the program that runs inside them.
 #
 # Needs Blood (~/.blood/bin) and lld (brew install lld).
 # The first build downloads the link libraries from Alpine.
@@ -34,7 +34,19 @@ blood pkg fetch >/dev/null
 (cd guest && BLOOD_MUSL_SYSROOT="$PWD/../musl" blood build guest.main --target aarch64-unknown-linux-musl --opt z --lto full -o "$stage/init")
 (cd "$stage" && echo init | cpio -o -H newc 2>/dev/null) > "$out/ramdisk"
 
+# Homebrew writes a longer install name into the library, so its header needs room.
+# The library goes in place by rename: running VMs keep the old file.
+mkdir -p host/lib
+(cd pair && blood build pair --release --emit staticlib -o "$stage/pair.a")
+clang -dynamiclib -mmacosx-version-min=15.0 -install_name @rpath/libboxcrane.dylib \
+  -Wl,-headerpad_max_install_names,-dead_strip,-x,-exported_symbol,_boxcrane_socketpair \
+  -o "$stage/libboxcrane.dylib" pair/table.c "$stage/pair.a"
+codesign --sign - --force "$stage/libboxcrane.dylib"
+cp "$stage/libboxcrane.dylib" host/lib/
+mv -f "$stage/libboxcrane.dylib" "$out/"
+
 (cd host && blood build engine.main --release --lto thin -o "$out/boxcrane-vm")
 codesign --sign - --force --entitlements host/engine.entitlements "$out/boxcrane-vm"
 codesign --verify "$out/boxcrane-vm"
+[[ "$(DYLD_PRINT_LIBRARIES=1 "$out/boxcrane-vm" 2>&1)" == */libboxcrane.dylib* ]] || { echo "build: boxcrane-vm does not load libboxcrane.dylib" >&2; exit 1; }
 cp ubuntu/start "$out/ubuntu-start"

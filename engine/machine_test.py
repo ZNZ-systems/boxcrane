@@ -68,6 +68,8 @@ class Workspace(unittest.TestCase):
         m("start", "dev", "--cpus", "0", code=125)
         m("start", "dev", "--cpus", "2", "--memory", "3072")
         m("start", "dev", code=125)
+        log = Path(m("config", "dev").decode().strip()).with_name("boot.log").read_text()
+        self.assertIn("PIPE 262144\n", log, "libboxcrane.dylib is not in effect")
         m("rm", "dev", "--yes", code=125)
         self.assertEqual(self.guest("id", "-un"), b"agent\n")
         self.assertEqual(self.guest("uname", "-m"), b"aarch64\n")
