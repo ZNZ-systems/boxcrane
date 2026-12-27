@@ -158,7 +158,32 @@ priv fn label_facts(mut facts: Vec<str>, labels: Map<str, str>) {
     facts.append_move(move lines)
 }
 
-priv fn image_item(i: RawImageItem, containers: Vec<RawContainer>, now: std.time.Timestamp) -> Item {
+priv fn inc_count(mut counts: Map<str, u64>, key: view str) {
+    if key.is_empty() { return }
+    let idx = counts.ensure_str(key, 0)
+    counts.with_value_mut(idx) { mut n => n += 1 }
+}
+
+priv fn count_usage(containers: Vec<RawContainer>) -> (Map<str, u64>, Map<str, u64>, Map<str, u64>) {
+    let images: Map<str, u64> = Map.new()
+    let volumes: Map<str, u64> = Map.new()
+    let networks: Map<str, u64> = Map.new()
+    for c in containers {
+        inc_count(mut images, c.configuration.image.reference)
+        for mi in 0..c.configuration.mounts.len() {
+            let vol = c.configuration.mounts[mi].volume_view()
+            if vol.is_empty() { continue }
+            let dup = for prev in 0..mi {
+                if c.configuration.mounts[prev].volume_view() == vol { break true }
+            } else { false }
+            if !dup { inc_count(mut volumes, vol) }
+        }
+        for a in c.status.networks { inc_count(mut networks, a.network) }
+    }
+    (images, volumes, networks)
+}
+
+priv fn image_item(i: RawImageItem, image_counts: Map<str, u64>, now: std.time.Timestamp) -> (str, Item) {
     let name = first_of(i.configuration.name, i.id)
     let bytes: i64 = 0
     let platforms: Vec<str> = []
@@ -168,8 +193,7 @@ priv fn image_item(i: RawImageItem, containers: Vec<RawContainer>, now: std.time
         if p != "-" && !platforms.contains(p) { platforms.push(p) }
     }
     if bytes == 0 { bytes = i.configuration.descriptor.size }
-    let count: u64 = 0
-    for c in containers { if c.configuration.image.reference == name { count += 1 } }
+    let count = image_counts.lookup(name) ?? 0
     let facts: Vec<str> = [
         "Image", "  Name: $name", "  Digest: ${or_dash(i.configuration.descriptor.digest)}", "  Created: ${ago(i.configuration.creation_date, now)}",
         "  Size: ${size(bytes)}", "  Platforms: ${or_dash(std.text.join(platforms, ", "))}", "", "Variants",
@@ -188,49 +212,52 @@ priv fn image_item(i: RawImageItem, containers: Vec<RawContainer>, now: std.time
             facts.push("  $id  ${one_line(first_of(h.created_by, h.comment), 400)}")
         }
     }
-    Item { name: short_image(name), note: used(count), value: size(bytes), facts }
+    let item = Item { name: short_image(name), note: used(count), value: size(bytes), facts }
+    (name, item)
 }
 
-priv fn volume_item(v: RawVolumeItem, containers: Vec<RawContainer>, now: std.time.Timestamp) -> Item {
-    let c = v.configuration.clone()
-    let name = first_of(c.name, v.id)
-    let count: u64 = 0
-    for one in containers { if one.volumes().contains(name) { count += 1 } }
+priv fn volume_item(v: RawVolumeItem, volume_counts: Map<str, u64>, now: std.time.Timestamp) -> (str, Item) {
+    let name = first_of(v.configuration.name, v.id)
+    let count = volume_counts.lookup(name) ?? 0
     let facts: Vec<str> = [
-        "Volume", "  Name: $name", "  Driver: ${or_dash(c.driver)}", "  Format: ${or_dash(c.format)}", "  Size: ${size(c.size_in_bytes)}",
-        "  Created: ${ago(c.creation_date, now)}", "  Source: ${or_dash(c.source)}",
+        "Volume", "  Name: $name", "  Driver: ${or_dash(v.configuration.driver)}", "  Format: ${or_dash(v.configuration.format)}", "  Size: ${size(v.configuration.size_in_bytes)}",
+        "  Created: ${ago(v.configuration.creation_date, now)}", "  Source: ${or_dash(v.configuration.source)}",
     ]
-    label_facts(mut facts, c.labels)
-    Item { name, note: used(count), value: size(c.size_in_bytes), facts }
+    label_facts(mut facts, v.configuration.labels)
+    let item = Item { name: name.clone(), note: used(count), value: size(v.configuration.size_in_bytes), facts }
+    (name, item)
 }
 
-priv fn network_item(n: RawNetworkItem, containers: Vec<RawContainer>, now: std.time.Timestamp) -> Item {
-    let c = n.configuration.clone()
-    let name = first_of(c.name, n.id)
-    let count: u64 = 0
-    for one in containers { for a in one.status.networks { if a.network == name { count += 1 } } }
+priv fn network_item(n: RawNetworkItem, network_counts: Map<str, u64>, now: std.time.Timestamp) -> (str, Item) {
+    let name = first_of(n.configuration.name, n.id)
+    let count = network_counts.lookup(name) ?? 0
     let facts: Vec<str> = [
-        "Network", "  Name: $name", "  Mode: ${or_dash(c.mode)}", "  Plugin: ${or_dash(c.plugin)}", "  Created: ${ago(c.creation_date, now)}",
+        "Network", "  Name: $name", "  Mode: ${or_dash(n.configuration.mode)}", "  Plugin: ${or_dash(n.configuration.plugin)}", "  Created: ${ago(n.configuration.creation_date, now)}",
         "  IPv4 gateway: ${or_dash(n.status.gateway)}", "  IPv4 range: ${or_dash(n.status.subnet)}", "  IPv6 range: ${or_dash(n.status.subnet6)}",
     ]
-    label_facts(mut facts, c.labels)
-    Item { name, note: used(count), value: or_dash(c.mode), facts }
+    label_facts(mut facts, n.configuration.labels)
+    let item = Item { name: name.clone(), note: used(count), value: or_dash(n.configuration.mode), facts }
+    (name, item)
+}
+
+priv fn dig_path(v: std.json.Value, path: str) -> str {
+    let bytes: [u8] = path
+    let dot = std.bytes.find_byte(bytes, 0, bytes.len, '.')
+    let .Some(child) = v.get_view(path[0..dot]) else { return "" }
+    if dot < bytes.len { return dig_path(child, path[dot + 1..bytes.len]) }
+    match child {
+        .Str(text) if !text.is_empty() => text.clone(),
+        .Bool(b) => if b { "true" } else { "false" },
+        .Number(_) => child.encode(),
+        _ => "",
+    }
 }
 
 /// The text of a value that may be missing, at any of these places.
-priv fn dig(v: std.json.Value, paths: Vec<str>) -> str {
+priv fn dig(v: std.json.Value, paths: [str]) -> str {
     for path in paths {
-        let here: Option<std.json.Value> = .Some(v.clone())
-        for key in path.split(".") {
-            let next: Option<std.json.Value> = .None
-            if here is .Some(at) { next = (try at.get(key)).ok() }
-            here = next
-        }
-        match here {
-            .Some(.Str(text)) if !text.is_empty() => return text.clone(),
-            .Some(.Number(_)) | .Some(.Bool(_)) => return (here ?? std.json.Value.Null).encode(),
-            _ => {},
-        }
+        let found = dig_path(v, path)
+        if !found.is_empty() { return found }
     }
     ""
 }
@@ -250,7 +277,7 @@ priv fn machine_item(v: std.json.Value) -> Item {
     let name = dig(v, ["id", "configuration.name", "name"])
     let state = first_of(dig(v, ["status.state", "status.status", "status", "state"]), "unknown")
     let facts: Vec<str> = ["Machine", "  Name: $name", "  State: $state", "", "Configuration"]
-    flatten((try v.get("configuration")).ok() ?? std.json.Value.Null, "", mut facts)
+    if v.get_view("configuration") is .Some(cfg) { flatten(cfg, "", mut facts) }
     Item { name, note: if dig(v, ["default"]) == "true" { "default" } else { "" }, state: state.clone(), value: state, facts }
 }
 
@@ -263,8 +290,7 @@ priv fn registry_item(v: std.json.Value) -> Item {
     Item { name, value: user, facts }
 }
 
-priv fn builder_item(answer: std.json.Value) -> Item {
-    let one = if answer is .List(items) { if items.len() > 0 { items[0].clone() } else { std.json.Value.Null } } else { answer.clone() }
+priv fn builder_item_from(one: std.json.Value) -> Item {
     if one.is_null() { return Item { name: "builder", state: "not created", facts: ["Builder", "  State: not created", "", "It starts by itself when you build an image."] } }
     let state = first_of(dig(one, ["status.state", "state", "status"]), "unknown")
     let facts: Vec<str> = [
@@ -274,28 +300,40 @@ priv fn builder_item(answer: std.json.Value) -> Item {
     Item { name: "builder", state, facts }
 }
 
-priv fn service_item(p: Project, s: Service, containers: Vec<RawContainer>) -> Item {
+priv fn builder_item(answer: std.json.Value) -> Item {
+    if answer.is_array() {
+        if answer.at_view(0) is .Some(first) { builder_item_from(first) } else { builder_item_from(std.json.Value.Null) }
+    } else {
+        builder_item_from(answer)
+    }
+}
+
+priv fn service_item(p: Project, s: Service, containers: Vec<RawContainer>, by_name: Map<str, u64>) -> Item {
     let container = p.container_of(s)
     let state = "not created"
     let backing = ""
-    for c in containers {
-        if c.name() != container { continue }
+    if by_name.lookup(container) is .Some(idx) {
+        let c = containers[idx]
         if p.owns(s, c) {
-            state = c.summary().state
+            state = c.state()
             backing = container.clone()
         } else { state = "name taken" }
     }
     let facts: Vec<str> = [
         "Service", "  Name: ${s.name}", "  Image: ${if s.image.is_empty() { "built from ${s.build}" } else { s.image.clone() }}", "  Container: $container", "  State: $state",
     ]
-    for (label, values) in [("Ports", s.ports.clone()), ("Networks", s.networks.clone()), ("Waits for", s.depends_on.clone()), ("Profiles", s.profiles.clone())] {
-        if !values.is_empty() { facts.push("  $label: ${std.text.join(values, ", ")}") }
-    }
+    if !s.ports.is_empty() { facts.push("  Ports: ${std.text.join(s.ports, ", ")}") }
+    if !s.networks.is_empty() { facts.push("  Networks: ${std.text.join(s.networks, ", ")}") }
+    if !s.depends_on.is_empty() { facts.push("  Waits for: ${std.text.join(s.depends_on, ", ")}") }
+    if !s.profiles.is_empty() { facts.push("  Profiles: ${std.text.join(s.profiles, ", ")}") }
     if !s.command.is_empty() { facts.push("  Command: ${std.text.join(s.command, " ")}") }
-    for (title, values) in [("Environment", s.environment.clone()), ("Volumes", s.volumes.clone())] {
-        if values.is_empty() { continue }
-        facts.append_move(["", title.clone()])
-        for value in values { facts.push("  $value") }
+    if !s.environment.is_empty() {
+        facts.append_move(["", "Environment"])
+        for value in s.environment { facts.push("  $value") }
+    }
+    if !s.volumes.is_empty() {
+        facts.append_move(["", "Volumes"])
+        for value in s.volumes { facts.push("  $value") }
     }
     facts.append_move(["", "Project", "  Name: ${p.name}", "  File: ${p.file}"])
     Item { name: s.name.clone(), state: state.clone(), value: state, facts, container: backing }
@@ -324,91 +362,329 @@ priv fn system_item(system: std.json.Value, disks: RawDisks, versions: Vec<RawSy
 
 /// The latest `limit` commands of the journal, oldest first.
 pub fn recent_activity(path: str, limit: u64) -> Vec<Activity> needs { std.sys.Fs } {
-    let lines = (std.sys.Fs.read_text(path) ?? "").lines()
-    let from = if lines.len() > limit { lines.len() - limit } else { 0 }
-    let out: Vec<Activity> = []
-    for i in from..lines.len() { if (try std.json.decode<Activity>(lines[i])) is .Ok(a) { out.push(a.clone()) } }
+    if path.is_empty() || limit == 0 { return [] }
+    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return [] }
+    defer std.sys.Fs.close_quiet(move fd)
+    let .Ok(file_size) = try std.sys.Fs.size(fd) else { return [] }
+    if file_size == 0 { return [] }
+
+    let min_window = std.num.max(limit * 384, 65_536)
+    let window = std.num.min(min_window, file_size)
+    let buf = std.bytes.Bytes.with_capacity(window)
+    let spans: Vec<(u64, u64)> = Vec.with_capacity(limit)
+    loop {
+        let offset = file_size - window
+        buf.clear()
+        let .Ok(_) = try std.sys.Fs.read_at(fd, offset, window, mut buf) else { return [] }
+        let data = buf.view_of()
+        let end = data.len
+        if end > 0 && data[end - 1] == '\n' { end -= 1 }
+        spans.clear()
+        let pos = end
+        let enough = false
+        while spans.len() < limit {
+            if pos == 0 {
+                if offset == 0 && end > 0 { spans.push((0, 0)) }
+                break
+            }
+            if std.bytes.rfind_byte(data[0..pos], '\n') is .Some(nl) {
+                let finish = pos
+                if finish > nl + 1 && data[finish - 1] == '\r' { finish -= 1 }
+                spans.push((nl + 1, finish))
+                if spans.len() == limit {
+                    enough = true
+                    break
+                }
+                pos = nl
+            } else {
+                if offset == 0 {
+                    let finish = pos
+                    if finish > 0 && data[finish - 1] == '\r' { finish -= 1 }
+                    spans.push((0, finish))
+                }
+                break
+            }
+        }
+        if offset == 0 || enough {
+            let out: Vec<Activity> = Vec.with_capacity(spans.len())
+            let i = spans.len()
+            while i > 0 {
+                i -= 1
+                let (from, to) = spans[i]
+                if to > from {
+                    if (try std.json.decode_bytes<Activity>(data[from..to])) is .Ok(a) { out.push(move a) }
+                }
+            }
+            return out
+        }
+        let next = if window > file_size / 2 { file_size } else { window * 2 }
+        if next <= window { return [] }
+        window = next
+    }
+}
+
+priv fn status_from_versions(versions: Vec<RawSystemVersion>) -> Option<std.json.Value> {
+    for v in versions {
+        if v.app_name != "container" {
+            return (try std.json.decode<std.json.Value>("{\"status\":\"running\",\"server\":{\"version\":${std.json.encode(v.version)}}}")).ok()
+        }
+    }
+    .None
+}
+
+priv fn services_stopped_failure() -> Failure {
+    Failure { code: "services_stopped", message: "The container services are not running", hint: "Start them with: container system start" }
+}
+
+priv fn refresh_notes(cached: Vec<(str, Item)>, counts: Map<str, u64>) -> Vec<Item> {
+    let out: Vec<Item> = Vec.with_capacity(cached.len())
+    for (raw_name, item) in cached {
+        let next = item.clone()
+        next.note = used(counts.lookup(raw_name) ?? 0)
+        out.push(move next)
+    }
     out
 }
 
-/// What the slow questions answered last time: disk use, versions, settings.
+/// What the slow questions answered last time: disk use, versions, settings, and cached lists.
 pub struct Slow {
     pub disks: RawDisks = RawDisks {}
     pub versions: Vec<RawSystemVersion> = []
     pub registries: Vec<Item> = []
     pub settings: std.json.Value = std.json.Value.Null
+    pub image_items: Vec<(str, Item)> = []
+    pub volume_items: Vec<(str, Item)> = []
+    pub network_items: Vec<(str, Item)> = []
+    pub machines: Vec<Item> = []
+    pub builder: Item = Item { name: "builder", state: "not created", facts: ["Builder", "  State: not created", "", "It starts by itself when you build an image."] }
+    pub activity_path: str = ""
+    pub activity_size: u64 = 0
+    pub activity_mtime_ns: i64 = 0
+    pub activity_valid: bool = false
+    pub activity: Vec<Activity> = []
+    pub project_path: str = ""
+    pub project_size: u64 = 0
+    pub project_mtime_ns: i64 = 0
+    pub dotenv_size: u64 = 0
+    pub dotenv_mtime_ns: i64 = 0
+    pub project_valid: bool = false
+    pub project: Option<Project> = .None
+    pub project_error: str = ""
 }
 
 /// Reads everything, all at the same time, so that it takes as long as the slowest
 /// question. With `deep`, also what rarely changes. `ignore` hides things by name.
-pub fn gather(mut slow: Slow, deep: bool, journal: str, ignore: Vec<str>) -> Snapshot
+pub fn gather(mut slow: Slow, deep: bool, journal: str, ignore: Vec<str>, active: u64 = CONTAINERS) -> Snapshot
     needs { Cli, Halt, std.sys.Clock, std.sys.Fs, Variables, Account, std.tasks.Tasks } {
     let now = std.sys.Clock.wall()
     let out = Snapshot { at: now, zone: std.sys.Clock.zone_offset(now) ?? 0 }
-    // With the services down every other question fails with the same complaint, so
-    // ask once.
-    let system = system_status() catch {
-        f => {
-            out.problem = .Some(f.clone())
-            for _ in 0..KINDS { out.lists.push([]) }
-            return out
-        },
-    }
-    out.status = dig(system, ["status"])
-    out.version = dig(system, ["server.version", "apiServerVersion"])
+
+    let want_images = deep || active == IMAGES
+    let want_volumes = deep || active == VOLUMES
+    let want_networks = deep || active == NETWORKS
+    let want_machines = deep || active == MACHINES
+    let want_builder = deep || active == BUILDER
+
+    let system = std.json.Value.Null
+    let sys_err: Option<Failure> = .None
 
     scope {
+        let sys_task = fork { ask_json<std.json.Value>(["system", "status", "--format", "json"])? }
         let c = fork { containers()? }
-        let i = fork { ask_json<Vec<RawImageItem>>(["image", "list", "--format", "json", "--verbose"])? }
-        let v = fork { ask_json<Vec<RawVolumeItem>>(["volume", "list", "--format", "json"])? }
-        let n = fork { ask_json<Vec<RawNetworkItem>>(["network", "list", "--format", "json"])? }
-        let m = fork { ask_json<Vec<std.json.Value>>(["machine", "list", "--format", "json"])? }
-        let b = fork { ask_json<std.json.Value>(["builder", "status", "--format", "json"])? }
-        let d = fork { if deep { ask_json<RawDisks>(["system", "df", "--format", "json"])? } else { fail failed("later") } }
-        let s = fork { if deep { ask_json<Vec<RawSystemVersion>>(["system", "version", "--format", "json"])? } else { fail failed("later") } }
-        let r = fork { if deep { ask_json<Vec<std.json.Value>>(["registry", "list", "--format", "json"])? } else { fail failed("later") } }
-        let p = fork { if deep { ask_json<std.json.Value>(["system", "property", "list", "--format", "json"])? } else { fail failed("later") } }
+        let i: Option<std.tasks.Task<Vec<RawImageItem>, Failure>> = if want_images { Option.Some(fork { ask_json<Vec<RawImageItem>>(["image", "list", "--format", "json", "--verbose"])? }) } else { Option.None }
+        let v: Option<std.tasks.Task<Vec<RawVolumeItem>, Failure>> = if want_volumes { Option.Some(fork { ask_json<Vec<RawVolumeItem>>(["volume", "list", "--format", "json"])? }) } else { Option.None }
+        let n: Option<std.tasks.Task<Vec<RawNetworkItem>, Failure>> = if want_networks { Option.Some(fork { ask_json<Vec<RawNetworkItem>>(["network", "list", "--format", "json"])? }) } else { Option.None }
+        let m: Option<std.tasks.Task<Vec<std.json.Value>, Failure>> = if want_machines { Option.Some(fork { ask_json<Vec<std.json.Value>>(["machine", "list", "--format", "json"])? }) } else { Option.None }
+        let b: Option<std.tasks.Task<std.json.Value, Failure>> = if want_builder { Option.Some(fork { ask_json<std.json.Value>(["builder", "status", "--format", "json"])? }) } else { Option.None }
+        let d: Option<std.tasks.Task<RawDisks, Failure>> = if deep { Option.Some(fork { ask_json<RawDisks>(["system", "df", "--format", "json"])? }) } else { Option.None }
+        let s: Option<std.tasks.Task<Vec<RawSystemVersion>, Failure>> = if deep { Option.Some(fork { ask_json<Vec<RawSystemVersion>>(["system", "version", "--format", "json"])? }) } else { Option.None }
+        let r: Option<std.tasks.Task<Vec<std.json.Value>, Failure>> = if deep { Option.Some(fork { ask_json<Vec<std.json.Value>>(["registry", "list", "--format", "json"])? }) } else { Option.None }
+        let p: Option<std.tasks.Task<std.json.Value, Failure>> = if deep { Option.Some(fork { ask_json<std.json.Value>(["system", "property", "list", "--format", "json"])? }) } else { Option.None }
 
-        match std.tasks.Task.join(move c) {
-            .Ok(found) => out.containers = found.clone(),
-            .Err(f) => out.problem = .Some(f.clone()),
+        let deep_versions: Vec<RawSystemVersion> = match move s {
+            .Some(t) => match std.tasks.Task.join(move t) {
+                .Ok(found) => {
+                    slow.versions = found.clone()
+                    move found
+                },
+                .Err(_) => [],
+            },
+            .None => [],
         }
-        let images: Vec<Item> = []
-        if std.tasks.Task.join(move i) is .Ok(found) { for one in found { images.push(image_item(one, out.containers, now)) } }
-        let volumes: Vec<Item> = []
-        if std.tasks.Task.join(move v) is .Ok(found) { for one in found { volumes.push(volume_item(one, out.containers, now)) } }
-        let networks: Vec<Item> = []
-        if std.tasks.Task.join(move n) is .Ok(found) { for one in found { networks.push(network_item(one, out.containers, now)) } }
-        let machines: Vec<Item> = []
-        if std.tasks.Task.join(move m) is .Ok(found) { for one in found { machines.push(machine_item(one)) } }
-        let builder = builder_item(std.tasks.Task.join(move b).ok() ?? std.json.Value.Null)
-        if std.tasks.Task.join(move d) is .Ok(found) { slow.disks = found.clone() }
-        if std.tasks.Task.join(move s) is .Ok(found) { slow.versions = found.clone() }
-        if std.tasks.Task.join(move r) is .Ok(found) { slow.registries = [registry_item(one) for one in found] }
-        if std.tasks.Task.join(move p) is .Ok(found) { slow.settings = found.clone() }
-        out.lists = [[], [], images, [builder], volumes, networks, machines, slow.registries.clone(), [system_item(system, slow.disks, slow.versions, slow.settings)]]
+        match std.tasks.Task.join(move sys_task) {
+            .Ok(found) => system = move found,
+            .Err(f) => {
+                if f.code == "cli_missing" {
+                    sys_err = .Some(move f)
+                } else {
+                    // Inside tmux/SSH launchd may report unregistered while services run;
+                    // reuse the already-fetched `system version` on deep ticks without spawning twice.
+                    let versions: Vec<RawSystemVersion> = if deep {
+                        move deep_versions
+                    } else {
+                        let fetched = ask_json<Vec<RawSystemVersion>>(["system", "version", "--format", "json"]) ?? []
+                        if !fetched.is_empty() { slow.versions = fetched.clone() }
+                        move fetched
+                    }
+                    if status_from_versions(versions) is .Some(synth) {
+                        system = move synth
+                    } else {
+                        sys_err = .Some(services_stopped_failure())
+                    }
+                }
+            },
+        }
+        if sys_err is .Some(f) {
+            std.tasks.Task.cancel(move c)
+            if move i is .Some(t) { std.tasks.Task.cancel(move t) }
+            if move v is .Some(t) { std.tasks.Task.cancel(move t) }
+            if move n is .Some(t) { std.tasks.Task.cancel(move t) }
+            if move m is .Some(t) { std.tasks.Task.cancel(move t) }
+            if move b is .Some(t) { std.tasks.Task.cancel(move t) }
+            if move d is .Some(t) { std.tasks.Task.cancel(move t) }
+            if move r is .Some(t) { std.tasks.Task.cancel(move t) }
+            if move p is .Some(t) { std.tasks.Task.cancel(move t) }
+            out.problem = .Some(move f)
+        } else {
+            out.status = dig(system, ["status"])
+            out.version = dig(system, ["server.version", "apiServerVersion"])
+            match std.tasks.Task.join(move c) {
+                .Ok(found) => out.containers = move found,
+                .Err(f) => out.problem = .Some(move f),
+            }
+            let (image_counts, volume_counts, network_counts) = count_usage(out.containers)
+
+            if move i is .Some(t) {
+                if std.tasks.Task.join(move t) is .Ok(found) {
+                    let built: Vec<(str, Item)> = Vec.with_capacity(found.len())
+                    for one in found { built.push(image_item(one, image_counts, now)) }
+                    slow.image_items = move built
+                }
+            }
+            let images = if want_images { [item.clone() for (_, item) in slow.image_items] } else { refresh_notes(slow.image_items, image_counts) }
+
+            if move v is .Some(t) {
+                if std.tasks.Task.join(move t) is .Ok(found) {
+                    let built: Vec<(str, Item)> = Vec.with_capacity(found.len())
+                    for one in found { built.push(volume_item(one, volume_counts, now)) }
+                    slow.volume_items = move built
+                }
+            }
+            let volumes = if want_volumes { [item.clone() for (_, item) in slow.volume_items] } else { refresh_notes(slow.volume_items, volume_counts) }
+
+            if move n is .Some(t) {
+                if std.tasks.Task.join(move t) is .Ok(found) {
+                    let built: Vec<(str, Item)> = Vec.with_capacity(found.len())
+                    for one in found { built.push(network_item(one, network_counts, now)) }
+                    slow.network_items = move built
+                }
+            }
+            let networks = if want_networks { [item.clone() for (_, item) in slow.network_items] } else { refresh_notes(slow.network_items, network_counts) }
+
+            if move m is .Some(t) {
+                if std.tasks.Task.join(move t) is .Ok(found) {
+                    let built: Vec<Item> = Vec.with_capacity(found.len())
+                    for one in found { built.push(machine_item(one)) }
+                    slow.machines = move built
+                }
+            }
+            if move b is .Some(t) { slow.builder = builder_item(std.tasks.Task.join(move t).ok() ?? std.json.Value.Null) }
+            if move d is .Some(t) { if std.tasks.Task.join(move t) is .Ok(found) { slow.disks = move found } }
+            if move r is .Some(t) { if std.tasks.Task.join(move t) is .Ok(found) { slow.registries = [registry_item(one) for one in found] } }
+            if move p is .Some(t) { if std.tasks.Task.join(move t) is .Ok(found) { slow.settings = move found } }
+            out.lists = [[], [], images, [slow.builder.clone()], volumes, networks, slow.machines.clone(), slow.registries.clone(), [system_item(system, slow.disks, slow.versions, slow.settings)]]
+        }
+    }
+    if out.problem.is_some() && out.lists.is_empty() {
+        for _ in 0..KINDS { out.lists.push([]) }
+        return out
     }
     out.disk = slow.disks.containers.size_in_bytes + slow.disks.images.size_in_bytes + slow.disks.volumes.size_in_bytes
 
-    out.containers = out.containers.filter { c => !hidden(c.name(), ignore) }
-    out.containers.sort_by { a, b => if a.running() != b.running() { if a.running() { .Less } else { .Greater } } else { a.name().cmp(b.name()) } }
-    out.lists[CONTAINERS] = [Item { name: c.name(), state: c.summary().state, container: c.name() } for c in out.containers]
-    // Read again every time, so that edits apply at once.
+    if !ignore.is_empty() { out.containers = out.containers.filter { c => !hidden(c.name_view(), ignore) } }
+    out.containers.sort_by { a, b => if a.running() != b.running() { if a.running() { .Less } else { .Greater } } else { a.name_view().cmp(b.name_view()) } }
+    let container_items: Vec<Item> = Vec.with_capacity(out.containers.len())
+    for c in out.containers {
+        let name = c.name()
+        container_items.push(Item { name: name.clone(), state: c.state(), container: move name })
+    }
+    out.lists[CONTAINERS] = move container_items
+
+    // Cache compose project by compose & .env (mtime, size) so edits apply at once.
     let here = std.sys.Fs.resolve(".") ?? "/"
     if discover(here) is .Some(path) {
-        match (try load_project(path)) {
-            .Ok(p) => {
-                out.lists[SERVICES] = [service_item(p, s, out.containers) for s in p.services]
-                out.project = .Some(p.clone())
-            },
-            .Err(f) => out.project_error = f.message.clone(),
+        let st = (try std.sys.Fs.stat(path)).ok()
+        let parent = std.path.parent(path) ?? "."
+        let env_st = (try std.sys.Fs.stat("$parent/.env")).ok()
+        let file_size = if st is .Some(s) { s.len } else { 0 }
+        let file_mtime = if st is .Some(s) { s.modified.ns } else { 0 }
+        let env_size = if env_st is .Some(s) { s.len } else { 0 }
+        let env_mtime = if env_st is .Some(s) { s.modified.ns } else { 0 }
+        let cache_hit = slow.project_valid && file_mtime != 0 && slow.project_path == path
+            && slow.project_size == file_size && slow.project_mtime_ns == file_mtime
+            && slow.dotenv_size == env_size && slow.dotenv_mtime_ns == env_mtime
+        if !cache_hit {
+            match (try load_project(path)) {
+                .Ok(p) => {
+                    slow.project = .Some(move p)
+                    slow.project_error = ""
+                },
+                .Err(f) => {
+                    slow.project = .None
+                    slow.project_error = f.message.clone()
+                },
+            }
+            slow.project_path = path
+            slow.project_size = file_size
+            slow.project_mtime_ns = file_mtime
+            slow.dotenv_size = env_size
+            slow.dotenv_mtime_ns = env_mtime
+            slow.project_valid = true
         }
+        if slow.project is .Some(p) {
+            let by_name: Map<str, u64> = Map.new()
+            for ci in 0..out.containers.len() { by_name.insert(out.containers[ci].name(), ci) }
+            out.lists[SERVICES] = [service_item(p, s, out.containers, by_name) for s in p.services]
+            out.project = .Some(p.clone())
+        } else {
+            out.project_error = slow.project_error.clone()
+        }
+    } else {
+        slow.project_valid = false
+        slow.project = .None
+        slow.project_error = ""
     }
+
     for kind in [IMAGES, VOLUMES, NETWORKS, MACHINES, REGISTRIES] {
-        out.lists[kind] = out.lists[kind].filter { i => !hidden(i.name, ignore) }
+        if !ignore.is_empty() { out.lists[kind] = out.lists[kind].filter { i => !hidden(i.name, ignore) } }
         out.lists[kind].sort_by { a, b => a.name.cmp(b.name) }
     }
-    for c in out.containers { if c.sandbox().is_some() && out.activity.is_empty() { out.activity = recent_activity(journal, 500) } }
+
+    let has_sandbox = for c in out.containers {
+        if c.is_sandbox() { break true }
+    } else { false }
+    if has_sandbox && !journal.is_empty() {
+        match (try std.sys.Fs.stat(journal)) {
+            .Ok(st) => {
+                let hit = slow.activity_valid && st.modified.ns != 0
+                    && slow.activity_path == journal
+                    && slow.activity_size == st.len
+                    && slow.activity_mtime_ns == st.modified.ns
+                if !hit {
+                    slow.activity = recent_activity(journal, 500)
+                    slow.activity_path = journal.clone()
+                    slow.activity_size = st.len
+                    slow.activity_mtime_ns = st.modified.ns
+                    slow.activity_valid = true
+                }
+                out.activity = slow.activity.clone()
+            },
+            .Err(_) => {
+                slow.activity_valid = false
+                slow.activity.clear()
+            },
+        }
+    }
     out
 }
 

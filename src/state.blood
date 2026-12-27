@@ -33,7 +33,7 @@ pub struct Counters {
 }
 
 pub struct History {
-    pub readings: Vec<Sample> = []
+    pub readings: std.VecDeque<Sample> = std.VecDeque.new()
     pub last: Counters = Counters {}
 }
 
@@ -96,7 +96,7 @@ pub struct Confirm {
 
 pub struct Output {
     pub title: str
-    pub lines: Vec<str> = []
+    pub lines: std.VecDeque<str> = std.VecDeque.new()
     pub running: bool = false
 }
 
@@ -135,7 +135,7 @@ pub struct State {
     pub yard: Option<Yard> = .None
 
     pub log_key: str = ""
-    pub log: Vec<str> = []
+    pub log: std.VecDeque<str> = std.VecDeque.new()
     /// Whether the log has answered, if only with nothing.
     pub log_ready: bool = false
     /// Processes or Inspect, for the selection `text_key` names.
@@ -279,18 +279,34 @@ pub fn State.wanted_text(s: State) -> Option<(str, Vec<str>)> {
 }
 
 /// Takes in what a job said or how it ended.
-pub fn State.job_said(mut s: State, title: str, lines: Vec<str>) {
-    if s.output is .Some(o) && o.title == title {
-        let next = o.clone()
-        next.lines.append_cloned(lines)
-        if next.lines.len() > MOST_LOG + 500 { next.lines = next.lines.slice(next.lines.len() - MOST_LOG, next.lines.len()) }
-        s.output = .Some(move next)
+pub fn State.job_said(mut s: State, title: str, move lines: Vec<str>) {
+    if std.mem.take(mut s.output) is .Some(o) {
+        if o.title == title {
+            if lines.len() >= MOST_LOG {
+                o.lines.clear()
+                let skip = lines.len() - MOST_LOG
+                let i: u64 = 0
+                for l in move lines {
+                    if i >= skip { o.lines.push_back(move l) }
+                    i += 1
+                }
+            } else {
+                for l in move lines {
+                    if o.lines.len() >= MOST_LOG { let _ = o.lines.pop_front() }
+                    o.lines.push_back(move l)
+                }
+            }
+        }
+        s.output = .Some(move o)
     }
 }
 
 pub fn State.job_ended(mut s: State, job: Job, problem: str) {
     if s.working.find_index({ w => w == job.doing }) is .Some(i) { let _ = try s.working.remove(i) }
-    if s.output is .Some(o) && o.title == job.show { s.output = .Some(Output { running: false, ..o.clone() }) }
+    if std.mem.take(mut s.output) is .Some(o) {
+        if o.title == job.show { o.running = false }
+        s.output = .Some(move o)
+    }
     if problem.is_empty() { s.say(job.done) } else { s.say(problem, true) }
 }
 
@@ -320,6 +336,7 @@ pub fn State.take(mut s: State, move shot: Snapshot) {
         let items = s.items(kind)
         before.push(if s.cursors[kind] < items.len() { items[s.cursors[kind]].name.clone() } else { "" })
     }
+    let has_problem = shot.problem.is_some()
     if shot.problem is .Some(f) && s.loaded && f.code != "services_stopped" && f.code != "cli_missing" { s.say(f.message, true) }
     s.shot = move shot
     s.loaded = true
@@ -328,6 +345,23 @@ pub fn State.take(mut s: State, move shot: Snapshot) {
         if items.find_index({ i => i.name == before[kind] }) is .Some(at) { s.cursors[kind] = at }
     }
     s.settle()
+    if !has_problem {
+        if s.shot.containers.is_empty() {
+            if !s.histories.is_empty() || s.histories.capacity() > 64 { s.histories = Map.new() }
+            if !s.slots.is_empty() || s.slots.capacity() > 64 { s.slots = Map.new() }
+        } else if !s.histories.is_empty() || !s.slots.is_empty() {
+            let live: Set<str> = Set.new()
+            for c in s.shot.containers { let _ = live.insert(c.name()) }
+            if !s.histories.is_empty() {
+                s.histories.retain { name, _ => live.contains(name) }
+                if s.histories.is_empty() && s.histories.capacity() > 64 { s.histories = Map.new() }
+            }
+            if !s.slots.is_empty() {
+                s.slots.retain { name, _ => live.contains(name) }
+                if s.slots.is_empty() && s.slots.capacity() > 64 { s.slots = Map.new() }
+            }
+        }
+    }
     assign_slots(mut s.slots, [c.name() for c in s.shot.containers])
     if s.yard.is_some() { s.sync_yard() }
 }
@@ -345,29 +379,33 @@ const MOST_READINGS: u64 = 240
 /// Takes in one round of measurements.
 pub fn State.measure(mut s: State, loads: Vec<RawUsage>, at_ns: u64) {
     for load in loads {
-        let h = s.histories.lookup(load.id) ?? History {}
+        let idx = s.histories.ensure_str(load.id, History {})
         let c = Counters {
             at_ns, cpu_usec: load.cpu_usage_usec ?? 0.0, receive: load.network_rx_bytes ?? 0.0, send: load.network_tx_bytes ?? 0.0,
             read: load.block_read_bytes ?? 0.0, write: load.block_write_bytes ?? 0.0, processes: load.num_processes ?? 0,
         }
-        let r = Sample { memory: load.memory_usage_bytes ?? 0.0, cpu: (load.cpu_utilization ?? 0.0) * 100.0 }
-        let past = h.last
-        // Two are asked at the same time, and one can overtake the other.
-        if at_ns < past.at_ns { continue }
-        // Shorter than this is too short to tell a rate.
-        if past.at_ns > 0 && at_ns > past.at_ns + 200_000_000 {
-            let seconds = (at_ns - past.at_ns).to_f64() / 1.0e9
-            // A counter that went back belongs to a container that started again.
-            if c.cpu_usec >= past.cpu_usec { r.cpu = (c.cpu_usec - past.cpu_usec) / (seconds * 1.0e6) * 100.0 }
-            r.receive = per_second(c.receive, past.receive, seconds)
-            r.send = per_second(c.send, past.send, seconds)
-            r.read = per_second(c.read, past.read, seconds)
-            r.write = per_second(c.write, past.write, seconds)
+        let mem = load.memory_usage_bytes ?? 0.0
+        let util = (load.cpu_utilization ?? 0.0) * 100.0
+        s.histories.with_value_mut(idx) { mut h =>
+            let past = h.last
+            // Two are asked at the same time, and one can overtake the other.
+            if at_ns >= past.at_ns {
+                let r = Sample { memory: mem, cpu: util }
+                // Shorter than this is too short to tell a rate.
+                if past.at_ns > 0 && at_ns > past.at_ns + 200_000_000 {
+                    let seconds = (at_ns - past.at_ns).to_f64() / 1.0e9
+                    // A counter that went back belongs to a container that started again.
+                    if c.cpu_usec >= past.cpu_usec { r.cpu = (c.cpu_usec - past.cpu_usec) / (seconds * 1.0e6) * 100.0 }
+                    r.receive = per_second(c.receive, past.receive, seconds)
+                    r.send = per_second(c.send, past.send, seconds)
+                    r.read = per_second(c.read, past.read, seconds)
+                    r.write = per_second(c.write, past.write, seconds)
+                }
+                h.last = c
+                if h.readings.len() >= MOST_READINGS { let _ = h.readings.pop_front() }
+                h.readings.push_back(r)
+            }
         }
-        h.last = c
-        h.readings.push(r)
-        if h.readings.len() > MOST_READINGS { h.readings = h.readings.slice(h.readings.len() - MOST_READINGS, h.readings.len()) }
-        s.histories.insert(load.id.clone(), move h)
     }
     if s.yard.is_some() { s.sync_yard() }
 }
@@ -391,17 +429,37 @@ pub struct RawUsage {
 
 const MOST_LOG: u64 = 5000
 
-pub fn State.log_lines(mut s: State, key: str, lines: Vec<str>) {
+pub fn State.log_lines(mut s: State, key: str, move lines: Vec<str>) {
     if key != s.log_key { return }
     s.log_ready = true
-    s.log.append_cloned(lines)
-    if s.log.len() > MOST_LOG + 500 { s.log = s.log.slice(s.log.len() - MOST_LOG, s.log.len()) }
+    if lines.len() >= MOST_LOG {
+        s.log.clear()
+        let skip = lines.len() - MOST_LOG
+        let i: u64 = 0
+        for l in move lines {
+            if i >= skip { s.log.push_back(move l) }
+            i += 1
+        }
+        return
+    }
+    for l in move lines {
+        if s.log.len() >= MOST_LOG { let _ = s.log.pop_front() }
+        s.log.push_back(move l)
+    }
+}
+
+priv fn deque_lines(d: std.VecDeque<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(d.len())
+    for i in 0..d.len() {
+        if d.get(i) is .Some(l) { out.push(l.to_owned()) }
+    }
+    out
 }
 
 /// The lines of the right side that can be searched and scrolled.
 pub fn State.body_text(s: State) -> Vec<str> {
-    if s.output is .Some(o) { return o.lines.clone() }
-    match s.tab() { LOGS => s.log.clone(), PROCESSES | INSPECT => s.text.clone(), _ => [] }
+    if s.output is .Some(o) { return deque_lines(o.lines) }
+    match s.tab() { LOGS => deque_lines(s.log), PROCESSES | INSPECT => s.text.clone(), _ => [] }
 }
 
 /// What "s", "x" and the rest do to each kind of thing, as `container` commands.
@@ -943,7 +1001,7 @@ pub fn palette(s: State) -> Menu {
     if s.selected() is .Some(i) { for c in actions_for(s.active) { all.push(choice("${c.label} · ${i.name}", c.action, c.action)) } } else {
         for c in actions_for(s.active) { all.push(choice(c.label, c.action, c.action)) }
     }
-    for c in s.shot.containers { all.push(choice("Go to ${c.name()}", "go $CONTAINERS ${c.name()}", c.summary().state)) }
+    for c in s.shot.containers { all.push(choice("Go to ${c.name()}", "go $CONTAINERS ${c.name()}", c.state())) }
     for kind in [SERVICES, IMAGES, VOLUMES, NETWORKS, MACHINES] {
         if kind < s.shot.lists.len() { for i in s.shot.lists[kind] { all.push(choice("Go to ${i.name}", "go $kind ${i.name}", TITLES[kind].lower())) } }
     }
