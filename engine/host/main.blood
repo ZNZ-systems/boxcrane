@@ -73,8 +73,9 @@ priv struct Outcome {
     broken_pipe: bool = false
 }
 
-/// Passes on what the command prints until it ends, and answers its exit code.
-priv fn follow(line: Line, input: bool, stop: i32 = -1) -> Outcome needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
+/// Passes on what the command prints until it ends, and answers its exit code. If this only
+/// fills the `log` of a workspace, a full disk is no reason to end the VM.
+priv fn follow(line: Line, input: bool, log: bool, stop: i32 = -1) -> Outcome needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
     let guest = line.fd
     let fd = buffered(guest)?
     let owed: u64 = 0
@@ -96,13 +97,17 @@ priv fn follow(line: Line, input: bool, stop: i32 = -1) -> Outcome needs { Mac, 
         let data = read_exactly(fd, len)?
         match head[0] {
             'O' => {
-                let wrote = try std.sys.Stdio.write_out_no_sigpipe(data)
-                if wrote is .Err(std.sys.IoError { kind, .. }) && kind is .BrokenPipe {
+                let wrong = put(1, data)
+                if wrong == std.os.EPIPE {
                     let _ = Mac.close(fd)
                     break Outcome { code: 141, broken_pipe: true }
                 }
+                if wrong != 0 && !log { fail Failure { message: unwritten(wrong) } }
             },
-            'E' => std.sys.Stdio.write_err_bytes(data) ?? (),
+            'E' => {
+                let wrong = put(2, data)
+                if wrong != 0 && wrong != std.os.EPIPE && !log { fail Failure { message: unwritten(wrong) } }
+            },
             'F' => fail Failure { message: "guest setup or disk flush failed" },
             'Q' => {
                 let code = std.num.parse_u64(std.sys.decode_utf8_lossy(data)) ?? 256
@@ -138,7 +143,7 @@ pub fn attend(m: Machine, vm: Booting, request: wire.Request, payload: str) -> O
     // VZ has the file open. Even SIGKILL now leaves no throwaway disk.
     if !m.save { std.sys.Fs.remove(m.disk) ?? () }
     let text = if line.credit < 0 { payload_of(m, request, 0)? } else { payload.clone() }
-    session(line, request, text) catch {
+    session(line, request, text, m.ssh) catch {
         Failure { message, .. } => {
             let fds: [u64; 1] = [watch(line.story)]
             if Mac.poll(mut fds, 1, 0) <= 0 {
@@ -155,9 +160,9 @@ pub fn attend(m: Machine, vm: Booting, request: wire.Request, payload: str) -> O
     }
 }
 
-priv fn session(line: Line, request: wire.Request, payload: str) -> Outcome needs { Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Tty, std.sys.Signals } fails { Failure } {
+priv fn session(line: Line, request: wire.Request, payload: str, log: bool) -> Outcome needs { Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Tty, std.sys.Signals } fails { Failure } {
     send(line.fd, "R", payload)?
-    if !request.tty { return follow(line, request.input)? }
+    if !request.tty { return follow(line, request.input, log)? }
     let stdin = std.os.from_raw(0)
     defer { let _ = std.os.into_raw(move stdin) }
     let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch {
@@ -167,7 +172,7 @@ priv fn session(line: Line, request: wire.Request, payload: str) -> Outcome need
     let .Some(stop) = std.sys.Signals.poll_fd(signals) else { fail Failure { message: "cannot wait for terminal signals" } }
     let saved = std.sys.Tty.raw_mode(stdin) catch { std.sys.IoError { .. } => fail Failure { message: "cannot enter raw mode" } }
     defer std.sys.Tty.restore(stdin, saved) ?? ()
-    follow(line, true, stop.raw_fd())?
+    follow(line, true, log, stop.raw_fd())?
 }
 
 pub fn execute(m: Machine, request: wire.Request) -> u8 needs { wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Signals } fails { Failure } {
