@@ -16,7 +16,33 @@ Each timing is the median of seven runs. For the full cycle, add the clean and i
 
 On the same Mac, the ratio of the full-cycle medians was 45.213 / 7.101 = **6.37×**. That saved 38.11 seconds per cycle, or 84.3% of the elapsed time. `git clean` alone ran **22.1× faster** (1.14 s vs 25.15 s). The slowest Boxcrane run finished in 7.27 seconds. The fastest native macOS run took 44.40 seconds.
 
-With the VM capped at 8 vCPUs (matching our earlier 4 KB Kata-kernel baseline of 8.37 s), the 16 KB Apple silicon kernel and tuned host/guest path completed the seven-run median in **7.22 s** (1.13 s clean, 6.09 s install, **6.26×** faster than macOS).
+With the VM capped at 8 vCPUs (matching our earlier 4 KB Kata-kernel baseline of 8.37 s), the 16 KB Apple silicon kernel and tuned host/guest path completed the seven-run median in **7.22 s** (1.13 s clean, 6.09 s install, **6.26×** faster than macOS). Without `--docker`, the 12-vCPU warm median dropped to **6.95 s** (1.09 s clean, 5.86 s install, **6.51×** faster than macOS).
+
+## Including VM startup and cold guest cache
+
+The warm medians above measure a running workspace, just as native macOS and Ryzen Linux are already booted with warm OS caches. When VM startup is included on the same M6 (12 vCPU, 12 GiB):
+
+- **Restarting a stopped VM** (`bx start` through first SSH probe, 3–5 run medians): **0.57 s** (`--no-docker`) or **0.65 s** (`--docker`). Adding that plus an SSH exec hop (`0.21 s`) to a warm cycle gives **~7.7–7.9 s** (**5.8×** faster than macOS).
+- **True cold-boot first cycle** (stop VM → `bx start` → immediately run `git clean` + `pnpm install` with an **empty Linux page cache**, median of 3 cold starts): **10.17 s** end-to-end (`0.62 s` VM boot + `3.21 s` cold clean + `6.06 s` cold install + SSH overhead) — still **4.45×** faster than warm native macOS (`45.21 s`) and faster than warm Ryzen Linux (`11.10 s`).
+
+## Boxcrane vs Apple `container` 1.8.0 (speed, host RAM, and CPU load)
+
+We ran the exact same `ubuntu:24.04` workload on the same M6 Mac inside Apple’s official `container` 1.8.0 runtime (12 vCPUs, 12 GiB RAM, `container-apiserver` + `container-runtime-linux`, which boots the 4 KB-page Kata Linux 6.18.56 kernel with default `ext4 (rw,relatime)`), measuring host physical memory (`phys_footprint`) and host CPU via XNU `proc_pid_rusage`:
+
+| Metric (M6 · Ubuntu 24.04 · 374,215 files) | Boxcrane (16 KB) | Apple `container` 1.8.0 | Difference |
+| --- | ---: | ---: | --- |
+| Always-on daemons (0 VMs running) | **0 procs · 0 MB · 0.00% CPU** | 5 procs · 29–36 MB · 0.015% CPU | Zero idle overhead |
+| Idle host RAM (4 vCPU / 4 GiB) | **201 MB** | 469 MB *(433 VM + 36 daemons)* | **2.33× less RAM** |
+| Idle host RAM (12 vCPU / 12 GiB) | **279 MB** *(783 MB w/ Docker)* | 641 MB *(605 VM + 36 daemons)* | **2.30× less RAM** |
+| Idle host CPU (15 s window, 12 vCPU) | **0.14%** *(0.35% w/ Docker)* | 0.35% | **2.5× lower idle CPU** |
+| Cold VM restart (12 vCPU) | 0.57 s *(0.65 s w/ Docker)* | **0.53 s** | ~40 ms diff |
+| Cold-boot 1st cycle (boot + empty cache) | **10.17 s** | 11.51 s | **1.13× faster** |
+| Cold-boot host CPU / peak RAM | **22.7 CPU-s · 3.57 GB** | 41.4 CPU-s · 4.31 GB | **1.82× less CPU · 740 MB less RAM** |
+| Warm 7-run median (`clean` + `install`) | **6.95 s** *(1.09 + 5.86)* | 10.09 s *(1.99 + 8.12)* | **1.45× faster** |
+| Host CPU across 7 warm runs | **129.6 CPU-s** *(264% avg)* | 262.7 CPU-s *(371% avg)* | **2.03× less host CPU** |
+| Peak / post-run host RAM (7 warm runs) | **3.93 GB** | 4.81 GB *(4.77 VM + 36 daemons)* | **880 MB less RAM** |
+
+Apple `container` 1.8.0 burned more than **twice the host CPU** (262.7 vs 129.6 CPU-seconds) and **880 MB more host RAM** for the same 7 runs, largely because its 4 KB Kata kernel incurs ~12× more minor page faults (425k vs 36k), 4-level nested page walks, `CONTEXT_TRACKING_USER` / audit / SELinux syscall overhead, and `F_FULLFSYNC` journal stalls.
 
 ## What ran where
 

@@ -10,24 +10,26 @@
 
 ## Git clean + pnpm install ran 6.4× faster on the same Mac
 
-Cleaning and reinstalling dependencies across 35 framework projects took **45.21 seconds on macOS** and **7.10 seconds in Boxcrane**. We used the same M6 Mac and SSD for both tests, with a warm pnpm store.
+Cleaning and reinstalling dependencies across 35 framework projects took **45.21 seconds on macOS** and **7.10 seconds in Boxcrane** (6.95 s without Docker). Even booting a stopped VM from scratch with an empty Linux page cache (`bx start` + `bx exec` + clean + install) finished in **10.17 seconds** (**4.45×** faster than warm macOS).
 
 [![Median time across seven runs. Boxcrane on M6 took 7.10 seconds, Ubuntu on Ryzen AI Max+ 395 took 11.10 seconds and macOS on M6 took 45.21 seconds. Lower is better.](benchmarks/git-pnpm/cycle.svg)](benchmarks/git-pnpm/README.md)
 
-Most of the savings came from deleting files. `git clean` took **25.15 s on macOS** and **1.14 s in Boxcrane** (**22.1× faster**). The Ubuntu VM ran Boxcrane’s 16 KB-page Apple silicon Linux kernel and kept the checkout and pnpm store together on its ext4 disk.
+Most of the savings came from deleting files. `git clean` took **25.15 s on macOS** and **1.14 s in Boxcrane** (**22.1× faster**). Against Apple’s `container` 1.8.0 on the same Mac (12 vCPU, 12 GiB, Ubuntu 24.04), Boxcrane ran **1.45× faster** (6.95 s vs 10.09 s warm), used **2.3× less idle RAM** (279 MB vs 641 MB), **880 MB less peak RAM** (3.93 GB vs 4.81 GB), and burned **half the host CPU** across 7 runs (129.6 vs 262.7 CPU-seconds).
 
 <details>
-<summary>See the timings and reproduce the test</summary>
+<summary>See the timings, cold-boot numbers, Apple container comparison and reproduction script</summary>
 
-| System | Git clean | Warm pnpm install | Full cycle |
-| --- | ---: | ---: | ---: |
-| Boxcrane · M6 · Ubuntu arm64 | 1.14 s | 5.96 s | **7.10 s** |
-| Ryzen AI Max+ 395 · Ubuntu x86-64 | 2.86 s | 8.25 s | **11.10 s** |
-| Native macOS · M6 · APFS | 25.15 s | 20.16 s | **45.21 s** |
+| System | Git clean | Warm pnpm install | Full cycle | Cold-boot 1st cycle | Idle RAM / CPU | Peak RAM | 7-run host CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Boxcrane · M6 (no Docker) | 1.09 s | 5.86 s | **6.95 s** | **10.17 s** *(0.62 s boot)* | **279 MB · 0.14%** | **3.93 GB** | **129.6 s** |
+| Boxcrane · M6 (`--docker`) | 1.14 s | 5.96 s | **7.10 s** | — *(0.65 s boot)* | 783 MB · 0.35% | — | — |
+| Apple `container` 1.8.0 · M6 | 1.99 s | 8.12 s | **10.09 s** | **11.51 s** *(0.54 s boot)* | 641 MB · 0.35% | 4.81 GB | 262.7 s |
+| Ryzen AI Max+ 395 · Ubuntu | 2.86 s | 8.25 s | **11.10 s** | — | — | — | — |
+| Native macOS · M6 · APFS | 25.15 s | 20.16 s | **45.21 s** | — | — | — | — |
 
-These are the medians of seven runs of [NullVoxPopuli’s benchmark](https://github.com/NullVoxPopuli/disk-perf-git-and-pnpm/tree/076ac40da88dbdc37b3a5a8901934b5e7f67b223). We added the two phases within each run before taking the median. The Boxcrane VM used 12 vCPUs and 12 GiB of the Mac’s 24 GiB (matching macOS’s 12 cores; with 8 vCPUs it took **7.22 s**). The 6.4× result applies to this warm dependency workflow. VM startup and the first download are excluded.
+Warm timings are medians of seven runs of [NullVoxPopuli’s benchmark](https://github.com/NullVoxPopuli/disk-perf-git-and-pnpm/tree/076ac40da88dbdc37b3a5a8901934b5e7f67b223) (12 vCPUs, 12 GiB RAM; with 8 vCPUs Boxcrane took **7.22 s**). Cold-boot 1st cycle is the median of three full stop → start → clean → install runs with an empty Linux page cache. Apple `container` RAM includes its 5 always-on background daemons (36 MB); Boxcrane runs 0 daemons when stopped.
 
-[All 21 runs (CSV)](benchmarks/git-pnpm/results.csv) · [Hardware, method and reproduction script](benchmarks/git-pnpm/README.md)
+[All 21 runs (CSV)](benchmarks/git-pnpm/results.csv) · [Hardware, method, Apple container comparison and reproduction script](benchmarks/git-pnpm/README.md)
 
 </details>
 
