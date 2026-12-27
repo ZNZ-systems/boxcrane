@@ -5,7 +5,7 @@
 set -euo pipefail
 repo="https://github.com/pzep1/boxcrane"
 site="https://pzep1.github.io/boxcrane"
-summary="Throwaway Linux VMs for coding agents on your Mac, and tools for Apple's containers."
+summary="Native Linux VMs and workspaces on Apple silicon, written in Blood."
 
 case "$1" in
 bundle)
@@ -16,14 +16,13 @@ bundle)
   install -m 755 "$binary" "$stage/server/boxcrane"
   cp LICENSE "$stage/"
   cp docs/media/icon.png "$stage/icon.png"
-  # Desktop apps do not use the shell's PATH, and boxcrane has to find `container`.
   jq -n --arg version "$version" --arg summary "$summary" --arg repo "$repo" --arg site "$site" '{
     manifest_version: "0.3",
     name: "boxcrane",
     display_name: "boxcrane",
     version: $version,
     description: $summary,
-    long_description: "Run code in its own Linux VM instead of on your Mac, and look after the containers you already have. Needs an Apple silicon Mac with Apple'"'"'s `container`: run `brew install container` and `container system start` once. A sandbox can reach the internet unless it is made offline.",
+    long_description: "Run code in native Linux VMs directly on Apple Virtualization.framework (zero external container CLI). Supports persistent Ubuntu workspaces, shared-VM agent sandboxes, and live Linux telemetry on Apple silicon.",
     author: { name: "pzep1", url: "https://github.com/pzep1" },
     repository: { type: "git", url: ($repo + ".git") },
     homepage: $site,
@@ -31,7 +30,7 @@ bundle)
     support: ($repo + "/issues"),
     icon: "icon.png",
     license: "MIT",
-    keywords: ["sandbox", "containers", "apple-container", "macos", "linux-vm", "compose"],
+    keywords: ["sandbox", "macos", "linux-vm", "apple-silicon", "boxcrane"],
     tools_generated: true,
     compatibility: { platforms: ["darwin"] },
     server: {

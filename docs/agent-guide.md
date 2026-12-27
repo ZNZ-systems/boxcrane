@@ -1,49 +1,38 @@
 # boxcrane for agents
 
-Apple containers on macOS. Every container is its own lightweight Linux VM.
+Native Linux VMs on Apple silicon, written in Blood directly on Apple Virtualization.framework (zero external container CLI).
 Add --json to any command for structured output.
 
-## Run code away from the Mac
+## Persistent Ubuntu workspaces (`bx` / `boxcrane machine`)
+
+    bx start dev                    boot Ubuntu 24.04 ARM64 in the background
+    bx import dev .                 copy committed HEAD into ~/project
+    bx run dev -- npm test          run commands inside Linux
+    bx diff dev                     export a Git patch against the snapshot
+    bx fork dev agent2              clone the workspace disk instantly
+
+## Run code away from the Mac (`sandbox`)
 
 One command, in a VM that is deleted afterwards:
 
     boxcrane sandbox run --json -- uname -a
-    boxcrane sandbox run --json --image python:3.13-slim --mount . -- python test.py
 
 Several commands in the same VM:
 
-    boxcrane sandbox create --json --mount . --purpose "fix flaky test"
+    boxcrane sandbox create --json --purpose "fix flaky test"
     boxcrane sandbox exec NAME --json -- 'apt-get update && apt-get install -y jq'
     boxcrane sandbox rm NAME
 
-- --mount . shares the current folder at /workspace, where commands start. Changes
-  are real changes on the Mac. Add :ro to prevent that.
-- --offline cuts off all networking. Use it for code you do not trust.
 - Sandboxes delete themselves after --ttl (default 1h).
-- Files and packages stay between exec calls. The folder and variables do not.
-- sandbox snapshot NAME saves the filesystem as an image. Start others from it
-  with --image to branch from the same point.
 - sandbox write NAME PATH and sandbox read NAME PATH move single files.
-- Sandbox commands refuse to touch any container that is not a sandbox.
+- Sandbox commands refuse to touch any workspace that is not a sandbox.
 
-## Look at containers
+## Inspect live VMs
 
     boxcrane ps --json              instant
-    boxcrane status --json          with CPU and memory, takes two seconds
+    boxcrane status --json          with live Linux /proc CPU, memory, net & disk
     boxcrane logs NAME --tail 200 --grep 'error|warn'
-    boxcrane diagnose NAME --json   start here when something is wrong
-
-## Wait, do not sleep
-
-    boxcrane wait NAME --port 5432 --timeout 30s
-    boxcrane wait NAME --http /health
-    boxcrane wait NAME --log 'ready to accept connections'
-    boxcrane wait NAME --for stopped
-
-## Compose
-
-    boxcrane up --json              start compose.yaml in this folder
-    boxcrane down --json            stop and remove its containers
+    boxcrane diagnose NAME --json   check state, errors, memory, and ports
 
 ## Results
 
@@ -54,14 +43,10 @@ Everything else exits 0 on success. On failure, --json prints
 {"error": {"code", "message", "hint"}} on standard error:
 
     2  invalid            the request is wrong; fix it
-    3  not_found          no such container
-    4  timeout            it did not happen, or finish, in time
-    5  services_stopped   run: container system start
-    5  cli_missing        run: brew install container
+    3  not_found          no such workspace
+    4  timeout            the condition did not come true in time
+    5  cli_missing        install boxcrane-vm
     1  not_running, not_a_sandbox, failed
-
-The person at this Mac sees your sandboxes, and the commands you ran in them, by
-opening boxcrane.
 
 ## Over MCP
 
