@@ -1,0 +1,96 @@
+namespace hv
+
+const BASE: u64 = 0x7000_0000
+const SIZE: u64 = 0x10_0000
+
+priv fn some_ram() -> Ram needs { Memory } { Ram.reserve(BASE, SIZE) ?? Ram { at: 1, base: 0, size: 0 } }
+
+priv fn refused(r: Ram, at: u64, n: u64) -> bool { (try r.host(at, n)) is .Err(_) }
+
+test "ram: the edges are RAM and nothing beyond them is" {
+    provide { Memory } {
+        let r = some_ram()
+        assert r.host(BASE, 0)? == r.host(BASE + 1, 1)? - 1
+        assert r.host(BASE, SIZE)? + SIZE == r.host(BASE + SIZE, 0)?
+        assert r.host(BASE + SIZE - 1, 1)? - r.host(BASE, 1)? == SIZE - 1
+        for (at, n) in [(BASE - 1, 1u64), (BASE - 1, 2), (0, 1), (0, 0), (BASE + SIZE, 1), (BASE + SIZE + 1, 0), (BASE + SIZE - 1, 2), (BASE, SIZE + 1)] {
+            assert refused(r, at, n)
+        }
+    }
+}
+
+test "ram: lengths and addresses that overflow are refused" {
+    provide { Memory } {
+        let r = some_ram()
+        let max: u64 = std.u64.MAX
+        for (at, n) in [(BASE, max), (BASE + 1, max), (max, 1u64), (max, max), (max, 0), (max - SIZE, SIZE + 2), (BASE + SIZE, max - BASE - SIZE + 1), (0, max), (BASE + 8, max - 7)] {
+            assert refused(r, at, n)
+            assert (try r.piece(at, n)) is .Err(_)
+        }
+        assert Ram.reserve(max - 100, 16384) is .None
+    }
+}
+
+test "ram: values keep their width and never lie across the end" {
+    provide { Memory } {
+        let r = some_ram()
+        r.store64(BASE + 8, 0x1122_3344_5566_7788)?
+        assert r.load64(BASE + 8)? == 0x1122_3344_5566_7788
+        assert r.load32(BASE + 8)? == 0x5566_7788
+        assert r.load16(BASE + 14)? == 0x1122
+        r.store16(BASE + 10, 0xFFFF)?
+        r.store32(BASE + 12, 7)?
+        assert r.load64(BASE + 8)? == 0x0000_0007_FFFF_7788
+        r.store64(BASE + SIZE - 8, 1)?
+        assert r.load64(BASE + SIZE - 8)? == 1
+        for at in [BASE + SIZE, BASE + SIZE - 1, BASE - 8, BASE + 1, std.u64.MAX, std.u64.MAX - 7, 0] {
+            assert (try r.load64(at)) is .Err(_)
+            assert (try r.store64(at, 1)) is .Err(_)
+        }
+        // RAM, but not aligned.
+        assert (try r.load16(BASE + 1)) is .Err(_)
+        assert (try r.load32(BASE + 2)) is .Err(_)
+        assert (try r.load64(BASE + 4)) is .Err(_)
+        assert (try r.store16(BASE + 1, 0)) is .Err(_)
+        assert (try r.store32(BASE + 2, 0)) is .Err(_)
+    }
+}
+
+test "ram: a copy that does not fit writes nothing" {
+    provide { Memory } {
+        let r = some_ram()
+        r.write(BASE + SIZE - 4, [1, 2, 3, 4])?
+        let back: [u8; 4] = [0; 4]
+        r.read(BASE + SIZE - 4, mut back)?
+        assert back == [1, 2, 3, 4]
+        assert (try r.write(BASE + SIZE - 3, [9, 9, 9, 9])) is .Err(_)
+        let kept: [u8; 4] = [5; 4]
+        assert (try r.read(BASE + SIZE - 3, mut kept)) is .Err(_)
+        assert kept == [5; 4]
+        r.read(BASE + SIZE - 4, mut back)?
+        assert back == [1, 2, 3, 4]
+    }
+}
+
+test "ram: pieces are taken from the front, filled, and end in one byte" {
+    provide { Memory } {
+        let r = some_ram()
+        r.write(BASE, [1, 2, 3, 4, 5, 6, 7, 8])?
+        let pieces: Vec<Piece> = [r.piece(BASE, 3)?, r.piece(BASE + 3, 0)?, r.piece(BASE + 3, 5)?]
+        let head: [u8; 5] = [0; 5]
+        assert length(pieces) == 8
+        assert take(mut pieces, mut head) == 5
+        assert head == [1, 2, 3, 4, 5]
+        assert length(pieces) == 3
+        assert fill(pieces, [20, 21, 22, 23]) == 3
+        let end = last_byte(mut pieces)
+        assert end is .Some(e) && e.len() == 1 && e.host() == r.host(BASE + 7, 1)?
+        assert length(pieces) == 2
+        let all: [u8; 8] = [0; 8]
+        r.read(BASE, mut all)?
+        assert all == [1, 2, 3, 4, 5, 20, 21, 22]
+        assert take(mut pieces, mut all) == 2
+        assert last_byte(mut pieces) is .None
+        assert take(mut pieces, mut head) == 0
+    }
+}

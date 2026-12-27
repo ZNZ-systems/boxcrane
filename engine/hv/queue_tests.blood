@@ -1,0 +1,322 @@
+namespace hv
+
+const DESCRIPTORS: u64 = 0x7000_0000
+const AVAILABLE: u64 = 0x7000_4000
+const USED: u64 = 0x7000_8000
+const DATA: u64 = 0x7001_0000
+
+/// Does what a driver in Linux does, or what it never would.
+struct Driver { ram: Ram, size: u64, sent: u16 = 0 }
+
+priv fn driver(size: u64) -> Driver needs { Memory } { Driver { ram: some_ram(), size } }
+
+fn Driver.place(d: Driver) -> Place { Place { size: d.size.to_u32(), descriptors: DESCRIPTORS, available: AVAILABLE, used: USED } }
+
+fn Driver.describe(d: Driver, table: u64, i: u64, at: u64, n: u64, flags: u64, next: u64) needs { Memory } fails { Broken } {
+    d.ram.store64(table + 16 * i, at)?
+    d.ram.store64(table + 16 * i + 8, n | (flags << 32) | (next << 48))?
+}
+
+fn Driver.send(mut d: Driver, head: u16) needs { Memory } fails { Broken } {
+    d.ram.store16(AVAILABLE + 4 + 2 * (d.sent.to_u64() % d.size), head)?
+    d.sent = d.sent.wrapping_add(1)
+    d.ram.store16(AVAILABLE + 2, d.sent)?
+}
+
+/// Why a queue with this one request breaks.
+priv fn why(d: Driver, features: u64) -> str needs { Memory } fails { Broken } {
+    let q = Queue.open(d.ram, d.place(), features)?
+    let r = Request {}
+    let said = try { "fine: ${q.next(mut r)?}" } catch { Broken { why } => why }
+    // It stays closed and quiet, whatever the guest does then.
+    if !said.starts_with("fine") {
+        assert !q.is_open()
+        assert !q.next(mut r)? && !q.publish()? && !q.rest()?
+        q.hand_back(r, 1)?
+        assert d.ram.load16(USED + 2)? == 0
+    }
+    said
+}
+
+test "queue: a request comes in pieces and goes back" {
+    provide { Memory } {
+        let d = driver(8)
+        let q = Queue.open(d.ram, d.place(), 0)?
+        let r = Request {}
+        assert !q.next(mut r)?
+        d.describe(DESCRIPTORS, 5, DATA, 16, 1, 2)?
+        d.describe(DESCRIPTORS, 2, DATA + 4096, 512, 3, 7)?
+        d.describe(DESCRIPTORS, 7, DATA + 16, 1, 2, 0)?
+        d.send(5)?
+        assert q.next(mut r)?
+        assert r.sent.len() == 1 && length(r.sent) == 16 && r.sent[0].host() == d.ram.host(DATA, 16)?
+        assert r.room.len() == 2 && length(r.room) == 513 && r.room[1].host() == d.ram.host(DATA + 16, 1)?
+        assert !q.next(mut r)?
+        q.hand_back(r, 513)?
+        assert d.ram.load16(USED + 2)? == 0
+        assert q.publish()?
+        assert d.ram.load16(USED + 2)? == 1
+        assert d.ram.load32(USED + 4)? == 5 && d.ram.load32(USED + 8)? == 513
+        assert !q.publish()?
+    }
+}
+
+test "queue: indexes count on past 65535 and past the end of the ring" {
+    provide { Memory } {
+        let d = driver(4)
+        let q = Queue.open(d.ram, d.place(), EVENT_INDEX)?
+        let r = Request {}
+        for i in 0..4 { d.describe(DESCRIPTORS, i, DATA + i, 1, 0, 0)? }
+        let right: u64 = 0
+        for i in 0..70000 {
+            // The guest wants an interrupt for each.
+            d.ram.store16(AVAILABLE + 4 + 8, i.to_u16())?
+            d.send((i % 4).to_u16())?
+            if q.next(mut r)? && r.sent[0].host() == d.ram.host(DATA + i % 4, 1)? {
+                q.hand_back(r, 0)?
+                if q.publish()? && !q.rest()? { right += 1 }
+            }
+        }
+        assert right == 70000
+        assert d.ram.load16(USED + 2)? == 4464
+    }
+}
+
+test "queue: an interrupt only when the guest wants one" {
+    provide { Memory } {
+        for (features, asleep) in [(0u64, 1u16), (EVENT_INDEX, 9)] {
+            let d = driver(16)
+            let q = Queue.open(d.ram, d.place(), features)?
+            let r = Request {}
+            d.describe(DESCRIPTORS, 0, DATA, 1, 0, 0)?
+            for _ in 0..3 { d.send(0)? }
+            // Flags for the first, the index at which it wants one for the second.
+            if features == 0 { d.ram.store16(AVAILABLE, asleep)? } else { d.ram.store16(AVAILABLE + 4 + 32, asleep)? }
+            assert q.next(mut r)?
+            q.hand_back(r, 0)?
+            assert !q.publish()?
+            if features == 0 { d.ram.store16(AVAILABLE, 0)? } else { d.ram.store16(AVAILABLE + 4 + 32, 2)? }
+            assert q.next(mut r)?
+            q.hand_back(r, 0)?
+            assert q.publish()? == (features == 0)
+            assert q.next(mut r)?
+            q.hand_back(r, 0)?
+            assert q.publish()?
+        }
+    }
+}
+
+test "queue: a request that comes while the device lies down is seen" {
+    provide { Memory } {
+        let d = driver(8)
+        let q = Queue.open(d.ram, d.place(), EVENT_INDEX)?
+        let r = Request {}
+        d.describe(DESCRIPTORS, 0, DATA, 1, 0, 0)?
+        d.send(0)?
+        assert q.next(mut r)?
+        assert !q.next(mut r)?
+        d.send(0)?
+        assert q.rest()?
+        assert q.next(mut r)?
+        assert !q.rest()?
+        // It asks for a bell at the next one.
+        assert d.ram.load16(USED + 4 + 64)? == 2
+    }
+}
+
+test "queue: tables of descriptors" {
+    provide { Memory } {
+        let d = driver(2)
+        // Longer than the queue, as Linux may do.
+        for i in 0..100 { d.describe(DATA, i, DATA + 8192 + i, 1, if i == 99 { 2 } else { 1 }, i + 1)? }
+        d.describe(DESCRIPTORS, 1, DATA, 1600, 4, 0)?
+        d.send(1)?
+        assert why(d, INDIRECT)? == "fine: true"
+        assert why(d, 0)? == "a table where none may be"
+        // A table in a table, a table that goes on, one with a request before it.
+        d.describe(DATA, 0, DATA, 1600, 4, 0)?
+        assert why(d, INDIRECT)? == "a table where none may be"
+        d.describe(DESCRIPTORS, 1, DATA, 1600, 5, 0)?
+        assert why(d, INDIRECT)? == "a table where none may be"
+        d.describe(DESCRIPTORS, 1, DATA, 1, 1, 0)?
+        d.describe(DESCRIPTORS, 0, DATA, 1600, 4, 0)?
+        assert why(d, INDIRECT)? == "a table where none may be"
+        for n in [0u64, 8, 17, 16 * 1025, 0xFFFF_FFF0] {
+            d.describe(DESCRIPTORS, 1, DATA, n, 4, 0)?
+            assert why(d, INDIRECT)? == "a table of $n bytes"
+        }
+        // Tables that are not RAM, or lie across its end.
+        for at in [0u64, std.u64.MAX - 15, BASE + SIZE - 16, BASE + SIZE] {
+            d.describe(DESCRIPTORS, 1, at, 32, 4, 0)?
+            assert why(d, INDIRECT)?.contains("are not RAM")
+        }
+        d.describe(DESCRIPTORS, 1, DATA + 4, 32, 4, 0)?
+        assert why(d, INDIRECT)?.contains("not aligned")
+    }
+}
+
+test "queue: chains in circles end" {
+    provide { Memory } {
+        let d = driver(8)
+        d.describe(DESCRIPTORS, 0, DATA, 1, 1, 0)?
+        d.send(0)?
+        assert why(d, INDIRECT)? == "a request without an end"
+        d.describe(DESCRIPTORS, 0, DATA, 1, 1, 1)?
+        d.describe(DESCRIPTORS, 1, DATA, 1, 1, 0)?
+        assert why(d, 0)? == "a request without an end"
+        // And in a table.
+        d.describe(DATA, 0, DATA, 1, 1, 1)?
+        d.describe(DATA, 1, DATA, 1, 1, 0)?
+        d.describe(DESCRIPTORS, 0, DATA, 32, 4, 0)?
+        assert why(d, INDIRECT)? == "a request without an end"
+    }
+}
+
+test "queue: what is not there, does not fit or comes in the wrong order" {
+    provide { Memory } {
+        let d = driver(8)
+        d.send(8)?
+        assert why(d, 0)? == "descriptor 8 of 8"
+        d.ram.store16(AVAILABLE + 4, 0xFFFF)?
+        assert why(d, 0)? == "descriptor 65535 of 8"
+        d.ram.store16(AVAILABLE + 4, 0)?
+        d.describe(DESCRIPTORS, 0, DATA, 1, 1, 8)?
+        assert why(d, 0)? == "descriptor 8 of 8"
+        d.describe(DESCRIPTORS, 0, DATA, 1, 3, 1)?
+        d.describe(DESCRIPTORS, 1, DATA, 1, 0, 0)?
+        assert why(d, 0)? == "a request that goes on behind its answer"
+        for (at, n) in [(0u64, 1u64), (BASE + SIZE, 1), (BASE + SIZE - 1, 2), (BASE, 0xFFFF_FFFF), (std.u64.MAX, 0xFFFF_FFFF), (BASE - 1, 1), (std.u64.MAX - 3, 8)] {
+            d.describe(DESCRIPTORS, 0, at, n, 0, 0)?
+            assert why(d, 0)?.contains("are not RAM")
+        }
+    }
+}
+
+test "queue: an index that jumps" {
+    provide { Memory } {
+        let d = driver(8)
+        d.describe(DESCRIPTORS, 0, DATA, 1, 0, 0)?
+        for (index, says) in [(9u16, "9 requests in a queue of 8"), (65535, "65535 requests in a queue of 8"), (32768, "32768 requests in a queue of 8"), (8, "fine: true"), (0, "fine: false")] {
+            d.ram.store16(AVAILABLE + 2, index)?
+            assert why(d, 0)? == says
+        }
+        // Backwards, after a request.
+        d.ram.store16(AVAILABLE + 2, 1)?
+        let q = Queue.open(d.ram, d.place(), 0)?
+        let r = Request {}
+        assert q.next(mut r)?
+        d.ram.store16(AVAILABLE + 2, 0)?
+        assert (try q.next(mut r)) is .Err(_)
+        assert !q.is_open()
+    }
+}
+
+test "queue: places that cannot be" {
+    provide { Memory } {
+        let d = driver(8)
+        let good = d.place()
+        for size in [0u32, 3, 6, 65535, 65536, 0x8000_0000, 0xFFFF_FFFF] {
+            assert (try Queue.open(d.ram, Place { size, ..good }, 0)) is .Err(_)
+        }
+        for at in [0u64, 1, BASE + 1, BASE - 16, BASE + SIZE, BASE + SIZE - 16, std.u64.MAX, std.u64.MAX - 15, 0xFFFF_FFFF_0000_0000] {
+            assert (try Queue.open(d.ram, Place { descriptors: at, ..good }, 0)) is .Err(_)
+            assert (try Queue.open(d.ram, Place { available: at, ..good }, 0)) is .Err(_)
+            assert (try Queue.open(d.ram, Place { used: at, ..good }, 0)) is .Err(_)
+        }
+        // The last places at which each of them fits.
+        assert Queue.open(d.ram, Place { size: 8, descriptors: BASE + SIZE - 128, available: BASE + SIZE - 22, used: BASE + SIZE - 72 }, 0)?.is_open()
+        assert (try Queue.open(d.ram, Place { available: BASE + SIZE - 20, ..good }, 0)) is .Err(_)
+        assert (try Queue.open(d.ram, Place { used: BASE + SIZE - 68, ..good }, 0)) is .Err(_)
+    }
+}
+
+priv fn scramble(mut x: u64) -> u64 {
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    x
+}
+
+/// Every piece that comes out lies in RAM, whatever the areas hold.
+priv fn survive(d: Driver, seed: u64, rounds: u64) -> bool needs { Memory } fails { Broken } {
+    let low = d.ram.host(BASE, 0)?
+    let q = Queue.closed(d.ram)
+    let r = Request {}
+    let ok = true
+    let x = seed | 1
+    for _ in 0..rounds {
+        if !q.is_open() { q = Queue.open(d.ram, d.place(), if (scramble(mut x) & 1) == 0 { 0 } else { INDIRECT | EVENT_INDEX })? }
+        let _ = try {
+            if q.next(mut r)? {
+                for p in r.sent { if p.host() < low || p.host() + p.len() > low + SIZE { ok = false } }
+                for p in r.room { if p.host() < low || p.host() + p.len() > low + SIZE { ok = false } }
+                if r.sent.len() + r.room.len() > 1024 { ok = false }
+                q.hand_back(r, x)?
+            }
+            let _ = q.publish()?
+            let _ = q.rest()?
+        }
+    }
+    ok
+}
+
+test "queue: random areas never lead out of RAM" (seed: u64) {
+    provide { Memory } {
+        let d = driver(16)
+        let x = seed * 7919 + 1
+        let ok = true
+        for _ in 0..300 {
+            // Descriptors that are almost right, or nothing would ever get past the first check.
+            for i in 0..16 {
+                let at = match scramble(mut x) % 8 { 0 => x, 1 => BASE + SIZE - (x >> 32) % 64, _ => BASE + (x >> 32) % SIZE }
+                d.describe(DESCRIPTORS, i, at & ~15, (scramble(mut x) % 40) * 16, if x % 5 == 0 { (x >> 20) & 7 } else { (x >> 20) & 1 }, (x >> 30) % 17)?
+            }
+            for i in 0..16 { d.ram.store16(AVAILABLE + 4 + 2 * i, (scramble(mut x) % 17).to_u16())? }
+            d.ram.store16(AVAILABLE + 2, (scramble(mut x) % 17).to_u16())?
+            if !survive(d, x, 20)? { ok = false }
+        }
+        assert ok
+    }
+}
+
+linear struct Meddler { ram: Ram, go: Shared<Atomic<bool>> }
+
+priv fn Meddler.leave(move m: Meddler) {
+    let Meddler { ram, go } = move m
+    Shared.release_atomic(move go)
+}
+
+/// Another CPU of the guest, which writes into the areas as fast as it can.
+priv fn meddle(move m: Meddler) needs { Memory } {
+    let x: u64 = 88172645463325252
+    while Shared.with(m.go, { g => g.load(std.sync.Ordering.Relaxed) }) {
+        let i = scramble(mut x) % 16
+        let word = (BASE + (x >> 24) % SIZE) & ~15
+        let _ = try {
+            m.ram.store64(DESCRIPTORS + 16 * i, if x % 3 == 0 { x } else { word })?
+            m.ram.store64(DESCRIPTORS + 16 * i + 8, ((x >> 8) % 64) * 16 | (((x >> 40) & 7) << 32) | (((x >> 50) % 17) << 48))?
+            m.ram.store16(AVAILABLE + 2, (x >> 12).to_u16())?
+        }
+    }
+    m.leave()
+}
+
+test "queue: a guest that changes everything while we look" {
+    provide { Memory, std.sys.Threads.Live } {
+        let d = driver(16)
+        let go: Shared<Atomic<bool>> = Shared.new_atomic(true)
+        let hostile = std.sys.Thread.spawn(Meddler { ram: d.ram, go: go.share() }) { move m => meddle(move m) }
+        let ok = survive(d, 12345, 200_000) ?? false
+        Shared.with(go) { g => g.store(false, std.sync.Ordering.Relaxed) }
+        Shared.release_atomic(move go)
+        let ran = match move hostile {
+            .Ok(t) => { std.sys.Thread.join(move t); true },
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                arg.leave()
+                false
+            },
+        }
+        assert ran && ok
+    }
+}

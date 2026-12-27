@@ -1,0 +1,148 @@
+/// The RAM of the guest. No other file reads or writes it.
+///
+/// The guest is hostile: every address and length from it goes through Ram.host(), which
+/// refuses all that is not RAM. Other CPUs of the guest may change the RAM at any moment,
+/// so take a value out once and check that copy. Never look at the RAM a second time.
+namespace hv
+
+pub shareable extern service Memory {
+    fn map(at: u64, n: u64, access: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap";
+    fn unmap(at: u64, n: u64) -> i32 = "munmap";
+    // Blood keeps its own atomics for std. These are the ones that macOS has for C compilers.
+    fn load16(at: u64, order: i32) -> u16 = "__atomic_load_2";
+    fn load32(at: u64, order: i32) -> u32 = "__atomic_load_4";
+    fn load64(at: u64, order: i32) -> u64 = "__atomic_load_8";
+    fn store16(at: u64, value: u16, order: i32) = "__atomic_store_2";
+    fn store32(at: u64, value: u32, order: i32) = "__atomic_store_4";
+    fn store64(at: u64, value: u64, order: i32) = "__atomic_store_8";
+    fn copy_in(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy";
+    fn copy_out(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy";
+    fn file_to_guest(fd: i32, @ptr pieces: [Piece], count: i32, offset: i64) -> i64 fails { std.os.Errno } = "preadv";
+    fn guest_to_file(fd: i32, @ptr pieces: [Piece], count: i32, offset: i64) -> i64 fails { std.os.Errno } = "pwritev";
+}
+
+const ACQUIRE: i32 = 2
+const RELEASE: i32 = 3
+/// Of macOS on Apple silicon, and of what the framework maps.
+pub const PAGE: u64 = 16384
+
+/// It stays mapped until the process ends, so a copy of this is always good.
+@derive(Copy)
+pub struct Ram {
+    priv at: u64
+    /// Where it begins for the guest.
+    pub base: u64
+    pub size: u64
+}
+
+/// The guest did something that a right one never does.
+pub struct Broken { pub why: str }
+
+@cold
+priv fn stray(at: u64, n: u64) -> Broken { Broken { why: "$n bytes at address $at are not RAM, or not aligned" } }
+
+/// macOS hands out the pages when they are first used, and they are empty.
+pub fn Ram.reserve(base: u64, size: u64) -> Option<Ram> needs { Memory } {
+    // PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE.
+    let at = Memory.map(0, size, 3, 0x1002, -1, 0)
+    if at == std.u64.MAX || base > std.u64.MAX - size { return .None }
+    .Some(Ram { at, base, size })
+}
+
+/// Where `n` bytes of the guest are for us.
+pub fn Ram.host(r: Ram, at: u64, n: u64) -> u64 fails { Broken } {
+    if at < r.base || n > r.size || at - r.base > r.size - n { fail stray(at, n) }
+    r.at + (at - r.base)
+}
+
+/// An access that is not aligned is not atomic, and can end our process.
+priv fn Ram.word(r: Ram, at: u64, n: u64) -> u64 fails { Broken } {
+    if at % n != 0 { fail stray(at, n) }
+    r.host(at, n)?
+}
+
+/// These see all that the guest wrote before it wrote this value.
+pub fn Ram.load16(r: Ram, at: u64) -> u16 needs { Memory } fails { Broken } { Memory.load16(r.word(at, 2)?, ACQUIRE) }
+pub fn Ram.load32(r: Ram, at: u64) -> u32 needs { Memory } fails { Broken } { Memory.load32(r.word(at, 4)?, ACQUIRE) }
+pub fn Ram.load64(r: Ram, at: u64) -> u64 needs { Memory } fails { Broken } { Memory.load64(r.word(at, 8)?, ACQUIRE) }
+
+/// Who sees one of these values also sees all that we wrote before.
+pub fn Ram.store16(r: Ram, at: u64, value: u16) needs { Memory } fails { Broken } { Memory.store16(r.word(at, 2)?, value, RELEASE) }
+pub fn Ram.store32(r: Ram, at: u64, value: u32) needs { Memory } fails { Broken } { Memory.store32(r.word(at, 4)?, value, RELEASE) }
+pub fn Ram.store64(r: Ram, at: u64, value: u64) needs { Memory } fails { Broken } { Memory.store64(r.word(at, 8)?, value, RELEASE) }
+
+/// Between a store and a load of something else, when the guest does the reverse: "I have
+/// published, do you want a signal?" Acquire and release do not order these two.
+pub fn full_fence() { std.sync.fence(std.sync.Ordering.SeqCst) }
+
+pub fn Ram.read(r: Ram, at: u64, mut into: [u8]) needs { Memory } fails { Broken } {
+    let from = r.host(at, into.len())?
+    let _ = Memory.copy_in(mut into, from, into.len())
+}
+
+pub fn Ram.write(r: Ram, at: u64, from: [u8]) needs { Memory } fails { Broken } {
+    let _ = Memory.copy_out(r.host(at, from.len())?, from, from.len())
+}
+
+/// Puts a file into the RAM without reading it. The guest may write there, which changes
+/// its own copy of a page and never the file. Do this before the VM learns of the RAM.
+pub fn Ram.place(r: Ram, at: u64, fd: i32, n: u64) -> bool needs { Memory } fails { Broken } {
+    if at % PAGE != 0 { fail stray(at, n) }
+    // Behind the end of the file, its last page is empty.
+    let to = r.host(at, n)?
+    // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED.
+    Memory.map(to, n, 3, 0x12, fd, 0) == to
+}
+
+/// Checked RAM of the guest, laid out as the `struct iovec` that system calls take. Only
+/// Ram.piece() makes one.
+@repr(C) @derive(Copy)
+pub struct Piece { priv at: u64, priv n: u64 }
+
+pub fn Ram.piece(r: Ram, at: u64, n: u64) -> Piece fails { Broken } { Piece { at: r.host(at, n)?, n } }
+
+pub fn Piece.len(p: Piece) -> u64 { p.n }
+
+/// For a system call. Whatever is there can change at any moment.
+pub fn Piece.host(p: Piece) -> u64 { p.at }
+
+pub fn length(pieces: [Piece]) -> u64 {
+    let n: u64 = 0
+    for p in pieces { n += p.n }
+    n
+}
+
+/// Moves the first bytes into `into` and takes them off the pieces, which may leave empty
+/// ones. Answers how many there were.
+pub fn take(mut pieces: Vec<Piece>, mut into: [u8]) -> u64 needs { Memory } {
+    let done: u64 = 0
+    for p in mut pieces {
+        let n = std.num.min(p.n, into.len() - done)
+        let _ = Memory.copy_in(mut into[done..done + n], p.at, n)
+        p = Piece { at: p.at + n, n: p.n - n }
+        done += n
+    }
+    done
+}
+
+/// Fills the pieces from their start. Answers how much fitted.
+pub fn fill(pieces: [Piece], from: [u8]) -> u64 needs { Memory } {
+    let done: u64 = 0
+    for p in pieces {
+        let n = std.num.min(p.n, from.len() - done)
+        let _ = Memory.copy_out(p.at, from[done..done + n], n)
+        done += n
+    }
+    done
+}
+
+/// Takes the last byte off the pieces, where some devices put their verdict.
+pub fn last_byte(mut pieces: Vec<Piece>) -> Option<Piece> {
+    while pieces.len() > 0 {
+        let end = pieces.len() - 1
+        let p = pieces[end]
+        if p.n > 1 { pieces[end] = Piece { at: p.at, n: p.n - 1 } } else { pieces.truncate(end) }
+        if p.n > 0 { return .Some(Piece { at: p.at + p.n - 1, n: 1 }) }
+    }
+    .None
+}
