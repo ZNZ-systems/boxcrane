@@ -265,14 +265,15 @@ class Linux(unittest.TestCase):
 
     def test_wide_pipe(self):
         # Without libboxcrane.dylib VMs work and nobody is told, so only this notices.
-        self.assertEqual(set(self.pipes(BOX)), {262144}, "libboxcrane.dylib is not in effect")
+        ours = 524288  # The host's own buffer for output, see buffered() in main.blood.
+        self.assertEqual(set(self.pipes(BOX)) - {ours}, {262144}, "libboxcrane.dylib is not in effect")
         alone = self.home / "alone"
         alone.mkdir()
         for file in ("boxcrane", "boxcrane-vm", "kernel", "ramdisk", "alpine.img"):
             subprocess.run(["/bin/cp", "-c", BOX.with_name(file), alone], check=True)
-        self.assertEqual(set(self.pipes(alone / "boxcrane")), {8192})
+        self.assertEqual(set(self.pipes(alone / "boxcrane")) - {ours}, {8192})
         (alone / "libboxcrane.dylib").write_bytes(b"not a library\n" * 5000)
-        self.assertEqual(set(self.pipes(alone / "boxcrane")), {8192})
+        self.assertEqual(set(self.pipes(alone / "boxcrane")) - {ours}, {8192})
 
     def test_publish_small_writes(self):
         # A server that writes each reply in two pieces must be as fast as one that writes it
