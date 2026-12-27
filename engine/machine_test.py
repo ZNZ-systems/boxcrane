@@ -529,6 +529,46 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
                 self.assertTrue(s.recv(64).startswith(b"SSH-2.0-"))
         self.assertEqual(self.guest("echo", "alive"), b"alive\n")
 
+    def test_docker_stop(self):
+        m = self.machine
+        m("start", "dev", "--memory", "1536", "--docker")
+        # No network needed: the image holds only links into the guest's own /usr.
+        self.guest("sh", "-ec", """
+            mkdir -p image/usr && cd image && ln -s usr/bin bin && ln -s usr/lib lib
+            tar -c . | docker import - guest
+            run() { name=$1; shift; docker run -d --network none -v /usr:/usr:ro --name $name "$@"; }
+            run plain --restart always guest /usr/local/bin/node -e 'setInterval(() => {}, 1000)'
+            run once guest /usr/local/bin/node -e '
+                process.once("SIGTERM", () => setTimeout(() => process.exit(3), 1000)); setInterval(() => {}, 1000)'
+            run init --init guest sh -c 'trap "sleep 1; exit 4" TERM; while :; do sleep .1; done'
+            run saves --restart unless-stopped -v "$HOME:/data" guest sh -c '
+                trap "sleep 1; echo saved >> /data/log; exit 0" TERM; while :; do sleep .1; done'
+        """)
+
+        def containers():
+            out = self.guest("docker", "inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}",
+                             "plain", "once", "init", "saves")
+            return out.decode().splitlines()
+
+        def stop():
+            began = time.monotonic()
+            m("stop", "dev")  # fails if the disk could not be made read-only
+            took = time.monotonic() - began
+            time.sleep(.5)  # the Mac may hold the disk a moment longer
+            return took
+
+        time.sleep(31)  # a younger container may still be setting itself up
+        self.assertLess(stop(), 6)
+        m("start", "dev")
+        self.assertEqual(containers(), ["true 0", "false 3", "false 4", "true 0"])
+        self.assertEqual(self.guest("cat", "log"), b"saved\n")
+        # The young container without a handler gets its 10 s, even without dockerd.
+        self.guest("sudo", "pkill", "-KILL", "-x", "dockerd")
+        self.assertGreater(stop(), 9)
+        m("start", "dev")
+        self.assertEqual(containers()[::3], ["true 0", "true 0"])
+        self.assertEqual(self.guest("cat", "log"), b"saved\nsaved\n")
+
     def test_docker_build(self):
         # A layer that writes into a folder from an earlier layer needs file
         # capabilities and other extended attributes on the ext4 disk.
