@@ -4,7 +4,16 @@ Keep your editor on the Mac and put the working tree, compilers, dependencies, D
 
 ## Set up a Mac once
 
-Use a native Apple silicon shell, Xcode Command Line Tools, Homebrew and [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23). Keep this checkout on the same APFS volume as your home folder. From the repository root run
+The fastest path uses Homebrew and downloads the SHA-256 verified 16 KB Linux kernel + Ubuntu 24.04 ARM64 base image, configures `~/.ssh/config.d/boxcrane` (`Host bx-*`), and installs Claude Code and Codex skills automatically:
+
+```sh
+brew install pzep1/tap/boxcrane
+bx init
+bx start dev --cpus 8 --memory 12288 --docker
+bx shell dev
+```
+
+Or build everything from source on an Apple silicon Mac with Xcode Command Line Tools, Homebrew, and [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) on the same APFS volume as your home folder:
 
 ```sh
 brew install lld e2fsprogs
@@ -89,7 +98,40 @@ git apply --check /tmp/alternate.patch
 
 Review the contents before applying with `git apply /tmp/alternate.patch`. Keep independent backups of important work.
 
+## Share one VM across parallel agents (`bx ws`)
+
+To run several coding agents in parallel without paying per-VM RAM, page cache, or package-store overhead, use lightweight isolated workspaces inside one running VM:
+
+```sh
+bx ws import dev agent-a .
+bx ws fork dev agent-a agent-b              # instant copy, 0 MB extra VM RAM
+bx ws exec dev agent-a -- npm test
+bx ws exec dev agent-b --isolated -- make   # private Linux user+mount ns & /tmp
+bx ws diff dev agent-b | git apply --check
+bx ws list dev --json
+bx ws rm dev agent-b --yes
+```
+
+Use `bx fork` + `bx start` when you want full kernel/disk VM isolation; use `bx ws` when parallel agents can share one kernel, Linux page cache, pnpm/cargo store, and Docker daemon.
+
+## Target an always-on Mac mini or Studio (`bx remote`)
+
+Run `bx` from a MacBook against an always-on Apple silicon Mac over SSH or Tailscale:
+
+```sh
+bx remote add mini user@mac-mini.ts.net
+bx remote default mini
+bx start dev --cpus 12 --memory 16384 --docker
+bx import dev .
+bx run dev -- npm test
+bx forward dev 8080:3000    # private Unix-socket chain to localhost:8080
+```
+
+Override the default host per command with `bx --host local ...` or `BX_HOST=mini`.
+
 ## Connect an editor or another Mac
+
+`bx init` (and `bx ssh-config`) writes `Host bx-NAME` entries to `~/.ssh/config.d/boxcrane` and adds `Include config.d/boxcrane` to `~/.ssh/config`, so `ssh bx-dev` and Remote SSH editors work directly. You can also use a workspace's standalone config path:
 
 ```sh
 config="$(bx config dev)"
@@ -97,7 +139,7 @@ ssh -F "$config" dev
 scp -F "$config" ./input.txt dev:/tmp/
 ```
 
-Use the printed config path in a Remote SSH editor. The path stays the same when the port and host key change after reboot. Boxcrane pins the guest's public host key from the VM channel, creates a separate client key for each workspace and disables SSH agent forwarding. It never edits `~/.ssh/config`. The relay accepts eight simultaneous connections per machine.
+The path stays the same when the port and host key change after reboot. Boxcrane pins the guest's public host key from the VM channel, creates a separate client key for each workspace, and disables SSH agent forwarding. The relay accepts eight simultaneous connections per machine.
 
 If this Mac is already reachable by SSH under an alias such as `studio`, run these from another Mac. They reuse that connection without publishing the guest's SSH server.
 
