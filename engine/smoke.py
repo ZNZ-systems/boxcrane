@@ -631,6 +631,23 @@ class Linux(unittest.TestCase):
         self.assertEqual(wrong, [])
         self.assertGreater(len(whole), 40)
 
+    def test_unread_small_input(self):
+        # Linux receives into large buffers. A small message must not hold a whole one
+        # until the program reads it: these would take about 80 MB.
+        p = self.start("-i", "--memory", "512", "--", "sh", "-c",
+                       "kb() { sed -n 's/^MemFree: *\\([0-9]*\\).*/\\1/p' /proc/meminfo; }; a=$(kb); echo ready; "
+                       "sleep 1; echo $((a - $(kb))); sha256sum", stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.assertEqual(p.stdout.readline(), b"ready\n")
+        data = os.urandom(240_000)
+        for at in range(0, len(data), 200):
+            p.stdin.write(data[at:at + 200])
+            p.stdin.flush()
+            time.sleep(.0001)
+        self.assertLess(int(p.stdout.readline()), 16_384)
+        p.stdin.close()
+        self.assertEqual(p.stdout.read().split()[0].decode(), hashlib.sha256(data).hexdigest())
+        self.assertEqual(p.wait(timeout=5), 0)
+
     def test_network_address(self):
         # Every new MAC takes one of macOS's 253 addresses for an hour.
         show = ("--net", "--memory", "256", "--", "cat", "/sys/class/net/eth0/address")
