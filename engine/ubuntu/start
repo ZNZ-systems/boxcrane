@@ -43,15 +43,50 @@ Subsystem sftp internal-sftp
 CONFIG
 /usr/sbin/sshd -D -e -f /run/boxcrane/sshd_config </dev/null >/dev/null 2>/var/log/boxcrane-ssh.log &
 sshd=$!
+docker_log=/var/log/boxcrane-docker.log
+docker_holder= docker_pid=
+# Docker's socket is there from the start, but dockerd starts with its first client.
+# engine/guest/docker.blood holds the socket. That is the program in /proc/1/exe.
+start_docker() {
+  local when=later i
+  local containers=(/var/lib/docker/containers/*/)
+  : >"$docker_log"
+  # Containers that restart by themselves need dockerd now. So do Swarm services, and
+  # everything that does not clearly say no.
+  if [[ -e /var/lib/docker/swarm/docker-state.json ]] || { [[ -e ${containers[0]} ]] &&
+      [[ -n $(grep -LE '"RestartPolicy":\{"Name":"(no)?"' "${containers[@]/%/hostconfig.json}" 2>&1) ]]; }; then
+    when=now
+  fi
+  # With these settings dockerd must make the socket itself, or keeps containers elsewhere.
+  if ! grep -qsE '"(hosts|group|data-root)"' /etc/docker/daemon.json; then
+    (exec -a docker-socket /proc/1/exe "$when" "$(type -P dockerd)" -H fd://) </dev/null >>"$docker_log" 2>&1 &
+    docker_holder=$!
+    for i in {1..200}; do
+      [[ ! -S /run/docker.sock ]] && kill -0 "$docker_holder" || break
+      sleep .005
+    done
+  fi
+  if [[ -S /run/docker.sock ]]; then
+    chgrp docker /run/docker.sock
+  else
+    [[ -z $docker_holder ]] || kill -KILL "$docker_holder"
+    docker_holder= when=now
+    dockerd </dev/null >>"$docker_log" 2>&1 &
+    docker_pid=$!
+    for i in {1..1500}; do
+      [[ ! -S /run/docker.sock ]] && kill -0 "$docker_pid" || break
+      ! grep -q 'API listen on' "$docker_log" || return 0  # only over TCP
+      sleep .01
+    done
+  fi
+  # dockerd answers once those containers run again.
+  [[ $when == later ]] || /proc/1/exe ask ||
+    echo "boxcrane: Docker does not answer: $(tail -n 1 "$docker_log"). See $docker_log in the workspace." >&2
+}
 if [[ $3 == docker ]]; then
-  dockerd </dev/null > /var/log/boxcrane-docker.log 2>&1 &
-  docker_pid=$!
-  for i in {1..150}; do
-    if docker info >/dev/null 2>&1; then break; fi
-    kill -0 "$docker_pid" || { tail /var/log/boxcrane-docker.log >&2; exit 1; }
-    sleep 0.1
-  done
-  docker info >/dev/null
+  set +e
+  start_docker
+  set -e
 fi
 for i in {1..250}; do
   [[ -e /run/boxcrane/sshd.pid ]] && break
@@ -148,8 +183,7 @@ PYTHON
 # Nothing of Docker may outlive this, or the disk cannot be made read-only.
 stop_docker() {
   local tasks=/run/docker/containerd/daemon/io.containerd.runtime.v2.task/moby
-  local log=/var/log/boxcrane-docker.log
-  local dockerd containerd pid id i config alone= helper= ready limit=25
+  local dockerd= containerd pid id i config alone= helper= ready limit=25
   local -A live
   containers() {
     local file
@@ -163,9 +197,18 @@ stop_docker() {
       fi
     done
   }
-  # Someone may have restarted dockerd by hand.
-  dockerd=$(</run/docker.pid)
-  [[ -n $dockerd && $(</proc/"$dockerd"/comm) == dockerd ]] || dockerd=${docker_pid:-none}
+  if [[ -n $docker_holder ]]; then
+    # Nothing may start dockerd from here on. While stopped, the holder cannot fork.
+    kill -STOP "$docker_holder"
+    dockerd=$(pgrep -P "$docker_holder")
+    kill -KILL "$docker_holder"
+  fi
+  dockerd=${dockerd:-$docker_pid}
+  if [[ -z $dockerd || ! -d /proc/$dockerd ]]; then
+    # Someone may have started dockerd by hand.
+    dockerd=$(</run/docker.pid)
+    [[ -n $dockerd && $(</proc/"$dockerd"/comm) == dockerd ]] || dockerd=none
+  fi
   containerd=$(</run/docker/containerd/containerd.pid)
   if [[ -n $containerd && ! -d /proc/$containerd ]]; then
     # Without its containerd, dockerd can only kill the containers, after 12 s.
@@ -189,10 +232,11 @@ stop_docker() {
   while sleep .005; do
     containers
     if [[ -d /proc/$dockerd ]]; then
+      [[ -n $containerd ]] || containerd=$(</run/docker/containerd/containerd.pid)
       # At the end, dockerd looks only once per second whether its containerd has ended.
       # It has closed all its files by then, so there is nothing left to wait for.
-      if (( SECONDS >= limit )) || { [[ $dockerd == "${docker_pid:-}" && -n $containerd && ! -d /proc/$containerd ]] &&
-          grep -q 'Daemon shutdown complete' "$log"; }; then
+      if (( SECONDS >= limit )) || { [[ -n $containerd && ! -d /proc/$containerd && /proc/$dockerd/fd/2 -ef $docker_log ]] &&
+          [[ $(grep -E 'Starting up|Daemon shutdown complete' "$docker_log" | tail -n 1) == *complete* ]]; }; then
         kill -KILL "$dockerd"
       fi
     elif (( ! ${#live[@]} )); then
@@ -224,7 +268,7 @@ stop_docker() {
     done
   fi
 }
-if [[ -n ${docker_pid:-} || -e /run/docker.pid ]]; then
+if [[ $3 == docker || -e /run/docker.pid ]]; then
   (set +eu; stop_docker) &>/dev/null || true
 fi
 # Give processes time to finish writing before the disk is remounted.
