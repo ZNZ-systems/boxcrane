@@ -366,7 +366,7 @@ priv fn start_vm(request: SandboxRequest, mounts: Mounts, ttl_ms: u64, owner: st
         let name = if request.name.is_empty() { random_name(attempt)? } else { request.name.clone() }
         let args: Vec<str> = ["run", "--detach", "--rm", "--name", name.clone()]
         args.append_cloned(options)
-        if (try ask(Call { args })) is .Err(f) {
+        if (try ask(Call { args, timeout_ms: IMAGE_MS })) is .Err(f) {
             // A name already in use is not ours to clean up. A made up one is worth
             // another try.
             if f.message.contains("exists") {
@@ -376,6 +376,7 @@ priv fn start_vm(request: SandboxRequest, mounts: Mounts, ttl_ms: u64, owner: st
             // Interrupted halfway, the CLI leaves a container that never ran, and so
             // has no timer to remove it.
             discard(name)
+            if f.code == "timeout" { fail Failure { hint: "A large image can take longer than this to download. Get it first with: container image pull $image", ..f.clone() } }
             fail f.clone()
         }
         return Sandbox {
@@ -391,7 +392,7 @@ priv fn start_vm(request: SandboxRequest, mounts: Mounts, ttl_ms: u64, owner: st
 priv fn discard(name: str) needs { Cli, Halt, std.sys.Clock } {
     for _ in 0..3 {
         let call = Call { args: ["delete", "--force", name.clone()], timeout_ms: 7000, finish: true }
-        if (try Cli.run(call)) is .Ok(ran) && ran.code == 0 { return }
+        if (try Cli.run(call)) is .Ok(ran) && ran.code == 0 || Halt.over() { return }
         std.sys.Clock.sleep(std.time.millis(300))
     }
 }
@@ -607,8 +608,10 @@ pub fn delete_named_sandboxes(names: Vec<str>) needs { Cli, Halt, std.sys.Clock 
 pub fn write_file(name: str, path: str, move content: Input) needs { Cli, Halt, std.sys.Clock } fails { Failure } {
     if !path.starts_with("/") { fail invalid("the path must be absolute, not \"$path\"") }
     running_sandbox(name)?
+    // What comes through a pipe takes as long as whoever writes to it.
+    let timeout_ms = if content is .Ours { 0 } else { WORK_MS }
     let _ = ask(Call {
-        args: ["exec", "--interactive", name.clone(), "/bin/sh", "-c", "mkdir -p \"$$(dirname \"$$1\")\" && cat > \"$$1\"", "sh", path.clone()],
+        timeout_ms, args: ["exec", "--interactive", name.clone(), "/bin/sh", "-c", "mkdir -p \"$$(dirname \"$$1\")\" && cat > \"$$1\"", "sh", path.clone()],
         input: move content,
     })?
 }
@@ -618,11 +621,14 @@ pub struct FileText {
     pub truncated: bool
 }
 
+/// More than any answer can hold. It keeps sums with a made up limit in range.
+const MAX_READ: u64 = 1 << 40
+
 /// A file from a sandbox, up to `limit` bytes of it.
 pub fn read_file(name: str, path: str, limit: u64) -> FileText needs { Cli, Halt, std.sys.Clock } fails { Failure } {
     running_sandbox(name)?
-    let most = if limit == 0 { 65_536 } else { limit }
-    let ran = ask(Call { args: ["exec", name.clone(), "head", "-c", "${most + 1}", "--", path.clone()], keep: 2 * most + 2 })?
+    let most = if limit == 0 { 65_536 } else { std.num.min(limit, MAX_READ) }
+    let ran = ask(Call { args: ["exec", name.clone(), "head", "-c", "${most + 1}", "--", path.clone()], keep: 2 * most + 2, timeout_ms: WORK_MS })?
     if ran.out.len() <= most { return FileText { content: ran.out.clone(), truncated: false } }
     FileText { content: ran.out[0..ran.out.floor_char_boundary(most)].clone(), truncated: true }
 }
@@ -643,6 +649,6 @@ pub fn snapshot_sandbox(name: str, image: str) -> str needs { Cli, Halt, std.sys
     if Cli.run(Call { args: ["image", "inspect", target.clone()], timeout_ms: QUICK_MS })?.code == 0 {
         fail invalid("there already is an image called $target", "Pick another name")
     }
-    let _ = ask(Call { args: ["commit", name.clone(), target.clone()] })?
+    let _ = ask(Call { args: ["commit", name.clone(), target.clone()], timeout_ms: IMAGE_MS })?
     target
 }

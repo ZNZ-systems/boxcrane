@@ -34,7 +34,12 @@ pub fn Failure.exit(f: Failure) -> u8 {
 
 /// Whether whoever is waiting for the answer has given up: Ctrl-C, or an agent
 /// that cancelled its call.
-pub shareable service Halt default Halt.Never { fn asked() -> bool; }
+pub shareable service Halt default Halt.Never {
+    fn asked() -> bool;
+    /// Whether even clean-up has to end now, because whoever stops this process will
+    /// not wait any longer.
+    fn over() -> bool { false }
+}
 
 pub layer Halt.Never: Halt { fn asked() -> bool { false } }
 
@@ -54,6 +59,8 @@ pub struct Slip {
 pub struct Desk {
     pub last: u64 = 0
     pub slips: Vec<Slip> = []
+    /// When clean-up has to end too, on the monotonic clock.
+    pub over_at: u64 = std.u64.MAX
 }
 
 pub fn Desk.open(mut d: Desk, move slip: Slip) -> u64 {
@@ -68,8 +75,12 @@ pub fn Desk.halted(d: Desk, seq: u64) -> bool {
     true
 }
 
-pub layer Halt.On(move desk: Shared<Mutex<Desk>>, seq: u64): Halt {
+pub layer Halt.On(move desk: Shared<Mutex<Desk>>, seq: u64): Halt needs { std.sys.Clock } {
     fn asked() -> bool { desk.with_mutex { mut d => d.halted(seq) } }
+    fn over() -> bool {
+        let at = desk.with_mutex { mut d => d.over_at }
+        at != std.u64.MAX && std.sys.Clock.now() >= at
+    }
 }
 
 /// What a command reads.
@@ -89,7 +100,7 @@ pub struct Call {
     pub keep: u64 = 64_000_000
     /// 0 means as long as it takes.
     pub timeout_ms: u64 = 0
-    /// Clean-up. It runs to its end even when nobody waits any more.
+    /// Clean-up. It runs on when nobody waits any more, until `Halt.over`.
     pub finish: bool = false
 }
 
@@ -114,7 +125,7 @@ pub shareable service Cli default Cli.Live {
 
 /// Runs one command for as long as somebody waits for it.
 pub fn Cli.run(call: Call) -> Ran needs { Cli, Halt } fails { Failure } {
-    Cli.start(call, { => Halt.asked() })?
+    Cli.start(call, { => if call.finish { Halt.over() } else { Halt.asked() } })?
 }
 
 /// Output of which only the start and the end are kept, however much there is.
@@ -241,7 +252,7 @@ priv enum Ended { Itself, TimedOut, Halted }
 
 /// Follows a child until it ends, its time is up, or nobody waits any more.
 priv fn follow(mut child: std.sys.IoChild, call: Call, mut out: Clip, mut err: Clip, halted: () -> bool) -> Ended needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let limit = if call.timeout_ms == 0 { std.u64.MAX } else { std.sys.Clock.now() + call.timeout_ms * 1_000_000 }
+    let limit = if call.timeout_ms == 0 { std.u64.MAX } else { std.sys.Clock.now().saturating_add(call.timeout_ms.saturating_mul(1_000_000)) }
     let in_bytes: [u8] = match call.input { .Text { text } => text, _ => b"" }
     let in_open = call.input is .Text(_)
     let in_pos: u64 = 0
@@ -253,12 +264,12 @@ priv fn follow(mut child: std.sys.IoChild, call: Call, mut out: Clip, mut err: C
     let out_open = !call.pass
     let err_open = !call.pass
     loop {
-        if !call.finish && halted() { return .Halted }
+        if halted() { return .Halted }
         let now = std.sys.Clock.now()
         if now >= limit { return .TimedOut }
         if in_open {
             while in_pos < in_bytes.len {
-                if !call.finish && halted() { return .Halted }
+                if halted() { return .Halted }
                 if std.sys.Clock.now() >= limit { return .TimedOut }
                 let wrote: Option<u64> = try {
                     .Some(child.write_some(in_bytes[in_pos..in_bytes.len])?)
@@ -475,13 +486,22 @@ pub fn complaint(text: str) -> Failure {
 pub fn ask(call: Call) -> Ran needs { Cli, Halt } fails { Failure } {
     let ran = Cli.run(call)?
     if ran.halted { fail Failure { code: "failed", message: "cancelled" } }
-    if ran.timed_out { fail Failure { code: "timeout", message: "timed out" } }
+    if ran.timed_out {
+        fail Failure {
+            code: "timeout", message: "container ${call.args[0]} did not finish within ${duration(call.timeout_ms)}",
+            hint: "If everything is this slow, look at: container system status",
+        }
+    }
     if ran.code != 0 { fail complaint(ran.err) }
     ran
 }
 
 /// For questions that Apple's CLI answers at once.
 pub const QUICK_MS: u64 = 30_000
+/// For work on what is already here: a big file, or a program that is slow to stop.
+pub const WORK_MS: u64 = 600_000
+/// For what may download or save a whole image.
+pub const IMAGE_MS: u64 = 1_800_000
 
 /// Asks the CLI something it answers in JSON.
 pub fn ask_json<T: std.Json>(move args: Vec<str>) -> T needs { Cli, Halt } fails { Failure } {
