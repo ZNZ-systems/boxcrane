@@ -149,6 +149,8 @@ scp -F "$config" ./input.txt dev:/tmp/
 
 The path stays the same when the port and host key change after reboot. The Mac makes a new host key for each boot, hands it to the guest over the VM channel and pins its public half. Boxcrane also creates a separate client key for each workspace, and disables SSH agent forwarding. About 300 commands can run in a workspace at once: 250 share one SSH connection, the others log in by themselves, and the relay takes 64 connections.
 
+`forward` does not use SSH. The process that owns the VM listens on `127.0.0.1` and closes the port when the command ends. `bx forward dev --list` shows the running forwards of a workspace, `bx forward dev --stop 8080` ends one that runs in the background. All forwards of a workspace together take 96 connections at once, further ones wait. After 16 forwards, and in workspaces that an older version started, `forward` goes through SSH as before.
+
 If this Mac is already reachable by SSH under an alias such as `studio`, run these from another Mac. They reuse that connection without publishing the guest's SSH server.
 
 ```sh

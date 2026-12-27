@@ -119,7 +119,7 @@ priv fn accept_clients(
         loop {
             match try Mac.accept(listener, .None, .None) {
                 .Ok(fd) => { client = fd; break },
-                .Err(e) => if e.code != std.os.EINTR { break },
+                .Err(e) => if e.code != std.os.EINTR && !passing(e.code) { break },
             }
         }
         if client < 0 {
@@ -129,7 +129,7 @@ priv fn accept_clients(
         }
         let cached = pop_peer(idle_r, cap_w)
         let worker = Mac.queue(c"boxcrane.forward", .Some(qos))
-        let work = Mac.once() { serve_client(vm, queue, client, cached, size, idle_w, cap_r, cap_w, slots_w) }
+        let work = Mac.once() { serve_client(vm, queue, client, cached, size, idle_w, cap_r, cap_w, slots_w, 0, -1) }
         Mac.submit(worker, work)
         objc.once_block_release(move work)
         Mac.release(worker)
@@ -138,7 +138,7 @@ priv fn accept_clients(
 
 priv fn serve_client(
     vm: Obj, queue: Obj, client: i32, initial_peer: i32, wanted: u8,
-    idle_w: i32, cap_r: i32, cap_w: i32, slots_w: i32,
+    idle_w: i32, cap_r: i32, cap_w: i32, slots_w: i32, port: u16, stop: i32,
 ) needs { Mac, objc.BlockRuntime, std.sys.Stdio, wire.Sockets } {
     defer {
         let tok: [u8; 1] = [0]
@@ -162,11 +162,11 @@ priv fn serve_client(
         if peer < 0 { let _ = Mac.close(client); return }
     }
     let size = wanted
-    let said = greet(peer, size)
-    if said == 0 && from_pool {
+    let said = greet(peer, size, port, stop)
+    if said == 0 && from_pool && !over(stop) {
         let _ = Mac.close(peer)
         peer = open_peer(vm, queue)
-        said = greet(peer, size)
+        said = greet(peer, size, port, stop)
     }
     if said == 0 && peer >= 0 && size == wire.WIDE {
         // The guest's program is older than WIDE.
@@ -180,12 +180,36 @@ priv fn serve_client(
         if said == wire.REFUSED { return_peer(peer, idle_w, cap_r, cap_w) } else if peer >= 0 { let _ = Mac.close(peer) }
         return
     }
-    if wire.relay(client, peer, size) {
+    if wire.relay(client, peer, size, stop) {
         return_peer(peer, idle_w, cap_r, cap_w)
     } else {
         let _ = Mac.close(peer)
     }
 }
 
-/// The guest's answer: `size`, REFUSED, or 0 if it hung up.
-priv fn greet(peer: i32, size: u8) -> u8 needs { wire.Sockets } { if peer >= 0 && wire.start(peer, size) { wire.started(peer) } else { 0 } }
+/// The guest's answer: `size`, REFUSED, or 0 if it hung up or the forward has ended. The
+/// guest answers once its server has taken the call, which can take a while.
+priv fn greet(peer: i32, size: u8, port: u16 = 0, stop: i32 = -1) -> u8 needs { wire.Sockets } {
+    if peer < 0 || !wire.start(peer, size, port) { return 0 }
+    loop {
+        let fds: [u64; 2] = [watch(peer), if stop < 0 { 0xFFFF_FFFF } else { watch(stop) }]
+        match try wire.Sockets.poll_mac(mut fds, 2, -1) {
+            .Ok(_) => return if stop >= 0 && fds[1] >> 48 != 0 { 0 } else { wire.started(peer) },
+            .Err(e) => if e.code != std.os.EINTR { return 0 },
+        }
+    }
+}
+
+/// Whether the forward has ended.
+priv fn over(stop: i32) -> bool needs { wire.Sockets } {
+    if stop < 0 { return false }
+    let fds: [u64; 1] = [watch(stop)]
+    (try wire.Sockets.poll_mac(mut fds, 1, 0)) is .Ok(n) && n > 0
+}
+
+/// Errors of accept that say nothing about the listener: the caller has left already,
+/// or this process or the Mac is out of descriptors for the moment. Waits a little.
+priv fn passing(code: i32) -> bool needs { Mac } {
+    if code == std.os.EMFILE || code == std.os.ENFILE { let none: [u64; 0] = []; let _ = Mac.poll(mut none, 0, 20); return true }
+    code == std.os.ECONNABORTED || code == std.os.EAGAIN
+}

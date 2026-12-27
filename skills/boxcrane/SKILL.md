@@ -35,7 +35,7 @@ bx run task-1 -- bash -lc 'pwd && git diff --check'
 
 Use the project's own install and test commands in the guest. Report real exit codes. The guest is arm64, has outbound networking and passwordless sudo, and runs without systemd. Keep Mac credentials out of it.
 
-For persistent work use guest tmux. To reach a service on guest port 3000, keep `bx forward task-1 8080:3000` running on the Mac and verify `http://127.0.0.1:8080`. Close your tunnel when done unless the user needs it. For an interactive handoff offer `bx shell task-1`. Only use `bx agent task-1` when the user wants a separate interactive Codex session with guest authentication.
+For persistent work use guest tmux. To reach a service on guest port 3000, keep `bx forward task-1 8080:3000` running on the Mac and verify `http://127.0.0.1:8080`. End it when done with `bx forward task-1 --stop 8080`, unless the user needs it. `--list` shows what runs. For an interactive handoff offer `bx shell task-1`. Only use `bx agent task-1` when the user wants a separate interactive Codex session with guest authentication.
 
 ## Return the work
 

@@ -315,7 +315,7 @@ for cid in (1, 2, 3, 0xffffffff):  # loopback, the Mac, this VM, any
         self.assertNotEqual((folder / "known_hosts").read_text(), host_key)
         self.guest("sh", "-c", "cat /proc/*/cmdline /proc/*/environ /run/boxcrane/* 2>/dev/null | grep -aq 'OPENSSH PRIVAT[E]'", code=1)
         for file in folder.iterdir():
-            if file.name not in ("identity", "root.img"):
+            if file.is_file() and file.name not in ("identity", "root.img"):
                 self.assertNotIn(b"PRIVATE", file.read_bytes(), file)
         m("stop", "dev")
 
@@ -329,6 +329,152 @@ for cid in (1, 2, 3, 0xffffffff):  # loopback, the Mac, this VM, any
         self.shutdown()
         m("start", "dev", code=125)
         self.assertIn(b"dev  stopped", m("list"))
+
+    def test_forward_command(self):
+        """The process of the VM passes the data on. The command only keeps the port open."""
+        self.machine("start", "dev", "--memory", "2048")
+        self.guest("sh", "-c", "cat > echo.py", data=b"""import socket, socketserver, threading
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        while data := self.request.recv(65536):
+            self.request.sendall(data)
+class Six(socketserver.ThreadingTCPServer):
+    address_family = socket.AF_INET6
+threading.Thread(target=Six(("::1", 7006), Handler).serve_forever).start()
+socketserver.ThreadingTCPServer(("127.0.0.1", 7004), Handler).serve_forever()
+""")
+        self.guest("tmux", "new", "-d", "python3 echo.py")
+        self.guest("sh", "-c", "until grep -q ':1B5C ' /proc/net/tcp; do sleep .05; done")
+        ports, commands = [], []
+
+        def forward(guest_port=7004):
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                ports.append(sock.getsockname()[1])
+            p = subprocess.Popen([BOX, "machine", "forward", "dev", f"{ports[-1]}:{guest_port}"], env=self.env,
+                                 stderr=subprocess.PIPE)
+            self.addCleanup(p.stderr.close)
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+            commands.append(p)
+            for _ in range(100):
+                with contextlib.suppress(OSError):
+                    s = socket.create_connection(("127.0.0.1", ports[-1]), timeout=5)
+                    self.addCleanup(s.close)
+                    echo(s)
+                    return p, s
+                time.sleep(.05)
+            self.fail("no answer from Linux")
+
+        def echo(s):
+            s.sendall(b"hello")
+            self.assertEqual(s.recv(5, socket.MSG_WAITALL), b"hello")
+
+        def uses_ssh(p):
+            return subprocess.run(["/bin/ps", "-o", "comm=", "-p", str(p.pid)], capture_output=True,
+                                  text=True, check=True).stdout.strip().endswith("ssh")
+
+        p, s = forward(7006)  # SSH reaches only servers on 127.0.0.1.
+        self.assertFalse(uses_ssh(p))
+        self.machine("forward", "dev", f"{ports[-1]}:7004", code=125)
+        p.send_signal(signal.SIGSTOP)
+        echo(s)
+        self.assertEqual(self.guest("echo", "hi"), b"hi\n")
+        p.kill()
+        p.wait(timeout=5)
+        self.assertEqual(s.recv(1), b"")
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", ports[-1]), timeout=1)
+
+        # A VM has 16 places. More forwards, and VMs of older versions, use SSH.
+        streams = [forward()[1] for _ in range(17)]
+        self.assertEqual([uses_ssh(p) for p in commands[1:]], [False] * 16 + [True])
+        for s in streams:
+            echo(s)
+
+        # Whoever started them, they can be found and ended, also over SSH or while paused.
+        self.machine("forward", "dev", f"{ports[1]}:7006", code=None)  # By SSH, all places are taken.
+        lines = [f"127.0.0.1:{port} -> 7004" for port in ports[1:17]] + [f"127.0.0.1:{ports[17]} -> 7004  over SSH"]
+        listed = self.machine("forward", "dev", "--list").decode().splitlines()
+        self.assertEqual(sorted(listed), sorted(lines))
+        commands[1].send_signal(signal.SIGSTOP)
+        for i in (1, 2, 17):
+            self.machine("forward", "dev", "--stop", str(ports[i]))
+            with socket.socket() as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("127.0.0.1", ports[i]))
+            commands[i].wait(timeout=5)
+            self.machine("forward", "dev", "--stop", str(ports[i]), code=125)
+        self.assertEqual(len(self.machine("forward", "dev", "--list").splitlines()), 14)
+        for p in commands[1:]:
+            p.kill()
+            p.wait(timeout=5)
+        self.assertEqual(self.machine("forward", "dev", "--list"), b"")
+        door = Path(self.machine("config", "dev").decode().strip()).with_name("forward.sock")
+        door.rename(door.with_name("away"))
+        self.assertTrue(uses_ssh(forward()[0]))
+        door.with_name("away").rename(door)
+        p, s = forward()
+        self.assertFalse(uses_ssh(p))
+        self.machine("stop", "dev")
+        self.assertEqual(p.wait(timeout=5), 125)
+        self.assertIn(b"dev has stopped", p.stderr.read())
+
+    def test_forward_to_hung_server(self):
+        """A server that takes no calls must not hold up other forwards. Its clients end with its forward."""
+        self.machine("start", "dev", "--memory", "2048")
+        self.guest("sh", "-c", "cat > hung.py", data=b"""import socket, socketserver, threading
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.sendall(self.request.recv(5))
+hung = socket.create_server(("127.0.0.1", 7100), backlog=0)
+calls = [socket.socket() for _ in range(4)]
+for c in calls:  # The queue is full after one or two. Linux drops the others without a word.
+    c.setblocking(False)
+    c.connect_ex(("127.0.0.1", 7100))
+socketserver.ThreadingTCPServer(("127.0.0.1", 7004), Handler).serve_forever()
+""")
+        self.guest("tmux", "new", "-d", "python3 hung.py")
+        self.guest("sh", "-c", "until grep -q ':1B5C ' /proc/net/tcp; do sleep .05; done")
+
+        def works(port):
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                s.sendall(b"hello")
+                self.assertEqual(s.recv(5, socket.MSG_WAITALL), b"hello")
+
+        with self.forward(7004) as good:
+            with self.forward(7100) as hung:
+                clients = [socket.create_connection(("127.0.0.1", hung), timeout=5) for _ in range(110)]
+                time.sleep(.5)
+                works(good)
+            for s in clients:
+                with s, contextlib.suppress(ConnectionResetError):
+                    self.assertEqual(s.recv(1), b"")
+            works(good)
+
+    def test_forward_guest_panic(self):
+        """The process of a crashed VM stays for two seconds, see linger(). Its forwards must not."""
+        self.machine("start", "dev", "--cpus", "1", "--memory", "512")
+        self.guest("tmux", "new", "-d", "python3 -m http.server 8888 --bind 127.0.0.1")
+        self.guest("sh", "-c", "until grep -q ':22B8 ' /proc/net/tcp; do sleep .05; done")
+        host = int(subprocess.check_output(["pgrep", "-f", f"^{BOX}-vm --serve start dev"]).split()[0])
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        with subprocess.Popen([BOX, "machine", "forward", "dev", f"{port}:8888"], env=self.env, stderr=subprocess.PIPE) as p:
+            self.addCleanup(p.kill)
+            self.assertIn(b"Forwarding", p.stderr.readline())
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                self.guest("sudo", "sh", "-c", PANIC, code=255)
+                self.assertEqual(p.wait(timeout=1), 125)
+                self.assertIn(b"dev has stopped", p.stderr.read())
+                s.settimeout(1)
+                with contextlib.suppress(ConnectionResetError):
+                    self.assertEqual(s.recv(1), b"")
+            with socket.socket() as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("127.0.0.1", port))
+            os.kill(host, 0)  # That was during the two seconds.
 
     def test_waits_for_others_to_let_go(self):
         m = self.machine
