@@ -1,0 +1,120 @@
+/// `bx exec` and `bx run` without SSH. This is the command on the Mac. See
+/// engine/wire/commands.blood for what it says to the server in the guest, and
+/// forward.blood for the socket and the way there.
+namespace engine
+
+/// How long the server may take to say that it is there. A frozen one must not hang
+/// every call. SSH has its own way to it, and nothing has run yet.
+const ANSWER_LIMIT: i32 = 1000
+
+/// Runs `line` in the user's shell and answers its exit code. None if SSH has to do it.
+/// Then nothing of the command has run.
+pub fn run_direct(dir: str, name: str, line: str) -> Option<u8> needs { Mac, objc.BlockRuntime, std.sys.Fs, wire.Sockets } {
+    if line.len() > wire.LINE_LIMIT { return .None }
+    let call = Mac.socket(1, 1, 0)
+    if call < 0 { return .None }
+    if !answers(call, dir) { let _ = Mac.close(call); return .None }
+    let ears: [i32; 2] = [-1, -1]
+    if Mac.pipe(mut ears) != 0 { let _ = Mac.close(call); return .None }
+    let hear = ears[0]
+    let tell = ears[1]
+    // From here on there is no way back to SSH.
+    let code = try {
+        send(call, "R", line)?
+        let task = Mac.once() { type_in(call, hear) }
+        Mac.submit(Mac.queue(c"boxcrane.stdin", .Some(Mac.queue_attr_qos(.None, 0x21, 0))), task)
+        objc.once_block_release(move task)
+        listen_to(call, tell)?
+    } catch {
+        Failure { .. } => {
+            // After a crash of Linux the log has the reason. It is written before anyone is cut off.
+            let what = if active(dir) { "lost the connection to $name" } else { "$name has stopped" }
+            complain("$what. ${last_words(dir)}".trim())
+            255
+        },
+    }
+    .Some(code)
+}
+
+/// A command names no ports where a forward does.
+priv fn answers(call: i32, dir: str) -> bool needs { Mac } { says(call, dir, [0, 0, 0, 0], wire.HERE) }
+
+/// Whether the answer to `request` is `want`.
+priv fn says(call: i32, dir: str, request: [u8; 4], want: u8) -> bool needs { Mac } {
+    let _ = Mac.option(call, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
+    let _ = Mac.option(call, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [262144], 4)
+    let addr = door(dir)
+    if Mac.connect_to(call, addr.view_of(), 106) != 0 || Mac.write(call, request, 4) != 4 { return false }
+    let fds: [u64; 1] = [watch(call)]
+    let word: [u8; 1] = [0]
+    Mac.poll(mut fds, 1, ANSWER_LIMIT) == 1 && Mac.read(call, mut word, 1) == 1 && word[0] == want
+}
+
+priv fn complain(text: str) needs { Mac } { let _ = put(2, std.bytes.of_str("boxcrane: $text\n")) }
+
+/// Passes on what the command prints until it has ended.
+priv fn listen_to(call: i32, tell: i32) -> u8 needs { Mac } fails { Failure } {
+    // What stopped the writing to each of the two. Nothing more goes there then.
+    let out: i32 = 0
+    let err: i32 = 0
+    loop {
+        let head = read_exactly(call, 5)?
+        let len = head[1].to_u64() | (head[2].to_u64() << 8) | (head[3].to_u64() << 16) | (head[4].to_u64() << 24)
+        if len > wire.FRAME { fail Failure { message: "oversized frame" } }
+        let data = read_exactly(call, len)?
+        match head[0] {
+            'O' => if out == 0 {
+                out = put(1, data)
+                if out == std.os.EPIPE {
+                    // As in `bx exec ... | head`. The command notices when it writes again, and
+                    // this call goes on until it ends.
+                    let _ = Mac.write(tell, "X", 1)
+                } else if out != 0 { complain(unwritten(out)) } // the command shall finish its work
+            },
+            'E' => if err == 0 {
+                err = put(2, data)
+                if err != 0 && err != std.os.EPIPE { complain(unwritten(err)) }
+            },
+            'C' => { let _ = Mac.write(tell, data, len) },
+            'Q' => {
+                // Output is missing, although nobody has closed the pipe.
+                if out != 0 && out != std.os.EPIPE || err != 0 && err != std.os.EPIPE { return 125 }
+                let code = std.num.parse_u64(std.sys.decode_utf8_lossy(data)) ?? 255
+                return std.num.min(code, 255).to_u8()
+            },
+            _ => fail Failure { message: "unknown frame" },
+        }
+    }
+}
+
+/// Sends the input. Reading it can block for ever, and so can writing the output, so each
+/// has its own queue. Only this one writes to the guest. It ends with the process.
+priv fn type_in(call: i32, hear: i32) needs { Mac, wire.Sockets } {
+    let buffer = Vec.filled<u8>(wire.FRAME, 0)
+    let words: [u8; 64] = [0; 64]
+    let credit = wire.INPUT_WINDOW
+    let open = true
+    loop {
+        let fds: [u64; 2] = [watch(hear), if open && credit > 0 { watch(0) } else { 0xFFFF_FFFF }]
+        if Mac.poll(mut fds, 2, -1) < 0 { continue }
+        if fds[0] >> 48 != 0 {
+            let n = Mac.read(hear, mut words, 64)
+            for i in 0..(if n > 0 { n.to_u64() } else { 0 }) {
+                if words[i] == 'X' { send(call, "X", "") catch { Failure { .. } => return } } else { credit += wire.INPUT_BATCH }
+            }
+        }
+        if fds[1] >> 48 != 0 {
+            let most = std.num.min(credit, wire.FRAME)
+            let n = wire.Sockets.read(0, mut buffer.items.slice_mut(0, most), most) catch {
+                std.os.Errno { code } => if code == std.os.EINTR || code == std.os.EAGAIN { continue } else { 0 }
+            }
+            let frame = std.bytes.Bytes.with_capacity(n.to_u64() + 5)
+            frame.push_str("I")
+            frame.push_u32_le(n.to_u32())
+            frame.push_bytes(buffer.view_of()[0..n.to_u64()])
+            if !write_all(call, frame.view_of()) { return }
+            credit -= n.to_u64()
+            open = n > 0
+        }
+    }
+}

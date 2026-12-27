@@ -40,6 +40,7 @@ pub shareable extern service Sockets {
     fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
     fn read(fd: i32, @ptr mut buf: [u8], n: u64) -> i64 fails { std.os.Errno } = "read";
     fn send(fd: i32, @ptr buf: [u8], n: u64, flags: i32) -> i64 fails { std.os.Errno } = "send";
+    fn write(fd: i32, @ptr buf: [u8], n: u64) -> i64 = "write";
     fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
     fn close(fd: i32) -> i32 = "close";
 }
@@ -354,8 +355,16 @@ priv fn watch(fd: i32, read: bool, write: bool) -> u64 {
 /// Owns tcp. Uses a sliding credit window of the size named at the start over
 /// non-blocking sockets with in-band EOF framing so the VM socket can be reused
 /// cleanly across connections once both EOFs and all credits have drained.
-/// Ends early once `stop` is readable or closed.
-pub fn relay(tcp: i32, peer: i32, size: u8 = PLAIN, stop: i32 = -1) -> bool needs { Sockets } {
+/// Ends early once `stop` is readable or closed. Writes one byte to `leaving` when nothing
+/// more comes from tcp, since the other side may need a while to end too, or at the end.
+pub fn relay(tcp: i32, peer: i32, size: u8 = PLAIN, stop: i32 = -1, leaving: i32 = -1) -> bool needs { Sockets } {
+    let told = leaving < 0
+    let drained = pass_on(tcp, peer, size, stop, leaving, mut told)
+    if !told { let _ = Sockets.write(leaving, [0], 1) }
+    drained
+}
+
+priv fn pass_on(tcp: i32, peer: i32, size: u8, stop: i32, leaving: i32, mut told: bool) -> bool needs { Sockets } {
     let peer_flags = Sockets.fcntl(peer, std.os.F_GETFL, 0) catch {
         std.os.Errno { .. } => { let _ = Sockets.close(tcp); return false }
     }
@@ -412,6 +421,7 @@ pub fn relay(tcp: i32, peer: i32, size: u8 = PLAIN, stop: i32 = -1) -> bool need
         let unblocked = (prev_credit == 0 && st.send_credit > 0) || (prev_out > 128 && peer_out_len(st.peer_out) <= 128)
         if !st.up_eof_sent && st.send_credit > 0 && peer_out_len(st.peer_out) <= 128 && ((x & 17) != 0 || unblocked) {
             if !read_tcp(mut st, tcp, peer) { return false }
+            if st.up_eof_sent && !told { let _ = Sockets.write(leaving, [0], 1); told = true }
         }
     }
     true

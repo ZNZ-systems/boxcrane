@@ -77,6 +77,24 @@ bx run dev -- docker compose up -d
 bx forward dev 8080:3000
 ```
 
+A command started with `bx exec` or `bx run` ends when its client is gone, for example after Ctrl-C or a tool's time limit. Everything it started gets SIGTERM, and SIGKILL after 5 seconds, also what runs below `sudo`. Only what is detached stays, together with all that it started itself:
+
+- what you start with `nohup`, `setsid`, `tmux` or `docker run -d`, and daemons
+- a process whose input, output and errors all go to files or `/dev/null`. Shells give a background job `/dev/null` as input, so this is enough:
+
+```sh
+bx run dev -- sh -c 'npm run dev >dev.log 2>&1 &'
+```
+
+Two cases may surprise you:
+
+- `npm run dev 2>&1 | tee dev.log >/dev/null &` ends, because its output goes to a pipe. Write to the file directly, as above.
+- `make </dev/null >make.log 2>&1` stays, even in the foreground, because all three go elsewhere. Leave out `</dev/null` if it should end with its client.
+
+If you start several background jobs on one line of Bash, give each one `</dev/null`. Bash does that only for the first.
+
+A command that ends by itself never takes anything with it. Three kinds run on without their client: commands that have to go through SSH, for example because 64 others are running ([all cases](#connect-an-editor-or-another-mac)), commands with `bx --host`, and processes of root if `agent` may no longer use `sudo` without a password.
+
 Leave the last command running and visit http://127.0.0.1:8080 for a service listening on guest port 3000. Press Ctrl-C to close the tunnel. For a container, publish its service to the guest loopback interface. Docker Engine, Compose and Buildx run in Ubuntu. No Docker Desktop or Apple container daemon is needed for this workflow.
 
 With `--docker`, the Docker socket is there from the start, but `dockerd` starts when something first connects to it. Until then Docker takes about 4 MB of the Mac's memory, afterwards about 400 MB until the workspace stops. The first command waits about 0.2 seconds longer. Containers with a restart policy and Swarm services start `dockerd` together with the workspace, and so does an `/etc/docker/daemon.json` with `hosts`, `group` or `data-root`.
@@ -147,7 +165,9 @@ ssh -F "$config" dev
 scp -F "$config" ./input.txt dev:/tmp/
 ```
 
-The path stays the same when the port and host key change after reboot. The Mac makes a new host key for each boot, hands it to the guest over the VM channel and pins its public half. Boxcrane also creates a separate client key for each workspace, and disables SSH agent forwarding. About 300 commands can run in a workspace at once: 250 share one SSH connection, the others log in by themselves, and the relay takes 64 connections.
+The path stays the same when the port and host key change after reboot. The Mac makes a new host key for each boot, hands it to the guest over the VM channel and pins its public half. Boxcrane also creates a separate client key for each workspace, and disables SSH agent forwarding.
+
+`exec` and `run` do not use SSH either. The process that owns the VM passes them on to a small server in Linux, which runs as the same user, with the same groups, limits and environment as an SSH login. SSH takes over if that server does not answer within one second (two for calls without input), for calls beyond 64 at once, in workspaces that an older version started, and if one of these files exists, because only sshd understands them: `~/.pam_environment`, `~/.ssh/rc`, `/etc/ssh/sshrc`, `/etc/nologin`. It is always one or the other: no command runs twice. Up to 250 of the further calls share one SSH connection.
 
 `forward` does not use SSH. The process that owns the VM listens on `127.0.0.1` and closes the port when the command ends. `bx forward dev --list` shows the running forwards of a workspace, `bx forward dev --stop 8080` ends one that runs in the background. All forwards of a workspace together take 96 connections at once, further ones wait. After 16 forwards, and in workspaces that an older version started, `forward` goes through SSH as before.
 
