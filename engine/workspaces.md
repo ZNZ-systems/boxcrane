@@ -106,17 +106,19 @@ Review the contents before applying with `git apply /tmp/alternate.patch`. Keep 
 
 ## Share one VM across parallel agents (`bx ws`)
 
-To run several coding agents in parallel without paying per-VM RAM, page cache, or package-store overhead, use lightweight isolated workspaces inside one running VM:
+To run several coding agents in parallel without paying per-VM RAM, page cache, or package-store overhead, use several workspaces inside one running VM:
 
 ```sh
 bx ws import dev agent-a .
 bx ws fork dev agent-a agent-b              # instant copy, 0 MB extra VM RAM
 bx ws exec dev agent-a -- npm test
-bx ws exec dev agent-b --isolated -- make   # private Linux user+mount ns & /tmp
+bx ws exec dev agent-b --isolated -- make   # hides the other workspaces and their processes
 bx ws diff dev agent-b | git apply --check
 bx ws list dev --json
 bx ws rm dev agent-b --yes
 ```
+
+With `--isolated` the command sees only its own workspace, its own processes and its own `/tmp`. Other workspaces and `~/project` are hidden. It runs as `agent`, and `sudo` does not work inside. The rest of the home folder, network ports and Docker stay shared. This prevents accidents between agents, but it is not a security boundary. See [what `--isolated` does](../docs/workspaces.md#what---isolated-does).
 
 Use `bx fork` + `bx start` when you want full kernel/disk VM isolation; use `bx ws` when parallel agents can share one kernel, Linux page cache, pnpm/cargo store, and Docker daemon.
 
