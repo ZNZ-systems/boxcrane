@@ -10,6 +10,9 @@
 ///                    E  bytes of its standard error
 ///                    F  guest failure, discard the working disk
 ///                    Q  how it ended: its exit code, as text
+///
+/// O and E stop when `window` bytes of them are on their way, until the Mac says on
+/// a second socket that it has passed some on. See wire.CREDIT.
 namespace guest
 
 const PORT: u32 = 1024
@@ -146,13 +149,42 @@ pub fn send(fd: i32, kind: str, data: [u8]) needs { Linux } fails { Broken } {
     }
 }
 
-priv fn serve(fd: i32) needs { wire.Sockets, std.sys.Fs, Linux, std.sys.ProcSys, Pty, std.sys.Process, std.sys.Clock } fails { Broken } {
+/// How many bytes of output frames the Mac still takes.
+pub struct Credit { pub fd: i32 = -1, pub left: u64 = 0x4000_0000_0000_0000 }
+
+/// Is there room for the largest frame? The Mac holds back less than one batch, so
+/// this becomes true again once it has passed everything on.
+pub fn enough(c: Credit) -> bool { c.left >= wire.CHUNK + 5 }
+
+pub fn top_up(mut c: Credit) needs { Linux } fails { Broken } {
+    let steps: [u8; 64] = [0; 64]
+    let n = Linux.read(c.fd, mut steps, 64)
+    if n <= 0 { fail Broken { what: "the Mac hung up" } }
+    c.left += n.to_u64() * wire.CREDIT_BATCH
+}
+
+pub fn print(fd: i32, mut c: Credit, kind: str, data: [u8]) needs { Linux } fails { Broken } {
+    c.left -= data.len() + 5
+    send(fd, kind, data)?
+}
+
+/// pollfd is one i32 followed by two shorts. POLLIN is 1, POLLOUT is 4. Linux skips
+/// the descriptor -1, so a mask of 0 is for no answer at all, not even POLLHUP.
+pub fn watch(fd: i32, mask: u64) -> u64 { if mask != 0 && fd >= 0 { fd.to_u64() | (mask << 32) } else { 0xFFFF_FFFF } }
+
+priv fn serve(fd: i32, calls: i32) needs { wire.Sockets, std.sys.Fs, Linux, std.sys.ProcSys, Pty, std.sys.Process, std.sys.Clock } fails { Broken } {
     let head = read_exactly(fd, 5)?
     let len = head[1].to_u64() | (head[2].to_u64() << 8) | (head[3].to_u64() << 16) | (head[4].to_u64() << 24)
     if head[0] != 'R' || len > 1_048_576 { fail Broken { what: "invalid request frame" } }
     let text = std.sys.decode_utf8_lossy(read_exactly(fd, len)?)
     let request = std.json.decode<wire.Request>(text) catch { std.json.Bad { .. } => fail Broken { what: "the request is not readable" } }
     if request.args.is_empty() { fail Broken { what: "missing command" } }
+    let credit = Credit {}
+    if request.window > 0 {
+        credit = Credit { fd: Linux.accept(calls, .None, .None, 0x80000), left: request.window }
+        must(credit.fd, "answering")?
+    }
+    let _ = Pty.close(calls)
     let before = space()
     if request.share {
         std.sys.Fs.make_dir_all("/workspace") ?? ()
@@ -168,12 +200,12 @@ priv fn serve(fd: i32) needs { wire.Sockets, std.sys.Fs, Linux, std.sys.ProcSys,
     } else if request.network || request.publish > 0 {
         setup("/sbin/ip", ["link", "set", "lo", "up"])?
     }
-    if request.publish > 0 { publish(request.publish, fd)? }
+    if request.publish > 0 { publish(request.publish, fd, credit.fd)? }
     if request.network && !ubuntu {
         setup("/sbin/ip", ["link", "set", "eth0", "up"])?
         setup("/sbin/udhcpc", ["-n", "-q", "-t", "4", "-T", "2", "-i", "eth0"])?
     }
-    let code = run(fd, request) catch {
+    let code = run(fd, mut credit, request) catch {
         std.sys.IoError { kind, .. } => {
             let missing = kind is .NotFound
             send(fd, "E", if missing { "${request.args[0]}: not found\n" } else { "${request.args[0]}: cannot be run\n" })?
@@ -224,8 +256,8 @@ priv fn give_back(stored: u64, used_before: u64) needs { Linux, Pty, std.sys.Fs 
 }
 
 /// Runs the command and passes on what it prints, as it prints it.
-priv fn run(fd: i32, request: wire.Request) -> i64 needs { Linux, std.sys.ProcSys, Pty } fails { std.sys.IoError, Broken } {
-    if request.tty { return terminal(fd, request)? }
+priv fn run(fd: i32, mut credit: Credit, request: wire.Request) -> i64 needs { wire.Sockets, Linux, std.sys.ProcSys, Pty } fails { std.sys.IoError, Broken } {
+    if request.tty { return terminal(fd, mut credit, request)? }
     let out_pipe = std.sys.PipePair { read: -1, write: -1 }
     let err_pipe = std.sys.PipePair { read: -1, write: -1 }
     let _ = std.sys.ProcSys.pipe2(mut out_pipe, std.os.O_CLOEXEC) catch {
@@ -277,7 +309,7 @@ priv fn run(fd: i32, request: wire.Request) -> i64 needs { Linux, std.sys.ProcSy
         let _ = Pty.close(err_pipe.read)
         fail std.sys.io_of(rc, request.args[0])
     }
-    let failed = try pass_on(fd, out_pipe.read, err_pipe.read)
+    let failed = try pass_on(fd, mut credit, out_pipe.read, err_pipe.read)
     let _ = Pty.close(out_pipe.read)
     let _ = Pty.close(err_pipe.read)
     if failed is .Err(e) {
@@ -292,24 +324,26 @@ priv fn run(fd: i32, request: wire.Request) -> i64 needs { Linux, std.sys.ProcSy
     if signal != 0 { 128 + signal.to_i64() } else { ((status[0] >> 8) & 255).to_i64() }
 }
 
-priv fn pass_on(fd: i32, out_fd: i32, err_fd: i32) needs { Linux, Pty } fails { Broken } {
-    let buffer = Vec.filled<u8>(65536, 0)
+/// Without credit it leaves the pipes full, so the command waits as in any pipe.
+priv fn pass_on(fd: i32, mut credit: Credit, out_fd: i32, err_fd: i32) needs { Linux, Pty } fails { Broken } {
+    let buffer = Vec.filled<u8>(wire.CHUNK, 0)
     let out_open = true
     let err_open = true
     while out_open || err_open {
-        // pollfd is one i32 followed by two shorts. Ask for POLLIN; -1 disables a closed slot.
-        let fds: [u64; 2] = [
-            if out_open { out_fd.to_u64() | (1 << 32) } else { 0xFFFF_FFFF },
-            if err_open { err_fd.to_u64() | (1 << 32) } else { 0xFFFF_FFFF },
+        let room = enough(credit)
+        let fds: [u64; 3] = [
+            watch(out_fd, if out_open && room { 1 } else { 0 }),
+            watch(err_fd, if err_open && room { 1 } else { 0 }), watch(credit.fd, 1),
         ]
-        if Pty.poll(mut fds, 2, -1) < 0 { continue }
-        if out_open && (fds[0] >> 48) != 0 {
-            let n = Linux.read(out_fd, mut buffer.items.slice_mut(0, 65536), 65536)
-            if n <= 0 { out_open = false } else { send(fd, "O", buffer.view_of()[0..n.to_u64()])? }
+        if Pty.poll(mut fds, 3, -1) < 0 { continue }
+        if (fds[2] >> 48) != 0 { top_up(mut credit)? }
+        if (fds[0] >> 48) != 0 {
+            let n = Linux.read(out_fd, mut buffer.items.slice_mut(0, wire.CHUNK), wire.CHUNK)
+            if n <= 0 { out_open = false } else { print(fd, mut credit, "O", buffer.view_of()[0..n.to_u64()])? }
         }
-        if err_open && (fds[1] >> 48) != 0 {
-            let n = Linux.read(err_fd, mut buffer.items.slice_mut(0, 65536), 65536)
-            if n <= 0 { err_open = false } else { send(fd, "E", buffer.view_of()[0..n.to_u64()])? }
+        if (fds[1] >> 48) != 0 && enough(credit) {
+            let n = Linux.read(err_fd, mut buffer.items.slice_mut(0, wire.CHUNK), wire.CHUNK)
+            if n <= 0 { err_open = false } else { print(fd, mut credit, "E", buffer.view_of()[0..n.to_u64()])? }
         }
     }
 }
@@ -329,10 +363,11 @@ pub fn main() -> u8 {
             must(Linux.setenv(c"PATH", c"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1), "setting PATH")?
             // Say so before touching the disk. The Mac ends a VM that boots twice.
             let listener = listen_on(PORT)?
+            let calls = listen_on(wire.CREDIT)?
             std.sys.Stdio.write_out("${wire.BORN}\n") ?? ()
             settle()?
             let fd = meet(listener)?
-            try { serve(fd)? } catch {
+            try { serve(fd, calls)? } catch {
                 Broken { what } => {
                     send(fd, "E", "boxcrane guest: $what failed\n")?
                     send(fd, "F", "")?
