@@ -31,62 +31,213 @@ priv fn everything() -> Vec<RawContainer> needs { Cli, Halt } fails { Failure } 
     ask_json<Vec<RawContainer>>(["list", "--all", "--format", "json"])?
 }
 
+priv fn index_containers(all: Vec<RawContainer>) -> Map<str, u64> {
+    let by_name: Map<str, u64> = Map.with_capacity(all.len())
+    for i in 0..all.len() {
+        let name = all[i].name()
+        if !by_name.contains_str(name) { by_name.insert(name, i) }
+    }
+    by_name
+}
+
 priv fn about(name: str, f: Failure) -> Failure {
     Failure { code: f.code.clone(), message: "$name: ${f.message}", hint: f.hint.clone(), output: f.output.clone() }
 }
 
+priv fn wrap_service_err(name: str, f: Failure) -> Failure {
+    if f.output.is_empty() && f.code != "services_stopped" && f.code != "cli_missing" { about(name, f) } else { f.clone() }
+}
+
 /// Starts the named services and what they depend on, or everything. Services that
 /// already run with the same options are left alone. Answers how each ended up.
-pub fn up(plan: Plan, names: Vec<str>) -> Vec<(str, str)> needs { Cli, Halt, Steps, std.sys.Clock, std.sys.Fs, Variables } fails { Failure } {
-    let services = plan.project.select(names)
-    create_networks(plan.project, services)?
-    let done: Vec<(str, str)> = []
+pub fn up(plan: Plan, names: Vec<str>) -> Vec<(str, str)> needs { Cli, Halt, Steps, std.sys.Clock, std.sys.Fs, Variables, std.tasks.Tasks } fails { Failure } {
+    let p = plan.project
+    let selected = p.select_indices(names)
+    if selected.is_empty() { return [] }
+
+    let net_key_to_name: Map<str, str> = Map.with_capacity(p.networks.len())
+    let net_by_key: Map<str, u64> = Map.with_capacity(p.networks.len())
+    for i in 0..p.networks.len() {
+        if !net_by_key.contains_str(p.networks[i].key) {
+            net_by_key.insert(p.networks[i].key.clone(), i)
+            net_key_to_name.insert(p.networks[i].key.clone(), p.networks[i].name.clone())
+        }
+    }
+    let svc_by_name: Map<str, u64> = Map.with_capacity(p.services.len())
+    let completed_deps: Set<str> = Set.new()
+    for i in 0..p.services.len() {
+        if !svc_by_name.contains_str(p.services[i].name) { svc_by_name.insert(p.services[i].name.clone(), i) }
+        for (dep, cond) in p.services[i].conditions {
+            if cond == COMPLETED { completed_deps.insert(dep.clone()) }
+        }
+    }
+
+    let all = everything()?
+    let by_name = index_containers(all)
+    let env_hashes: Map<str, (u64, [u8; 32])> = Map.new()
+
+    // Any network already attached to a running container exists in the daemon.
+    let active_nets: Set<str> = Set.new()
+    for c in all {
+        if !c.running() { continue }
+        for addr in c.status.networks {
+            if !addr.network.is_empty() { active_nets.insert(addr.network.clone()) }
+        }
+    }
+
+    // Pre-scan selected services: identify already-running unchanged services once
+    // and collect only networks needed by services that will actually start/recreate.
+    let pre_unchanged: Vec<bool> = Vec.filled(selected.len(), false)
+    let nets_to_create: Vec<u64> = []
+    let queued_nets: Set<str> = Set.new()
+    for k in 0..selected.len() {
+        let s = p.services[selected[k]]
+        let cname = p.container_of(s)
+        let one_shot = completed_deps.contains(s.name)
+        let force = plan.rebuild && !s.build.is_empty()
+        let need_action = true
+        if by_name.lookup_str(cname) is .Some(ci) {
+            if !p.owns(s, all[ci]) {
+                // Let the main loop fail on this service with the exact error.
+                break
+            }
+            if !force && !one_shot && all[ci].running() {
+                let opts = p.options_with_nets(s, net_key_to_name)
+                let fp = p.fingerprint_with(s, opts, mut env_hashes)
+                let same = first_of(label(all[ci], LABEL_CONFIG), label(all[ci], LABEL_CONFIG_BEFORE)) == fp
+                if same {
+                    pre_unchanged[k] = true
+                    need_action = false
+                }
+            }
+        }
+        if need_action {
+            for key in s.networks {
+                let .Some(ni) = net_by_key.lookup_str(key) else { continue }
+                let n = p.networks[ni]
+                if n.external || active_nets.contains(n.name) { continue }
+                if queued_nets.insert(n.name.clone()) { nets_to_create.push(ni) }
+            }
+        }
+    }
+    if !nets_to_create.is_empty() { create_networks_batch(p, nets_to_create)? }
+
+    let healthy: Set<str> = Set.new()
+    let dirty: Set<str> = Set.new()
+    let last_written: Map<str, str> = Map.new()
+    let done: Vec<(str, str)> = Vec.with_capacity(selected.len())
+
     // One after the other: the container service boots one VM at a time anyway.
-    for s in services {
-        let result = up_one(plan, s) catch { f => fail if f.output.is_empty() && f.code != "services_stopped" && f.code != "cli_missing" { about(s.name, f) } else { f.clone() } }
+    for k in 0..selected.len() {
+        let si = selected[k]
+        let s = p.services[si]
+        if pre_unchanged[k] {
+            Steps.step(s.name, UNCHANGED)
+            done.push((s.name.clone(), UNCHANGED.clone()))
+            continue
+        }
+        let result = up_one(
+            plan, s, svc_by_name, net_key_to_name, completed_deps,
+            mut all, mut by_name, mut env_hashes, mut healthy, mut dirty, mut last_written,
+        ) catch {
+            f => {
+                // Best-effort hosts sync for any services that already started before this failure.
+                if !plan.hosts.is_empty() && !dirty.is_empty() {
+                    let _: Option<()> = try {
+                        let cur = everything()?
+                        let cur_idx = index_containers(cur)
+                        sync_hosts_with(plan, cur, cur_idx, net_key_to_name, mut last_written)?
+                    }
+                }
+                fail wrap_service_err(s.name, f)
+            },
+        }
         Steps.step(s.name, result)
         done.push((s.name.clone(), result))
+    }
+
+    if !plan.hosts.is_empty() && !dirty.is_empty() {
+        all = everything()?
+        by_name = index_containers(all)
+        sync_hosts_with(plan, all, by_name, net_key_to_name, mut last_written)?
     }
     done
 }
 
-priv fn create_networks(p: Project, services: Vec<Service>) needs { Cli, Halt } fails { Failure } {
-    let made: Set<str> = Set.new()
-    for s in services {
-        for key in s.networks {
-            let .Some(n) = p.network(key) else { continue }
-            if n.external || !made.insert(n.name.clone()) { continue }
-            let args: Vec<str> = ["network", "create"]
-            if n.internal { args.push("--internal") }
-            if !n.subnet.is_empty() { args.append_move(["--subnet", n.subnet.clone()]) }
-            args.push(n.name.clone())
-            if (try ask(Call { args })) is .Err(f) && !f.message.contains("exists") { fail about("network ${n.name}", f) }
-        }
+priv fn create_one_network(n: Network) -> Option<Failure> needs { Cli, Halt } {
+    let args: Vec<str> = ["network", "create"]
+    if n.internal { args.push("--internal") }
+    if !n.subnet.is_empty() {
+        args.push("--subnet")
+        args.push(n.subnet.clone())
+    }
+    args.push(n.name.clone())
+    if (try ask(Call { args })) is .Err(f) && !f.message.contains("exists") {
+        return .Some(about("network ${n.name}", f))
+    }
+    .None
+}
+
+priv fn create_networks_batch(p: Project, net_indices: Vec<u64>) needs { Cli, Halt, std.tasks.Tasks } fails { Failure } {
+    if net_indices.len() == 1 {
+        if create_one_network(p.networks[net_indices[0]]) is .Some(f) { fail f }
+        return
+    }
+    let results = std.tasks.par_map(net_indices, { ni => create_one_network(p.networks[ni]) })
+    for res in results {
+        if res is .Some(f) { fail f.clone() }
     }
 }
 
-priv fn up_one(plan: Plan, s: Service) -> str needs { Cli, Halt, Steps, std.sys.Clock, std.sys.Fs, Variables } fails { Failure } {
-    let p = plan.project.clone()
-    for (name, condition) in s.conditions {
-        // One that has to finish first was run to its end when it was its turn.
-        if condition == HEALTHY { await_healthy(p, name)? }
-    }
-    let name = p.container_of(s)
-    let all = everything()?
-    let at = all.find_index { c => c.name() == name }
-    let one_shot = p.runs_to_completion(s)
+priv fn up_one(
+    plan: Plan, s: Service, svc_by_name: Map<str, u64>, net_key_to_name: Map<str, str>, completed_deps: Set<str>,
+    mut all: Vec<RawContainer>, mut by_name: Map<str, u64>, mut env_hashes: Map<str, (u64, [u8; 32])>,
+    mut healthy: Set<str>, mut dirty: Set<str>, mut last_written: Map<str, str>,
+) -> str needs { Cli, Halt, Steps, std.sys.Clock, std.sys.Fs, Variables } fails { Failure } {
+    let p = plan.project
+    let cname = p.container_of(s)
+    let one_shot = completed_deps.contains(s.name)
     let force = plan.rebuild && !s.build.is_empty()
+
+    // Check ownership and already-running/unchanged BEFORE waiting on dependencies.
+    let at = by_name.lookup_str(cname)
+    let opts = p.options_with_nets(s, net_key_to_name)
+    let fp = ""
+    let same = false
     if at is .Some(i) {
         if !p.owns(s, all[i]) {
-            fail failed("there already is a container called $name that this project did not create. Delete it, or set container_name")
+            fail failed("there already is a container called $cname that this project did not create. Delete it, or set container_name")
         }
-        let same = first_of(label(all[i], LABEL_CONFIG), label(all[i], LABEL_CONFIG_BEFORE)) == p.fingerprint(s)
-        if same && !force && !one_shot {
-            if all[i].running() { return UNCHANGED.clone() }
-            let _ = ask(Call { args: ["start", name.clone()] })?
-            sync_hosts(plan)?
-            return STARTED.clone()
+        fp = p.fingerprint_with(s, opts, mut env_hashes)
+        same = first_of(label(all[i], LABEL_CONFIG), label(all[i], LABEL_CONFIG_BEFORE)) == fp
+        if same && !force && !one_shot && all[i].running() { return UNCHANGED.clone() }
+    }
+
+    for (dep, condition) in s.conditions {
+        // One that has to finish first was run to its end when it was its turn.
+        if condition == HEALTHY && !healthy.contains(dep) {
+            await_healthy(p, svc_by_name, dep)?
+            healthy.insert(dep.clone())
         }
+    }
+
+    // Wave-batch list + sync_hosts: if any dependency started since the last refresh,
+    // refresh now so its address is in this service's hosts file before it boots.
+    if !plan.hosts.is_empty() && !dirty.is_empty() {
+        let needs_refresh = for dep in s.depends_on { if dirty.contains(dep) { break true } } else { false }
+        if needs_refresh {
+            all = everything()?
+            by_name = index_containers(all)
+            sync_hosts_with(plan, all, by_name, net_key_to_name, mut last_written)?
+            dirty.clear()
+            at = by_name.lookup_str(cname)
+        }
+    }
+
+    if at is .Some(i) && same && !force && !one_shot {
+        let _ = ask(Call { args: ["start", cname.clone()] })?
+        dirty.insert(s.name.clone())
+        return STARTED.clone()
     }
 
     // Build before removing anything: if it fails, what runs now keeps running.
@@ -98,19 +249,30 @@ priv fn up_one(plan: Plan, s: Service) -> str needs { Cli, Halt, Steps, std.sys.
             fail Failure { code: "failed", message: "the build of ${s.name} failed", output: last(split_lines("${ran.out}${ran.err}".trim()), 20) }
         }
     }
-    if at.is_some() { remove_container(name)? }
+    let had_existing = at.is_some()
+    if at is .Some(i) {
+        let was_running = all[i].running()
+        remove_container(cname, was_running)?
+        all[i].status.state = "stopped"
+        all[i].status.networks.clear()
+    }
     for volume in s.volumes {
         // A missing folder on the Mac side is created, as Docker does.
         if !volume.starts_with("/") { continue }
-        let source = volume.split(":")[0].clone()
+        let source = before_byte(volume, ':').to_owned()
         if !(std.sys.Fs.exists(source) ?? true) {
             std.sys.Fs.make_dir_all(source) catch { std.sys.IoError { .. } => fail failed("cannot create the folder $source") }
         }
     }
     let hosts = plan.hosts_file(s)
-    if !hosts.is_empty() { write_hosts(hosts, p.hosts_text(s, all.filter { c => c.running() && c.name() != name }))? }
+    if !hosts.is_empty() {
+        let text = hosts_text_with(p, s, all, by_name, net_key_to_name, cname)
+        write_hosts(hosts, text, true)?
+        last_written.insert(hosts.clone(), move text)
+    }
+    if fp.is_empty() { fp = p.fingerprint_with(s, opts, mut env_hashes) }
     Steps.step(s.name, if one_shot { "running until it finishes" } else { "starting" })
-    let ran = Cli.run(Call { args: p.run_args(s, hosts) })?
+    let ran = Cli.run(Call { args: p.run_args_with(s, hosts, one_shot, fp, move opts) })?
     if ran.halted { fail failed("cancelled") }
     if ran.code != 0 {
         if !one_shot { fail complaint(ran.err) }
@@ -120,26 +282,40 @@ priv fn up_one(plan: Plan, s: Service) -> str needs { Cli, Halt, Steps, std.sys.
         if lines.is_empty() { lines = split_lines(ran.err.trim()).filter { l => !l.starts_with("[") } }
         fail failed("it failed, and other services need it to succeed: ${if lines.is_empty() { "exit status ${ran.code}" } else { lines[lines.len() - 1].trim() }}")
     }
-    sync_hosts(plan)?
-    if one_shot { FINISHED.clone() } else if at.is_some() { RECREATED.clone() } else { STARTED.clone() }
+    dirty.insert(s.name.clone())
+    if one_shot { FINISHED.clone() } else if had_existing { RECREATED.clone() } else { STARTED.clone() }
 }
 
 /// Runs the check until it passes. It asks more often than the file says, because
 /// nobody is served by waiting out a 30 second interval, but allows as much time as
 /// the file would.
-priv fn await_healthy(p: Project, name: str) needs { Cli, Halt, Steps, std.sys.Clock } fails { Failure } {
-    let .Some(s) = p.service(name) else { return }
+priv fn await_healthy(p: Project, svc_by_name: Map<str, u64>, name: str) needs { Cli, Halt, Steps, std.sys.Clock } fails { Failure } {
+    let .Some(si) = svc_by_name.lookup_str(name) else { return }
+    let s = p.services[si]
     let .Some(check) = s.healthcheck else { fail invalid("it waits for $name to be healthy, but $name has no healthcheck") }
     let patience = check.start_period + std.num.max(check.retries, 1) * (check.interval + check.timeout)
     let deadline = std.sys.Clock.now() + std.num.max(patience, 10_000) * 1_000_000
     let pause: u64 = 50
-    let args: Vec<str> = ["exec", p.container_of(s)]
-    args.append_cloned(check.probe)
+    let cname = p.container_of(s)
+    let args: Vec<str> = Vec.with_capacity(2 + check.probe.len())
+    args.push("exec")
+    args.push(cname.clone())
+    for w in check.probe { args.push(w.clone()) }
     let tries: u64 = 0
     loop {
         let ran = Cli.run(Call { args: args.clone(), timeout_ms: std.num.max(check.timeout, 1000), keep: 4096 })?
         if ran.halted { fail failed("cancelled") }
         if ran.code == 0 && !ran.timed_out { return }
+        if !ran.timed_out && gone(complaint(ran.err)) {
+            // Confirm via one state check that the dependency is no longer running before failing fast.
+            match try everything() {
+                .Ok(current) => {
+                    let still_running = for c in current { if c.name() == cname { break c.running() } } else { false }
+                    if !still_running { fail failed("$name stopped before becoming healthy") }
+                },
+                .Err(f) => if f.code == "services_stopped" || f.code == "cli_missing" { fail f },
+            }
+        }
         if std.sys.Clock.now() > deadline {
             fail failed("$name did not become healthy: ${if ran.timed_out { "the check took too long" } else { first_of("${ran.out}${ran.err}".trim(), "exit status ${ran.code}") }}")
         }
@@ -151,12 +327,12 @@ priv fn await_healthy(p: Project, name: str) needs { Cli, Halt, Steps, std.sys.C
     }
 }
 
-/// Stops and deletes a container. One that is already gone is fine.
-priv fn remove_container(name: str) needs { Cli, Halt } fails { Failure } {
-    let steps: Vec<Vec<str>> = [["stop", name.clone()], ["delete", "--force", name.clone()]]
-    for step in steps {
-        if (try ask(Call { args: step.clone() })) is .Err(f) && !gone(f) { fail f.clone() }
+/// Stops and deletes a container. Skips `stop` when already stopped; one already gone is fine.
+priv fn remove_container(name: str, is_running: bool) needs { Cli, Halt } fails { Failure } {
+    if is_running {
+        if (try ask(Call { args: ["stop", name.clone()] })) is .Err(f) && !gone(f) { fail f.clone() }
     }
+    if (try ask(Call { args: ["delete", "--force", name.clone()] })) is .Err(f) && !gone(f) { fail f.clone() }
 }
 
 /// Whether a command failed only because its target was not there any more.
@@ -166,54 +342,129 @@ priv fn gone(f: Failure) -> bool {
     false
 }
 
+priv enum CleanupItem {
+    Net { name: str }
+    Vol { name: str }
+}
+
+priv fn cleanup_one(item: CleanupItem) -> Option<Failure> needs { Cli, Halt } {
+    match item {
+        .Net(name) => {
+            // One that is still in use, or never existed, is not a failure.
+            let _ = try ask(Call { args: ["network", "delete", name.clone()] })
+            .None
+        },
+        .Vol(name) => {
+            if (try ask(Call { args: ["volume", "delete", name.clone()] })) is .Err(f) && !gone(f) {
+                return .Some(about("volume $name", f))
+            }
+            .None
+        },
+    }
+}
+
 /// Stops and removes the named services, or all of them along with the project's
 /// networks. Volumes are kept unless told otherwise.
-pub fn down(plan: Plan, names: Vec<str>, volumes: bool) -> Vec<(str, str)> needs { Cli, Halt, Steps, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
-    let p = plan.project.clone()
+pub fn down(plan: Plan, names: Vec<str>, volumes: bool) -> Vec<(str, str)> needs { Cli, Halt, Steps, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let p = plan.project
     let all = everything()?
+    let by_name = index_containers(all)
+    let filter_names = !names.is_empty()
+    let wanted: Set<str> = Set.new()
+    if filter_names { for name in names { wanted.insert(name.clone()) } }
+
     let done: Vec<(str, str)> = []
-    let waiting: Vec<Service> = []
-    for s in p.ordered() {
-        if !names.is_empty() && !names.contains(s.name) { continue }
-        let name = p.container_of(s)
-        let at = all.find_index { c => c.name() == name }
-        if at is .Some(i) {
-            if p.owns(s, all[i]) { waiting.push(s.clone()) } else { Steps.step(s.name, "left alone: this project did not create $name") }
-        } else if !names.is_empty() {
+    let w_svc: Vec<u64> = []
+    let w_running: Vec<bool> = []
+    for si in p.ordered_indices() {
+        let s = p.services[si]
+        if filter_names && !wanted.contains(s.name) { continue }
+        let cname = p.container_of(s)
+        if by_name.lookup_str(cname) is .Some(ci) {
+            if p.owns(s, all[ci]) {
+                w_svc.push(si)
+                w_running.push(all[ci].running())
+            } else {
+                Steps.step(s.name, "left alone: this project did not create $cname")
+            }
+        } else if filter_names {
             Steps.step(s.name, ABSENT)
             done.push((s.name.clone(), ABSENT.clone()))
         }
     }
-    // Dependents go before what they depend on; those that do not need each other
-    // go at the same time.
-    while !waiting.is_empty() {
-        let now = waiting.filter { s => waiting.find_index({ other => other.name != s.name && other.depends_on.contains(s.name) }).is_none() }
-        if now.is_empty() { now = waiting.clone() } // a circle
-        let results = std.tasks.par_map(now, { s => remove_service(p, s) })
-        for i in 0..now.len() {
-            if results[i] is .Some(f) { fail about(now[i].name, f) }
-            done.push((now[i].name.clone(), REMOVED.clone()))
+
+    // Reverse Kahn's algorithm: dependents go before what they depend on; those that
+    // do not need each other go at the same time in O(N + E).
+    let w_len = w_svc.len()
+    if w_len > 0 {
+        let w_pos: Map<str, u64> = Map.with_capacity(w_len)
+        for k in 0..w_len { w_pos.insert(p.services[w_svc[k]].name.clone(), k) }
+        let in_deg: Vec<u64> = Vec.filled(w_len, 0u64)
+        let deps_of: Vec<Vec<u64>> = Vec.with_capacity(w_len)
+        for _ in 0..w_len { deps_of.push([]) }
+        for k in 0..w_len {
+            for dep in p.services[w_svc[k]].depends_on {
+                if w_pos.lookup_str(dep) is .Some(d) && d != k {
+                    in_deg[d] += 1
+                    deps_of[k].push(d)
+                }
+            }
         }
-        waiting = waiting.filter { s => now.find_index({ n => n.name == s.name }).is_none() }
+        let wave: Vec<u64> = []
+        for k in 0..w_len { if in_deg[k] == 0 { wave.push(k) } }
+        let removed: Vec<bool> = Vec.filled(w_len, false)
+        let remaining = w_len
+        while remaining > 0 {
+            if wave.is_empty() {
+                // Break any cycle by removing remaining nodes together.
+                for k in 0..w_len { if !removed[k] { wave.push(k) } }
+            }
+            let results = std.tasks.par_map(wave, { k => remove_service(p, p.services[w_svc[k]], w_running[k]) })
+            for i in 0..wave.len() {
+                let s = p.services[w_svc[wave[i]]]
+                if results[i] is .Some(f) { fail about(s.name, f) }
+                done.push((s.name.clone(), REMOVED.clone()))
+            }
+            let next_wave: Vec<u64> = []
+            for k in wave {
+                removed[k] = true
+                remaining -= 1
+                for d in deps_of[k] {
+                    if !removed[d] {
+                        in_deg[d] -= 1
+                        if in_deg[d] == 0 { next_wave.push(d) }
+                    }
+                }
+            }
+            if next_wave.len() > 1 { next_wave.sort() }
+            wave = move next_wave
+        }
     }
-    if !names.is_empty() {
+
+    if filter_names {
         sync_hosts(plan)?
         return done
     }
-    // One that is still in use, or never existed, is not a failure.
-    for n in p.networks { if !n.external { let _ = try ask(Call { args: ["network", "delete", n.name.clone()] }) } }
+
+    let cleanup: Vec<CleanupItem> = []
+    for n in p.networks { if !n.external { cleanup.push(.Net(n.name.clone())) } }
     if volumes {
-        for v in p.volumes {
-            if v.external { continue }
-            if (try ask(Call { args: ["volume", "delete", v.name.clone()] })) is .Err(f) && !gone(f) { fail about("volume ${v.name}", f) }
+        for v in p.volumes { if !v.external { cleanup.push(.Vol(v.name.clone())) } }
+    }
+    if cleanup.len() == 1 {
+        if cleanup_one(cleanup[0]) is .Some(f) { fail f }
+    } else if cleanup.len() > 1 {
+        let results = std.tasks.par_map(cleanup, { item => cleanup_one(item) })
+        for res in results {
+            if res is .Some(f) { fail f.clone() }
         }
     }
     if !plan.hosts.is_empty() && !p.name.is_empty() { let _ = try std.sys.Fs.remove_tree("${plan.hosts}/${p.name}") }
     done
 }
 
-priv fn remove_service(p: Project, s: Service) -> Option<Failure> needs { Cli, Halt, Steps } {
-    if (try remove_container(p.container_of(s))) is .Err(f) { return .Some(f.clone()) }
+priv fn remove_service(p: Project, s: Service, is_running: bool) -> Option<Failure> needs { Cli, Halt, Steps } {
+    if (try remove_container(p.container_of(s), is_running)) is .Err(f) { return .Some(f.clone()) }
     Steps.step(s.name, REMOVED)
     .None
 }
@@ -228,57 +479,236 @@ priv fn Plan.hosts_file(plan: Plan, s: Service) -> str {
     if plan.hosts.is_empty() || s.no_network { "" } else { "${plan.hosts}/${plan.project.name}/${s.name}" }
 }
 
+priv fn before_byte(s: str, sep: u8) -> view str {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && b[i] != sep { i += 1 }
+    s[0..i]
+}
+
+priv fn write_container_key(mut key: std.bytes.Bytes, p: Project, s: Service) {
+    key.clear()
+    if !s.container_name.is_empty() {
+        key.push_str(s.container_name)
+    } else if p.name.is_empty() {
+        key.push_str(s.name)
+    } else {
+        key.push_str(p.name)
+        key.push_byte('-')
+        key.push_str(s.name)
+    }
+}
+
+priv fn push_host_line(mut out: std.bytes.Bytes, addr: str, svc_name: str, cname: [u8]) {
+    out.push_str(addr)
+    out.push_byte(' ')
+    let sb: [u8] = svc_name
+    if sb.len() == cname.len() && sb == cname {
+        out.push_bytes(cname)
+    } else {
+        out.push_bytes(sb)
+        out.push_byte(' ')
+        out.push_bytes(cname)
+    }
+    out.push_byte('\n')
+}
+
+priv fn push_extra_and_gateway(mut out: std.bytes.Bytes, s: Service, gateway: str) {
+    for entry in s.extra_hosts {
+        let name = before_byte(entry, ':')
+        let addr_start = name.len() + 1
+        let address = if addr_start <= entry.len() { entry[addr_start..entry.len()] } else { "" }
+        let resolved = if address == "host-gateway" { gateway } else { address }
+        if !resolved.is_empty() {
+            out.push_str(resolved)
+            out.push_byte(' ')
+            out.push_str(name)
+            out.push_byte('\n')
+        }
+    }
+    if !gateway.is_empty() {
+        out.push_str(gateway)
+        out.push_str(" host.docker.internal host.container.internal\n")
+    }
+}
+
+priv fn own_gateway(all: Vec<RawContainer>, by_name: Map<str, u64>, cname: [u8], exclude: str) -> str {
+    let eb: [u8] = exclude
+    if !eb.is_empty() && eb.len() == cname.len() && eb == cname { return "" }
+    let .Some(i) = by_name.lookup_bytes(cname) else { return "" }
+    if !all[i].running() { return "" }
+    for n in all[i].status.networks {
+        if !n.gateway.is_empty() { return n.gateway.clone() }
+    }
+    ""
+}
+
+const HOSTS_HEADER: str = "127.0.0.1 localhost\n::1 localhost ip6-localhost\n"
+
 /// The content of a service's hosts file, given what is running.
 pub fn Project.hosts_text(p: Project, s: Service, running: Vec<RawContainer>) -> str {
-    let out = "127.0.0.1 localhost\n::1 localhost ip6-localhost\n"
-    let gateway = ""
-    let own = p.container_of(s)
-    for c in running { if c.name() == own { for n in c.status.networks { gateway = first_of(gateway, n.gateway) } } }
-    for other in p.services {
-        let name = p.container_of(other)
-        let at = running.find_index { c => c.name() == name }
-        let .Some(i) = at else { continue }
-        let address = ""
-        for n in running[i].status.networks {
-            let shared = false
-            for key in s.networks { if p.network(key) is .Some(known) && known.name == n.network { shared = true } }
-            if !shared { continue }
-            address = first_of(address, n.ipv4.split("/")[0])
-            gateway = first_of(gateway, n.gateway)
+    let net_key_to_name: Map<str, str> = Map.with_capacity(p.networks.len())
+    for n in p.networks {
+        if !net_key_to_name.contains_str(n.key) { net_key_to_name.insert(n.key.clone(), n.name.clone()) }
+    }
+    let running_by_name: Map<str, u64> = Map.with_capacity(running.len())
+    for i in 0..running.len() {
+        let name = running[i].name()
+        if !running_by_name.contains_str(name) { running_by_name.insert(name, i) }
+    }
+    hosts_text_with(p, s, running, running_by_name, net_key_to_name, "")
+}
+
+priv fn hosts_text_with(
+    p: Project, s: Service, containers: Vec<RawContainer>, by_name: Map<str, u64>,
+    net_key_to_name: Map<str, str>, exclude: str,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(128 + p.services.len() * 48)
+    out.push_str(HOSTS_HEADER)
+
+    let key_buf = std.bytes.Bytes.with_capacity(64)
+    write_container_key(mut key_buf, p, s)
+    let gateway = own_gateway(containers, by_name, key_buf.view_of(), exclude)
+
+    // Resolve this service's network names once.
+    let s_nets: Vec<str> = Vec.with_capacity(s.networks.len())
+    for key in s.networks {
+        if net_key_to_name.get_view_str(key) is .Some(n) { s_nets.push(n.to_owned()) }
+    }
+
+    if !s_nets.is_empty() {
+        let eb: [u8] = exclude
+        let single_net = s_nets.len() == 1
+        let only_net = if single_net { s_nets[0] } else { "" }
+        for other in p.services {
+            write_container_key(mut key_buf, p, other)
+            let cname = key_buf.view_of()
+            if !eb.is_empty() && eb.len() == cname.len() && eb == cname { continue }
+            let .Some(ci) = by_name.lookup_bytes(cname) else { continue }
+            if !containers[ci].running() { continue }
+            let address = ""
+            for n in containers[ci].status.networks {
+                let shared = if single_net { n.network == only_net } else { s_nets.contains(n.network) }
+                if !shared { continue }
+                if address.is_empty() {
+                    let ip = before_byte(n.ipv4, '/')
+                    if !ip.is_empty() { address = ip.to_owned() }
+                }
+                if gateway.is_empty() && !n.gateway.is_empty() { gateway = n.gateway.clone() }
+            }
+            if !address.is_empty() { push_host_line(mut out, address, other.name, cname) }
         }
-        if !address.is_empty() { out.push(if other.name == name { "$address $name\n" } else { "$address ${other.name} $name\n" }) }
     }
-    for entry in s.extra_hosts {
-        let name = entry.split(":")[0].clone()
-        let address = entry[name.len() + 1..entry.len()].clone()
-        if address == "host-gateway" { address = gateway.clone() }
-        if !address.is_empty() { out.push("$address $name\n") }
-    }
-    if !gateway.is_empty() { out.push("$gateway host.docker.internal host.container.internal\n") }
-    out
+
+    push_extra_and_gateway(mut out, s, gateway)
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Updates the hosts file of every service to match what is running.
 priv fn sync_hosts(plan: Plan) needs { Cli, Halt, std.sys.Fs } fails { Failure } {
     if plan.hosts.is_empty() { return }
-    let running = everything()?.filter { c => c.running() }
-    for s in plan.project.services {
+    let all = everything()?
+    let by_name = index_containers(all)
+    let net_key_to_name: Map<str, str> = Map.with_capacity(plan.project.networks.len())
+    for n in plan.project.networks {
+        if !net_key_to_name.contains_str(n.key) { net_key_to_name.insert(n.key.clone(), n.name.clone()) }
+    }
+    let last_written: Map<str, str> = Map.new()
+    sync_hosts_with(plan, all, by_name, net_key_to_name, mut last_written)?
+}
+
+priv fn sync_hosts_with(
+    plan: Plan, all: Vec<RawContainer>, by_name: Map<str, u64>,
+    net_key_to_name: Map<str, str>, mut last_written: Map<str, str>,
+) needs { std.sys.Fs } fails { Failure } {
+    if plan.hosts.is_empty() { return }
+    let p = plan.project
+
+    // Precompute per-network host line blocks and first gateways ONCE in O(N).
+    let net_idx: Map<str, u64> = Map.with_capacity(p.networks.len())
+    let net_blocks: Vec<std.bytes.Bytes> = Vec.with_capacity(p.networks.len())
+    let net_gws: Vec<str> = Vec.with_capacity(p.networks.len())
+    for n in p.networks {
+        if !net_idx.contains_str(n.name) {
+            net_idx.insert(n.name.clone(), net_blocks.len())
+            net_blocks.push(std.bytes.Bytes.new())
+            net_gws.push("")
+        }
+    }
+
+    let key_buf = std.bytes.Bytes.with_capacity(64)
+    let seen_net: Vec<u64> = Vec.filled(net_blocks.len(), 0u64)
+    for si in 0..p.services.len() {
+        let other = p.services[si]
+        write_container_key(mut key_buf, p, other)
+        let cname = key_buf.view_of()
+        let .Some(ci) = by_name.lookup_bytes(cname) else { continue }
+        if !all[ci].running() { continue }
+        let stamp = si + 1
+        for n in all[ci].status.networks {
+            let .Some(ni) = net_idx.lookup_str(n.network) else { continue }
+            if net_gws[ni].is_empty() && !n.gateway.is_empty() { net_gws[ni] = n.gateway.clone() }
+            if seen_net[ni] != stamp {
+                let ip = before_byte(n.ipv4, '/')
+                if !ip.is_empty() {
+                    seen_net[ni] = stamp
+                    push_host_line(mut net_blocks[ni], ip, other.name, cname)
+                }
+            }
+        }
+    }
+
+    let dir_ready = false
+    for s in p.services {
         let path = plan.hosts_file(s)
         if path.is_empty() { continue }
-        let name = plan.project.container_of(s)
-        let written: Option<str> = try std.sys.Fs.read_text(path)
+        write_container_key(mut key_buf, p, s)
+        let cname = key_buf.view_of()
+        let is_running = if by_name.lookup_bytes(cname) is .Some(ci) { all[ci].running() } else { false }
+
+        let prev_in_mem = last_written.contains_str(path)
+        let written_disk: Option<str> = if prev_in_mem { .None } else { try std.sys.Fs.read_text(path) }
         // Written when the service first starts.
-        if written.is_none() && running.find_index({ c => c.name() == name }).is_none() { continue }
-        let text = plan.project.hosts_text(s, running)
-        if written != .Some(text.clone()) { write_hosts(path, text)? }
+        if !prev_in_mem && written_disk.is_none() && !is_running { continue }
+
+        let text = if s.networks.len() == 1 {
+            let single_ni: Option<u64> = if net_key_to_name.get_view_str(s.networks[0]) is .Some(nname) {
+                net_idx.lookup_str(nname)
+            } else { .None }
+            let block_len = if single_ni is .Some(ni) { net_blocks[ni].len() } else { 0 }
+            let out = std.bytes.Bytes.with_capacity(128 + block_len)
+            out.push_str(HOSTS_HEADER)
+            let gw = own_gateway(all, by_name, cname, "")
+            if single_ni is .Some(ni) {
+                out.push_bytes(net_blocks[ni].view_of())
+                if gw.is_empty() { gw = net_gws[ni].clone() }
+            }
+            push_extra_and_gateway(mut out, s, gw)
+            std.bytes.Bytes.into_str_lossy(move out)
+        } else {
+            hosts_text_with(p, s, all, by_name, net_key_to_name, "")
+        }
+
+        let unchanged = if prev_in_mem {
+            if last_written.get_view_str(path) is .Some(prev) { prev == text } else { false }
+        } else if written_disk is .Some(prev) {
+            prev == text
+        } else {
+            false
+        }
+        if !unchanged {
+            write_hosts(path, text, !dir_ready)?
+            dir_ready = true
+        }
+        if !unchanged || !prev_in_mem { last_written.insert(path.clone(), move text) }
     }
 }
 
 /// Replaces the content but keeps the file. A mounted file is followed by identity,
 /// so a new file under the same name would not be seen inside.
-priv fn write_hosts(path: str, text: str) needs { std.sys.Fs } fails { Failure } {
+priv fn write_hosts(path: str, text: str, ensure_dir: bool) needs { std.sys.Fs } fails { Failure } {
     try {
-        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        if ensure_dir { std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")? }
         let fd = std.sys.Fs.open(path, .Truncate)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.write_all(fd, text)?

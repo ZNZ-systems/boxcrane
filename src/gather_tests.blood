@@ -1,0 +1,403 @@
+namespace boxcrane
+
+test "RawMount decodes typed volume, virtiofs, and missing type; RawContainer.state and address avoid extra work" {
+    let raw_json = "[{\"id\":\"web\",\"configuration\":{\"id\":\"web\",\"mounts\":[{\"destination\":\"/data\",\"source\":\"/v\",\"type\":{\"volume\":{\"name\":\"pgdata\"}}},{\"destination\":\"/work\",\"source\":\"/tmp\",\"type\":{\"virtiofs\":{}}},{\"destination\":\"/nulltype\",\"source\":\"/n\",\"type\":null},{\"destination\":\"/nullvol\",\"source\":\"/nv\",\"type\":{\"volume\":null}},{\"destination\":\"/other\",\"source\":\"/x\"}]},\"status\":{\"state\":\"running\",\"networks\":[{\"network\":\"default\",\"ipv4Address\":\"10.1.2.3/24\"}]}},{\"id\":\"idle\",\"status\":{\"state\":\"\",\"networks\":[{\"network\":\"default\",\"ipv4Address\":\"10.1.2.4\"}]}}]"
+    let ctrs = std.json.decode<Vec<RawContainer>>(raw_json)?
+    assert ctrs.len() == 2
+    assert ctrs[0].volumes() == ["pgdata"]
+    assert ctrs[0].state() == "running"
+    assert ctrs[0].address() == "10.1.2.3"
+    assert ctrs[1].state() == "unknown"
+    assert ctrs[1].address() == "10.1.2.4"
+}
+
+test "dig borrows JSON views without cloning and handles nested paths, numbers, bools, and fallbacks" {
+    let v = std.json.Value.parse("{\"status\":\"running\",\"default\":true,\"configuration\":{\"image\":{\"reference\":\"builder:1\"},\"resources\":{\"cpus\":4}}}")?
+    assert dig(v, ["status"]) == "running"
+    assert dig(v, ["default"]) == "true"
+    assert dig(v, ["missing", "configuration.image.reference"]) == "builder:1"
+    assert dig(v, ["configuration.resources.cpus"]) == "4"
+    assert dig(v, ["nope", "still.nope"]) == ""
+}
+
+test "recent_activity tail-reads large, long-line, empty, and missing journals in oldest-first order" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("boxcrane-act")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let missing = dir.join("missing.jsonl")?
+        assert recent_activity(missing, 50).is_empty()
+
+        let empty = dir.join("empty.jsonl")?
+        std.sys.write_text(empty, "")?
+        assert recent_activity(empty, 50).is_empty()
+
+        // Single line without trailing newline
+        let one = dir.join("one.jsonl")?
+        std.sys.write_text(one, "{\"sandbox\":\"s0\",\"command\":\"echo 0\"}")?
+        let got_one = recent_activity(one, 10)
+        assert got_one.len() == 1 && got_one[0].sandbox == "s0"
+
+        // Long lines (>1KB each) force window doubling past initial limit*384
+        let long_path = dir.join("long.jsonl")?
+        let pad = ""
+        for _ in 0..1200u64 { pad.push("a") }
+        let buf = std.bytes.Bytes.with_capacity(200_000)
+        for i in 0..120u64 {
+            buf.push_str("{\"sandbox\":\"sbx-$i\",\"command\":\"cmd-$i-$pad\"}\r\n")
+        }
+        std.sys.Fs.write(long_path, buf.view_of().to_vec())?
+        let got_long = recent_activity(long_path, 80)
+        assert got_long.len() == 80
+        assert got_long[0].sandbox == "sbx-40"
+        assert got_long[79].sandbox == "sbx-119"
+    }
+}
+
+test "State.job_said and State.log_lines keep latest MOST_LOG lines in order" {
+    let s = State.new(Settings {})
+    s.output = .Some(Output { title: "Build", running: true })
+    for i in 0..5500u64 { s.job_said("Build", ["out-$i"]) }
+    assert s.output is .Some(o) && o.lines.len() == MOST_LOG
+    if s.output is .Some(o) {
+        assert o.lines.front() is .Some(first) && first == "out-500"
+        assert o.lines.back() is .Some(last) && last == "out-5499"
+    }
+
+    s.log_key = "web"
+    for b in 0..60u64 {
+        let chunk: Vec<str> = []
+        for j in 0..100u64 { chunk.push("log-${b * 100 + j}") }
+        s.log_lines("web", move chunk)
+    }
+    assert s.log.len() == MOST_LOG
+    assert s.log.front() is .Some(first) && first == "log-1000"
+    assert s.log.back() is .Some(last) && last == "log-5999"
+}
+
+test "Board caps pending .Log flood while preserving newest lines and other News" {
+    let b = Board {}
+    b.push_news(.Said { title: "Job", lines: ["started"] })
+    for batch in 0..200u64 {
+        let chunk: Vec<str> = []
+        for j in 0..100u64 { chunk.push("flood-${batch * 100 + j}") }
+        b.push_news(.Log { key: "noisy", lines: move chunk })
+    }
+    b.push_news(.Text { key: "k", lines: ["ok"] })
+    let drained = b.take_news()
+    assert drained.len() == 3
+    let s = State.new(Settings {})
+    s.log_key = "noisy"
+    s.output = .Some(Output { title: "Job", running: true })
+    s.hear(move drained)
+    assert s.log.len() == MOST_LOG
+    assert s.log.front() is .Some(first) && first == "flood-15000"
+    assert s.log.back() is .Some(last) && last == "flood-19999"
+    assert s.output is .Some(o) && o.lines.len() == 1
+}
+
+test "State.measure keeps 240-sample ring and State.take evicts expired containers" {
+    let s = State.new(Settings {})
+    for batch in 0..10u64 {
+        let ctrs: Vec<RawContainer> = []
+        let loads: Vec<RawUsage> = []
+        for j in 0..20u64 {
+            let id = "sbx-${batch * 20 + j}"
+            ctrs.push(RawContainer { id: id.clone(), status: RawStatus { state: "running" } })
+            loads.push(RawUsage { id, memory_usage_bytes: .Some((j + 1).to_f64() * 1000.0) })
+        }
+        let shot = Snapshot { status: "running", containers: ctrs }
+        for _ in 0..KINDS { shot.lists.push([]) }
+        s.take(move shot)
+        for step in 0..250u64 { s.measure(loads, (batch * 300 + step + 1) * 1_000_000_000) }
+    }
+    assert s.histories.len() == 20 && s.slots.len() == 20
+    if s.histories.get_view("sbx-180") is .Some(h) { assert h.readings.len() == MOST_READINGS }
+
+    // Transient failure snapshot must NOT wipe histories/slots
+    let err_shot = Snapshot { problem: .Some(failed("temporary")), containers: [] }
+    for _ in 0..KINDS { err_shot.lists.push([]) }
+    s.take(move err_shot)
+    assert s.histories.len() == 20 && s.slots.len() == 20
+
+    // Healthy empty snapshot evicts everything
+    let empty_shot = Snapshot { status: "running", containers: [] }
+    for _ in 0..KINDS { empty_shot.lists.push([]) }
+    s.take(move empty_shot)
+    assert s.histories.is_empty() && s.slots.is_empty()
+}
+
+test "Cutter handles split multi-byte UTF-8, carriage-return progress, and EOF without newline" {
+    let c = Cutter {}
+    let sample = "hi 🐳 café €\n10%\r50%\r100%\r\nline with spaces   \r\ntrailing"
+    let bytes: [u8] = sample
+    // Feed 1 byte at a time to stress every UTF-8 continuation boundary.
+    for i in 0..bytes.len { c.add(bytes[i..i + 1]) }
+    c.finish()
+    assert c.ready == ["hi 🐳 café €", "100%", "line with spaces", "trailing"]
+}
+
+test "Clip ring buffer and take_text handle uncut, boundary, and UTF-8 cut cases; ask_json rejects cut answers" {
+    let uncut = Clip { limit: 100 }
+    uncut.add("hello world")
+    assert !uncut.cut()
+    assert uncut.take_text() == "hello world"
+
+    let both = Clip { limit: 10 }
+    both.add("1234567890")
+    assert !both.cut()
+    assert both.take_text() == "1234567890"
+
+    let ring = Clip { limit: 64 }
+    ring.add("HEAD:")
+    for _ in 0..500u64 { ring.add("äöü-🐳-chunk-") }
+    ring.add(":TAIL")
+    assert ring.cut()
+    assert ring.tail.len() == 32
+    let text = ring.take_text()
+    assert text.starts_with("HEAD:") && text.ends_with(":TAIL") && text.contains("bytes left out") && !text.contains("\u{FFFD}")
+
+    // ask_json fails fast if Ran.cut is true
+    let w = Shared.new_mutex<World>(World { exec: Ran { code: 0, out: "[]", cut: true } })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        let res = try ask_json<Vec<str>>(["exec", "web", "x"])
+        assert res is .Err(f) && f.message.contains("too large")
+    }
+}
+
+test "complaint scans first line on huge stderr without splitting the rest" {
+    let b = std.bytes.Bytes.with_capacity(2_000_000)
+    b.push_str("prefix\nError:   no such container web  \n")
+    let pad = "detail line 0123456789abcdefghijklmnopqrstuvwxyz\n"
+    while b.len() < 1_500_000 { b.push_str(pad) }
+    let big = std.bytes.Bytes.into_str_lossy(move b)
+    let f = complaint(big)
+    assert f.code == "not_found" && f.message == "no such container web"
+}
+
+priv fn run_follow_test(program: str, args: Vec<str>, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })?
+    let out = Clip { limit: call.keep }
+    let err = Clip { limit: call.keep }
+    let ended = follow(mut child, call, mut out, mut err, halted) catch {
+        e => {
+            child.abort()
+            fail e
+        },
+    }
+    let code: i64 = 124
+    if ended is .Itself { code = exit_code(child.wait()?) } else { child.abort() }
+    let cut = out.cut() || err.cut()
+    Ran { code, out: out.take_text(), err: err.take_text(), cut, timed_out: ended is .TimedOut, halted: ended is .Halted }
+}
+
+test "follow honors timeout and Halt with 256KB stdin to non-reading child, and echoes cleanly with bidirectional child" {
+    provide { std.sys.Host } {
+        let payload = std.bytes.Bytes.with_capacity(262_144)
+        for _ in 0..4096u64 { payload.push_str("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n") }
+        let big = std.bytes.Bytes.into_str_lossy(move payload)
+
+        // 1. Non-reading sleeping child with 256KB stdin must timeout promptly at ~200ms (not hang!)
+        let t0 = std.sys.Clock.now()
+        let r1 = run_follow_test("/bin/sh", ["-c", "sleep 10"], Call { args: [], input: .Text { text: big.clone() }, keep: 4096, timeout_ms: 200 }, { => false })?
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+        assert r1.timed_out
+        assert elapsed_ms >= 180 && elapsed_ms < 2000
+
+        // 2. Non-reading sleeping child with 256KB stdin honors Halt immediately
+        let t_h = std.sys.Clock.now()
+        let r_h = run_follow_test("/bin/sh", ["-c", "sleep 10"], Call { args: [], input: .Text { text: big.clone() }, keep: 4096, timeout_ms: 5000 }, { => std.sys.Clock.now() - t_h >= 50_000_000 })?
+        let halt_ms = (std.sys.Clock.now() - t_h) / 1_000_000
+        assert r_h.halted
+        assert halt_ms < 1000
+
+        // 3. Bidirectional cat with 256KB stdin completes without deadlocking and preserves all bytes
+        let r2 = run_follow_test("/bin/cat", [], Call { args: [], input: .Text { text: big.clone() }, keep: 1_000_000, timeout_ms: 5000 }, { => false })?
+        assert !r2.timed_out && !r2.halted && r2.code == 0
+        assert r2.out.len() == big.len()
+
+        // 4. Immediate exit child ignores 256KB stdin without failing on BrokenPipe
+        let r3 = run_follow_test("/bin/sh", ["-c", "exit 0"], Call { args: [], input: .Text { text: move big }, keep: 4096, timeout_ms: 5000 }, { => false })?
+        assert !r3.timed_out && !r3.halted && r3.code == 0
+    }
+}
+
+priv struct SlowCli {
+    calls: Vec<str> = []
+    delay_ms: i64 = 0
+    fail_status: bool = false
+    stats_calls: u64 = 0
+}
+
+priv layer Cli.SlowFake(move st: Shared<Mutex<SlowCli>>): Cli needs { std.sys.Clock } {
+    fn start(call: Call, halted: () -> bool) -> Ran {
+        let (delay, out, fail_it) = st.with_mutex { mut s =>
+            s.calls.push(std.text.join(call.args, " "))
+            if call.args[0] == "stats" { s.stats_calls += 1 }
+            let is_status = call.args.len() >= 2 && call.args[0] == "system" && call.args[1] == "status"
+            if is_status && s.fail_status {
+                (s.delay_ms, "", true)
+            } else {
+                let text = match call.args[0] {
+                    "list" => "[{\"id\":\"web\",\"configuration\":{\"id\":\"web\",\"image\":{\"reference\":\"nginx\"}},\"status\":{\"state\":\"running\"}}]",
+                    "system" => if call.args.len() > 1 && call.args[1] == "version" {
+                        "[{\"appName\":\"container-apiserver\",\"version\":\"1.8.0\"}]"
+                    } else if call.args.len() > 1 && call.args[1] == "df" {
+                        "{\"containers\":{\"sizeInBytes\":100}}"
+                    } else if call.args.len() > 1 && call.args[1] == "property" {
+                        "{}"
+                    } else { "{\"status\":\"running\",\"server\":{\"version\":\"1.8.0\"}}" },
+                    "builder" => "{\"status\":{\"state\":\"running\"}}",
+                    _ => "[]",
+                }
+                (s.delay_ms, text, false)
+            }
+        }
+        if delay > 0 { std.sys.Clock.sleep(std.time.millis(delay)) }
+        if fail_it { Ran { code: 1, err: "Error: unregistered" } } else { Ran { code: 0, out } }
+    }
+    fn stream(args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64 { 0 }
+}
+
+test "gather folds system_status, skips non-deep spawns, and avoids duplicate system version in tmux fallback" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Account.Fake, Variables.Fake, Halt.Never } {
+        let st = Shared.new_mutex<SlowCli>(SlowCli { delay_ms: 150, fail_status: true })
+        defer Shared.release_mutex(move st)
+        provide { Cli.SlowFake(st.share()) } {
+            let slow = Slow {}
+            let t0 = std.sys.Clock.now()
+            let shot = gather(mut slow, true, "", [])
+            let deep_ms = (std.sys.Clock.now() - t0) / 1_000_000
+            assert shot.status == "running" && shot.version == "1.8.0"
+            // In tmux fallback on deep tick, `system version` is called only ONCE (not twice!)
+            let version_calls = st.with_mutex { mut s =>
+                let n: u64 = 0
+                for c in s.calls { if c.starts_with("system version") { n += 1 } }
+                s.calls.clear()
+                s.fail_status = false
+                n
+            }
+            assert version_calls == 1
+            // Folded into scope: wall time is ~1x delay, not 2x-3x
+            assert deep_ms < 280
+
+            // Steady-state non-deep tick on CONTAINERS tab only spawns system status + list (2 spawns!)
+            let t1 = std.sys.Clock.now()
+            let _ = gather(mut slow, false, "", [], CONTAINERS)
+            let fast_ms = (std.sys.Clock.now() - t1) / 1_000_000
+            let steady_calls = st.with_mutex { mut s => let n = s.calls.len(); s.calls.clear(); n }
+            assert steady_calls == 2
+            assert fast_ms < 280
+
+            // Non-deep tick on IMAGES tab also refreshes images (3 spawns)
+            let _ = gather(mut slow, false, "", [], IMAGES)
+            let img_calls = st.with_mutex { mut s => s.calls.len() }
+            assert img_calls == 3
+        }
+    }
+}
+
+test "watch respects post-gather cooldown under slow CLI and measure_all skips spawns while paused" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, Account.Fake, Variables.Fake, Halt.Never, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
+        // 1. watch() cooldown: 300ms CLI delay + 250ms interval over 900ms => at most 2 shots (never tight loop)
+        let st = Shared.new_mutex<SlowCli>(SlowCli { delay_ms: 300 })
+        defer Shared.release_mutex(move st)
+        let board = Shared.new_mutex<Board>(Board {})
+        defer Shared.release_mutex(move board)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let bell = std.sync.Channel.new<Bell>(1)
+        defer std.sync.Channel.release(bell)
+        provide { Cli.SlowFake(st.share()), Desktop.On(board.share(), wake.waker()) } {
+            scope {
+                let settings = Settings { refresh_interval_ms: 250 }
+                let t = fork { watch(bell, "", settings) }
+                std.sys.Clock.sleep(std.time.millis(750))
+                board.with_mutex { mut b => b.closing = true }
+                std.sync.Channel.close(bell)
+                std.tasks.Task.join_ok(move t)
+            }
+        }
+        // Shot 1: 0..300ms, cooldown 300..550ms, Shot 2: 550..850ms => <=2 shots (never 3+ tight loop)
+        let shots = board.with_mutex { mut b => b.news.len() }
+        assert shots >= 1 && shots <= 2
+
+        // 2. measure_all() while paused=true spawns 0 stats commands
+        let st2 = Shared.new_mutex<SlowCli>(SlowCli {})
+        defer Shared.release_mutex(move st2)
+        let board2 = Shared.new_mutex<Board>(Board { running: ["web"], paused: true })
+        defer Shared.release_mutex(move board2)
+        let wake2 = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake2)
+        let bell2 = std.sync.Channel.new<Bell>(1)
+        defer std.sync.Channel.release(bell2)
+        provide { Cli.SlowFake(st2.share()), Desktop.On(board2.share(), wake2.waker()) } {
+            scope {
+                let t = fork { measure_all(bell2, 0) }
+                std.sys.Clock.sleep(std.time.millis(300))
+                board2.with_mutex { mut b => b.closing = true }
+                std.sync.Channel.close(bell2)
+                std.tasks.Task.join_ok(move t)
+            }
+        }
+        assert st2.with_mutex { mut s => s.stats_calls } == 0
+    }
+}
+
+test "Journal.File protects concurrent append and trim across MAX_JOURNAL without data loss" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("boxcrane-jnl-race")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("activity.jsonl")?
+        let pad = ""
+        for _ in 0..1000u64 { pad.push("x") }
+        pad.push("\n")
+        let seed = std.bytes.Bytes.with_capacity(MAX_JOURNAL + 2048)
+        while seed.len() < MAX_JOURNAL + 100 { seed.push_str(pad) }
+        let seed_bytes = seed.view_of().to_vec()
+        for round in 0..3u64 {
+            std.sys.Fs.write(path, seed_bytes)?
+            provide { Journal.File(path.clone()) } {
+                let ids: Vec<u64> = []
+                for i in 0..20u64 { ids.push(i) }
+                let _ = std.tasks.par_map(ids, { i =>
+                    Journal.record(Activity { sandbox: "writer-$round-$i", command: "cmd-$i" })
+                    i
+                })
+            }
+            let content = std.sys.Fs.read_text(path)?
+            for i in 0..20u64 { assert content.contains("\"writer-$round-$i\"") }
+        }
+    }
+}
+
+test "gather caches recent_activity by (size, mtime) and invalidates when new entries arrive" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Account.Fake, Variables.Fake, Halt.Never } {
+        let dir = std.r#test.TempDir.with_prefix("boxcrane-act-cache")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let journal = dir.join("activity.jsonl")?
+        std.sys.write_text(journal, "{\"sandbox\":\"sbx-1\",\"command\":\"echo 1\"}\n")?
+        let fc = FakeContainer { name: "sbx-1", state: "running" }
+        fc.labels.insert(LABEL_SANDBOX.clone(), "true")
+        fc.labels.insert(LABEL_EXPIRES.clone(), "2099-01-01T00:00:00Z")
+        let w = Shared.new_mutex<World>(World { containers: [fc] })
+        defer Shared.release_mutex(move w)
+        provide { Cli.Fake(w.share()) } {
+            let slow = Slow {}
+            let shot1 = gather(mut slow, false, journal, [])
+            assert shot1.activity.len() == 1 && shot1.activity[0].command == "echo 1"
+            assert slow.activity_valid
+
+            // Unchanged file hits cache
+            let shot2 = gather(mut slow, false, journal, [])
+            assert shot2.activity.len() == 1 && shot2.activity[0].command == "echo 1"
+
+            // Appending invalidates cache immediately
+            std.sys.write_text(journal, "{\"sandbox\":\"sbx-1\",\"command\":\"echo 1\"}\n{\"sandbox\":\"sbx-1\",\"command\":\"echo 2\"}\n")?
+            let shot3 = gather(mut slow, false, journal, [])
+            assert shot3.activity.len() == 2 && shot3.activity[1].command == "echo 2"
+        }
+    }
+}

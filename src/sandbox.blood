@@ -90,48 +90,96 @@ pub fn one_line(text: str, limit: u64) -> str {
     out
 }
 
+/// Cached user-database home path and protected root FileIds.
+pub struct AccountCache {
+    pub home: Option<str> = .None
+    pub protected: Option<Vec<std.sys.FileId>> = .None
+}
+
+priv fn lookup_home() -> str needs { std.sys.Process } {
+    let command = std.sys.command("/usr/bin/id")
+    command.args = ["-P"]
+    let answer: Option<std.sys.Output> = try std.sys.Process.run(command)
+    if answer is .Some(done) {
+        // name:password:uid:gid:class:change:expire:full name:home:shell
+        let parts = done.stdout.trim().split(":")
+        if parts.len() >= 10 { return parts[parts.len() - 2].clone() }
+    }
+    ""
+}
+
+priv fn collect_protected_ids(stated: str, db_home: str) -> Vec<std.sys.FileId> needs { std.sys.Fs } {
+    let ids: Vec<std.sys.FileId> = []
+    for home in ["/System/Volumes/Data/Users", stated.clone(), db_home.clone()] {
+        if home.is_empty() { continue }
+        let folder = std.sys.Fs.resolve(home) ?? home.clone()
+        loop {
+            if (try std.sys.Fs.stat(folder)) is .Ok(other) {
+                if other.file_id() is .Some(fid) {
+                    if !ids.contains(fid) { ids.push(fid) }
+                }
+            }
+            let up = std.path.parent(folder) ?? "/"
+            if up == folder || folder == "/" { break }
+            folder = up
+        }
+    }
+    ids
+}
+
 /// Where the person's home folder is.
 pub shareable service Account {
     /// What `$HOME` says, which can be anything.
     fn stated_home() -> str;
     /// What the user database says.
     fn home() -> str;
+    /// Cached protected root FileIds, when available.
+    fn protected_ids() -> Option<Vec<std.sys.FileId>>;
 }
 
 /// `stated` is `$HOME`, read once at the start: the environment is not safe to
-/// read from several tasks.
-pub layer Account.Live(move stated: str): Account needs { std.sys.Process } {
+/// read from several tasks. User DB home and protected root FileIds are cached
+/// lazily once on first access.
+pub layer Account.Live(move stated: str, move cache: Shared<Mutex<AccountCache>>): Account needs { std.sys.Process, std.sys.Fs } {
     fn stated_home() -> str { stated.clone() }
     fn home() -> str {
-        let command = std.sys.command("/usr/bin/id")
-        command.args = ["-P"]
-        let answer: Option<std.sys.Output> = try std.sys.Process.run(command)
-        if answer is .Some(done) {
-            // name:password:uid:gid:class:change:expire:full name:home:shell
-            let parts = done.stdout.trim().split(":")
-            if parts.len() >= 10 { return parts[parts.len() - 2].clone() }
-        }
-        ""
+        let cached = cache.with_mutex { mut c => c.home.clone() }
+        if cached is .Some(h) { return h }
+        let found = lookup_home()
+        cache.with_mutex { mut c => c.home = .Some(found.clone()) }
+        found
     }
+    fn protected_ids() -> Option<Vec<std.sys.FileId>> {
+        let cached = cache.with_mutex { mut c => c.protected.clone() }
+        if cached is .Some(ids) { return .Some(ids) }
+        let db_home = cache.with_mutex { mut c => c.home.clone() }
+        let resolved_home = match db_home {
+            .Some(h) => h,
+            .None => {
+                let found = lookup_home()
+                cache.with_mutex { mut c => c.home = .Some(found.clone()) }
+                found
+            },
+        }
+        let ids = collect_protected_ids(stated, resolved_home)
+        cache.with_mutex { mut c => c.protected = .Some(ids.clone()) }
+        .Some(ids)
+    }
+}
+
+priv fn protected_with_ids(path: str, ids: Vec<std.sys.FileId>) -> bool needs { std.sys.Fs } {
+    // Looks behind links first: `stat` describes a link itself.
+    let .Ok(asked) = try std.sys.Fs.stat(std.sys.Fs.resolve(path) ?? path.clone()) else { return true }
+    let .Some(asked_id) = asked.file_id() else { return true }
+    ids.contains(asked_id)
 }
 
 /// Whether a folder is the home folder or holds it. It compares the folders
 /// themselves and not their names, because one folder has several names on a Mac:
 /// letters in another case, or a path through /System/Volumes/Data.
 pub fn protected(path: str) -> bool needs { std.sys.Fs, Account } {
-    // Looks behind links first: `stat` describes a link itself.
-    let .Ok(asked) = try std.sys.Fs.stat(std.sys.Fs.resolve(path) ?? path.clone()) else { return true }
-    for home in ["/System/Volumes/Data/Users", Account.stated_home(), Account.home()] {
-        if home.is_empty() { continue }
-        let folder = std.sys.Fs.resolve(home) ?? home.clone()
-        loop {
-            if (try std.sys.Fs.stat(folder)) is .Ok(other) && other.file_id() == asked.file_id() { return true }
-            let up = std.path.parent(folder) ?? "/"
-            if up == folder || folder == "/" { break }
-            folder = up
-        }
-    }
-    false
+    let ids = Account.protected_ids() ?? collect_protected_ids(Account.stated_home(), Account.home())
+    protected_with_ids(path, ids)
 }
 
 pub struct Mounts {
@@ -143,6 +191,9 @@ pub struct Mounts {
 /// everything: the home folder and whatever holds it.
 pub fn resolve_mounts(requested: Vec<str>) -> Mounts needs { std.sys.Fs, Account } fails { Failure } {
     let out = Mounts {}
+    if requested.is_empty() { return out }
+    let stated = Account.stated_home()
+    let prot_ids = Account.protected_ids() ?? collect_protected_ids(stated, Account.home())
     for i in 0..requested.len() {
         let spec = requested[i].clone()
         let mode = ""
@@ -159,13 +210,13 @@ pub fn resolve_mounts(requested: Vec<str>) -> Mounts needs { std.sys.Fs, Account
         }
         if !guest.starts_with("/") { fail invalid("the path inside the sandbox must be absolute, not \"$guest\"") }
         if host == "~" || host.starts_with("~/") {
-            host = "${Account.stated_home()}${host[1..host.len()]}"
+            host = "${stated}${host[1..host.len()]}"
         }
         let absolute = std.sys.Fs.resolve(if host.is_empty() { "." } else { host.clone() }) catch {
             std.sys.IoError { .. } => fail invalid("there is no folder at $host"),
         }
         if !(std.sys.Fs.exists(absolute) ?? false) { fail invalid("there is no folder at $absolute") }
-        if protected(absolute) {
+        if protected_with_ids(absolute, prot_ids) {
             fail invalid("refusing to mount $absolute: your whole home folder is in it", "Mount just the project folder")
         }
         if i == 0 { out.workdir = guest.clone() }
@@ -185,15 +236,51 @@ pub fn overdue(c: RawContainer, now: std.time.Timestamp) -> bool {
     !c.running() && now.ns - created.ns > 60_000_000_000
 }
 
+const DELETE_BATCH: u64 = 64
+
+/// Removes overdue sandboxes from an already-decoded listing, batching deletes
+/// into chunks of up to 64 IDs (falling back per-ID on batch failure).
+/// Returns `(kept, pruned_count)`.
+pub fn prune_overdue(move raw: Vec<RawContainer>) -> (Vec<RawContainer>, u64) needs { Cli, Halt, std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let overdue_ids: Vec<str> = []
+    for c in raw {
+        if overdue(c, now) { overdue_ids.push(c.name()) }
+    }
+    if overdue_ids.is_empty() { return (move raw, 0) }
+    let removed: Set<str> = Set.new()
+    let pos: u64 = 0
+    while pos < overdue_ids.len() {
+        let end = std.num.min(pos + DELETE_BATCH, overdue_ids.len())
+        let args = Vec.with_capacity<str>(2 + (end - pos))
+        args.push("delete")
+        args.push("--force")
+        for i in pos..end { args.push(overdue_ids[i].clone()) }
+        if (try ask(Call { args, timeout_ms: QUICK_MS })).is_ok() {
+            for i in pos..end { let _ = removed.insert(overdue_ids[i].clone()) }
+        } else if end - pos > 1 {
+            for i in pos..end {
+                if (try ask(Call { args: ["delete", "--force", overdue_ids[i].clone()], timeout_ms: QUICK_MS })).is_ok() {
+                    let _ = removed.insert(overdue_ids[i].clone())
+                }
+            }
+        }
+        pos = end
+    }
+    if removed.is_empty() { return (move raw, 0) }
+    let pruned = removed.len()
+    let kept = Vec.with_capacity<RawContainer>(raw.len() - pruned)
+    for c in move raw {
+        if removed.contains(c.name()) { continue }
+        kept.push(move c)
+    }
+    (move kept, pruned)
+}
+
 /// Every container as Apple's CLI describes it, without overdue sandboxes.
 pub fn containers() -> Vec<RawContainer> needs { Cli, Halt, std.sys.Clock } fails { Failure } {
     let raw = ask_json<Vec<RawContainer>>(["list", "--all", "--format", "json"])?
-    let now = std.sys.Clock.wall()
-    let kept: Vec<RawContainer> = []
-    for c in move raw {
-        if overdue(c, now) && (try ask(Call { args: ["delete", "--force", c.name()], timeout_ms: QUICK_MS })).is_ok() { continue }
-        kept.push(move c)
-    }
+    let (kept, _) = prune_overdue(move raw)
     kept
 }
 
@@ -436,19 +523,84 @@ pub fn delete_sandbox(name: str) needs { Cli, Halt, std.sys.Clock } fails { Fail
     }
 }
 
+priv fn delete_batch(targets: Vec<str>) needs { Cli, Halt } fails { Failure } {
+    let pos: u64 = 0
+    while pos < targets.len() {
+        let end = std.num.min(pos + DELETE_BATCH, targets.len())
+        let args = Vec.with_capacity<str>(2 + (end - pos))
+        args.push("delete")
+        args.push("--force")
+        for i in pos..end { args.push(targets[i].clone()) }
+        match (try ask(Call { args, timeout_ms: QUICK_MS })) {
+            .Ok(_) => {},
+            .Err(f) => {
+                if end - pos == 1 {
+                    if f.code != "not_found" { fail f }
+                } else {
+                    for i in pos..end {
+                        let _ = ask(Call { args: ["delete", "--force", targets[i].clone()], timeout_ms: QUICK_MS }) catch {
+                            e => if e.code == "not_found" { Ran { code: 0 } } else { fail e },
+                        }
+                    }
+                }
+            },
+        }
+        pos = end
+    }
+}
+
 /// Removes every sandbox, or only those of one owner, and returns their names.
 pub fn delete_sandboxes(owner: str) -> Vec<str> needs { Cli, Halt, std.sys.Clock } fails { Failure } {
-    let removed: Vec<str> = []
+    let targets: Vec<str> = []
     for c in containers()? {
         let .Some(label) = c.sandbox() else { continue }
         if !owner.is_empty() && label.owner != owner { continue }
-        delete_sandbox(c.name()) catch {
-            f => if f.code != "not_found" { fail f },
-        }
-        removed.push(c.name())
+        targets.push(c.name())
     }
-    removed.sort()
-    removed
+    if targets.is_empty() { return [] }
+    delete_batch(targets)?
+    targets.sort()
+    targets
+}
+
+/// Verifies every named container is a sandbox in one listing, then batch-deletes them.
+pub fn delete_named_sandboxes(names: Vec<str>) needs { Cli, Halt, std.sys.Clock } fails { Failure } {
+    if names.is_empty() { return }
+    if names.len() == 1 {
+        delete_sandbox(names[0])?
+        return
+    }
+    for name in names {
+        if name.trim().is_empty() { fail invalid("a container name is required") }
+    }
+    let found = containers()?
+    let by_name: Map<str, bool> = Map.new()
+    let all_names = Vec.with_capacity<str>(found.len())
+    for c in found {
+        let n = c.name()
+        by_name.insert(n.clone(), c.sandbox().is_some())
+        all_names.push(n)
+    }
+    let seen: Set<str> = Set.new()
+    let targets = Vec.with_capacity<str>(names.len())
+    for name in names {
+        match by_name.lookup(name) {
+            .None => {
+                let hint = if all_names.is_empty() { "There are no containers" } else { "Containers: ${std.text.join(all_names, ", ")}" }
+                fail Failure { code: "not_found", message: "no container named \"$name\"", hint }
+            },
+            .Some(is_sbx) => {
+                if !is_sbx {
+                    fail Failure {
+                        code: "not_a_sandbox", message: "$name is not a sandbox",
+                        hint: "Sandbox commands only touch containers made with: boxcrane sandbox create",
+                    }
+                }
+                if seen.insert(name.clone()) { targets.push(name.clone()) }
+            },
+        }
+    }
+    delete_batch(targets)?
 }
 
 /// Puts a file into a sandbox, creating its folder.

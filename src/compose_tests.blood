@@ -28,6 +28,7 @@ test "variables" {
         for (given, wanted) in [
             ("a", "a"), ("$$TAG", "1.27"), ("x$${TAG}y", "x1.27y"), ("$${NO:-d}", "d"), ("$${EMPTY:-d}", "d"), ("$${EMPTY-d}", ""), ("$${NO:-$${TAG}}", "1.27"),
             ("$${TAG:+yes}", "yes"), ("$${NO+yes}", ""), ("$$$$5", "$$5"), ("cost: $$ 5", "cost: $$ 5"), ("ä$${TAG}ö", "ä1.27ö"),
+            ("trailing$$", "trailing$$"), ("$${NO:-$${EMPTY:-fallback}}", "fallback"), ("$$$$$${TAG}$$$$", "$$1.27$$"),
         ] {
             let r = Reading {}
             assert interpolate(given, mut r)? == wanted
@@ -89,7 +90,14 @@ test "up starts in order, and again only what changed; down leaves nothing" {
         let plan = Plan { project: parsed(SHOP)?, hosts: "/hosts" }
         assert up(plan, [])? == [("db", "started"), ("web", "started")]
         assert std.sys.Fs.read_text("/hosts/shop/web")?.starts_with("127.0.0.1 localhost\n")
+        let before_noop_lists = w.with_mutex { mut x => x.called("list") }
+        let before_noop_nets = w.with_mutex { mut x => x.called("network create") }
         assert up(plan, [])? == [("db", "already running"), ("web", "already running")]
+        // No-op up fetches container state once and creates no networks.
+        w.with_mutex { mut x =>
+            assert x.called("list") - before_noop_lists == 1
+            assert x.called("network create") == before_noop_nets
+        }
         plan.project = parsed(SHOP.replace("8080", "9090"))?
         assert up(plan, [])? == [("db", "already running"), ("web", "recreated")]
         assert down(plan, [], false)? == [("web", "removed"), ("db", "removed")]
@@ -98,8 +106,8 @@ test "up starts in order, and again only what changed; down leaves nothing" {
     w.with_mutex { mut x =>
         assert x.containers.is_empty()
         assert x.called("volume") == 0
-        // The check runs before web starts.
-        assert x.called("exec shop-db /bin/sh -c ready") == 3
+        // The check runs before web starts (cold start + recreate), skipped on no-op up.
+        assert x.called("exec shop-db /bin/sh -c ready") == 2
     }
 }
 
@@ -122,4 +130,181 @@ test "a failed migration stops the rest" {
         assert (try up(Plan { project: p }, [])) is .Err(f) && f.message.contains("other services need it to succeed")
     }
     w.with_mutex { mut x => assert x.called("run") == 1 }
+}
+
+test "await_healthy fails fast on a stopped dependency and caches fan-in healthchecks" {
+    let fanin = "services:\n  db: {image: pg, healthcheck: {test: ['CMD', 'pg_isready'], interval: 100ms, timeout: 1s, retries: 2}}\n  w1: {image: app, depends_on: {db: {condition: service_healthy}}}\n  w2: {image: app, depends_on: {db: {condition: service_healthy}}}\n  w3: {image: app, depends_on: {db: {condition: service_healthy}}}\n"
+
+    // 1. Dead/stopped dependency fails fast after 1 exec instead of spinning until deadline.
+    let dead_w = world(World { exec: Ran { code: 1, err: "Error: container shop-db is not running" } })
+    defer Shared.release_mutex(move dead_w)
+    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Fake(dead_w.share()) } {
+        let p2 = parsed("services:\n  db: {image: pg, healthcheck: {test: ['CMD', 'pg_isready'], interval: 100ms, timeout: 1s, retries: 2}}\n  w1: {image: app, depends_on: {db: {condition: service_healthy}}}\n")?
+        let idx: Map<str, u64> = Map.new()
+        idx.insert("db", 0)
+        assert (try await_healthy(p2, idx, "db")) is .Err(f) && f.message == "db stopped before becoming healthy"
+    }
+    dead_w.with_mutex { mut x => assert x.called("exec shop-db") == 1 }
+
+    // 2. If container IS still running and probe prints "not found", do NOT false-positive as stopped.
+    let alive_w = world(World {
+        containers: [FakeContainer { name: "shop-db", state: "running" }],
+        exec: Ran { code: 127, err: "pg_isready: not found" },
+    })
+    defer Shared.release_mutex(move alive_w)
+    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Fake(alive_w.share()) } {
+        let p = parsed("services:\n  db: {image: pg, healthcheck: {test: ['CMD', 'pg_isready'], interval: 1s, timeout: 1s, retries: 1}}\n")?
+        let idx: Map<str, u64> = Map.new()
+        idx.insert("db", 0)
+        assert (try await_healthy(p, idx, "db")) is .Err(f) && f.message.contains("did not become healthy")
+    }
+    alive_w.with_mutex { mut x => assert x.called("exec shop-db") > 1 }
+
+    // 3. Fan-in: 3 dependents wait on db; exec runs ONCE on cold up and ZERO times on noop up.
+    let fan_w = world(World {})
+    defer Shared.release_mutex(move fan_w)
+    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Fake(fan_w.share()) } {
+        let plan = Plan { project: parsed(fanin)?, hosts: "/hosts" }
+        assert up(plan, [])? == [("db", "started"), ("w1", "started"), ("w2", "started"), ("w3", "started")]
+        fan_w.with_mutex { mut x => assert x.called("exec shop-db") == 1 }
+        assert up(plan, [])? == [("db", "already running"), ("w1", "already running"), ("w2", "already running"), ("w3", "already running")]
+        fan_w.with_mutex { mut x => assert x.called("exec shop-db") == 1 }
+    }
+}
+
+test "hosts_text matches single-net, multi-net, extra_hosts, and stopped containers" {
+    let p = Project {
+        name: "shop",
+        networks: [
+            Network { key: "front", name: "shop_front" },
+            Network { key: "back", name: "shop_back" },
+        ],
+        services: [
+            Service { name: "web", image: "nginx", networks: ["front"], extra_hosts: ["gw:host-gateway", "ext:1.2.3.4"] },
+            Service { name: "api", image: "app", container_name: "custom-api", networks: ["front", "back"] },
+            Service { name: "db", image: "pg", networks: ["back"] },
+            Service { name: "dead", image: "x", networks: ["front"] },
+        ],
+    }
+    let running: Vec<RawContainer> = [
+        RawContainer {
+            id: "shop-web",
+            status: RawStatus { state: "running", networks: [RawAddress { network: "shop_front", gateway: "10.0.1.1", ipv4: "10.0.1.2/24" }] },
+        },
+        RawContainer {
+            id: "custom-api",
+            status: RawStatus {
+                state: "running",
+                networks: [
+                    RawAddress { network: "shop_front", gateway: "10.0.1.1", ipv4: "10.0.1.3/24" },
+                    RawAddress { network: "shop_back", gateway: "10.0.2.1", ipv4: "10.0.2.3/24" },
+                ],
+            },
+        },
+        RawContainer {
+            id: "shop-db",
+            status: RawStatus { state: "running", networks: [RawAddress { network: "shop_back", gateway: "10.0.2.1", ipv4: "10.0.2.4/24" }] },
+        },
+        RawContainer {
+            id: "shop-dead",
+            status: RawStatus { state: "stopped", networks: [RawAddress { network: "shop_front", gateway: "10.0.1.1", ipv4: "10.0.1.9/24" }] },
+        },
+    ]
+    let web_hosts = p.hosts_text(p.services[0], running)
+    assert web_hosts == "127.0.0.1 localhost\n::1 localhost ip6-localhost\n10.0.1.2 web shop-web\n10.0.1.3 api custom-api\n10.0.1.1 gw\n1.2.3.4 ext\n10.0.1.1 host.docker.internal host.container.internal\n"
+    let api_hosts = p.hosts_text(p.services[1], running)
+    assert api_hosts == "127.0.0.1 localhost\n::1 localhost ip6-localhost\n10.0.1.2 web shop-web\n10.0.1.3 api custom-api\n10.0.2.4 db shop-db\n10.0.1.1 host.docker.internal host.container.internal\n"
+    let db_hosts = p.hosts_text(p.services[2], running)
+    assert db_hosts == "127.0.0.1 localhost\n::1 localhost ip6-localhost\n10.0.2.3 api custom-api\n10.0.2.4 db shop-db\n10.0.2.1 host.docker.internal host.container.internal\n"
+}
+
+test "down skips stop for already-stopped containers and orders reverse DAG waves" {
+    let w = world(World {})
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Fake(w.share()) } {
+        let yml = "networks:\n  n1: {}\n  n2: {}\n  ext: {external: true}\nvolumes:\n  v1: {}\n  v2: {}\n  ev: {external: true}\nservices:\n  a: {image: x, networks: [n1], volumes: ['v1:/a']}\n  b: {image: x, networks: [n1], depends_on: [a]}\n  c: {image: x, networks: [n2], volumes: ['v2:/c'], depends_on: [b]}\n"
+        let plan = Plan { project: parsed(yml)? }
+        assert up(plan, [])? == [("a", "started"), ("b", "started"), ("c", "started")]
+        // Mark all containers stopped, then verify down skips `stop` completely and removes c -> b -> a.
+        w.with_mutex { mut x =>
+            for i in 0..x.containers.len() { x.containers[i].state = "stopped" }
+            x.calls.clear()
+        }
+        assert down(plan, [], true)? == [("c", "removed"), ("b", "removed"), ("a", "removed")]
+    }
+    w.with_mutex { mut x =>
+        assert x.containers.is_empty()
+        assert x.called("stop") == 0
+        assert x.called("delete --force") == 3
+        assert x.called("network delete shop_n1") == 1
+        assert x.called("network delete shop_n2") == 1
+        assert x.called("network delete ext") == 0
+        assert x.called("volume delete shop_v1") == 1
+        assert x.called("volume delete shop_v2") == 1
+        assert x.called("volume delete ev") == 0
+    }
+}
+
+test "shared env_file fingerprint matches cached fingerprint and detects changes" {
+    let w = world(World {})
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Fake(w.share()) } {
+        std.sys.Fs.make_dir_all("/work/shop")?
+        std.sys.Fs.write("/work/shop/shared.env", b"A=1\nB=2\n".to_vec())?
+        let yml = "services:\n  s1: {image: alpine, env_file: [./shared.env]}\n  s2: {image: alpine, env_file: [./shared.env]}\n"
+        let p = parsed(yml)?
+        let cache: Map<str, (u64, [u8; 32])> = Map.new()
+        let net_names: Map<str, str> = Map.new()
+        for n in p.networks { net_names.insert(n.key.clone(), n.name.clone()) }
+        for s in p.services {
+            let opts = p.options_with_nets(s, net_names)
+            let fp1 = p.fingerprint(s)
+            let fp2 = p.fingerprint_with(s, opts, mut cache)
+            assert fp1 == fp2
+        }
+        assert cache.len() == 1
+        let plan = Plan { project: p }
+        let r1 = up(plan, [])?
+        assert r1 == [("s1", "started"), ("s2", "started")]
+        let r2 = up(plan, [])?
+        assert r2 == [("s1", "already running"), ("s2", "already running")]
+        // Modifying the shared env_file changes the fingerprint and recreates both services.
+        std.sys.Fs.write("/work/shop/shared.env", b"A=1\nB=3\n".to_vec())?
+        let r3 = up(plan, [])?
+        assert r3 == [("s1", "recreated"), ("s2", "recreated")]
+    }
+}
+
+test "parse_project deduplicates and sorts warnings once" {
+    provide { Quiet } {
+        let yml = "services:\n  z: {image: alpine, restart: always, privileged: true, pid: host}\n  a: {image: alpine, restart: 'no', privileged: false, gpus: all}\n"
+        let p = parsed(yml)?
+        assert p.warnings == [
+            "a: gpus is not supported",
+            "z: pid is not supported",
+            "z: privileged is not supported",
+            "z: restart is ignored, containers do not come back by themselves",
+        ]
+    }
+}
+
+test "mid-up failure stops remaining services and preserves earlier ones" {
+    let w = world(World {})
+    defer Shared.release_mutex(move w)
+    // Make s3 collide with an unowned container so s1 and s2 start, s3 fails, and s4 never runs.
+    w.with_mutex { mut x => x.containers.push(FakeContainer { name: "shop-s3" }) }
+    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Fake(w.share()) } {
+        let yml = "services:\n  s1: {image: alpine}\n  s2: {image: alpine}\n  s3: {image: alpine}\n  s4: {image: alpine}\n"
+        let plan = Plan { project: parsed(yml)?, hosts: "/hosts" }
+        assert (try up(plan, [])) is .Err(f) && f.message.contains("s3:") && f.message.contains("this project did not create")
+        assert std.sys.Fs.exists("/hosts/shop/s1")?
+        assert std.sys.Fs.exists("/hosts/shop/s2")?
+        assert !std.sys.Fs.exists("/hosts/shop/s4")?
+    }
+    w.with_mutex { mut x =>
+        assert x.called("run --detach --name shop-s1") == 1
+        assert x.called("run --detach --name shop-s2") == 1
+        assert x.called("run --detach --name shop-s3") == 0
+        assert x.called("run --detach --name shop-s4") == 0
+    }
 }

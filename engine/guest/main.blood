@@ -25,6 +25,8 @@ pub extern service Linux {
     fn bind(fd: i32, @ptr address: [u8], len: u32) -> i32 = "bind";
     fn listen(fd: i32, waiting: i32) -> i32 = "listen";
     fn accept(fd: i32, address: Option<std.ffi.Ptr<u8>>, len: Option<std.ffi.Ptr<u8>>, flags: i32) -> i32 = "accept4";
+    fn accept_try(fd: i32, address: Option<std.ffi.Ptr<u8>>, len: Option<std.ffi.Ptr<u8>>, flags: i32) -> i32 fails { std.os.Errno } = "accept4";
+    fn option(fd: i32, layer: i32, name: i32, @ptr value: [i32], n: u32) -> i32 = "setsockopt";
     fn read(fd: i32, @ptr mut into: [u8], n: u64) -> i64 = "read";
     fn write(fd: i32, @ptr from: [u8], n: u64) -> i64 = "write";
     fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv";
@@ -92,7 +94,7 @@ pub fn listen_on(port: u32) -> i32 needs { Linux } fails { Broken } {
     address.push_u32_le(0xFFFF_FFFF)
     address.push_u32_le(0)
     must(Linux.bind(listener, address.view_of(), 16), "binding the socket")?
-    must(Linux.listen(listener, 16), "listening")?
+    must(Linux.listen(listener, 128), "listening")?
     listener
 }
 
@@ -172,62 +174,94 @@ priv fn serve(fd: i32) needs { wire.Sockets, std.sys.Fs, Linux, std.sys.ProcSys,
 }
 
 /// Runs the command and passes on what it prints, as it prints it.
-priv fn run(fd: i32, request: wire.Request) -> i64 needs { Linux, std.sys.ProcSys, Pty, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Broken } {
+priv fn run(fd: i32, request: wire.Request) -> i64 needs { Linux, std.sys.ProcSys, Pty } fails { std.sys.IoError, Broken } {
     if request.tty { return terminal(fd, request)? }
-    if request.input { must(Linux.dup2(fd, 0), "attaching standard input")? }
-    let command = std.sys.command(request.args[0])
-    command.args = request.args.slice(1, request.args.len())
-    command.cwd = request.cwd.clone()
-    command.env = .Some(request.env.clone())
-    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
-        stdin: if request.input { .Inherit } else { .Null }, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true,
-    })?
-    let failed = try pass_on(fd, mut child)
+    let out_pipe = std.sys.PipePair { read: -1, write: -1 }
+    let err_pipe = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe2(mut out_pipe, std.os.O_CLOEXEC) catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "pipe")
+    }
+    let err_res = try std.sys.ProcSys.pipe2(mut err_pipe, std.os.O_CLOEXEC)
+    if err_res is .Err(std.os.Errno { code }) {
+        let _ = Pty.close(out_pipe.read)
+        let _ = Pty.close(out_pipe.write)
+        fail std.sys.io_of(code, "pipe")
+    }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    if std.sys.ProcSys.actions_init(mut actions) != 0 {
+        let _ = Pty.close(out_pipe.read)
+        let _ = Pty.close(out_pipe.write)
+        let _ = Pty.close(err_pipe.read)
+        let _ = Pty.close(err_pipe.write)
+        fail std.sys.io_of(12, "posix_spawn_file_actions_init")
+    }
+    defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
+    if request.input {
+        let _ = std.sys.ProcSys.actions_dup(mut actions, fd, 0)
+    } else {
+        let _ = std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0)
+    }
+    let _ = std.sys.ProcSys.actions_dup(mut actions, out_pipe.write, 1)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, err_pipe.write, 2)
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    if std.sys.ProcSys.attrs_init(mut attrs) != 0 {
+        let _ = Pty.close(out_pipe.read)
+        let _ = Pty.close(out_pipe.write)
+        let _ = Pty.close(err_pipe.read)
+        let _ = Pty.close(err_pipe.write)
+        fail std.sys.io_of(12, "posix_spawnattr_init")
+    }
+    defer { let _ = std.sys.ProcSys.attrs_destroy(mut attrs) }
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETSIGDEF)
+    // SIGPIPE = 13 on Linux -> bit (13 - 1) = 12 in word 0 of sigset_t.
+    let sigpipe = std.sys.SigSet { words: [1 << 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attrs, mut sigpipe)
+    let pid = std.sys.SpawnPid { value: 0 }
+    let rc = std.sys.ProcSys.spawn_attrs(mut pid, request.args[0], .Some(actions), .Some(attrs), request.args, request.env) catch {
+        std.os.Errno { code } => code
+    }
+    let _ = Pty.close(out_pipe.write)
+    let _ = Pty.close(err_pipe.write)
+    if rc != 0 {
+        let _ = Pty.close(out_pipe.read)
+        let _ = Pty.close(err_pipe.read)
+        fail std.sys.io_of(rc, request.args[0])
+    }
+    let failed = try pass_on(fd, out_pipe.read, err_pipe.read)
+    let _ = Pty.close(out_pipe.read)
+    let _ = Pty.close(err_pipe.read)
     if failed is .Err(e) {
-        child.abort()
+        let _ = std.sys.ProcSys.kill(pid.value, std.sys.SIGKILL)
+        let st: [i32; 1] = [0]
+        let _ = Pty.wait(pid.value, mut st, 0)
         fail e.clone()
     }
-    match child.wait()? {
-        .Code(code) => code.to_i64(),
-        .Signal(number) => 128 + number.to_i64(),
-        .Unknown => 1,
-    }
+    let status: [i32; 1] = [0]
+    must(Pty.wait(pid.value, mut status, 0), "waiting for the command")?
+    let signal = status[0] & 127
+    if signal != 0 { 128 + signal.to_i64() } else { ((status[0] >> 8) & 255).to_i64() }
 }
 
-priv fn pass_on(fd: i32, mut child: std.sys.IoChild) needs { Linux } fails { Broken } {
-    let chunk = std.bytes.Bytes.new()
-    let out = true
-    let err = true
-    let wait_ns: u64 = 5_000_000
-    while out || err {
-        let got = false
-        if out {
-            let r = pass(fd, "O", mut child, mut chunk, wait_ns)?
-            if r == 0 { out = false } else if r == 2 { got = true }
+priv fn pass_on(fd: i32, out_fd: i32, err_fd: i32) needs { Linux, Pty } fails { Broken } {
+    let buffer = Vec.filled<u8>(65536, 0)
+    let out_open = true
+    let err_open = true
+    while out_open || err_open {
+        // pollfd is one i32 followed by two shorts. Ask for POLLIN; -1 disables a closed slot.
+        let fds: [u64; 2] = [
+            if out_open { out_fd.to_u64() | (1 << 32) } else { 0xFFFF_FFFF },
+            if err_open { err_fd.to_u64() | (1 << 32) } else { 0xFFFF_FFFF },
+        ]
+        if Pty.poll(mut fds, 2, -1) < 0 { continue }
+        if out_open && (fds[0] >> 48) != 0 {
+            let n = Linux.read(out_fd, mut buffer.items.slice_mut(0, 65536), 65536)
+            if n <= 0 { out_open = false } else { send(fd, "O", buffer.view_of()[0..n.to_u64()])? }
         }
-        if err {
-            let r = pass(fd, "E", mut child, mut chunk, if out { 0 } else { wait_ns })?
-            if r == 0 { err = false } else if r == 2 { got = true }
-        }
-        if got {
-            wait_ns = 5_000_000
-        } else if wait_ns < 500_000_000 {
-            wait_ns *= 2
+        if err_open && (fds[1] >> 48) != 0 {
+            let n = Linux.read(err_fd, mut buffer.items.slice_mut(0, 65536), 65536)
+            if n <= 0 { err_open = false } else { send(fd, "E", buffer.view_of()[0..n.to_u64()])? }
         }
     }
-}
-
-/// Passes on what one stream has now. 0=EOF, 1=timed out, 2=forwarded bytes.
-priv fn pass(fd: i32, kind: str, mut child: std.sys.IoChild, mut chunk: std.bytes.Bytes, wait_ns: u64) -> u8 needs { Linux } fails { Broken } {
-    chunk.clear()
-    let n = try {
-        if kind == "O" { child.read_stdout_within(mut chunk, wait_ns)? } else { child.read_stderr_within(mut chunk, wait_ns)? }
-    } catch {
-        std.sys.IoError { kind: why, .. } => return if why is .TimedOut { 1 } else { 0 }
-    }
-    if n == 0 { return 0 }
-    send(fd, kind, chunk.view_of())?
-    2
 }
 
 pub fn main() -> u8 {

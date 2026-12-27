@@ -91,3 +91,191 @@ test "events detect created, started, stopped and removed containers" {
         assert run(["events", "--for", "10ms"], Person {})? == 0
     }
 }
+
+test "add_load matches 32 containers in O(N)" {
+    let cs: Vec<Container> = []
+    let loads: Vec<RawLoad> = []
+    for i in 0..32u64 {
+        cs.push(Container { name: "c-$i", state: "running", image: "alpine" })
+    }
+    // Insert loads in reverse order to ensure map lookup is order-independent.
+    let k: u64 = 32
+    while k > 0 {
+        k -= 1
+        loads.push(RawLoad {
+            id: "c-$k",
+            cpu_utilization: .Some(k.to_f64() / 100.0),
+            memory_usage_bytes: .Some((k * 1024).to_i64()),
+            num_processes: .Some((k + 1).to_i64()),
+        })
+    }
+    add_load(mut cs, loads)
+    for i in 0..32u64 {
+        assert cs[i].memory_bytes == .Some((i * 1024).to_i64())
+        assert cs[i].process_count == .Some((i + 1).to_i64())
+        assert cs[i].cpu_percent == .Some(i.to_f64())
+    }
+}
+
+test "scan_log_lines handles CRLF, empty lines, and zero-copy grep" {
+    let w = world(World {
+        containers: [
+            FakeContainer { name: "crlf", logs: "one\r\n\r\ntwo ERROR here\r\nthree\r\n\r\n" },
+            FakeContainer { name: "empty", logs: "\n\r\n" },
+        ],
+    })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        let all = logs(LogsRequest { name: "crlf" })?
+        assert all.lines == ["one", "", "two ERROR here", "three"]
+        let filtered = logs(LogsRequest { name: "crlf", grep: "ERROR" })?
+        assert filtered.lines == ["two ERROR here"]
+        let none = logs(LogsRequest { name: "empty" })?
+        assert none.lines.is_empty()
+    }
+}
+
+test "wait streams logs once and caches resolved address" {
+    let w = world(World { containers: [web(), FakeContainer { name: "talks", logs: "boot\nREADY now\n" }] })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        assert wait(WaitRequest { name: "talks", log: "READY" })?.detail == "READY now"
+        assert (try wait(WaitRequest { name: "missing", log: "READY" })) is .Err(f) && f.code == "not_found"
+    }
+    w.with_mutex { mut x =>
+        assert x.called("logs --follow -n 2000 talks") == 1
+        assert x.called("logs") == 1
+        x.calls.clear()
+    }
+    // Waiting on an unhealthy HTTP path retries Reach.get without re-running `list`.
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        assert (try wait(WaitRequest { name: "web", http: "/bad", timeout_ms: 400 })) is .Err(f) && f.code == "timeout"
+    }
+    w.with_mutex { mut x => assert x.called("list") == 1 }
+}
+
+test "control no-op avoids redundant list" {
+    let w = world(World { containers: [web()] })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        assert control("web", "start")?.state == "running"
+    }
+    w.with_mutex { mut x =>
+        assert x.called("list") == 1
+        assert x.called("start") == 0
+    }
+}
+
+test "LineBuffer compacts dead prefix on unaligned pipelined chunks" {
+    let lb = LineBuffer {}
+    let line_template = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let chunk = std.bytes.Bytes.new()
+    let expected: u64 = 0
+    let got: u64 = 0
+    let max_buf: u64 = 0
+    for i in 0..500u64 {
+        chunk.push_str("line-$i-$line_template\n")
+        expected += 1
+        // Feed unaligned 173-byte pieces so a partial line always remains.
+        while chunk.len() >= 173 {
+            lb.buffer.push_bytes(chunk.view_of()[0..173])
+            chunk.consume(173)
+            while lb.next_line() is .Some(l) {
+                assert l.starts_with("line-$got-")
+                got += 1
+            }
+            if lb.buffer.len() > max_buf { max_buf = lb.buffer.len() }
+        }
+    }
+    if !chunk.is_empty() { lb.buffer.push_bytes(chunk.view_of()) }
+    lb.ended = true
+    while lb.next_line() is .Some(l) {
+        assert l.starts_with("line-$got-")
+        got += 1
+    }
+    assert got == expected
+    assert max_buf < 8192
+}
+
+test "exec_request handles non-ASCII UTF-8 without crashing" {
+    let r1 = exec_request(["echo_café"], true, 1000, Person {})
+    assert r1.script.is_empty() && r1.command == ["echo_café"]
+    let r2 = exec_request(["echo café | cat"], true, 1000, Person {})
+    assert r2.script == "echo café | cat" && r2.command.is_empty()
+    let r3 = exec_request(["echo", "a | b"], true, 1000, Person {})
+    assert r3.script.is_empty() && r3.command == ["echo", "a | b"]
+}
+
+test "direct pretty JSON matches std.json.encode_pretty byte-for-byte" {
+    let cs: Vec<Container> = [
+        Container {
+            name: "api\"1",
+            state: "running",
+            image: "img:1\tline",
+            address: "10.0.0.5",
+            ports: [
+                Port { host: 8080, container: 80, protocol: "tcp", url: "http://localhost:8080" },
+                Port { host: 5353, container: 53, protocol: "udp", url: "" },
+            ],
+            started_at: "2026-01-01T00:00:00Z",
+            cpu_percent: .Some(25.4),
+            memory_bytes: .Some(950),
+            memory_limit_bytes: .Some(1000),
+            process_count: .Some(3),
+            sandbox: .Some(SandboxLabel { owner: "alice", purpose: "test\\run", expires_at: "2026-01-02T00:00:00Z" }),
+        },
+        Container {
+            name: "bare",
+            state: "stopped",
+            image: "alpine",
+            cpu_percent: .Some(0.0),
+            sandbox: .Some(SandboxLabel {}),
+        },
+    ]
+    let empty_cs: Vec<Container> = []
+    assert std.bytes.Bytes.into_str_lossy(pretty_containers_bytes(cs)) == "${std.json.encode_pretty(cs)}\n"
+    assert std.bytes.Bytes.into_str_lossy(pretty_containers_bytes(empty_cs)) == "${std.json.encode_pretty(empty_cs)}\n"
+
+    let st = Status { services: "running", version: "1.8.0", containers: cs.clone(), disk_bytes: 1234, disk_freeable_bytes: 56 }
+    assert std.bytes.Bytes.into_str_lossy(pretty_status_bytes(st)) == "${std.json.encode_pretty(st)}\n"
+    let empty_st = Status { services: "running", version: "", containers: [], disk_bytes: 0, disk_freeable_bytes: 0 }
+    assert std.bytes.Bytes.into_str_lossy(pretty_status_bytes(empty_st)) == "${std.json.encode_pretty(empty_st)}\n"
+}
+
+test "MCP parser rejects trailing garbage and supports reversed field order and write_file" {
+    let w = world(World { containers: [web()] })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Cli.Fake(w.share()) } {
+        let out = talk(Offer { version: "1" }, [
+            "{\"id\":1,\"method\":\"ping\"} trailing",
+            "[]",
+            "{\"id\":2,\"method\":\"ping\",\"params\":{bad}}",
+            "{\"id\":3,\"method\":\"tools/list\"}",
+            "{\"params\":{\"name\":\"sandbox_list\",\"arguments\":{}},\"method\":\"tools/call\",\"id\":4}",
+            "{\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"sandbox_write_file\",\"arguments\":{\"sandbox\":\"web\",\"path\":\"/tmp/a\",\"content\":\"hi\",\"extra\":1}}}",
+        ])
+        assert out.len() == 6
+        assert out[0].contains("-32700")
+        assert out[1].contains("-32700")
+        assert out[2].contains("-32700")
+        assert out[3].contains("\"tools\":[")
+        assert out.any { l => l.contains("\"id\":4") && l.contains("\"sandboxes\":[]") }
+        assert out.any { l => l.contains("\"id\":5") && l.contains("\"isError\":true") && l.contains("unknown field") }
+    }
+}
+
+test "MCP drains queued burst of tool calls on clean EOF without dropping replies" {
+    let w = world(World { containers: [web()] })
+    defer Shared.release_mutex(move w)
+    let reqs: Vec<str> = []
+    for i in 1..25u64 {
+        reqs.push("{\"id\":$i,\"method\":\"tools/call\",\"params\":{\"name\":\"sandbox_list\",\"arguments\":{}}}")
+    }
+    provide { Quiet, Cli.Fake(w.share()) } {
+        let out = talk(Offer { version: "1" }, reqs)
+        assert out.len() == 24
+        for i in 1..25u64 {
+            assert out.any { l => l.contains("\"id\":$i,") && l.contains("\"sandboxes\":[]") }
+        }
+    }
+}

@@ -124,49 +124,106 @@ pub struct Clip {
     total: u64 = 0
     head: std.bytes.Bytes = std.bytes.Bytes.new()
     tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    tail_pos: u64 = 0
+    tail_wrapped: bool = false
 }
 
 pub fn Clip.add(mut c: Clip, data: [u8]) {
-    c.total += data.len()
-    let room = c.limit / 2 - c.head.len()
-    let taken = std.num.min(room, data.len())
-    c.head.push_bytes(data[0..taken])
-    c.tail.push_bytes(data[taken..data.len()])
-    let keep = c.limit - c.limit / 2
-    if c.tail.len() > 2 * keep + 4096 {
-        // Now and then, not on every write.
-        let next = std.bytes.Bytes.with_capacity(2 * keep + 4096)
-        next.push_bytes(c.tail.view_of()[c.tail.len() - keep..c.tail.len()])
-        c.tail = move next
+    c.total += data.len
+    let half = c.limit / 2
+    let keep = c.limit - half
+    let room = if c.head.len() < half { half - c.head.len() } else { 0 }
+    let taken = std.num.min(room, data.len)
+    if taken > 0 { c.head.push_bytes(data[0..taken]) }
+    let rest = data[taken..data.len]
+    if rest.len == 0 || keep == 0 { return }
+    if !c.tail_wrapped && c.tail.len() + rest.len <= keep {
+        c.tail.push_bytes(rest)
+        return
     }
+    if rest.len >= keep {
+        c.tail.clear()
+        c.tail.push_bytes(rest[rest.len - keep..rest.len])
+        c.tail_pos = 0
+        c.tail_wrapped = true
+        return
+    }
+    let off: u64 = 0
+    if !c.tail_wrapped {
+        let fill = keep - c.tail.len()
+        c.tail.push_bytes(rest[0..fill])
+        c.tail_pos = 0
+        c.tail_wrapped = true
+        off = fill
+    }
+    let rem = rest.len - off
+    let first = std.num.min(rem, keep - c.tail_pos)
+    c.tail.copy_from_slice(c.tail_pos, rest, off, first)
+    let second = rem - first
+    if second > 0 { c.tail.copy_from_slice(0, rest, off + first, second) }
+    c.tail_pos = (c.tail_pos + rem) % keep
 }
 
 pub fn Clip.cut(c: Clip) -> bool { c.total > c.limit }
 
+priv fn clip_tail_byte(tail: [u8], pos: u64, wrapped: bool, idx: u64) -> u8 {
+    if !wrapped { return tail[idx] }
+    let first = tail.len - pos
+    if idx < first { tail[pos + idx] } else { tail[idx - first] }
+}
+
+priv fn clip_format_cut(head: [u8], tail: [u8], tail_pos: u64, tail_wrapped: bool, total: u64) -> str {
+    // Do not cut a character in half.
+    let end = std.bytes.utf8_safe_prefix_len(head, head.len)
+    let tail_len = tail.len
+    let skip: u64 = 0
+    for _ in 0..3 {
+        if skip < tail_len && clip_tail_byte(tail, tail_pos, tail_wrapped, skip) & 0xC0 == 0x80 { skip += 1 }
+    }
+    let omitted = total - end - (tail_len - skip)
+    let out = std.bytes.Bytes.with_capacity(end + (tail_len - skip) + 64)
+    out.push_bytes(head[0..end])
+    out.push_str("\n… $omitted bytes left out …\n")
+    if !tail_wrapped {
+        if skip < tail_len { out.push_bytes(tail[skip..tail_len]) }
+    } else {
+        let first = tail_len - tail_pos
+        if skip < first {
+            out.push_bytes(tail[tail_pos + skip..tail_len])
+            if tail_pos > 0 { out.push_bytes(tail[0..tail_pos]) }
+        } else {
+            let off = skip - first
+            if off < tail_pos { out.push_bytes(tail[off..tail_pos]) }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
 pub fn Clip.text(c: Clip) -> str {
-    let out = std.bytes.Bytes.with_capacity(c.head.len() + c.tail.len())
-    let head = c.head.view_of()
-    let tail = c.tail.view_of()
     if !c.cut() {
-        out.push_bytes(head)
-        out.push_bytes(tail)
+        if c.tail.is_empty() { return std.text.from_utf8_lossy(c.head.view_of()) }
+        let out = std.bytes.Bytes.with_capacity(c.head.len() + c.tail.len())
+        out.push_bytes(c.head.view_of())
+        out.push_bytes(c.tail.view_of())
         return std.bytes.Bytes.into_str_lossy(move out)
     }
-    // Do not cut a character in half.
-    let end = std.bytes.utf8_safe_prefix_len(head, head.len())
-    let keep = c.limit - c.limit / 2
-    let start = if tail.len() > keep { tail.len() - keep } else { 0 }
-    for _ in 0..3 {
-        if start < tail.len() && tail[start] & 0xC0 == 0x80 { start += 1 }
+    clip_format_cut(c.head.view_of(), c.tail.view_of(), c.tail_pos, c.tail_wrapped, c.total)
+}
+
+pub fn Clip.take_text(move c: Clip) -> str {
+    if !c.cut() {
+        if c.tail.is_empty() { return std.bytes.Bytes.into_str_lossy(move c.head) }
+        c.head.push_bytes(c.tail.view_of())
+        return std.bytes.Bytes.into_str_lossy(move c.head)
     }
-    out.push_bytes(head[0..end])
-    out.push_str("\n… ${c.total - end - (tail.len() - start)} bytes left out …\n")
-    out.push_bytes(tail[start..tail.len()])
-    std.bytes.Bytes.into_str_lossy(move out)
+    clip_format_cut(c.head.view_of(), c.tail.view_of(), c.tail_pos, c.tail_wrapped, c.total)
 }
 
 /// How long to wait for output before looking whether anybody still wants it.
 const SLICE_NS: u64 = 50_000_000
+/// Shorter poll slice while pumping stdin so bidirectional children stay fast
+/// while non-reading children still honor timeout and `Halt`.
+const WRITE_SLICE_NS: u64 = 2_000_000
 
 priv enum Read { Some, Nothing, End }
 
@@ -185,10 +242,12 @@ priv enum Ended { Itself, TimedOut, Halted }
 /// Follows a child until it ends, its time is up, or nobody waits any more.
 priv fn follow(mut child: std.sys.IoChild, call: Call, mut out: Clip, mut err: Clip, halted: () -> bool) -> Ended needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let limit = if call.timeout_ms == 0 { std.u64.MAX } else { std.sys.Clock.now() + call.timeout_ms * 1_000_000 }
-    if call.input is .Text(text) {
-        // A command that does not read all of it is no failure.
-        let _ = try child.write_all(text)
+    let in_bytes: [u8] = match call.input { .Text { text } => text, _ => b"" }
+    let in_open = call.input is .Text(_)
+    let in_pos: u64 = 0
+    if in_open && in_bytes.len == 0 {
         child.close_stdin()
+        in_open = false
     }
     let chunk = std.bytes.Bytes.new()
     let out_open = !call.pass
@@ -197,13 +256,54 @@ priv fn follow(mut child: std.sys.IoChild, call: Call, mut out: Clip, mut err: C
         if !call.finish && halted() { return .Halted }
         let now = std.sys.Clock.now()
         if now >= limit { return .TimedOut }
-        let wait = std.num.min(SLICE_NS, limit - now)
+        if in_open {
+            while in_pos < in_bytes.len {
+                if !call.finish && halted() { return .Halted }
+                if std.sys.Clock.now() >= limit { return .TimedOut }
+                let wrote: Option<u64> = try {
+                    .Some(child.write_some(in_bytes[in_pos..in_bytes.len])?)
+                } catch {
+                    std.sys.IoError { kind, .. } if kind is .WouldBlock => .None,
+                    // A command that does not read all of it is no failure.
+                    std.sys.IoError { .. } => {
+                        child.close_stdin()
+                        in_open = false
+                        .None
+                    },
+                }
+                if wrote is .Some(n) {
+                    if n == 0 {
+                        child.close_stdin()
+                        in_open = false
+                        break
+                    }
+                    in_pos += n
+                } else {
+                    break
+                }
+            }
+            if in_open && in_pos >= in_bytes.len {
+                child.close_stdin()
+                in_open = false
+            }
+        }
+        let now2 = std.sys.Clock.now()
+        if now2 >= limit { return .TimedOut }
+        let max_wait = if in_open { WRITE_SLICE_NS } else { SLICE_NS }
+        let wait = std.num.min(max_wait, limit - now2)
         if !out_open && !err_open {
             if child.wait_within(wait)?.is_some() { return .Itself }
             continue
         }
-        if out_open && read(mut child, false, mut out, mut chunk, wait)? is .End { out_open = false }
-        if err_open && read(mut child, true, mut err, mut chunk, if out_open { 0 } else { wait })? is .End { err_open = false }
+        let got_out = false
+        if out_open {
+            match read(mut child, false, mut out, mut chunk, wait)? {
+                .End => out_open = false,
+                .Some => got_out = true,
+                .Nothing => {},
+            }
+        }
+        if err_open && read(mut child, true, mut err, mut chunk, if out_open || got_out { 0 } else { wait })? is .End { err_open = false }
     }
 }
 
@@ -235,25 +335,65 @@ priv fn launch(call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, s
     }
     let code: i64 = 124
     if ended is .Itself { code = exit_code(child.wait()?) } else { child.abort() }
+    let cut = out.cut() || err.cut()
     Ran {
-        code, out: out.text(), err: err.text(), cut: out.cut() || err.cut(),
+        code, out: out.take_text(), err: err.take_text(), cut,
         timed_out: ended is .TimedOut, halted: ended is .Halted,
     }
 }
 
 /// Text that arrives in pieces, cut into lines.
-priv struct Cutter { rest: str = "", ready: Vec<str> = [] }
+pub struct Cutter {
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub ready: Vec<str> = []
+}
 
-priv fn Cutter.add(mut l: Cutter, data: [u8]) {
-    let parts = std.sys.decode_utf8_lossy(data.to_vec()).split("\n")
-    for i in 0..parts.len() {
-        l.rest.push(parts[i])
-        if i + 1 < parts.len() {
-            // A progress bar redraws its line; the latest state is the line.
-            let shown = l.rest.trim_end().split("\r")
-            l.ready.push(shown[shown.len() - 1].clone())
-            l.rest = ""
+priv fn cutter_emit(mut ready: Vec<str>, raw: [u8]) {
+    let end = raw.len
+    while end > 0 {
+        let b = raw[end - 1]
+        if b == ' ' || b == '\t' || b == '\r' || b == 0x0bu8 || b == 0x0cu8 { end -= 1 } else { break }
+    }
+    let trimmed = raw[0..end]
+    let start: u64 = if std.bytes.rfind_byte(trimmed, '\r') is .Some(at) { at + 1 } else { 0 }
+    let line = std.text.from_utf8_lossy(trimmed[start..end])
+    if end > start && trimmed[end - 1] >= 0x80u8 {
+        let t = line.trim_end()
+        if t.len() != line.len() { line = t.clone() }
+    }
+    ready.push(move line)
+}
+
+pub fn Cutter.add(mut l: Cutter, data: [u8]) {
+    let n = data.len
+    if n == 0 { return }
+    let pos: u64 = 0
+    if !l.buf.is_empty() {
+        let nl = std.bytes.find_byte(data, 0, n, '\n')
+        if nl == n {
+            l.buf.push_bytes(data)
+            return
         }
+        l.buf.push_bytes(data[0..nl])
+        cutter_emit(mut l.ready, l.buf.view_of())
+        l.buf.clear()
+        pos = nl + 1
+    }
+    while pos < n {
+        let nl = std.bytes.find_byte(data, pos, n, '\n')
+        if nl == n {
+            l.buf.push_bytes(data[pos..n])
+            return
+        }
+        cutter_emit(mut l.ready, data[pos..nl])
+        pos = nl + 1
+    }
+}
+
+pub fn Cutter.finish(mut l: Cutter) {
+    if !l.buf.is_empty() {
+        cutter_emit(mut l.ready, l.buf.view_of())
+        l.buf.clear()
     }
 }
 
@@ -279,12 +419,12 @@ priv fn pour(args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64
             if n is .Some(got) {
                 if got == 0 {
                     open[i] = false
-                    if !streams[i].rest.is_empty() { streams[i].add(b"\n") }
+                    streams[i].finish()
                 } else { streams[i].add(chunk.view_of()) }
             }
             if !streams[i].ready.is_empty() {
                 lines(streams[i].ready)
-                streams[i].ready = []
+                streams[i].ready.clear()
             }
         }
     }
@@ -309,9 +449,16 @@ pub layer Cli.Live: Cli needs { std.sys.Process, std.sys.Clock } {
 /// Turns the CLI's own complaint into a failure with a stable code. It nests
 /// causes inside causes; the first line names the problem.
 pub fn complaint(text: str) -> Failure {
-    let rest = if (try text.find("Error: ")) is .Ok(at) { text[at + 7..text.len()].clone() } else { text.clone() }
-    let lines = rest.trim().lines()
-    let message = if lines.is_empty() { "the container CLI failed" } else { lines[0].trim() }
+    let bytes: [u8] = text
+    let found = std.bytes.find(bytes, 0, bytes.len, b"Error: ")
+    let start = if found < bytes.len { found + 7 } else { 0 }
+    while start < bytes.len {
+        let b = bytes[start]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0bu8 || b == 0x0cu8 { start += 1 } else { break }
+    }
+    let line_end = std.bytes.find_byte(bytes, start, bytes.len, '\n')
+    let first = text[start..line_end].trim()
+    let message = if first.is_empty() { "the container CLI failed" } else { first.clone() }
     let lower = message.lower()
     if lower.contains("container system start") || lower.contains("xpc connection error") || lower.contains("apiserver is not running") {
         return Failure {
@@ -339,6 +486,7 @@ pub const QUICK_MS: u64 = 30_000
 /// Asks the CLI something it answers in JSON.
 pub fn ask_json<T: std.Json>(move args: Vec<str>) -> T needs { Cli, Halt } fails { Failure } {
     let ran = ask(Call { args, timeout_ms: QUICK_MS })?
+    if ran.cut { fail failed("the container CLI answer was too large for boxcrane to read") }
     std.json.decode<T>(ran.out) catch {
         std.json.Bad { .. } => fail failed("the container CLI answered with something boxcrane cannot read"),
     }

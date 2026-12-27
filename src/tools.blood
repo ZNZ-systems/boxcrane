@@ -204,8 +204,20 @@ priv struct ExecInput {
 }
 
 @derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WriteFileInput { sandbox: str = "", path: str = "", content: str = "" }
+
+@derive(std.Json)
 @std.Json(deny_unknown_fields, rename_all: "camelCase")
-priv struct FileInput { sandbox: str = "", path: str = "", content: str = "", max_bytes: u64 = 0, image: str = "" }
+priv struct ReadFileInput { sandbox: str = "", path: str = "", max_bytes: u64 = 0 }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct SnapshotInput { sandbox: str = "", image: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct DeleteSandboxInput { sandbox: str = "" }
 
 @derive(std.Json)
 priv struct Wrote { bytes: u64, path: str, sandbox: str }
@@ -222,32 +234,27 @@ priv struct SandboxesAnswer { sandboxes: Vec<Container> }
 @derive(std.Json)
 priv struct Deleted { deleted: str }
 
-/// Unknown arguments are an error, so a misspelled option is not silently ignored.
-priv fn read_input<T: std.Json>(arguments: str) -> T fails { Failure } {
-    std.json.decode<T>(if arguments.is_empty() || arguments == "null" { "{}" } else { arguments }) catch {
-        std.json.Bad { field, expected, .. } => {
-            let name = field ?? "the arguments"
-            if expected == "a known field" { fail invalid("unknown field \"$name\"") }
-            fail invalid("$name should be ${if expected == "str" { "text" } else { expected }}")
-        },
-    }
+priv fn bad_input(field: Option<str>, expected: str) -> Failure {
+    let name = field ?? "the arguments"
+    if expected == "a known field" { return invalid("unknown field \"$name\"") }
+    invalid("$name should be ${if expected == "str" { "text" } else { expected }}")
 }
 
-/// Only the arguments a tool describes may be given to it.
-priv fn only(arguments: str, allowed: Vec<str>) fails { Failure } {
-    if arguments.is_empty() || arguments == "null" { return }
-    let c = std.json.Cursor.new(arguments)
-    loop {
-        let next: Option<std.json.Field> = c.next_field() catch { std.json.Bad { .. } => fail invalid("the arguments are not an object") }
-        let .Some(field) = next else { return }
-        let name = std.sys.decode_utf8_lossy(field.key_raw.to_vec()).replace("\"", "").clone()
-        if !allowed.contains(name) { fail invalid("unknown field \"$name\"") }
+/// Unknown arguments are an error, so a misspelled option is not silently ignored.
+priv fn read_input<T: std.Json>(arguments: str) -> T fails { Failure } {
+    if arguments.is_empty() || arguments == "null" {
+        return std.json.decode<T>("{}") catch {
+            std.json.Bad { field, expected, .. } => fail bad_input(field, expected),
+        }
+    }
+    std.json.decode<T>(arguments) catch {
+        std.json.Bad { field, expected, .. } => fail bad_input(field, expected),
     }
 }
 
 const MINUTE_MS: u64 = 60_000
 
-priv fn stdin_of(text: str) -> Input { if text.is_empty() { .Nothing } else { .Text(text.clone()) } }
+priv fn stdin_of(move text: str) -> Input { if text.is_empty() { .Nothing } else { .Text(move text) } }
 
 /// Does what one tool does and answers in JSON.
 pub fn call_tool(name: str, arguments: str, owner: str) -> str needs { Cli, Halt, std.sys.Clock, std.sys.Random, std.sys.Fs, Account, Journal, Reach, std.tasks.Tasks } fails { Failure } {
@@ -277,7 +284,7 @@ pub fn call_tool(name: str, arguments: str, owner: str) -> str needs { Cli, Halt
                 // The VM only has to outlive its one command.
                 ttl_ms: std.num.min(timeout + MINUTE_MS, DAY_MS),
             }
-            std.json.encode(run_sandbox(create, ExecRequest { command: i.command, script: i.script, input: stdin_of(i.stdin), timeout_ms: timeout }, owner)?)
+            std.json.encode(run_sandbox(create, ExecRequest { command: i.command, script: i.script, input: stdin_of(move i.stdin), timeout_ms: timeout }, owner)?)
         },
         "sandbox_create" => {
             let i = read_input<CreateInput>(arguments)?
@@ -289,36 +296,35 @@ pub fn call_tool(name: str, arguments: str, owner: str) -> str needs { Cli, Halt
         "sandbox_exec" => {
             let i = read_input<ExecInput>(arguments)?
             std.json.encode(exec_sandbox(ExecRequest {
-                name: i.sandbox, command: i.command, script: i.script, input: stdin_of(i.stdin), workdir: i.workdir, env: i.env,
+                name: i.sandbox, command: i.command, script: i.script, input: stdin_of(move i.stdin), workdir: i.workdir, env: i.env,
                 timeout_ms: i.timeout_seconds * 1000,
             }, owner)?)
         },
         "sandbox_write_file" => {
-            only(arguments, ["sandbox", "path", "content"])?
-            let i = read_input<FileInput>(arguments)?
-            write_file(i.sandbox, i.path, .Text(i.content.clone()))?
-            std.json.encode(Wrote { bytes: i.content.len(), path: i.path.clone(), sandbox: i.sandbox.clone() })
+            let i = read_input<WriteFileInput>(arguments)?
+            let bytes = i.content.len()
+            let path = i.path.clone()
+            let sandbox = i.sandbox.clone()
+            write_file(i.sandbox, i.path, .Text(move i.content))?
+            std.json.encode(Wrote { bytes, path, sandbox })
         },
         "sandbox_read_file" => {
-            only(arguments, ["sandbox", "path", "maxBytes"])?
-            let i = read_input<FileInput>(arguments)?
+            let i = read_input<ReadFileInput>(arguments)?
             let got = read_file(i.sandbox, i.path, i.max_bytes)?
-            std.json.encode(ReadAnswer { content: got.content.clone(), path: i.path.clone(), sandbox: i.sandbox.clone(), truncated: got.truncated })
+            std.json.encode(ReadAnswer { content: move got.content, path: move i.path, sandbox: move i.sandbox, truncated: got.truncated })
         },
         "sandbox_snapshot" => {
-            only(arguments, ["sandbox", "image"])?
-            let i = read_input<FileInput>(arguments)?
-            std.json.encode(SnapshotAnswer { image: snapshot_sandbox(i.sandbox, i.image)?, sandbox: i.sandbox.clone() })
+            let i = read_input<SnapshotInput>(arguments)?
+            std.json.encode(SnapshotAnswer { image: snapshot_sandbox(i.sandbox, i.image)?, sandbox: move i.sandbox })
         },
         "sandbox_list" => {
             let _ = read_input<NoInput>(arguments)?
             std.json.encode(SandboxesAnswer { sandboxes: sandboxes()? })
         },
         "sandbox_delete" => {
-            only(arguments, ["sandbox"])?
-            let i = read_input<FileInput>(arguments)?
+            let i = read_input<DeleteSandboxInput>(arguments)?
             delete_sandbox(i.sandbox)?
-            std.json.encode(Deleted { deleted: i.sandbox.clone() })
+            std.json.encode(Deleted { deleted: move i.sandbox })
         },
         _ => fail invalid("unknown tool \"$name\""),
     }

@@ -25,7 +25,7 @@ pub const VERSION: str = "$version"
 EOF
 
 blood pkg fetch
-blood build --release -o "$stage/boxcrane"
+blood build --release --lto thin -o "$stage/boxcrane"
 
 engine/build.sh
 cp engine/out/boxcrane-vm engine/out/ramdisk engine/out/ubuntu-start "$stage/"

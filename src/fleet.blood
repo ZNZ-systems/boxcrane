@@ -50,15 +50,20 @@ pub struct Status {
     pub disk_freeable_bytes: i64 = 0
 }
 
-/// Every container, running ones first, without load figures. It is fast.
-pub fn list() -> Vec<Container> needs { Cli, Halt, std.sys.Clock } fails { Failure } {
-    let out = [c.summary() for c in containers()?]
+priv fn summarize_sorted(raw: Vec<RawContainer>) -> Vec<Container> {
+    let out = Vec.with_capacity<Container>(raw.len())
+    for c in raw { out.push(c.summary()) }
     out.sort_by { a, b =>
         let first = a.state == "running"
         let second = b.state == "running"
         if first != second { if first { .Less } else { .Greater } } else { a.name.cmp(b.name) }
     }
     out
+}
+
+/// Every container, running ones first, without load figures. It is fast.
+pub fn list() -> Vec<Container> needs { Cli, Halt, std.sys.Clock } fails { Failure } {
+    summarize_sorted(containers()?)
 }
 
 pub fn sandboxes() -> Vec<Container> needs { Cli, Halt, std.sys.Clock } fails { Failure } {
@@ -88,43 +93,84 @@ pub fn system_status() -> std.json.Value needs { Cli, Halt } fails { Failure } {
     }
 }
 
+priv fn raw_system_status() -> RawSystem needs { Cli, Halt } fails { Failure } {
+    match (try ask_json<RawSystem>(["system", "status", "--format", "json"])) {
+        .Ok(found) => found,
+        .Err(f) => {
+            if f.code == "cli_missing" { fail f.clone() }
+            let versions = ask_json<Vec<RawSystemVersion>>(["system", "version", "--format", "json"]) ?? []
+            for v in versions {
+                if v.app_name != "container" {
+                    return RawSystem { status: "running", server: RawVersion { version: v.version.clone() } }
+                }
+            }
+            fail Failure { code: "services_stopped", message: "The container services are not running", hint: "Start them with: container system start" }
+        },
+    }
+}
+
 /// The whole picture, with live load. It takes about two seconds, because that is
 /// how long the CLI measures for; the other questions are asked meanwhile.
 pub fn status() -> Status needs { Cli, Halt, std.sys.Clock, std.tasks.Tasks } fails { Failure } {
-    let answer = system_status()?.encode()
-    let system = std.json.decode<RawSystem>(answer) ?? RawSystem {}
-    let out = Status {
-        services: system.status.clone(),
-        version: if system.api_server_version.is_empty() { system.server.version.clone() } else { system.api_server_version.clone() },
-    }
     scope {
+        let sys = fork { raw_system_status()? }
         let load = fork { measure() }
         let disks = fork { ask_json<RawDisks>(["system", "df", "--format", "json"])? }
         let found = fork { list()? }
+        let sys_res = std.tasks.Task.join(move sys)
         let loads = std.tasks.Task.join_ok(move load)
-        if std.tasks.Task.join(move disks) is .Ok(d) {
+        let disks_res = std.tasks.Task.join(move disks)
+        let found_res = std.tasks.Task.join(move found)
+        let system = sys_res?
+        let out = Status {
+            services: system.status.clone(),
+            version: if system.api_server_version.is_empty() { system.server.version.clone() } else { system.api_server_version.clone() },
+        }
+        if disks_res is .Ok(d) {
             out.disk_bytes = d.containers.size_in_bytes + d.images.size_in_bytes + d.volumes.size_in_bytes
             out.disk_freeable_bytes = d.containers.reclaimable + d.images.reclaimable + d.volumes.reclaimable
         }
-        out.containers = std.tasks.Task.join(move found)?
+        out.containers = found_res?
         add_load(mut out.containers, loads)
+        out
     }
-    out
 }
 
 priv fn measure() -> Vec<RawLoad> needs { Cli, Halt } {
     ask_json<Vec<RawLoad>>(["stats", "--format", "json", "--no-stream"]) ?? []
 }
 
+priv fn measure_one(name: str) -> Vec<RawLoad> needs { Cli, Halt } {
+    if (try ask_json<Vec<RawLoad>>(["stats", "--format", "json", "--no-stream", name.clone()])) is .Ok(found) {
+        return found
+    }
+    measure()
+}
+
+priv fn apply_load(mut c: Container, load: RawLoad) {
+    // One decimal: 0.0154 of a core is 1.5%.
+    if load.cpu_utilization is .Some(ratio) { c.cpu_percent = .Some((ratio * 1000.0 + 0.5).to_i64().to_f64() / 10.0) }
+    c.memory_bytes = load.memory_usage_bytes
+    c.process_count = load.num_processes
+}
+
 priv fn add_load(mut containers: Vec<Container>, loads: Vec<RawLoad>) {
-    for c in mut containers {
-        for load in loads {
-            if load.id != c.name { continue }
-            // One decimal: 0.0154 of a core is 1.5%.
-            if load.cpu_utilization is .Some(ratio) { c.cpu_percent = .Some((ratio * 1000.0 + 0.5).to_i64().to_f64() / 10.0) }
-            c.memory_bytes = load.memory_usage_bytes
-            c.process_count = load.num_processes
+    if containers.is_empty() || loads.is_empty() { return }
+    if loads.len() < 16 {
+        for c in mut containers {
+            for load in loads {
+                if load.id == c.name {
+                    apply_load(mut c, load)
+                    break
+                }
+            }
         }
+        return
+    }
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..loads.len() { by_id.insert(loads[i].id.clone(), i) }
+    for c in mut containers {
+        if by_id.lookup(c.name) is .Some(idx) { apply_load(mut c, loads[idx]) }
     }
 }
 
@@ -153,6 +199,40 @@ pub fn logs(request: LogsRequest) -> Logs needs { Cli, Halt, std.sys.Clock } fai
     read_logs(request)?
 }
 
+/// Scans `text` directly by `\n` byte offsets without allocating an intermediate
+/// copy or line vector, stripping trailing empty lines and `\r\n`, and testing
+/// `keep` on each borrowed slice before allocating.
+priv fn scan_log_lines(text: str, keep: Option<regex.Matcher>, mut out: Vec<str>) {
+    let bs: [u8] = text
+    let end = bs.len
+    while end > 0 && bs[end - 1] == '\n' {
+        end -= 1
+        if end > 0 && bs[end - 1] == '\r' { end -= 1 }
+    }
+    if end == 0 { return }
+    if keep.is_none() {
+        out.reserve(std.bytes.count_byte(bs[0..end], '\n') + 1)
+    }
+    let pos: u64 = 0
+    while pos <= end {
+        let nl = std.bytes.find_byte(bs, pos, end, '\n')
+        let line_end = if nl < end && nl > pos && bs[nl - 1] == '\r' { nl - 1 } else { nl }
+        let want = match keep {
+            .Some(m) => m.is_match_bytes_at(bs[pos..line_end], 0),
+            .None => true,
+        }
+        if want { out.push(text[pos..line_end].clone()) }
+        if nl >= end { break }
+        pos = nl + 1
+    }
+}
+
+priv fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    scan_log_lines(text, .None, mut out)
+    out
+}
+
 /// For a container that is known to exist.
 priv fn read_logs(request: LogsRequest) -> Logs needs { Cli, Halt } fails { Failure } {
     let keep: Option<regex.Matcher> = if request.grep.is_empty() { .None } else { .Some(pattern(request.grep)?) }
@@ -162,18 +242,15 @@ priv fn read_logs(request: LogsRequest) -> Logs needs { Cli, Halt } fails { Fail
     args.push(request.name.clone())
     let ran = ask(Call { args, timeout_ms: QUICK_MS })?
     let out = Logs { name: request.name.clone() }
-    let text = "${ran.out}${ran.err}"
-    for line in split_lines(text) {
-        if keep is .Some(m) && !regex.is_match(m, line) { continue }
-        out.lines.push(line.clone())
+    if ran.err.is_empty() {
+        scan_log_lines(ran.out, keep, mut out.lines)
+    } else if ran.out.is_empty() {
+        scan_log_lines(ran.err, keep, mut out.lines)
+    } else {
+        let combined = "${ran.out}${ran.err}"
+        scan_log_lines(combined, keep, mut out.lines)
     }
     out
-}
-
-priv fn split_lines(text: str) -> Vec<str> {
-    let all = text.replace("\r\n", "\n").split("\n")
-    while !all.is_empty() && all[all.len() - 1].is_empty() { let _ = all.pop() ?? "" }
-    all
 }
 
 /// Whether something answers on a container's own address.
@@ -258,6 +335,50 @@ pub struct Waited {
     pub detail: str = ""
 }
 
+priv fn wait_timeout_failure(name: str, condition: str, timeout: u64) -> Failure {
+    Failure {
+        code: "timeout", message: "$name: gave up waiting for $condition after ${duration(timeout)}",
+        hint: "See what it is doing with: boxcrane diagnose $name",
+    }
+}
+
+priv fn wait_log(name: str, matcher: regex.Matcher, timeout: u64, started: u64, move out: Waited) -> Waited needs { Cli, Halt, std.sys.Clock } fails { Failure } {
+    // Verify existence up front so missing containers fail with `not_found`.
+    let _ = find(name)?
+    let deadline = if timeout > (std.u64.MAX - started) / 1_000_000 { std.u64.MAX } else { started + timeout * 1_000_000 }
+    let poll_ms: u64 = 25
+    loop {
+        if Halt.asked() { fail failed("cancelled") }
+        let hit = std.sync.Mutex.new<Option<str>>(.None)
+        let stream_res = try Cli.stream(
+            ["logs", "--follow", "-n", "2000", name.clone()],
+            { batch =>
+                if hit.with({ mut m => m.is_some() }) { return }
+                for text in batch {
+                    if regex.is_match(matcher, text) {
+                        hit.with { mut m => m = .Some(text.clone()) }
+                        return
+                    }
+                }
+            },
+            { => hit.with({ mut m => m.is_some() }) || Halt.asked() || std.sys.Clock.now() >= deadline },
+        )
+        let found = std.sync.Mutex.into_inner(move hit)
+        let _ = stream_res?
+        let took = (std.sys.Clock.now() - started) / 1_000_000
+        if found is .Some(detail) {
+            out.detail = detail
+            out.elapsed_ms = took
+            return out
+        }
+        if Halt.asked() { fail failed("cancelled") }
+        if took >= timeout { fail wait_timeout_failure(name, out.condition, timeout) }
+        let sleep_ms = std.num.min(poll_ms, timeout - took)
+        std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
+        poll_ms = std.num.min(poll_ms * 2, 250)
+    }
+}
+
 /// Blocks until the condition holds, so callers never have to guess with sleep.
 pub fn wait(request: WaitRequest) -> Waited needs { Cli, Halt, std.sys.Clock, Reach } fails { Failure } {
     let state = request.state.clone()
@@ -280,10 +401,18 @@ pub fn wait(request: WaitRequest) -> Waited needs { Cli, Halt, std.sys.Clock, Re
             else if !request.http.is_empty() { "http ${request.http}" }
             else { "port ${request.port}" },
     }
+    if line is .Some(m) {
+        return wait_log(request.name, m, timeout, started, move out)?
+    }
+    let cached_addr = ""
+    let cached_port: u16 = 0
+    let http_path = if request.http.is_empty() { "" }
+        else if request.http.starts_with("/") { request.http.clone() }
+        else { "/${request.http}" }
+    let poll_ms: u64 = 25
     loop {
         let met: Option<str> = if !state.is_empty() { in_state(request.name, state)? }
-            else if line is .Some(m) { says(request.name, m)? }
-            else { reachable(request)? }
+            else { reachable(request, mut cached_addr, mut cached_port, http_path)? }
         let took = (std.sys.Clock.now() - started) / 1_000_000
         if met is .Some(detail) {
             out.detail = detail.clone()
@@ -291,13 +420,10 @@ pub fn wait(request: WaitRequest) -> Waited needs { Cli, Halt, std.sys.Clock, Re
             return out
         }
         if Halt.asked() { fail failed("cancelled") }
-        if took >= timeout {
-            fail Failure {
-                code: "timeout", message: "${request.name}: gave up waiting for ${out.condition} after ${duration(timeout)}",
-                hint: "See what it is doing with: boxcrane diagnose ${request.name}",
-            }
-        }
-        std.sys.Clock.sleep(std.time.millis(std.num.min(250, timeout - took).to_i64()))
+        if took >= timeout { fail wait_timeout_failure(request.name, out.condition, timeout) }
+        let sleep_ms = std.num.min(poll_ms, timeout - took)
+        std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
+        poll_ms = std.num.min(poll_ms * 2, 250)
     }
 }
 
@@ -329,27 +455,23 @@ priv fn in_state(name: str, state: str) -> Option<str> needs { Cli, Halt, std.sy
     if now == state { .Some(now) } else { .None }
 }
 
-priv fn says(name: str, line: regex.Matcher) -> Option<str> needs { Cli, Halt, std.sys.Clock } fails { Failure } {
-    for text in logs(LogsRequest { name: name.clone(), tail: 2000 })?.lines {
-        if regex.is_match(line, text) { return .Some(text.clone()) }
+priv fn reachable(request: WaitRequest, mut cached_addr: str, mut cached_port: u16, http_path: str) -> Option<str> needs { Cli, Halt, std.sys.Clock, Reach } fails { Failure } {
+    if cached_addr.is_empty() {
+        let c = find(request.name)?
+        let address = c.address()
+        if address.is_empty() { return .None }
+        let port = request.port
+        if port == 0 && !c.configuration.published_ports.is_empty() { port = c.configuration.published_ports[0].container_port.to_u16() }
+        if port == 0 { fail invalid("${request.name} publishes no ports", "Pass the port the program listens on") }
+        cached_addr = address
+        cached_port = port
     }
-    .None
-}
-
-priv fn reachable(request: WaitRequest) -> Option<str> needs { Cli, Halt, std.sys.Clock, Reach } fails { Failure } {
-    let c = find(request.name)?
-    let address = c.address()
-    if address.is_empty() { return .None }
-    let port = request.port
-    if port == 0 && !c.configuration.published_ports.is_empty() { port = c.configuration.published_ports[0].container_port.to_u16() }
-    if port == 0 { fail invalid("${request.name} publishes no ports", "Pass the port the program listens on") }
-    if request.http.is_empty() {
-        return if Reach.dials(address, port) { .Some("$address:$port") } else { .None }
+    if http_path.is_empty() {
+        return if Reach.dials(cached_addr, cached_port) { .Some("$cached_addr:$cached_port") } else { .None }
     }
-    let path = if request.http.starts_with("/") { request.http.clone() } else { "/${request.http}" }
-    let answer = Reach.get(address, port, path)?
+    let answer = Reach.get(cached_addr, cached_port, http_path)?
     if (std.num.parse_u64(answer.split(" ")[0]) ?? 500) >= 500 { return .None }
-    .Some("http://$address:$port$path answered $answer")
+    .Some("http://$cached_addr:$cached_port$http_path answered $answer")
 }
 
 /// One thing diagnose noticed: a "problem", a "warning" or something "ok".
@@ -383,13 +505,27 @@ pub fn diagnose(name: str) -> Diagnosis needs { Cli, Halt, std.sys.Clock, Reach,
     let about: Vec<Container> = [raw.summary()]
     let said: Option<Logs> = .None
     let booted: Option<Logs> = .None
+    let dial_ports: Vec<Port> = []
+    let addr = about[0].address.clone()
+    if running && !addr.is_empty() {
+        for p in about[0].ports {
+            if p.protocol == "tcp" { dial_ports.push(p.clone()) }
+        }
+    }
+    let dial_ok = Vec.with_capacity<bool>(dial_ports.len())
     scope {
-        let load = fork { if running { measure() } else { [] } }
+        let load = fork { if running { measure_one(name) } else { [] } }
         let first = fork { read_logs(LogsRequest { name: name.clone(), tail: 200 })? }
         let second = fork { read_logs(LogsRequest { name: name.clone(), tail: 200, boot: true })? }
+        let dials: Vec<std.tasks.Task<bool, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<bool, std.tasks.NoError>>()
+        for p in dial_ports {
+            let port = p.container.to_u16()
+            dials.push_linear(fork { Reach.dials(addr, port) })
+        }
         add_load(mut about, std.tasks.Task.join_ok(move load))
         said = std.tasks.Task.join(move first).ok()
         booted = std.tasks.Task.join(move second).ok()
+        dials.drain_with { move t => dial_ok.push(std.tasks.Task.join_ok(move t)) }
     }
     let d = Diagnosis { container: about[0].clone() }
 
@@ -398,16 +534,18 @@ pub fn diagnose(name: str) -> Diagnosis needs { Cli, Halt, std.sys.Clock, Reach,
         let wrong = pattern(r"(?i)\b(error|fatal|panic|exception|critical|traceback)\b")?
         let count: u64 = 0
         let latest = ""
+        let exec_format = false
         for line in output.lines {
             if regex.is_match(wrong, line) {
                 count += 1
                 latest = line.clone()
             }
+            if !exec_format && line.lower().contains("exec format error") { exec_format = true }
         }
         if count > 0 {
             d.findings.push(Finding { level: "warning", message: "$count of the last ${output.lines.len()} log lines look like errors. Latest: $latest" })
         }
-        if std.text.join(output.lines, "\n").lower().contains("exec format error") {
+        if exec_format {
             d.findings.push(Finding {
                 level: "problem", message: "The program was built for a different CPU architecture",
                 hint: "Build or pull a linux/arm64 image, or run it with --rosetta",
@@ -440,9 +578,9 @@ pub fn diagnose(name: str) -> Diagnosis needs { Cli, Halt, std.sys.Clock, Reach,
                 d.findings.push(Finding { level: "warning", message: "It is using $percent% of its memory", hint: "Recreate it with a higher --memory limit" })
             }
         }
-        for p in d.container.ports {
-            if p.protocol != "tcp" || d.container.address.is_empty() { continue }
-            if Reach.dials(d.container.address, p.container.to_u16()) {
+        for i in 0..dial_ports.len() {
+            let p = dial_ports[i]
+            if dial_ok[i] {
                 d.findings.push(Finding { level: "ok", message: "Port ${p.container} accepts connections, on this Mac at localhost:${p.host}" })
             } else {
                 d.findings.push(Finding {
@@ -458,13 +596,15 @@ pub fn diagnose(name: str) -> Diagnosis needs { Cli, Halt, std.sys.Clock, Reach,
 
 /// Starts, stops or restarts a container and returns its new summary.
 pub fn control(name: str, action: str) -> Container needs { Cli, Halt, std.sys.Clock } fails { Failure } {
-    let running = find(name)?.running()
+    let current = find(name)?
+    let running = current.running()
     let steps: Vec<str> = match action {
         "start" => if running { [] } else { ["start"] },
         "stop" => if running { ["stop"] } else { [] },
         "restart" => if running { ["stop", "start"] } else { ["start"] },
         _ => fail invalid("action must be start, stop or restart, not \"$action\""),
     }
+    if steps.is_empty() { return current.summary() }
     for step in steps { let _ = ask(Call { args: [step.clone(), name.clone()] })? }
     find(name)?.summary()
 }
@@ -506,23 +646,53 @@ pub fn diff_events(before: Map<str, Container>, after: Map<str, Container>, orde
     out
 }
 
+/// Earliest wall-clock timestamp (in ns) at which any sandbox in `raw` becomes overdue.
+priv fn earliest_expiry_ns(raw: Vec<RawContainer>) -> i64 {
+    let earliest = std.i64.MAX
+    for c in raw {
+        let .Some(label) = c.sandbox() else { continue }
+        let .Ok(expires) = try std.time.parse_rfc3339(label.expires_at) else { return 0 }
+        let exp_at = expires.ns + 10_000_000_000
+        if exp_at < earliest { earliest = exp_at }
+        if !c.running() {
+            if (try std.time.parse_rfc3339(c.configuration.creation_date)) is .Ok(created) {
+                let stop_at = created.ns + 60_000_000_000
+                if stop_at < earliest { earliest = stop_at }
+            }
+        }
+    }
+    earliest
+}
+
 /// Reports container changes until `duration_ms` elapses (or indefinitely when zero)
 /// or `Halt` is asked. Apple's CLI has no event stream, so this compares listings.
 pub fn events(duration_ms: u64, interval_ms: u64, emit: (Event) -> ()) needs { Cli, Halt, std.sys.Clock } fails { Failure } {
     let step = if interval_ms == 0 { 1000 } else { interval_ms }
     let started = std.sys.Clock.now()
     let before: Option<Map<str, Container>> = .None
+    let prev_raw = ""
+    let next_expiry = std.i64.MAX
     loop {
-        let found = list() catch {
+        let ran = ask(Call { args: ["list", "--all", "--format", "json"], timeout_ms: QUICK_MS }) catch {
             f => if Halt.asked() { return } else { fail f },
         }
-        let after: Map<str, Container> = Map.new()
-        for c in found { after.insert(c.name.clone(), c.clone()) }
-        if before is .Some(prev) {
-            let at = std.time.format_rfc3339(std.sys.Clock.wall())
-            for ev in diff_events(prev, after, found, at) { emit(ev) }
+        let unchanged = before.is_some() && ran.out == prev_raw && std.sys.Clock.wall().ns < next_expiry
+        if !unchanged {
+            let decoded = std.json.decode<Vec<RawContainer>>(ran.out) catch {
+                std.json.Bad { .. } => fail failed("the container CLI answered with something boxcrane cannot read"),
+            }
+            let (kept, pruned) = prune_overdue(move decoded)
+            next_expiry = earliest_expiry_ns(kept)
+            let found = summarize_sorted(kept)
+            let after: Map<str, Container> = Map.new()
+            for c in found { after.insert(c.name.clone(), c.clone()) }
+            if before is .Some(prev) {
+                let at = std.time.format_rfc3339(std.sys.Clock.wall())
+                for ev in diff_events(prev, after, found, at) { emit(ev) }
+            }
+            before = .Some(move after)
+            prev_raw = if pruned == 0 { move ran.out } else { "" }
         }
-        before = .Some(move after)
         if Halt.asked() { return }
         let wait_ms = step
         if duration_ms > 0 {

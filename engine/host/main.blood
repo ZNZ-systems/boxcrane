@@ -42,8 +42,13 @@ priv fn feed(fd: i32) needs { Mac } {
     let _ = Mac.shutdown(fd, 1)
 }
 
+priv struct Outcome {
+    code: u8
+    broken_pipe: bool = false
+}
+
 /// Passes on what the command prints until it ends, and answers its exit code.
-priv fn follow(fd: i32, input: bool, stop: i32 = -1) -> u8 needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
+priv fn follow(fd: i32, input: bool, stop: i32 = -1) -> Outcome needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
     if input {
         let task = Mac.once() { feed(fd) }
         Mac.submit(Mac.queue(c"boxcrane.stdin", .None), task)
@@ -61,20 +66,26 @@ priv fn follow(fd: i32, input: bool, stop: i32 = -1) -> u8 needs { Mac, objc.Blo
         if len > 1_048_576 { fail Failure { message: "oversized guest frame" } }
         let data = read_exactly(fd, len)?
         match head[0] {
-            'O' => std.sys.Stdio.write_out_no_sigpipe(data) ?? (),
+            'O' => {
+                let wrote = try std.sys.Stdio.write_out_no_sigpipe(data)
+                if wrote is .Err(std.sys.IoError { kind, .. }) && kind is .BrokenPipe {
+                    let _ = Mac.close(fd)
+                    break Outcome { code: 141, broken_pipe: true }
+                }
+            },
             'E' => std.sys.Stdio.write_err_bytes(data) ?? (),
             'F' => fail Failure { message: "guest setup or disk flush failed" },
             'Q' => {
                 let code = std.num.parse_u64(std.sys.decode_utf8_lossy(data)) ?? 256
                 if code > 255 { fail Failure { message: "invalid exit status" } }
-                break code.to_u8()
+                break Outcome { code: code.to_u8(), broken_pipe: false }
             },
             _ => fail Failure { message: "the VM said something unknown" },
         }
     }
 }
 
-pub fn execute(m: Machine, request: wire.Request) -> u8 needs { wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Signals } fails { Failure } {
+priv fn execute_vm(m: Machine, request: wire.Request) -> Outcome needs { wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Signals } fails { Failure } {
     let payload = std.json.encode(request)
     if payload.len() > 1_048_576 { fail Failure { message: "command is too long" } }
     let fd = boot(m)?
@@ -92,6 +103,10 @@ pub fn execute(m: Machine, request: wire.Request) -> u8 needs { wire.Sockets, Ma
     let saved = std.sys.Tty.raw_mode(stdin) catch { std.sys.IoError { .. } => fail Failure { message: "cannot enter raw mode" } }
     defer std.sys.Tty.restore(stdin, saved) ?? ()
     follow(fd, true, stop.raw_fd())?
+}
+
+pub fn execute(m: Machine, request: wire.Request) -> u8 needs { wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Signals } fails { Failure } {
+    execute_vm(m, request)?.code
 }
 
 priv fn run(args: Vec<str>) -> u8 needs { wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Tty, std.sys.Signals } fails { Failure } {
@@ -192,15 +207,18 @@ priv fn run(args: Vec<str>) -> u8 needs { wire.Sockets, Mac, objc.BlockRuntime, 
     }
     clone_disk(base, disk)?
     defer std.sys.Fs.remove(disk) ?? ()
-    let code = execute(Machine { kernel, ramdisk, disk: disk.clone(), folder: share, publish: host_port, network, save: request.save, cpus, memory: memory * 1048576 }, request)?
-    if request.save {
+    let res = execute_vm(Machine { kernel, ramdisk, disk: disk.clone(), folder: share, publish: host_port, network, save: request.save, cpus, memory: memory * 1048576 }, request)?
+    if request.save && !res.broken_pipe {
         std.sys.Fs.rename(disk, target) catch { std.sys.IoError { .. } => fail Failure { message: "could not commit $target" } }
     }
-    code
+    res.code
 }
 
 pub fn main() -> u8 {
     provide { wire.Sockets, std.sys.Host, std.sys.ProcSys, Mac, objc.BlockSys, objc.DarwinBlockRuntime } {
+        // Detached VM servers run with SIG_DFL from spawn_io(reset_sigpipe: true);
+        // ignore SIGPIPE process-wide so a reset client socket cannot kill the VM.
+        let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
         try { run(std.os.args())? } catch {
             Failure { message } => {
                 std.sys.Stdio.eprintln("engine: $message")

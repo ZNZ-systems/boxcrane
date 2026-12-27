@@ -83,6 +83,40 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>) -> u8
     code
 }
 
+priv fn control_dir() -> str needs { std.sys.Fs } fails { Failure } {
+    let uid = std.os.current_euid() ?? 0
+    let path = "/tmp/bx-ssh-$uid"
+    std.sys.Fs.create_dir_mode(path, 448) ?? ()
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => fail Failure { message: "cannot open SSH control directory $path" }
+    }
+    let info = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Failure { message: "cannot inspect SSH control directory $path" }
+        },
+    }
+    if info.kind != .Dir {
+        std.sys.Fs.close_quiet(move fd)
+        fail Failure { message: "$path is not a directory" }
+    }
+    if (info.mode.to_u32() & 511) != 448 {
+        let mode_res = try std.sys.set_file_mode(fd, 448)
+        if mode_res is .Err(_) {
+            std.sys.Fs.close_quiet(move fd)
+            fail Failure { message: "cannot secure SSH control directory $path" }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    path
+}
+
+priv fn close_control(config: str, name: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/ssh")
+    cmd.args = ["-F", config.clone(), "-O", "exit", name.clone()]
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
 /// Read only the port allocated by the Mac and the guest's public host key
 /// received over our private VM channel. Never use an unauthenticated key scan.
 priv fn configure(dir: str, name: str, log: str) -> bool needs { std.sys.Fs } fails { Failure } {
@@ -96,13 +130,15 @@ priv fn configure(dir: str, name: str, log: str) -> bool needs { std.sys.Fs } fa
     }
     if port == 0 || port > 65535 || key.is_empty() { return false }
     save("$dir/known_hosts", "$name ssh-ed25519 $key\n")?
+    let ctl = control_dir()?
     let safe = dir.replace("%", "%%").replace("\\", "\\\\").replace("\"", "\\\"")
-    save("$dir/ssh_config", "Host $name\n  HostName 127.0.0.1\n  Port $port\n  User agent\n  HostKeyAlias $name\n  IdentityFile \"$safe/identity\"\n  IdentitiesOnly yes\n  IdentityAgent none\n  ForwardAgent no\n  BatchMode yes\n  ConnectTimeout 5\n  ServerAliveInterval 20\n  UserKnownHostsFile \"$safe/known_hosts\"\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  UpdateHostKeys no\n")?
+    save("$dir/ssh_config", "Host $name\n  HostName 127.0.0.1\n  Port $port\n  User agent\n  HostKeyAlias $name\n  IdentityFile \"$safe/identity\"\n  IdentitiesOnly yes\n  IdentityAgent none\n  ForwardAgent no\n  BatchMode yes\n  ConnectTimeout 5\n  ServerAliveInterval 20\n  UserKnownHostsFile \"$safe/known_hosts\"\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  UpdateHostKeys no\n  Ciphers aes128-gcm@openssh.com,chacha20-poly1305@openssh.com\n  KexAlgorithms curve25519-sha256,sntrup761x25519-sha512@openssh.com\n  ControlMaster auto\n  ControlPath $ctl/%C\n  ControlPersist 60s\n")?
     true
 }
 
 priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Failure } {
     if active(dir) { fail Failure { message: "$name is already running" } }
+    if std.sys.Fs.exists("$dir/ssh_config") ?? false { close_control("$dir/ssh_config", name) }
     let log = "$dir/start-${std.sys.Process.pid()}.log"
     let cmd = std.sys.command(std.sys.Process.self_path() ?? "")
     cmd.args = args.clone()
@@ -112,8 +148,8 @@ priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys
         own_group: false, reset_sigpipe: true, detached: true,
     }) catch { std.sys.IoError { .. } => fail Failure { message: "cannot launch the VM host" } }
     let ready = false
-    for _ in 0..6000 {
-        std.sys.Clock.sleep(std.time.millis(10))
+    for _ in 0..12000 {
+        std.sys.Clock.sleep(std.time.millis(5))
         if (child.try_wait() ?? .None).is_some() { break }
         let text = std.sys.Fs.read_text(log) ?? ""
         if !text.ends_with("\n") { continue }
@@ -203,13 +239,16 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>) -> u8
     if args[1] == "config" && args.len() == 3 { std.sys.Stdio.write_out("$config\n") ?? (); return 0 }
     if args[1] != "stop" || args.len() != 3 { fail Failure { message: "see boxcrane machine --help" } }
     std.sys.Fs.remove("$dir/stopped") ?? ()
-    checked("/usr/bin/ssh", ["-F", config.clone(), name.clone(), "sudo -n sh -c 'touch /run/boxcrane/stop; [ -r /run/boxcrane/init.pid ] && kill -USR1 \"$(cat /run/boxcrane/init.pid)\" 2>/dev/null || true'"])?
-    for _ in 0..3000 {
-        std.sys.Clock.sleep(std.time.millis(20))
+    let stop_res = try checked("/usr/bin/ssh", ["-F", config.clone(), name.clone(), "sudo -n sh -c 'touch /run/boxcrane/stop; [ -r /run/boxcrane/init.pid ] && kill -USR1 \"$(cat /run/boxcrane/init.pid)\" 2>/dev/null || true'"])
+    close_control(config, name)
+    let limit: u64 = if stop_res is .Ok(_) { 12000 } else { 400 }
+    for _ in 0..limit {
+        std.sys.Clock.sleep(std.time.millis(5))
         if !active(dir) {
             if !saved_disk("$dir/stopped")? { fail Failure { message: "unclean shutdown. See $dir/boot.log" } }
             return 0
         }
     }
+    if stop_res is .Err(err) { fail err.clone() }
     fail Failure { message: "shutdown timed out. See $dir/boot.log" }
 }
