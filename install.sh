@@ -3,7 +3,7 @@
 # ramdisk, ubuntu-start, and bundled agent skills) to ~/.local/bin, or $BOXCRANE_INSTALL_DIR.
 set -eu
 
-repo="pzep1/boxcrane"
+repo="ZNZ-systems/boxcrane"
 dir="${BOXCRANE_INSTALL_DIR:-$HOME/.local/bin}"
 runtime="${BOXCRANE_RUNTIME_DIR:-$HOME/.local/share/boxcrane/release}"
 
