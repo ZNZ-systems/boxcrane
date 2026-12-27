@@ -267,6 +267,40 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
         one, three = (statistics.median(took[n]) * 1000 for n in (1, 3))
         self.assertLess(three, one + 20, f"one write {one:.1f} ms, three writes {three:.1f} ms")
 
+    def test_stop_ends_everything(self):
+        """Whoever owns it. Whatever goes on writing keeps the disk busy, and the stop would be unclean."""
+        m = self.machine
+        m("start", "dev", "--cpus", "2", "--memory", "512")
+        self.guest("sudo", "bash", "-c", """cd /root
+            setsid bash -c 'trap "" TERM HUP; while :; do echo x >>stubborn; sleep .05; done' >out 2>&1 </dev/null &
+            setsid bash -c 'exec 5>>polite; trap "echo bye >&5; exit" TERM; while :; do sleep .05; done' >out2 2>&1 </dev/null &
+            install -o nobody -m 600 /dev/null other; sudo -u nobody setsid sleep 700 >>other 2>&1 </dev/null &
+            setsid sleep 701 >>paused 2>&1 </dev/null & sleep .3; kill -STOP $(pgrep -xf 'sleep 701')""")
+        # Its main thread has ended (Linux calls it a zombie), and one that is never the same process for long.
+        half_dead = """import ctypes, threading, time
+f = open("half_dead", "a")
+def work():
+    while True: f.write("x"); f.flush(); time.sleep(.01)
+threading.Thread(target=work).start(); time.sleep(.1); ctypes.CDLL(None).syscall(93, 0)"""
+        restless = """import os, time
+f = open("restless", "a")
+while True:
+    if os.fork(): os._exit(0)
+    os.setsid(); f.write("x"); f.flush(); time.sleep(.002)"""
+        for sudo, script in ((), half_dead), (("sudo",), half_dead), ((), restless):
+            self.guest(*sudo, "sh", "-c", 'mkdir -p "$0"; cd "$0"; nohup python3 -c "$1" >/dev/null 2>&1 </dev/null &', "/var/tmp/" + "".join(sudo), script)
+        self.guest("sudo", "sh", "-c", "umask 077; dd if=/dev/zero of=/swap bs=1M count=16 status=none && mkswap /swap >/dev/null && swapon /swap && sleep .3")
+        port = int(re.search(r"Port (\d+)", Path(m("config", "dev").decode().strip()).read_text())[1])
+        with contextlib.ExitStack() as silent:
+            for _ in range(40):
+                silent.enter_context(socket.create_connection(("127.0.0.1", port), timeout=5))
+            self.guest("sh", "-c", "for i in $(seq 100); do test $(pgrep -fc 'sshd.*accepted') -ge 40 && exit; sleep .05; done; exit 1")
+            began = time.monotonic()
+            m("stop", "dev")  # fails if it is unclean
+            self.assertLess(time.monotonic() - began, 3)
+        m("start", "dev")
+        self.assertEqual(self.guest("sudo", "cat", "/root/polite"), b"bye\n")
+
     def test_guest_cannot_use_forwarder(self):
         """The forwarder in Linux runs as root and serves only the Mac. With Boxcrane's kernel no
         program of the VM can reach it anyway. A kernel with CONFIG_VSOCKETS_LOOPBACK tests the check."""

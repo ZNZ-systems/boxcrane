@@ -335,11 +335,51 @@ if [[ $3 == docker || -e /run/docker.pid ]]; then
 fi
 # From here on, nobody may log agent in again.
 kill -KILL "$commands" 2>/dev/null || true
-# Give processes time to finish writing before the disk is remounted.
-if pkill -TERM -u agent 2>/dev/null; then
-  for _ in $(seq 1 30); do
-    pgrep -u agent >/dev/null || break
+# Everything else has to end too, whoever owns it, or the disk cannot be made read-only: what
+# runs below sudo, servers of other users, SSH logins that are not complete. All of it is
+# below tini, which adopts every process whose parent has ended. The other children of the
+# first process are its own, and it still needs them.
+others() {
+  local file pid line up i
+  local -a part
+  local -A parent=()
+  found=()
+  for file in /proc/[1-9]*/stat; do
+    pid=${file//[!0-9]/} line=
+    # PID (NAME) STATE PARENT ... The name can hold anything.
+    { read -r -d '' line <"$file"; } 2>/dev/null || true
+    part=(${line##*) })
+    # State, parent, and later the number of threads. If only the main thread of a process
+    # has ended, it is a zombie (Z) too, but it still runs.
+    [[ -n $line && ( ${part[0]} != Z || ${part[17]} -gt 1 ) ]] || continue
+    parent[$pid]=${part[1]}
+  done
+  for pid in "${!parent[@]}"; do
+    [[ $pid != "$$" && $pid != "$PPID" ]] || continue
+    up=$pid
+    for ((i = 0; i < 1000; i++)); do
+      up=${parent[$up]:-0}
+      [[ $up != "$PPID" && $up != 0 ]] || break
+    done
+    [[ $up != "$PPID" ]] || found+=("$pid")
+  done
+  ((${#found[@]}))
+}
+# Give them time to finish writing.
+if others; then
+  kill -TERM "${found[@]}" 2>/dev/null || true
+  for _ in {1..30}; do
+    others || break
     sleep .01
   done
-  pkill -KILL -u agent 2>/dev/null || true
 fi
+for _ in {1..100}; do
+  # All that agent has, in one step: a program that starts itself again and again can get
+  # away between a look and a kill.
+  setpriv --reuid=agent --regid=agent --clear-groups /usr/bin/kill -KILL -1 2>/dev/null || true
+  others || break
+  kill -KILL "${found[@]}" 2>/dev/null || true
+  sleep .01
+done
+# Linux keeps a swap file open for writing. The first line of the list is its head.
+if { read -r _ && read -r _; } </proc/swaps; then swapoff -a || true; fi
