@@ -16,6 +16,7 @@
 namespace guest
 
 const PORT: u32 = 1024
+const STDIN_CHUNK: u64 = 65536
 const VSOCK: i32 = 40
 const STREAM: i32 = 1
 
@@ -279,9 +280,40 @@ priv fn give_back(stored: u64, used_before: u64) needs { Linux, Pty, std.sys.Fs 
     let _ = Linux.trim(root, 0xC018_5879, mut range)
 }
 
+/// Answers the reading end of a pipe that a child process fills with what the Mac
+/// sends. Never give a command the socket itself: while sendfile() or splice() waits
+/// for a socket, Linux keeps the pipe it copies into locked. For `cat` that is its
+/// stdout, so what the command printed before stayed there until somebody typed.
+priv fn stdin_from(fd: i32) -> i32 needs { Linux, std.sys.ProcSys, Pty } fails { Broken } {
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    let _ = std.sys.ProcSys.pipe2(mut ends, std.os.O_CLOEXEC) catch { std.os.Errno { .. } => fail Broken { what: "opening stdin" } }
+    let child = Linux.fork_child()
+    must(child, "starting the reader of stdin")?
+    if child == 0 {
+        let _ = Pty.close(ends.read)
+        let buffer = Vec.filled<u8>(STDIN_CHUNK, 0)
+        loop {
+            let n = Linux.read(fd, mut buffer.items.slice_mut(0, STDIN_CHUNK), STDIN_CHUNK)
+            if n <= 0 { break }
+            let at: u64 = 0
+            while at < n.to_u64() {
+                let sent = Linux.write(ends.write, buffer.view_of()[at..n.to_u64()], n.to_u64() - at)
+                // The command has closed its stdin.
+                if sent <= 0 { Pty.exit(0) }
+                at += sent.to_u64()
+            }
+        }
+        Pty.exit(0)
+    }
+    let _ = Pty.close(ends.write)
+    ends.read
+}
+
 /// Runs the command and passes on what it prints, as it prints it.
 priv fn run(fd: i32, mut credit: Credit, request: wire.Request) -> i64 needs { wire.Sockets, Linux, std.sys.ProcSys, Pty } fails { std.sys.IoError, Broken } {
     if request.tty { return terminal(fd, mut credit, request)? }
+    // Before the other pipes. The child would keep them open, and they would never end.
+    let stdin = if request.input { stdin_from(fd)? } else { -1 }
     let out_pipe = std.sys.PipePair { read: -1, write: -1 }
     let err_pipe = std.sys.PipePair { read: -1, write: -1 }
     let _ = std.sys.ProcSys.pipe2(mut out_pipe, std.os.O_CLOEXEC) catch {
@@ -303,7 +335,7 @@ priv fn run(fd: i32, mut credit: Credit, request: wire.Request) -> i64 needs { w
     }
     defer { let _ = std.sys.ProcSys.actions_destroy(mut actions) }
     if request.input {
-        let _ = std.sys.ProcSys.actions_dup(mut actions, fd, 0)
+        let _ = std.sys.ProcSys.actions_dup(mut actions, stdin, 0)
     } else {
         let _ = std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0)
     }
@@ -326,6 +358,7 @@ priv fn run(fd: i32, mut credit: Credit, request: wire.Request) -> i64 needs { w
     let rc = std.sys.ProcSys.spawn_attrs(mut pid, request.args[0], .Some(actions), .Some(attrs), request.args, request.env) catch {
         std.os.Errno { code } => code
     }
+    let _ = Pty.close(stdin)
     let _ = Pty.close(out_pipe.write)
     let _ = Pty.close(err_pipe.write)
     if rc != 0 {

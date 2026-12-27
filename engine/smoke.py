@@ -385,6 +385,18 @@ class Linux(unittest.TestCase):
         p.stdin.close()
         self.assertEqual(p.wait(timeout=5), 0)
 
+    def test_output_before_input(self):
+        # cat copies with sendfile(). While that waits for a socket, Linux locks the pipe
+        # it copies into, and a line printed there stays until somebody types. No luck
+        # needed: the line comes only once cat waits, in sendfile (71) or read (63).
+        p = self.start("-i", "--", "sh", "-c",
+                       "(until grep -qE '^(71 0x1|63 0x0) ' /proc/$$/syscall; do sleep 0.01; done; echo first) & exec cat",
+                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertTrue(select.select([p.stdout], [], [], 10)[0], "the output waits for input")
+        self.assertEqual(p.stdout.readline(), b"first\n")
+        self.assertEqual(p.communicate(b"second\n", timeout=5), (b"second\n", b""))
+        self.assertEqual(p.returncode, 0)
+
     def test_dropped_stdout_pipe(self):
         # yes | head -n 5: closing stdout must tear down the VM promptly.
         p = self.start("--", "yes", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
