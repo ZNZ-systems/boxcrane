@@ -561,7 +561,8 @@ class Linux(unittest.TestCase):
         self.assertEqual(p.stdout.readline(), b"ready\n")
         host = int(subprocess.check_output(["pgrep", "-f", f"boxcrane-vm --vm --publish {port}:8000"]).split()[0])
         services = subprocess.check_output(["launchctl", "print", f"pid/{host}"], text=True)
-        apple = int(re.search(r"(\d+)\s+-\s+com\.apple\.Virtualization\.VirtualMachine", services).group(1))
+        # The service itself is listed too, as process 0. Signals to that hit all our tests.
+        apple = int(re.search(r"([1-9]\d*)\s+-\s+com\.apple\.Virtualization\.VirtualMachine\.", services).group(1))
         right = b"0123456\n" * 500
         wrong, whole = [], []
         end = time.monotonic() + 18
