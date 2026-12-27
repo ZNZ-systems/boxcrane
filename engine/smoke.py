@@ -8,6 +8,7 @@ import pty
 import select
 import signal
 import socket
+import statistics
 import struct
 import subprocess
 import tempfile
@@ -234,6 +235,31 @@ class Linux(unittest.TestCase):
         p.wait(timeout=5)
         with self.assertRaises(ConnectionRefusedError):
             socket.create_connection(("127.0.0.1", port), timeout=1)
+
+    def test_publish_small_writes(self):
+        # A server that writes each reply in two pieces must be as fast as one that writes it
+        # at once. The second piece used to wait 40 ms or more for a delayed ACK in the guest.
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            port = reserved.getsockname()[1]
+        p = self.start("--publish", f"{port}:8000", "--", "sh", "-c",
+                       "echo 'while read n; do echo a; [ $n = 2 ] && echo b; done' >/tmp/s; "
+                       "nc -lk -p 8000 -e /bin/sh /tmp/s & "
+                       "until grep -q ':1F40 ' /proc/net/tcp*; do sleep 0.02; done; echo ready; wait",
+                       stdout=subprocess.PIPE)
+        self.assertTrue(select.select([p.stdout], [], [], 5)[0])
+        self.assertEqual(p.stdout.readline(), b"ready\n")
+        took = {1: [], 2: []}
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s, s.makefile("rb") as replies:
+            for i in range(40):
+                pieces = i % 2 + 1
+                t0 = time.monotonic()
+                s.sendall(b"%d\n" % pieces)
+                for piece in (b"a\n", b"b\n")[:pieces]:
+                    self.assertEqual(replies.readline(), piece)
+                took[pieces].append(time.monotonic() - t0)
+        one, two = (statistics.median(took[n]) * 1000 for n in (1, 2))
+        self.assertLess(two, one + 20, f"one write {one:.1f} ms, two writes {two:.1f} ms")
 
     def test_stderr_latency(self):
         p = self.start("-i", "--", "sh", "-c", "echo READY; read x; echo ERR >&2; sleep 0.8",
