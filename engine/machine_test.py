@@ -949,6 +949,30 @@ while True:
             self.assertFalse(config.with_name("ssh-failed").exists())
             self.machine("stop", "dev")
 
+    def test_status_waits_once_for_the_silent(self):
+        """However many workspaces take a call and then say nothing."""
+        root = self.home / "Library/Application Support/boxcrane/machines"
+        doors = []
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        for name in ("a1", "a2", "a3", "a4"):
+            (root / name).mkdir(parents=True, mode=0o700)
+            (root / name / "root.img").touch()
+            lock = os.open(root / name, os.O_RDONLY)
+            self.addCleanup(os.close, lock)
+            fcntl.flock(lock, fcntl.LOCK_EX)  # so it looks as if it runs
+            os.chdir(root / name)  # the whole path is too long for a socket
+            door = socket.socket(socket.AF_UNIX)
+            self.addCleanup(door.close)
+            door.bind("forward.sock")
+            door.listen(8)
+            doors.append(door)
+        self.addCleanup(lambda: [(root / name / "root.img").unlink() for name in ("a1", "a2", "a3", "a4")])  # for shutdown()
+        began = time.monotonic()
+        p = subprocess.run([BOX, "status", "--json"], env=self.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        self.assertEqual((p.returncode, len(json.loads(p.stdout)["containers"])), (0, 4), p.stderr)
+        self.assertLess(time.monotonic() - began, 3)
+
     def test_guest_cannot_use_forwarder(self):
         """The forwarder in Linux runs as root and serves only the Mac. With Boxcrane's kernel no
         program of the VM can reach it anyway. A kernel with CONFIG_VSOCKETS_LOOPBACK tests the check."""

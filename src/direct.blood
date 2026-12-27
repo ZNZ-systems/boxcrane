@@ -21,18 +21,34 @@ pub fn shell_line(action: str, words: Vec<str>) -> str {
 
 /// Sends `line` to a workspace. None if nothing has run.
 pub fn ask_inside(home: str, name: str, line: str) -> Option<std.os.Fd> needs { std.sys.Net, std.os.Libc } {
-    if line.len() > LINE_LIMIT || !valid_vm_name(name) { return .None }
+    if line.len() > LINE_LIMIT { return .None }
+    let .Some(call) = knock(home, name) else { return .None }
+    if !(answer(call, ANSWER_LIMIT) is .Some(there) && there) { std.sys.Net.close_quiet(move call); return .None }
+    say_line(call, line)
+    .Some(call)
+}
+
+/// Calls a workspace. None if it takes no calls.
+pub fn knock(home: str, name: str) -> Option<std.os.Fd> needs { std.sys.Net, std.os.Libc } {
+    if !valid_vm_name(name) { return .None }
     let call = std.os.unix_connect("$home/Library/Application Support/boxcrane/machines/$name/forward.sock") catch {
         std.os.Errno { .. } => return .None
     }
+    // Where `bx forward` names its ports, a command says nothing.
+    if (try std.sys.Net.send(call, [0, 0, 0, 0])) is .Err(_) { std.sys.Net.close_quiet(move call); return .None }
+    .Some(call)
+}
+
+/// Whether Linux takes the command. None if nobody has said anything for `limit` nanoseconds.
+pub fn answer(call: std.os.Fd, limit: u64) -> Option<bool> needs { std.os.Libc } {
     let word = std.bytes.Bytes.new()
-    let ready = try {
-        // Where `bx forward` names its ports, a command says nothing.
-        std.sys.Net.send(call, [0, 0, 0, 0])?
-        std.sys.read_fd_within(call.borrow().raw_fd(), "the workspace", mut word, ANSWER_LIMIT, false)?
-        word.len() == 1 && word.byte(0) == HERE
-    } catch { std.sys.IoError { .. } => false }
-    if !ready { std.sys.Net.close_quiet(move call); return .None }
+    let failed = try std.sys.read_fd_within(call.borrow().raw_fd(), "the workspace", mut word, limit, false)
+    if failed is .Err(std.sys.IoError { kind, .. }) && kind is .TimedOut { return .None }
+    .Some(word.len() == 1 && word.byte(0) == HERE)
+}
+
+/// The command, once Linux has answered.
+pub fn say_line(call: std.os.Fd, line: str) needs { std.sys.Net } {
     let said = std.bytes.Bytes.new()
     said.push_str("R")
     said.push_u32_le(line.len().to_u32())
@@ -41,14 +57,14 @@ pub fn ask_inside(home: str, name: str, line: str) -> Option<std.os.Fd> needs { 
     said.push_u32_le(0)
     // If this fails, the answer is missing too. There is no way back from here.
     std.sys.Net.send(call, said.view_of()) ?? ()
-    .Some(call)
 }
 
 /// What has arrived and is not used yet.
 priv struct Heard { bytes: std.bytes.Bytes = std.bytes.Bytes.new(), at: u64 = 0 }
 
 /// The next frame: its letter and its data, or none if the workspace is gone.
-priv fn next_frame(call: std.os.Fd, mut h: Heard) -> Option<(u8, Vec<u8>)> needs { std.sys.Net, std.os.Libc } {
+/// `limit` in nanoseconds is for each piece of it, 0 for no limit.
+priv fn next_frame(call: std.os.Fd, mut h: Heard, limit: u64) -> Option<(u8, Vec<u8>)> needs { std.sys.Net, std.os.Libc } {
     loop {
         let have = h.bytes.len() - h.at
         if have >= 5 {
@@ -69,7 +85,7 @@ priv fn next_frame(call: std.os.Fd, mut h: Heard) -> Option<(u8, Vec<u8>)> needs
             h.at = 0
         }
         let got = try {
-            std.sys.Net.recv_upto(call, mut h.bytes, FRAME_LIMIT + 5)?
+            if limit > 0 { std.sys.read_fd_within(call.borrow().raw_fd(), "the workspace", mut h.bytes, limit, false)? } else { std.sys.Net.recv_upto(call, mut h.bytes, FRAME_LIMIT + 5)? }
         } catch { std.sys.IoError { .. } => 0 }
         if got == 0 { return .None }
     }
@@ -131,7 +147,7 @@ pub fn follow_inside(move call: std.os.Fd, home: str, name: str) -> u8 needs { s
     // What stopped the writing to each of the two. Nothing more goes there then.
     let out: i32 = 0
     let err: i32 = 0
-    while next_frame(call, mut heard) is .Some((kind, data)) {
+    while next_frame(call, mut heard, 0) is .Some((kind, data)) {
         match kind {
             'O' => if out == 0 {
                 out = put(1, data)
@@ -154,6 +170,18 @@ pub fn follow_inside(move call: std.os.Fd, home: str, name: str) -> u8 needs { s
     let what = if is_running(folder) { "lost the connection to $name" } else { "$name has stopped" }
     complain("$what. ${crash_of(std.sys.Fs.read_text("$folder/boot.log") ?? "")}".trim())
     255
+}
+
+/// All that the command prints, if it ends well and says something at least every `limit`.
+pub fn read_inside(move call: std.os.Fd, limit: u64) -> Option<str> needs { std.sys.Net, std.os.Libc } {
+    defer std.sys.Net.close_quiet(move call)
+    let heard = Heard {}
+    let all = std.bytes.Bytes.new()
+    while next_frame(call, mut heard, limit) is .Some((kind, data)) {
+        if kind == 'O' { all.push_bytes(data) }
+        if kind == 'Q' { return if code_of(data) == 0 { .Some(std.sys.decode_utf8_lossy(all.view_of().to_vec())) } else { .None } }
+    }
+    .None
 }
 
 /// Whether this call is one for this file: no input, and nobody has closed the output, or
