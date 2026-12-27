@@ -6,6 +6,11 @@ namespace guest
 pub fn publish(port: u16, control: i32, credit: i32) needs { Linux, Pty, std.sys.ProcSys, wire.Sockets } fails { Broken } {
     let listener = listen_on(wire.FORWARD)?
     defer { let _ = Pty.close(listener) }
+    // Each connection gets its room from here. Linux gives 256 KiB, less than a WIDE
+    // stream sends, so it would hold the Mac back. The upper limit (2) comes first.
+    let room: [i32; 2] = [2 * wire.WIDE_WINDOW.to_i32(), 0]
+    let _ = Linux.option(listener, VSOCK, 2, room, 8)
+    let _ = Linux.option(listener, VSOCK, 0, room, 8)
     ack_at_once()
     let addr: [u8; 16] = [2, 0, (port >> 8).to_u8(), (port & 255).to_u8(), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
     let child = Linux.fork_child()
@@ -55,14 +60,15 @@ priv fn ack_at_once() needs { Linux, Pty } {
 
 priv fn serve_peer(peer: i32, addr: [u8; 16]) needs { Linux, Pty, wire.Sockets } {
     defer { let _ = Pty.close(peer) }
-    while wire.started(peer) {
+    loop {
+        let size = wire.started(peer)
+        if size != wire.PLAIN && size != wire.WIDE { break }
         let tcp = Linux.socket(2, 1, 0)
         if tcp < 0 { break }
         let _ = Linux.option(tcp, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, [1], 4)
-        if Linux.connect(tcp, addr, 16) != 0 || !wire.start(peer) {
-            let _ = Pty.close(tcp)
-            break
-        }
-        if !wire.relay(tcp, peer) { break }
+        let refused = Linux.connect(tcp, addr, 16) != 0
+        if !wire.start(peer, if refused { wire.REFUSED } else { size }) { let _ = Pty.close(tcp); break }
+        if refused { let _ = Pty.close(tcp); continue }
+        if !wire.relay(tcp, peer, size) { break }
     }
 }

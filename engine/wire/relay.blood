@@ -3,10 +3,20 @@ namespace wire
 pub const FORWARD: u32 = 1025
 pub const WORKERS: u64 = 64
 
-pub const CHUNK: u64 = 65536
-pub const WINDOW: u64 = 262144
-pub const CREDIT_BATCH: u64 = 65536
-const PEER_OUT_CAP: u64 = 66048
+/// How much a stream may have on its way. The Mac names one of these in the byte
+/// before each stream. A guest or Mac program from before WIDE knows only PLAIN, and
+/// such a guest hangs up when it hears anything else.
+pub const PLAIN: u8 = 1
+pub const WIDE: u8 = 2
+/// The guest answers with the same byte, or with this if nothing listens on its port.
+/// Then the VM socket can carry the next stream.
+pub const REFUSED: u8 = 255
+
+const PLAIN_WINDOW: u64 = 262144
+/// The guest's VM sockets need at least this much room for a WIDE stream.
+pub const WIDE_WINDOW: u64 = 1048576
+
+// A chunk, and the credit that is returned at once, are a quarter of the window.
 
 const HDR_CREDIT: u32 = 0x8000_0000
 const HDR_EOF_ACK: u32 = 0xC000_0000
@@ -23,8 +33,8 @@ pub shareable extern service Sockets {
     fn close(fd: i32) -> i32 = "close";
 }
 
-// Ring buffer sized to WINDOW, allocated lazily only when TCP writes backpressure.
-// Because in-flight data never exceeds WINDOW, the peer reader can always drain
+// Ring buffer sized to the window, allocated lazily only when TCP writes backpressure.
+// Because in-flight data never exceeds the window, the peer reader can always drain
 // vsock without blocking on a slow local TCP receiver, preventing full-duplex deadlock.
 priv struct DownBuf {
     buf: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -39,13 +49,15 @@ priv struct PeerOut {
 }
 
 priv struct State {
+    window: u64
+    chunk: u64
     down: DownBuf = DownBuf {}
     peer_out: PeerOut
     rx: std.bytes.Bytes
     hdr: [u8; 4] = [0, 0, 0, 0]
     hdr_got: u64 = 0
     frame_rem: u64 = 0
-    send_credit: u64 = WINDOW
+    send_credit: u64
     down_credits: u64 = 0
     up_eof_sent: bool = false
     up_eof_acked: bool = false
@@ -56,31 +68,34 @@ priv struct State {
 // A worker reuses its VM socket across TCP connections. Each stream starts
 // with a one-byte marker, followed by 4-byte LE framed records:
 //   0x0000_0000            EOF in this direction (never half-close vsock)
-//   0x0000_0001..0x0001_0000 DATA(len) + payload bytes
+//   0x0000_0001..0x0004_0000 DATA(len) + payload bytes, at most a chunk
 //   0x8000_0000 | n        CREDIT(n) bytes delivered to TCP
 //   0xC000_0000 | n        EOF_ACK + final n credits after TCP SHUT_WR
-pub fn start(peer: i32) -> bool needs { Sockets } {
+pub fn start(peer: i32, size: u8 = PLAIN) -> bool needs { Sockets } {
     loop {
-        match try Sockets.send(peer, [1], 1, std.os.MSG_NOSIGNAL) {
+        match try Sockets.send(peer, [size], 1, std.os.MSG_NOSIGNAL) {
             .Ok(n) => return n == 1,
             .Err(e) => if e.code != std.os.EINTR { return false },
         }
     }
 }
 
-pub fn started(peer: i32) -> bool needs { Sockets } {
+/// The byte before a stream, or 0 if the other side hung up.
+pub fn started(peer: i32) -> u8 needs { Sockets } {
     let byte: [u8; 1] = [0]
     loop {
         match try Sockets.read(peer, mut byte, 1) {
-            .Ok(n) => return n == 1 && byte[0] == 1,
-            .Err(e) => if e.code != std.os.EINTR { return false },
+            .Ok(n) => return if n == 1 { byte[0] } else { 0 },
+            .Err(e) => if e.code != std.os.EINTR { return 0 },
         }
     }
 }
 
-priv fn peer_out_new() -> PeerOut {
-    let buf = std.bytes.Bytes.with_capacity(PEER_OUT_CAP)
-    buf.resize(PEER_OUT_CAP, 0)
+priv fn peer_out_new(chunk: u64) -> PeerOut {
+    // One chunk, its header, and a few short frames.
+    let size = chunk + 512
+    let buf = std.bytes.Bytes.with_capacity(size)
+    buf.resize(size, 0)
     PeerOut { buf }
 }
 
@@ -88,9 +103,10 @@ priv fn peer_out_len(p: PeerOut) -> u64 { p.end - p.start }
 
 priv fn peer_out_prepare(mut p: PeerOut, need: u64) -> bool {
     if p.start == p.end { p.start = 0; p.end = 0 }
-    if PEER_OUT_CAP - p.end >= need { return true }
+    let size = p.buf.len()
+    if size - p.end >= need { return true }
     let n = p.end - p.start
-    if PEER_OUT_CAP - n < need { return false }
+    if size - n < need { return false }
     if p.start > 0 {
         p.buf.copy_within(0, p.start, n)
         p.start = 0
@@ -127,13 +143,13 @@ priv fn flush_peer(mut p: PeerOut, peer: i32) -> bool needs { Sockets } {
     true
 }
 
-priv fn down_push(mut d: DownBuf, data: [u8]) -> bool {
+priv fn down_push(mut d: DownBuf, data: [u8], window: u64) -> bool {
     let n = data.len()
     if n == 0 { return true }
-    if d.len + n > WINDOW { return false }
-    if d.buf.len() == 0 { d.buf.resize(WINDOW, 0) }
-    let tail = (d.head + d.len) & (WINDOW - 1)
-    let first = if WINDOW - tail < n { WINDOW - tail } else { n }
+    if d.len + n > window { return false }
+    if d.buf.len() == 0 { d.buf.resize(window, 0) }
+    let tail = (d.head + d.len) & (window - 1)
+    let first = if window - tail < n { window - tail } else { n }
     d.buf.copy_from_slice(tail, data, 0, first)
     if first < n { d.buf.copy_from_slice(0, data, first, n - first) }
     d.len += n
@@ -141,13 +157,14 @@ priv fn down_push(mut d: DownBuf, data: [u8]) -> bool {
 }
 
 priv fn down_flush(mut d: DownBuf, tcp: i32, mut credits: u64) -> bool needs { Sockets } {
+    let window = d.buf.len()
     while d.len > 0 {
-        let avail = if WINDOW - d.head < d.len { WINDOW - d.head } else { d.len }
+        let avail = if window - d.head < d.len { window - d.head } else { d.len }
         match try Sockets.send(tcp, d.buf.view_range(d.head, d.head + avail), avail, std.os.MSG_NOSIGNAL) {
             .Ok(sent) => {
                 if sent <= 0 { return false }
                 let u = sent.to_u64()
-                d.head = (d.head + u) & (WINDOW - 1)
+                d.head = (d.head + u) & (window - 1)
                 d.len -= u
                 credits += u
                 if d.len == 0 { d.head = 0 }
@@ -163,7 +180,7 @@ priv fn down_flush(mut d: DownBuf, tcp: i32, mut credits: u64) -> bool needs { S
     true
 }
 
-priv fn deliver_down(mut d: DownBuf, tcp: i32, data: [u8], mut credits: u64) -> bool needs { Sockets } {
+priv fn deliver_down(mut d: DownBuf, tcp: i32, data: [u8], window: u64, mut credits: u64) -> bool needs { Sockets } {
     let n = data.len()
     if n == 0 { return true }
     if d.len == 0 {
@@ -186,9 +203,9 @@ priv fn deliver_down(mut d: DownBuf, tcp: i32, data: [u8], mut credits: u64) -> 
             }
         }
         if off == n { return true }
-        return down_push(mut d, data[off..n])
+        return down_push(mut d, data[off..n], window)
     }
-    down_push(mut d, data)
+    down_push(mut d, data, window)
 }
 
 priv fn maybe_credit(mut st: State, tcp: i32, peer: i32) -> bool needs { Sockets } {
@@ -197,7 +214,7 @@ priv fn maybe_credit(mut st: State, tcp: i32, peer: i32) -> bool needs { Sockets
         if !peer_out_push_hdr(mut st.peer_out, HDR_EOF_ACK | st.down_credits.to_u32()) { return false }
         st.down_credits = 0
         st.down_eof_acked = true
-    } else if !st.down_eof_acked && st.down_credits >= CREDIT_BATCH {
+    } else if !st.down_eof_acked && st.down_credits >= st.chunk {
         if !peer_out_push_hdr(mut st.peer_out, HDR_CREDIT | st.down_credits.to_u32()) { return false }
         st.down_credits = 0
     }
@@ -220,7 +237,7 @@ priv fn read_peer(mut st: State, tcp: i32, peer: i32) -> bool needs { Sockets } 
                     if st.frame_rem > 0 {
                         let avail = got - pos
                         let take = if avail < st.frame_rem { avail } else { st.frame_rem }
-                        if !deliver_down(mut st.down, tcp, st.rx.view_range(pos, pos + take), mut st.down_credits) { return false }
+                        if !deliver_down(mut st.down, tcp, st.rx.view_range(pos, pos + take), st.window, mut st.down_credits) { return false }
                         pos += take
                         st.frame_rem -= take
                         continue
@@ -252,16 +269,16 @@ priv fn read_peer(mut st: State, tcp: i32, peer: i32) -> bool needs { Sockets } 
                         if val == 0 {
                             st.down_eof_recv = true
                         } else {
-                            if val > CHUNK { return false }
+                            if val > st.chunk { return false }
                             st.frame_rem = val
                         }
                     } else if kind == HDR_CREDIT {
-                        if val == 0 || st.send_credit + val > WINDOW { return false }
+                        if val == 0 || st.send_credit + val > st.window { return false }
                         st.send_credit += val
                     } else if kind == HDR_EOF_ACK {
                         if !st.up_eof_sent || st.up_eof_acked { return false }
-                        if st.send_credit + val != WINDOW { return false }
-                        st.send_credit = WINDOW
+                        if st.send_credit + val != st.window { return false }
+                        st.send_credit = st.window
                         st.up_eof_acked = true
                     } else {
                         return false
@@ -284,7 +301,7 @@ priv fn read_peer(mut st: State, tcp: i32, peer: i32) -> bool needs { Sockets } 
 priv fn read_tcp(mut st: State, tcp: i32, peer: i32) -> bool needs { Sockets } {
     let rounds: u64 = 0
     while rounds < 8 && !st.up_eof_sent && st.send_credit > 0 && peer_out_len(st.peer_out) <= 128 {
-        let want = if st.send_credit < CHUNK { st.send_credit } else { CHUNK }
+        let want = if st.send_credit < st.chunk { st.send_credit } else { st.chunk }
         if !peer_out_prepare(mut st.peer_out, 4 + want) { return false }
         let base = st.peer_out.end
         match try Sockets.read(tcp, mut st.peer_out.buf.slice_mut(base + 4, base + 4 + want), want) {
@@ -321,10 +338,10 @@ priv fn watch(fd: i32, read: bool, write: bool) -> u64 {
     fd.to_u64() | (mask << 32)
 }
 
-/// Owns tcp. Uses a 256 KiB sliding credit window and 64 KiB max chunks over
+/// Owns tcp. Uses a sliding credit window of the size named at the start over
 /// non-blocking sockets with in-band EOF framing so the VM socket can be reused
 /// cleanly across connections once both EOFs and all credits have drained.
-pub fn relay(tcp: i32, peer: i32) -> bool needs { Sockets } {
+pub fn relay(tcp: i32, peer: i32, size: u8 = PLAIN) -> bool needs { Sockets } {
     let peer_flags = Sockets.fcntl(peer, std.os.F_GETFL, 0) catch {
         std.os.Errno { .. } => { let _ = Sockets.close(tcp); return false }
     }
@@ -341,9 +358,11 @@ pub fn relay(tcp: i32, peer: i32) -> bool needs { Sockets } {
     }
     if (try Sockets.fcntl(tcp, std.os.F_SETFL, tcp_flags | std.os.O_NONBLOCK)) is .Err(_) { return false }
 
-    let rx = std.bytes.Bytes.with_capacity(CHUNK + 4)
-    rx.resize(CHUNK + 4, 0)
-    let st = State { peer_out: peer_out_new(), rx }
+    let window = if size == WIDE { WIDE_WINDOW } else { PLAIN_WINDOW }
+    let chunk = window / 4
+    let rx = std.bytes.Bytes.with_capacity(chunk + 4)
+    rx.resize(chunk + 4, 0)
+    let st = State { window, chunk, peer_out: peer_out_new(chunk), rx, send_credit: window }
 
     while !st.up_eof_sent || !st.up_eof_acked || !st.down_eof_recv || st.down.len > 0 || !st.down_eof_acked || peer_out_len(st.peer_out) > 0 {
         let want_tcp_r = !st.up_eof_sent && st.send_credit > 0 && peer_out_len(st.peer_out) <= 128
