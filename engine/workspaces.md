@@ -169,6 +169,8 @@ The path stays the same when the port and host key change after reboot. The Mac 
 
 `exec` and `run` do not use SSH either. The process that owns the VM passes them on to a small server in Linux, which runs as the same user, with the same groups, limits and environment as an SSH login. SSH takes over if that server does not answer within one second (two for calls without input), for calls beyond 64 at once, in workspaces that an older version started, and if one of these files exists, because only sshd understands them: `~/.pam_environment`, `~/.ssh/rc`, `/etc/ssh/sshrc`, `/etc/nologin`. It is always one or the other: no command runs twice. Up to 250 of the further calls share one SSH connection.
 
+`start` returns once Linux runs commands. The first SSH login follows in the background. If it fails, the workspace keeps running, `boot.log` has the reason, and `ssh`, `shell`, `import` and `diff` say it at once.
+
 `forward` does not use SSH. The process that owns the VM listens on `127.0.0.1` and closes the port when the command ends. `bx forward dev --list` shows the running forwards of a workspace, `bx forward dev --stop 8080` ends one that runs in the background. All forwards of a workspace together take 96 connections at once, further ones wait. After 16 forwards, and in workspaces that an older version started, `forward` goes through SSH as before.
 
 If this Mac is already reachable by SSH under an alias such as `studio`, run these from another Mac. They reuse that connection without publishing the guest's SSH server.

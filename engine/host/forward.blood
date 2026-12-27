@@ -38,7 +38,7 @@ const DESCRIPTORS: u64 = 4096
 /// those. The last one has a byte for each command whose client has left while it still
 /// holds its place. All forwards and commands share them.
 @derive(Copy)
-priv struct Shared { free: i32, back: i32, calls: i32, done: i32, idle_r: i32, idle_w: i32, cap_r: i32, cap_w: i32, left: i32, leaving: i32 }
+priv struct Shared { free: i32, back: i32, calls: i32, done: i32, news: i32, idle_r: i32, idle_w: i32, cap_r: i32, cap_w: i32, left: i32, leaving: i32 }
 
 /// The folder of a machine is private to its user. Its path can be too long for a
 /// socket address, so both sides go there and use the bare name.
@@ -52,7 +52,7 @@ priv fn door(dir: str) -> std.bytes.Bytes needs { Mac } {
 }
 
 /// Best effort: without it `bx forward` uses SSH.
-pub fn serve_forwards(vm: Obj, queue: Obj, dir: str) needs { Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+pub fn serve_forwards(vm: Obj, queue: Obj, dir: str) needs { Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Sockets } {
     let limits: [u64; 2] = [0, 0]
     if Mac.limits(RLIMIT_NOFILE, mut limits) != 0 { return }
     if limits[0] < DESCRIPTORS {
@@ -62,16 +62,17 @@ pub fn serve_forwards(vm: Obj, queue: Obj, dir: str) needs { Mac, objc.BlockRunt
     let seats: [i32; 2] = [0, 0]
     let lines: [i32; 2] = [0, 0]
     let calls: [i32; 2] = [0, 0]
+    let news: [i32; 2] = [0, 0]
     let idle: [i32; 2] = [0, 0]
     let cap: [i32; 2] = [0, 0]
     let leaving: [i32; 2] = [0, 0]
-    if Mac.pipe(mut seats) != 0 || Mac.pipe(mut lines) != 0 || Mac.pipe(mut calls) != 0 || Mac.pipe(mut idle) != 0 || Mac.pipe(mut cap) != 0 || Mac.pipe(mut leaving) != 0 { return }
-    for fd in [seats[0], lines[0], calls[0], idle[0], idle[1], cap[0], cap[1], leaving[0], leaving[1]] { if !set_nonblock(fd) { return } }
+    if Mac.pipe(mut seats) != 0 || Mac.pipe(mut lines) != 0 || Mac.pipe(mut calls) != 0 || Mac.pipe(mut news) != 0 || Mac.pipe(mut idle) != 0 || Mac.pipe(mut cap) != 0 || Mac.pipe(mut leaving) != 0 { return }
+    for fd in [seats[0], lines[0], calls[0], news[1], idle[0], idle[1], cap[0], cap[1], leaving[0], leaving[1]] { if !set_nonblock(fd) { return } }
     for _ in 0..FORWARDS { let _ = Mac.write(seats[1], [0], 1) }
     for _ in 0..LINES { let _ = Mac.write(lines[1], [0], 1) }
     for _ in 0..CALLS { let _ = Mac.write(calls[1], [0], 1) }
     for _ in 0..POOL_LIMIT { let _ = Mac.write(cap[1], [0], 1) }
-    let shared = Shared { free: lines[0], back: lines[1], calls: calls[0], done: calls[1], idle_r: idle[0], idle_w: idle[1], cap_r: cap[0], cap_w: cap[1], left: leaving[0], leaving: leaving[1] }
+    let shared = Shared { free: lines[0], back: lines[1], calls: calls[0], done: calls[1], news: news[1], idle_r: idle[0], idle_w: idle[1], cap_r: cap[0], cap_w: cap[1], left: leaving[0], leaving: leaving[1] }
     let addr = door(dir)
     let _ = Mac.unlink(c"forward.sock")
     let listener = Mac.socket(1, 1, 0)
@@ -83,6 +84,46 @@ pub fn serve_forwards(vm: Obj, queue: Obj, dir: str) needs { Mac, objc.BlockRunt
     let work = Mac.once() { answer_door(vm, queue, listener, qos, free, back, shared) }
     Mac.submit(Mac.queue(c"boxcrane.door", .Some(qos)), work)
     objc.once_block_release(move work)
+    let heard = news[0]
+    let own = door_number()
+    let later = Mac.once() { log_in(heard, own) }
+    Mac.submit(Mac.queue(c"boxcrane.login", .None), later)
+    objc.once_block_release(move later)
+}
+
+/// Tells one start of this workspace from the next. door() has gone to its folder.
+priv fn door_number() -> u64 needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat("forward.sock") catch { std.sys.IoError { .. } => return 0 }
+    info.inode
+}
+
+/// Logs in by SSH once, after the start, which does not wait for it. That leaves a
+/// connection for `bx shell`, `import` and editors, and shows whether SSH works.
+/// See ask_ssh() for what happens if it does not.
+priv fn log_in(heard: i32, own: u64) needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let word: [u8; 1] = [0]
+    // The start makes the first call. A login takes 40 ms of a CPU in Linux, and there may
+    // be just one, so the user's first command goes ahead. It may also never come.
+    if Mac.read(heard, mut word, 1) != 1 { return }
+    let fds: [u64; 1] = [watch(heard)]
+    let _ = Mac.poll(mut fds, 1, 1000)
+    let config = (std.sys.Fs.read_text("ssh_config") ?? "").split("\n")[0].split(" ")
+    if config.len() != 2 { return }
+    for round in 0..2 {
+        // If others need SSH at this moment, one of them makes the connection.
+        let answer = share_ssh(".", config[1], "5") catch { Failure { .. } => return }
+        let .Some(message) = answer else { return }
+        // It may have failed because the VM is about to end. Then this does not return.
+        if round == 0 { std.sys.Clock.sleep(std.time.seconds(1)); continue }
+        // It is no news if the workspace is being stopped, which can take Docker a while, or if
+        // the VM has failed. Then this process stays for a moment, see linger(), and the
+        // folder may belong to the next start already.
+        if door_number() != own { return }
+        let runs = run_quietly(".", "test ! -e /run/boxcrane/stop")
+        if !(runs is .Some(code) && code == 0) { return }
+        std.sys.Stdio.eprintln("boxcrane: SSH does not work: $message")
+        std.sys.write_text("ssh-failed", message) ?? ()
+    }
 }
 
 priv fn answer_door(vm: Obj, queue: Obj, listener: i32, qos: Obj, free: i32, back: i32, shared: Shared) needs { Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
@@ -158,6 +199,7 @@ priv fn command(vm: Obj, queue: Obj, caller: i32, shared: Shared) -> bool needs 
     if wire.relay(Mac.dup(caller), peer, wire.COMMAND, -1, leaving) {
         return_peer(peer, shared.idle_w, shared.cap_r, shared.cap_w)
     } else { let _ = Mac.close(peer) }
+    let _ = Mac.write(shared.news, [0], 1)
     true
 }
 

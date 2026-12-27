@@ -28,6 +28,8 @@ priv fn save(path: str, text: str) needs { std.sys.Fs } fails { Failure } {
 priv fn note(path: str, text: str) needs { std.sys.Fs } fails { Failure } {
     let fresh = "$path.new"
     let fd = std.sys.Fs.open(fresh, .Truncate) catch { std.sys.IoError { .. } => fail Failure { message: "cannot write $path" } }
+    // ssh refuses files that others may write.
+    let _ = try std.sys.set_file_mode(fd, 0o600)
     let wrote = try std.sys.Fs.write_all(fd, text)
     std.sys.Fs.close_quiet(move fd)
     if wrote is .Err(_) || (try std.sys.Fs.rename(fresh, path)) is .Err(_) { fail Failure { message: "cannot write $path" } }
@@ -169,6 +171,9 @@ priv fn control_dir() -> str needs { std.sys.Fs } fails { Failure } {
     path
 }
 
+/// What `stopped` says from a start until someone stops the workspace.
+const RUNS: str = "not stopped yet"
+
 pub const RLIMIT_NOFILE: i32 = 8
 
 /// How long a command waits for others to make the SSH connection that it is going to use.
@@ -185,23 +190,36 @@ priv fn limit_files() needs { Mac } {
     let _ = Mac.set_limits(RLIMIT_NOFILE, limits)
 }
 
+/// Makes the SSH connection that all calls share, if there is none. Answers why it failed.
+///
+/// If two calls make it at once, ssh prints a warning. So this is the only place that does,
+/// one at a time, and ssh_config lets nobody else do it until `ssh_shared` is there. From then
+/// on any ssh may renew the connection, which ends after 10 minutes without use.
+///
 /// Commands that find no room in the channel of commands.blood come here, possibly 200 at
-/// the same moment. Without a shared connection each of them would log in by itself, and
-/// Linux and ssh would drop some. So the first one makes it, and the others wait.
-priv fn share_ssh(dir: str, name: str) needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+/// the same moment. If each of them logged in by itself, Linux and ssh would drop some.
+pub fn share_ssh(dir: str, name: str, patience: str) -> Option<str> needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
     let config = "$dir/ssh_config"
-    if is_shared(config) { return }
+    if is_shared(config) { return .None }
     let lock = -1
     provide { std.mem.Arena } { lock = Mac.open(std.ffi.CStr.from_str("$dir/identity") ?? c"", CLOSE_ON_EXEC) }
     defer { let _ = Mac.close(lock) }
     let end = std.sys.Clock.now() + SHARE_LIMIT
     while Mac.lock(lock, OWN) != 0 {
-        if is_shared(config) { return }
+        if is_shared(config) { return .None }
         if std.sys.Clock.now() > end { fail Failure { message: "no SSH connection to $name within ${SHARE_LIMIT / 1_000_000_000} seconds" } }
         std.sys.Clock.sleep(std.time.millis(10))
     }
-    // If this fails, the call itself will say why.
-    if !is_shared(config) { let _ = try checked("/usr/bin/ssh", ["-F", config, name.clone(), "true"]) }
+    if is_shared(config) { return .None }
+    // The connection stays for minutes, so it must not keep the caller's folder busy. ssh
+    // cannot take more open files than this, see limit_files().
+    let login = std.sys.command("/bin/sh")
+    login.args = ["-c", "ulimit -Sn 1024; cd \"$$1\" && dir=$$(pwd) && cd / && exec /usr/bin/ssh -F \"$$dir/ssh_config\" -o ControlMaster=auto -o ConnectTimeout=\"$$3\" \"$$2\" true", "boxcrane", dir.clone(), name.clone(), patience.clone()]
+    let done = std.sys.Process.run_status(login) catch { std.sys.IoError { .. } => return .Some("cannot start ssh") }
+    if !(done.status is .Code { code: 0 }) { return .Some(done.stderr.trim().clone()) }
+    note("$dir/ssh_shared", "ControlMaster auto\n")?
+    std.sys.Fs.remove("$dir/ssh-failed") ?? ()
+    .None
 }
 
 /// Whether an ssh process with a connection to this workspace listens for more commands.
@@ -250,8 +268,10 @@ priv fn configure(dir: str, name: str, log: str) -> bool needs { std.sys.Fs } fa
     if port == 0 || port > 65535 || key.is_empty() { return false }
     note("$dir/known_hosts", "$name ssh-ed25519 $key\n")?
     let ctl = control_dir()?
+    // Left behind by a workspace that once had this port. ssh would complain about it.
+    std.sys.Fs.remove("$ctl/$port") ?? ()
     let safe = dir.replace("%", "%%").replace("\\", "\\\\").replace("\"", "\\\"")
-    note("$dir/ssh_config", "Host $name\n  HostName 127.0.0.1\n  Port $port\n  User agent\n  HostKeyAlias $name\n  IdentityFile \"$safe/identity\"\n  IdentitiesOnly yes\n  IdentityAgent none\n  ForwardAgent no\n  BatchMode yes\n  ConnectTimeout 5\n  ServerAliveInterval 20\n  UserKnownHostsFile \"$safe/known_hosts\"\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  UpdateHostKeys no\n  Ciphers aes128-gcm@openssh.com,chacha20-poly1305@openssh.com\n  KexAlgorithms curve25519-sha256,sntrup761x25519-sha512@openssh.com\n  ControlMaster auto\n  ControlPath $ctl/$port\n  ControlPersist 10m\n")?
+    note("$dir/ssh_config", "Host $name\n  HostName 127.0.0.1\n  Port $port\n  User agent\n  HostKeyAlias $name\n  IdentityFile \"$safe/identity\"\n  IdentitiesOnly yes\n  IdentityAgent none\n  ForwardAgent no\n  BatchMode yes\n  ConnectTimeout 5\n  ServerAliveInterval 20\n  UserKnownHostsFile \"$safe/known_hosts\"\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  UpdateHostKeys no\n  Ciphers aes128-gcm@openssh.com,chacha20-poly1305@openssh.com\n  KexAlgorithms curve25519-sha256,sntrup761x25519-sha512@openssh.com\n  ControlPath $ctl/$port\n  ControlPersist 10m\n  Include \"$safe/ssh_shared\"\n  ControlMaster no\n")?
     true
 }
 
@@ -262,10 +282,10 @@ priv fn has_failed(dir: str, log: str) -> bool needs { Mac, std.sys.Fs } {
 
 /// Waits up to a minute until the start script says that the workspace is ready.
 priv fn is_ready(mut child: std.sys.IoChild, dir: str, log: str) -> bool needs { Mac, std.sys.Fs, std.sys.Clock } {
-    for _ in 0..12000 {
+    for _ in 0..60000 {
         if (std.sys.Fs.read_text(log) ?? "").contains("\nready\n") { return true }
         if (child.try_wait() ?? .None).is_some() || has_failed(dir, log) { break }
-        std.sys.Clock.sleep(std.time.millis(5))
+        std.sys.Clock.sleep(std.time.millis(1))
     }
     false
 }
@@ -300,6 +320,8 @@ priv fn give_up(move child: std.sys.IoChild, dir: str, log: str) needs { Mac, st
 priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { Failure } {
     if active(dir) { fail Failure { message: "$name is already running" } }
     forget_forwards(dir)
+    for file in ["ssh-failed", "ssh_shared"] { std.sys.Fs.remove("$dir/$file") ?? () }
+    note("$dir/stopped", RUNS)?
     let log = "$dir/start-${std.sys.Process.pid()}.log"
     let cmd = std.sys.command(std.sys.Process.self_path() ?? "")
     cmd.args = args.clone()
@@ -321,19 +343,29 @@ priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys
         }
         if known is .Ok(ok) && ok { ready = true; break }
     }
-    // macOS is still starting the VM. This login waits for its SSH server, and leaves
-    // a connection for the next commands. It fails when the VM host ends.
+    // Linux has logged agent in once its command server answers. Without that server, a
+    // login by SSH has to show that the workspace can be used, and why not.
     let probe: Result<(), Failure> = .Ok(())
-    if ready {
-        probe = try checked("/usr/bin/ssh", ["-F", "$dir/ssh_config", "-o", "ConnectTimeout=60", name.clone(), "true"])
-        ready = is_ready(mut child, dir, log)
+    if ready { ready = is_ready(mut child, dir, log) }
+    if ready && !reaches(dir) {
+        probe = try { if share_ssh(dir, name, "60")? is .Some(why) { fail Failure { message: "cannot log in to $name: $why" } } }
     }
     if !ready {
         give_up(move child, dir, log)
         fail Failure { message: "could not start $name. ${complaint(log)} See $log" }
     }
     if probe is .Err(err) {
+        // `bx stop` takes that file away. Then this is why nobody can log in.
+        let stopped = (std.sys.Fs.read_text("$dir/stopped") ?? "") != RUNS
+        // Linux runs. If it may end by itself, its disk is in order afterwards.
+        if asks_to_stop(dir) || stopped {
+            for _ in 0..12000 {
+                if !active(dir) { break }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+        }
         give_up(move child, dir, log)
+        if stopped { fail Failure { message: "$name was stopped while it started" } }
         fail err.clone()
     }
     match child.detach() {
@@ -361,6 +393,14 @@ priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys
 priv fn inside(dir: str, name: str, line: str) needs { Mac, std.sys.Process } fails { Failure } {
     let .Some(code) = run_quietly(dir, line) else { return checked("/usr/bin/ssh", ["-F", "$dir/ssh_config", name.clone(), line.clone()])? }
     if code != 0 { fail Failure { message: "Linux could not run: $line" } }
+}
+
+/// A workspace can run without SSH, because `bx start` does not wait for it, see log_in().
+/// Then say so at once. The user may have repaired it, so try again first.
+priv fn ask_ssh(dir: str, name: str) needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+    let .Some(why) = share_ssh(dir, name, "5")? else { return }
+    // Otherwise the call itself will say it.
+    if std.sys.Fs.exists("$dir/ssh-failed") ?? false { fail Failure { message: "SSH does not work in $name, only exec and run do. $why" } }
 }
 
 /// Makes a disk fit to copy: a stopped one stays stopped, a running one writes out
@@ -423,7 +463,7 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>) -> u8
     if args[1] == "rm" {
         if args.len() != 4 || args[3] != "--yes" { fail Failure { message: "use boxcrane machine rm $name --yes to delete $name and its disk" } }
         let code = manage(root, args.slice(1, args.len()))?
-        for file in ["identity", "identity.pub", "known_hosts", "ssh_config", "boot.log", "settings.json", "pending", "stopped", "host", "host.pub", "forward.sock"] {
+        for file in ["identity", "identity.pub", "known_hosts", "ssh_config", "ssh_shared", "boot.log", "settings.json", "pending", "stopped", "host", "host.pub", "forward.sock", "ssh-failed"] {
             std.sys.Fs.remove("$dir/$file") ?? ()
         }
         forget_forwards(dir)
@@ -448,10 +488,15 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>) -> u8
     if args[1] == "forward" && args.len() == 4 { forward_ports(dir, name, args[3])? }
     if args[1] == "exec" || args[1] == "run" {
         if run_direct(dir, name, command_line(args)?) is .Some(code) { return code }
-        share_ssh(dir, name)?
+        // If this fails, the call itself will say why.
+        let _ = share_ssh(dir, name, "5")?
         return ssh_exec(dir, name, args)?
     }
-    if args[1] != "config" && args[1] != "stop" { return ssh_exec(dir, name, args)? }
+    if args[1] != "config" && args[1] != "stop" {
+        // A forward makes a connection of its own.
+        if args[1] != "forward" || (std.sys.Fs.exists("$dir/ssh-failed") ?? false) { ask_ssh(dir, name)? }
+        return ssh_exec(dir, name, args)?
+    }
     if args[1] == "config" && args.len() == 3 { say("$config\n")?; return 0 }
     if args[1] != "stop" || args.len() != 3 { fail Failure { message: "see boxcrane machine --help" } }
     std.sys.Fs.remove("$dir/stopped") ?? ()

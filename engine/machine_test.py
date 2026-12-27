@@ -817,6 +817,31 @@ except ChildProcessError: print("no child")"""
         self.assertFalse(self.has_server())
         self.machine("stop", "dev")
 
+    def test_start_without_ssh(self):
+        """A broken SSH login does not keep a workspace from starting, but it is not kept secret."""
+        m = self.machine
+        m("start", "dev", "--cpus", "1", "--memory", "512")
+        folder = Path(m("config", "dev").decode().strip()).parent
+        self.guest("sudo", "sh", "-c", "cp /etc/pam.d/sshd /root/kept; echo 'account required pam_deny.so' >/etc/pam.d/sshd")
+        m("stop", "dev")
+        m("start", "dev")
+        self.assertEqual(self.guest("echo", "hi"), b"hi\n")
+        for _ in range(100):
+            if (folder / "ssh-failed").exists():
+                break
+            time.sleep(.1)
+        self.assertIn("boxcrane: SSH does not work: ", (folder / "boot.log").read_text())
+        p = subprocess.run([BOX, "machine", "ssh", "dev"], env=self.env, capture_output=True, stdin=subprocess.DEVNULL, timeout=20)
+        self.assertEqual(p.returncode, 125)
+        self.assertIn(b"SSH does not work in dev, only exec and run do.", p.stderr)
+        m("fork", "dev", "copy")
+        self.guest("sudo", "cp", "/root/kept", "/etc/pam.d/sshd")
+        p = subprocess.run([BOX, "machine", "ssh", "dev"], env=self.env, capture_output=True, input=b"echo works", timeout=20)
+        self.assertEqual((p.returncode, p.stdout[-6:]), (0, b"works\n"), p.stderr)
+        self.assertFalse((folder / "ssh-failed").exists())
+        self.guest("sudo", "sh", "-c", "echo 'account required pam_deny.so' >/etc/pam.d/sshd")
+        m("stop", "dev")
+
     def test_stop_ends_everything(self):
         """Whoever owns it. Whatever goes on writing keeps the disk busy, and the stop would be unclean."""
         m = self.machine
@@ -850,6 +875,77 @@ while True:
             self.assertLess(time.monotonic() - began, 3)
         m("start", "dev")
         self.assertEqual(self.guest("sudo", "cat", "/root/polite"), b"bye\n")
+
+    def test_stop_near_end_of_start(self):
+        """The start then cannot log in. It must not take that for a broken workspace and kill it."""
+        m = self.machine
+        m("start", "dev", "--cpus", "2", "--memory", "512")
+        folder = Path(m("config", "dev").decode().strip()).parent
+        # Keeps the server for commands away, and Linux from ending at once.
+        self.guest("sudo", "bash", "-c", """cd /usr/bin; cp -p su su.real
+            printf '#!/bin/sh\\ntrap "" TERM; sleep 1.5; exec /usr/bin/su.real "$@"\\n' >su.new; chmod 755 su.new; mv su.new su""")
+        m("stop", "dev")
+        with subprocess.Popen([BOX, "machine", "start", "dev"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as start:
+            for _ in range(2000):
+                if any(b"\nready\n" in log.read_bytes() for log in folder.glob("start-*.log")):
+                    break
+                time.sleep(.005)
+            m("stop", "dev")
+            self.assertEqual(start.wait(timeout=30), 125)
+            self.assertEqual(start.stderr.read(), b"engine: dev was stopped while it started\n")
+        self.assertEqual((folder / "stopped").read_text(), "clean")
+        m("start", "dev")
+        self.assertEqual(self.guest("echo", "hi"), b"hi\n")
+
+    def test_first_ssh_is_quiet(self):
+        """`bx start` leaves the login to the background. Nobody who comes at the same time may notice."""
+        repo = self.home / "repo"
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x", "--allow-empty"], check=True)
+        config = self.home / "Library/Application Support/boxcrane/machines/dev/ssh_config"
+
+        def ssh(_):
+            p = subprocess.run(["/usr/bin/ssh", "-F", config, "dev", "echo hi"], env=self.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+            return p.returncode, p.stdout, p.stderr
+
+        def bx(*args):
+            p = subprocess.run([BOX, "machine", *args], env=self.env, input=b"echo hi\n", capture_output=True, timeout=30)
+            return p.returncode, p.stdout[-3:], p.stderr.replace(b"Pseudo-terminal will not be allocated because stdin is not a terminal.\r\n", b"")
+
+        with concurrent.futures.ThreadPoolExecutor(10) as pool:
+            for pause in (0, 0, .05, 1):
+                for calls in (lambda: [ssh(0)], lambda: list(pool.map(ssh, range(10))), lambda: list(pool.map(lambda i: ssh(i) if i % 2 else bx("ssh", "dev"), range(6)))):
+                    self.machine("start", "dev", "--cpus", "2", "--memory", "512")
+                    time.sleep(pause)
+                    self.assertEqual({*calls()}, {(0, b"hi\n", b"")})
+                    self.machine("stop", "dev")
+        for args in (("import", "dev", repo), ("diff", "dev")):
+            self.machine("start", "dev")
+            self.assertEqual(bx(*args)[::2], (0, b""))
+            # From here on ssh may renew the connection by itself.
+            for _ in range(60):
+                if "controlmaster auto" in subprocess.check_output(["/usr/bin/ssh", "-G", "-F", config, "dev"], text=True, stdin=subprocess.DEVNULL):
+                    break
+                time.sleep(.05)
+            else:
+                self.fail("no shared connection")
+            self.machine("stop", "dev")
+
+    def test_start_after_guest_panic(self):
+        """The process of the crashed VM stays for two seconds. It must not complain in the next start."""
+        for _ in range(2):
+            self.machine("start", "dev", "--cpus", "2", "--memory", "512")
+            self.guest("sudo", "sh", "-c", PANIC, code=255)
+            for _ in range(100):
+                if b"stopped" in self.machine("list"):
+                    break
+                time.sleep(.02)
+            self.machine("start", "dev")
+            time.sleep(2.5)
+            config = Path(self.machine("config", "dev").decode().strip())
+            self.assertNotIn("SSH does not work", config.with_name("boot.log").read_text())
+            self.assertFalse(config.with_name("ssh-failed").exists())
+            self.machine("stop", "dev")
 
     def test_guest_cannot_use_forwarder(self):
         """The forwarder in Linux runs as root and serves only the Mac. With Boxcrane's kernel no
@@ -1282,7 +1378,7 @@ except OSError as e: print(e.strerror)"""
         config = Path(self.machine("config", "dev").decode().strip())
 
         def end_ssh():
-            subprocess.run(["/usr/bin/ssh", "-F", config, "-O", "exit", "dev"], env=self.env, check=True, capture_output=True)
+            subprocess.run(["/usr/bin/ssh", "-F", config, "-O", "exit", "dev"], env=self.env, capture_output=True)
 
         for files in (4096, 256):
             end_ssh()
