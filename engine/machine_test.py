@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import tempfile
 import time
@@ -128,6 +129,27 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
                 self.fail("no answer from Linux")
             finally:
                 p.terminate()
+
+    def test_ssh_rst_resilience(self):
+        self.machine("start", "dev", "--memory", "2048")
+        cfg = Path(self.machine("config", "dev").decode().strip()).read_text()
+        port = None
+        for line in cfg.splitlines():
+            parts = line.strip().split()
+            if len(parts) == 2 and parts[0] == "Port":
+                port = int(parts[1])
+        self.assertIsNotNone(port)
+        # Abrupt TCP RSTs against the forwarded SSH listener must not SIGPIPE boxcrane-vm.
+        for i in range(20):
+            s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            if i % 2 == 1:
+                s.sendall(b"SSH-2.0-rstprobe\r\n")
+            s.close()
+        for _ in range(20):
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                self.assertTrue(s.recv(64).startswith(b"SSH-2.0-"))
+        self.assertEqual(self.guest("echo", "alive"), b"alive\n")
 
     @unittest.skipUnless(os.environ.get("TEST_NET"), "needs Docker Hub")
     def test_compose(self):

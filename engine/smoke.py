@@ -1,13 +1,16 @@
 """Real Apple silicon integration tests. All VM state is under a temporary HOME."""
 import concurrent.futures
+import hashlib
 import os
 from pathlib import Path
 import pty
 import select
 import socket
+import struct
 import subprocess
 import tempfile
 import termios
+import threading
 import time
 import unittest
 
@@ -156,6 +159,129 @@ class Linux(unittest.TestCase):
         p.wait(timeout=5)
         with self.assertRaises(ConnectionRefusedError):
             socket.create_connection(("127.0.0.1", port), timeout=1)
+
+    def test_publish_resilience(self):
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            port = reserved.getsockname()[1]
+        p = self.start("--publish", f"{port}:8000", "--", "sh", "-c",
+                       "nc -lk -p 8000 -e /bin/cat & "
+                       "until grep -q ':1F40 ' /proc/net/tcp*; do sleep 0.02; done; echo ready; wait",
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.assertTrue(select.select([p.stdout], [], [], 5)[0])
+        self.assertEqual(p.stdout.readline(), b"ready\n")
+
+        # 20 abrupt TCP RSTs must not kill the VM or wedge the worker pool.
+        for i in range(20):
+            s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            if i % 2 == 1:
+                s.sendall(b"x" * 16384)
+            s.close()
+        self.assertIsNone(p.poll())
+        for i in range(20):
+            msg = f"clean-{i}\n".encode()
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                s.sendall(msg)
+                s.shutdown(socket.SHUT_WR)
+                with s.makefile("rb") as stream:
+                    self.assertEqual(stream.read(), msg)
+
+        # 1 MiB duplex echo with half-close must preserve exact bytes.
+        payload = os.urandom(1024 * 1024)
+        expected = hashlib.sha256(payload).hexdigest()
+        with socket.create_connection(("127.0.0.1", port), timeout=15) as s:
+            got = bytearray()
+            def reader():
+                while True:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    got.extend(chunk)
+            t = threading.Thread(target=reader)
+            t.start()
+            s.sendall(payload)
+            s.shutdown(socket.SHUT_WR)
+            t.join(timeout=15)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(hashlib.sha256(got).hexdigest(), expected)
+
+        # 16 simultaneous connections (8 idle keepalive + 8 active) must not deadlock.
+        idles = [socket.create_connection(("127.0.0.1", port), timeout=5) for _ in range(8)]
+        try:
+            def active_echo(i):
+                data = bytes([i + 1]) * 131072
+                with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+                    got = bytearray()
+                    def rd():
+                        while True:
+                            chunk = s.recv(65536)
+                            if not chunk:
+                                break
+                            got.extend(chunk)
+                    t = threading.Thread(target=rd)
+                    t.start()
+                    s.sendall(data)
+                    s.shutdown(socket.SHUT_WR)
+                    t.join(timeout=10)
+                    self.assertFalse(t.is_alive())
+                    self.assertEqual(bytes(got), data)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(active_echo, range(8)))
+        finally:
+            for s in idles:
+                s.close()
+
+        # Slow reader under backpressure must not block a concurrent fast client.
+        slow_payload = os.urandom(512 * 1024)
+        slow_err = []
+        slow_got = bytearray()
+
+        def slow_client():
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=20) as s:
+                    def send_all():
+                        s.sendall(slow_payload)
+                        s.shutdown(socket.SHUT_WR)
+                    wt = threading.Thread(target=send_all)
+                    wt.start()
+                    for _ in range(16):
+                        buf = bytearray()
+                        while len(buf) < 4096:
+                            chunk = s.recv(4096 - len(buf))
+                            if not chunk:
+                                break
+                            buf.extend(chunk)
+                        slow_got.extend(buf)
+                        time.sleep(0.02)
+                    while True:
+                        chunk = s.recv(65536)
+                        if not chunk:
+                            break
+                        slow_got.extend(chunk)
+                    wt.join(timeout=10)
+            except Exception as exc:
+                slow_err.append(exc)
+
+        st = threading.Thread(target=slow_client)
+        st.start()
+        time.sleep(0.05)
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as fast:
+            fast.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            for i in range(20):
+                msg = bytes([i]) * 64
+                fast.sendall(msg)
+                buf = bytearray()
+                while len(buf) < 64:
+                    chunk = fast.recv(64 - len(buf))
+                    self.assertTrue(chunk)
+                    buf.extend(chunk)
+                self.assertEqual(bytes(buf), msg)
+        st.join(timeout=20)
+        self.assertFalse(st.is_alive())
+        self.assertEqual(slow_err, [])
+        self.assertEqual(bytes(slow_got), slow_payload)
 
     @unittest.skipUnless(os.environ.get("TEST_NET"), "set TEST_NET=1 to contact Alpine")
     def test_packages(self):
