@@ -1,12 +1,21 @@
 namespace engine
 
+const POOL_LIMIT: u64 = 16
+
+priv fn set_nonblock(fd: i32) -> bool needs { Mac } {
+    let flags = Mac.fcntl(fd, std.os.F_GETFL, 0) catch { std.os.Errno { .. } => return false }
+    (try Mac.fcntl(fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK)) is .Ok(_)
+}
+
 /// Bind only IPv4 loopback, before starting the command. Never expose a
 /// development server to other machines on the network.
 pub fn publish(vm: Obj, queue: Obj, port: u16) needs { Mac, objc.BlockRuntime, std.sys.Stdio, wire.Sockets } fails { Failure } {
     let listener = Mac.socket(2, 1, 0)
     let addr: [u8; 16] = [16, 2, (port >> 8).to_u8(), (port & 255).to_u8(), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
     let _ = Mac.option(listener, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, [1], 4)
-    if listener < 0 || Mac.bind(listener, addr, 16) != 0 || Mac.listen(listener, 32) != 0 {
+    let _ = Mac.option(listener, std.os.SOL_SOCKET, std.os.SO_RCVBUF, [524288], 4)
+    let _ = Mac.option(listener, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [524288], 4)
+    if listener < 0 || Mac.bind(listener, addr, 16) != 0 || Mac.listen(listener, 128) != 0 {
         fail Failure { message: "cannot listen on 127.0.0.1:$port" }
     }
     if port == 0 {
@@ -15,30 +24,147 @@ pub fn publish(vm: Obj, queue: Obj, port: u16) needs { Mac, objc.BlockRuntime, s
         let chosen = (addr[2].to_u64() << 8) | addr[3].to_u64()
         std.sys.Stdio.write_out("PORT $chosen\n") ?? ()
     }
+
+    let slots: [i32; 2] = [0, 0]
+    let idle: [i32; 2] = [0, 0]
+    let pool_cap: [i32; 2] = [0, 0]
+    if Mac.pipe(mut slots) != 0 || Mac.pipe(mut idle) != 0 || Mac.pipe(mut pool_cap) != 0 {
+        fail Failure { message: "cannot initialize port forwarder" }
+    }
+    if !set_nonblock(idle[0]) || !set_nonblock(idle[1]) || !set_nonblock(pool_cap[0]) || !set_nonblock(pool_cap[1]) {
+        fail Failure { message: "cannot configure port forwarder" }
+    }
+    let tok: [u8; 1] = [0]
     for _ in 0..wire.WORKERS {
-        let worker = Mac.queue(c"boxcrane.forward", .None)
-        let work = Mac.once() { serve_clients(vm, queue, listener) }
-        Mac.submit(worker, work)
-        objc.once_block_release(move work)
+        if Mac.write(slots[1], tok, 1) != 1 { fail Failure { message: "cannot initialize worker slots" } }
+    }
+    for _ in 0..POOL_LIMIT {
+        if Mac.write(pool_cap[1], tok, 1) != 1 { fail Failure { message: "cannot initialize peer pool" } }
+    }
+
+    let qos = Mac.queue_attr_qos(.None, 0x21, 0)
+    let acceptor = Mac.queue(c"boxcrane.forward", .Some(qos))
+    let slots_r = slots[0]
+    let slots_w = slots[1]
+    let idle_r = idle[0]
+    let idle_w = idle[1]
+    let cap_r = pool_cap[0]
+    let cap_w = pool_cap[1]
+    let work = Mac.once() { accept_clients(vm, queue, listener, qos, slots_r, slots_w, idle_r, idle_w, cap_r, cap_w) }
+    Mac.submit(acceptor, work)
+    objc.once_block_release(move work)
+}
+
+priv fn take_slot(slots_r: i32) -> bool needs { wire.Sockets } {
+    let tok: [u8; 1] = [0]
+    loop {
+        match try wire.Sockets.read(slots_r, mut tok, 1) {
+            .Ok(n) => return n == 1,
+            .Err(e) => if e.code != std.os.EINTR { return false },
+        }
     }
 }
 
-priv fn serve_clients(vm: Obj, queue: Obj, listener: i32) needs { Mac, objc.BlockRuntime, std.sys.Stdio, wire.Sockets } {
-    let peer: i32 = -1
-    loop {
-        let client = Mac.accept(listener, .None, .None)
-        if client < 0 { break }
-        if peer < 0 {
-            peer = connect_port(vm, queue, wire.FORWARD) ?? -1
-            if peer < 0 { let _ = Mac.close(client); continue }
-            let _ = Mac.option(peer, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
-        }
-        let _ = Mac.option(client, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
-        let _ = Mac.option(client, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, [1], 4)
-        if !wire.start(peer) || !wire.started(peer) {
-            let _ = Mac.close(client)
-        } else if wire.relay(client, peer) { continue }
+priv fn pop_peer(idle_r: i32, cap_w: i32) -> i32 needs { Mac } {
+    let raw: [u8; 4] = [0, 0, 0, 0]
+    if Mac.read(idle_r, mut raw, 4) != 4 { return -1 }
+    let tok: [u8; 1] = [0]
+    let _ = Mac.write(cap_w, tok, 1)
+    let v = raw[0].to_u32() | (raw[1].to_u32() << 8) | (raw[2].to_u32() << 16) | (raw[3].to_u32() << 24)
+    v.to_i32()
+}
+
+priv fn return_peer(peer: i32, idle_w: i32, cap_r: i32, cap_w: i32) needs { Mac } {
+    let tok: [u8; 1] = [0]
+    if Mac.read(cap_r, mut tok, 1) != 1 {
         let _ = Mac.close(peer)
-        peer = -1
+        return
+    }
+    let v = peer.to_u32()
+    let raw: [u8; 4] = [
+        (v & 255).to_u8(),
+        ((v >> 8) & 255).to_u8(),
+        ((v >> 16) & 255).to_u8(),
+        ((v >> 24) & 255).to_u8(),
+    ]
+    if Mac.write(idle_w, raw, 4) != 4 {
+        let _ = Mac.close(peer)
+        let _ = Mac.write(cap_w, tok, 1)
+    }
+}
+
+priv fn open_peer(vm: Obj, queue: Obj) -> i32 needs { Mac, objc.BlockRuntime, std.sys.Stdio } {
+    let peer = connect_port(vm, queue, wire.FORWARD) ?? -1
+    if peer < 0 { return -1 }
+    if Mac.option(peer, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4) != 0 {
+        let _ = Mac.close(peer)
+        return -1
+    }
+    peer
+}
+
+priv fn accept_clients(
+    vm: Obj, queue: Obj, listener: i32, qos: Obj,
+    slots_r: i32, slots_w: i32, idle_r: i32, idle_w: i32, cap_r: i32, cap_w: i32,
+) needs { Mac, objc.BlockRuntime, std.sys.Stdio, wire.Sockets } {
+    loop {
+        if !take_slot(slots_r) { break }
+        let client: i32 = -1
+        loop {
+            match try Mac.accept(listener, .None, .None) {
+                .Ok(fd) => { client = fd; break },
+                .Err(e) => if e.code != std.os.EINTR { break },
+            }
+        }
+        if client < 0 {
+            let tok: [u8; 1] = [0]
+            let _ = Mac.write(slots_w, tok, 1)
+            break
+        }
+        let cached = pop_peer(idle_r, cap_w)
+        let worker = Mac.queue(c"boxcrane.forward", .Some(qos))
+        let work = Mac.once() { serve_client(vm, queue, client, cached, idle_w, cap_r, cap_w, slots_w) }
+        Mac.submit(worker, work)
+        objc.once_block_release(move work)
+        Mac.release(worker)
+    }
+}
+
+priv fn serve_client(
+    vm: Obj, queue: Obj, client: i32, initial_peer: i32,
+    idle_w: i32, cap_r: i32, cap_w: i32, slots_w: i32,
+) needs { Mac, objc.BlockRuntime, std.sys.Stdio, wire.Sockets } {
+    defer {
+        let tok: [u8; 1] = [0]
+        let _ = Mac.write(slots_w, tok, 1)
+    }
+    if Mac.option(client, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4) != 0 {
+        let _ = Mac.close(client)
+        if initial_peer >= 0 { return_peer(initial_peer, idle_w, cap_r, cap_w) }
+        return
+    }
+    let _ = Mac.option(client, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, [1], 4)
+
+    let peer = initial_peer
+    let from_pool = peer >= 0
+    if peer < 0 {
+        peer = open_peer(vm, queue)
+        if peer < 0 { let _ = Mac.close(client); return }
+    }
+    let ok = wire.start(peer) && wire.started(peer)
+    if !ok && from_pool {
+        let _ = Mac.close(peer)
+        peer = open_peer(vm, queue)
+        if peer >= 0 { ok = wire.start(peer) && wire.started(peer) }
+    }
+    if !ok {
+        let _ = Mac.close(client)
+        if peer >= 0 { let _ = Mac.close(peer) }
+        return
+    }
+    if wire.relay(client, peer) {
+        return_peer(peer, idle_w, cap_r, cap_w)
+    } else {
+        let _ = Mac.close(peer)
     }
 }

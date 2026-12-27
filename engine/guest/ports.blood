@@ -1,31 +1,46 @@
 namespace guest
 
-/// Only the Mac can initiate these connections. Each worker connects to the
-/// requested guest loopback port, even when the VM has no network adapter.
-pub fn publish(port: u16, control: i32) needs { Linux, Pty, wire.Sockets } fails { Broken } {
+/// Only the Mac can initiate these connections. A single acceptor child forks
+/// one worker per VM socket on demand, and each worker reuses its VM socket
+/// across sequential guest loopback connections.
+pub fn publish(port: u16, control: i32) needs { Linux, Pty, std.sys.ProcSys, wire.Sockets } fails { Broken } {
     let listener = listen_on(wire.FORWARD)?
     defer { let _ = Pty.close(listener) }
     let addr: [u8; 16] = [2, 0, (port >> 8).to_u8(), (port & 255).to_u8(), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
-    for _ in 0..wire.WORKERS {
-        let child = Linux.fork_child()
-        must(child, "starting port forwarder")?
-        if child != 0 { continue }
-        let _ = Pty.close(control)
-        loop {
-            let peer = Linux.accept(listener, .None, .None, 0x80000)
-            if peer < 0 { break }
-            while wire.started(peer) {
-                let tcp = Linux.socket(2, 1, 0)
-                if tcp < 0 { break }
-                let _ = Linux.option(tcp, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, [1], 4)
-                if Linux.connect(tcp, addr, 16) != 0 || !wire.start(peer) {
-                    let _ = Pty.close(tcp)
-                    break
-                }
-                if !wire.relay(tcp, peer) { break }
-            }
-            let _ = Pty.close(peer)
+    let child = Linux.fork_child()
+    must(child, "starting port forwarder")?
+    if child != 0 { return }
+    let _ = Pty.close(control)
+    let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
+    let _ = std.sys.ProcSys.signal(std.os.SIGCHLD, std.os.SIG_IGN)
+    loop {
+        let peer = Linux.accept_try(listener, .None, .None, 0x80000) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                break
+            },
         }
-        Pty.exit(0)
+        let worker = Linux.fork_child()
+        if worker == 0 {
+            let _ = Pty.close(listener)
+            serve_peer(peer, addr)
+            Pty.exit(0)
+        }
+        let _ = Pty.close(peer)
+    }
+    Pty.exit(0)
+}
+
+priv fn serve_peer(peer: i32, addr: [u8; 16]) needs { Linux, Pty, wire.Sockets } {
+    defer { let _ = Pty.close(peer) }
+    while wire.started(peer) {
+        let tcp = Linux.socket(2, 1, 0)
+        if tcp < 0 { break }
+        let _ = Linux.option(tcp, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, [1], 4)
+        if Linux.connect(tcp, addr, 16) != 0 || !wire.start(peer) {
+            let _ = Pty.close(tcp)
+            break
+        }
+        if !wire.relay(tcp, peer) { break }
     }
 }
