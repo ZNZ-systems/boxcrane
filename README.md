@@ -8,7 +8,7 @@ Zero external container CLI · Zero Docker Desktop · Zero background daemons
 
 [Website](https://znz-systems.github.io/boxcrane/) · [Quick start](#install) · [Workspaces guide](engine/workspaces.md) · [Benchmarks](benchmarks/git-pnpm/README.md) · [Agent guide](docs/agent-guide.md)
 
-[![CI](https://github.com/ZNZ-systems/boxcrane/actions/workflows/ci.yml/badge.svg)](https://github.com/ZNZ-systems/boxcrane/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/check-runs/ZNZ-systems/boxcrane/main?nameFilter=CI%20%2F%20test&label=CI)](https://github.com/ZNZ-systems/boxcrane/commits/main)
 [![Release](https://img.shields.io/github/v/release/ZNZ-systems/boxcrane?color=3fb950)](https://github.com/ZNZ-systems/boxcrane/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
