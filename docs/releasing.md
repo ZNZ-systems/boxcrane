@@ -4,13 +4,23 @@
 git tag v0.8.0 && git push origin v0.8.0
 ```
 
-The release workflow runs on Depot Apple silicon (`depot-macos-15`) and:
+The release workflow runs on Apple silicon (`macos-15` in GitHub Actions, and `depot-macos-15` in `.depot/workflows/release.yml` for Depot CI) and:
 
 1. checks the tag and its access to the Homebrew tap, before changing anything,
 2. runs `blood check && blood test` and builds the release `boxcrane` CLI, `bx` wrapper, signed `boxcrane-vm` host, arm64 Linux `ramdisk`, and bundled agent skills,
 3. publishes a GitHub release with the archive and its checksum,
 4. points the formula in [pzep1/homebrew-tap](https://github.com/pzep1/homebrew-tap) at that archive,
 5. adds `boxcrane.mcpb` to the release and lists it in the [MCP registry](https://registry.modelcontextprotocol.io) as `io.github.pzep1/boxcrane`.
+
+### Switching CI & releases fully to Depot CI
+
+Personal GitHub repositories (`pzep1/boxcrane`) use **Depot CI** (`.depot/workflows/{ci,release}.yml`) rather than Depot GitHub Actions runners (which GitHub restricts to Organization repos). To activate Depot CI:
+
+1. Connect `pzep1/boxcrane` via the **Depot Code Access** app at [depot.dev](https://depot.dev).
+2. Sync secrets (`HOMEBREW_TAP_DEPLOY_KEY`): `depot ci migrate secrets-and-vars`.
+3. Update branch protection on `main` to require Depot CI's `test` check, then remove `.github/workflows/ci.yml` and `.github/workflows/release.yml` (keep `.github/workflows/website.yml` for native GitHub Pages deploy and `.github/workflows/mcp.yml` for GitHub OIDC MCP Registry auth).
+
+*(Alternatively, transferring the repository to a GitHub Organization enables drop-in `runs-on: depot-ubuntu-24.04` / `depot-macos-15` runners directly inside `.github/workflows/`.)*
 
 To attach the prebuilt 16 KB Linux kernel and Ubuntu 24.04 ARM64 base image for zero-build `bx init`, package them on an Apple silicon Mac and upload to the release:
 
