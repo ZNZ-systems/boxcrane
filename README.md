@@ -108,9 +108,11 @@ Run multiple coding agents in parallel sharing one kernel, one Linux page cache,
 bx ws import dev agent-a .
 bx ws fork dev agent-a agent-b
 bx ws exec dev agent-a -- npm test
-bx ws exec dev agent-b --isolated -- make   # private user+mount ns & /tmp
+bx ws exec dev agent-b --isolated -- make   # hides the other workspaces and their processes
 bx ws diff dev agent-b | git apply --check
 ```
+
+Each workspace has its own folder, Git repo and temp folder. All agents are the same Linux user, so use `--isolated` to keep them from changing each other's files or stopping each other's processes by accident. It is not a security boundary. [What it hides and what stays shared](docs/workspaces.md#what---isolated-does).
 
 ### Always-on Mac mini / Studio (`bx remote`)
 

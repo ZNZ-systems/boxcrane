@@ -106,17 +106,19 @@ Review the contents before applying with `git apply /tmp/alternate.patch`. Keep 
 
 ## Share one VM across parallel agents (`bx ws`)
 
-To run several coding agents in parallel without paying per-VM RAM, page cache, or package-store overhead, use lightweight isolated workspaces inside one running VM:
+To run several coding agents in parallel without paying per-VM RAM, page cache, or package-store overhead, use several workspaces inside one running VM:
 
 ```sh
 bx ws import dev agent-a .
 bx ws fork dev agent-a agent-b              # instant copy, 0 MB extra VM RAM
 bx ws exec dev agent-a -- npm test
-bx ws exec dev agent-b --isolated -- make   # private Linux user+mount ns & /tmp
+bx ws exec dev agent-b --isolated -- make   # hides the other workspaces and their processes
 bx ws diff dev agent-b | git apply --check
 bx ws list dev --json
 bx ws rm dev agent-b --yes
 ```
+
+With `--isolated` the command sees only its own workspace, its own processes and its own `/tmp`. Other workspaces and `~/project` are hidden. It runs as `agent`, and `sudo` does not work inside. The rest of the home folder, network ports and Docker stay shared. This prevents accidents between agents, but it is not a security boundary. See [what `--isolated` does](../docs/workspaces.md#what---isolated-does).
 
 Use `bx fork` + `bx start` when you want full kernel/disk VM isolation; use `bx ws` when parallel agents can share one kernel, Linux page cache, pnpm/cargo store, and Docker daemon.
 
@@ -165,7 +167,7 @@ bx stop dev
 bx start dev
 ```
 
-Stopping ends all processes, including detached agents. It keeps files. It also gives the space of deleted files back to the Mac, once about 1 GiB can be reclaimed. A machine that is never stopped does not shrink. A fork shares those blocks with its source, so stop both to free them. Removing a stopped machine deletes its local disk and SSH identity. Disks are at `~/Library/Application Support/boxcrane/machines/NAME/root.img`. The sibling `boot.log` records startup errors. If Linux crashes or reboots, the workspace stops at once, open sessions end with exit code 255, and `boot.log` keeps the last console output. The next `bx` command says why. Start it again with `bx start`. The disk is writable while running. Abrupt host exits rely on ext4 journal recovery. Never edit a mounted image on the Mac.
+Stopping ends all processes, including detached agents. It keeps files. It also gives the space of deleted files back to the Mac, once about 1 GiB can be reclaimed. A machine that is never stopped does not shrink. A fork shares those blocks with its source, so stop both to free them. Removing a stopped machine deletes its local disk and SSH identity. Disks are at `~/Library/Application Support/boxcrane/machines/NAME/root.img`. The sibling `boot.log` records startup errors. If Linux crashes or reboots, the workspace stops at once, open sessions end with exit code 255, and `boot.log` keeps the last console output. The next `bx` command says why. Start it again with `bx start`. The disk is writable while running. If the VM is killed, ext4 recovers its journal at the next start. Work of about the last two minutes can be lost, unless the program called fsync. Older files stay whole. Never edit a mounted image on the Mac.
 
 Each workspace keeps its MAC address, so it normally gets the same IP address at the next start. Forks and copies get their own. If macOS gives no address, for example because other VMs use all 253, the workspace starts after about 5 seconds and says so. `shell`, `exec` and `forward` work without one, and the network comes up by itself later. `/run/dhcp.log` in the guest shows the attempts.
 

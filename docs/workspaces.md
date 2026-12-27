@@ -35,11 +35,24 @@ Run multiple coding agents in parallel inside one running VM—sharing one kerne
 bx ws import dev agent-a .
 bx ws fork dev agent-a agent-b              # ~8.5 ms guest fork, 0 MB extra VM RAM
 bx ws exec dev agent-a -- npm test
-bx ws exec dev agent-b --isolated -- make   # private user+mount namespace & /tmp (+3.4 ms)
+bx ws exec dev agent-b --isolated -- make   # hides the other workspaces and their processes
 bx ws diff dev agent-b | git apply --check
 bx ws list dev --json
 bx ws rm dev agent-b --yes
 ```
+
+### What `--isolated` does
+
+Every workspace is a folder in `~/workspaces` with its own Git repo and `TMPDIR`. All agents are the same Linux user, so a command can also change the files of another workspace or stop its processes. With `--isolated` it cannot do that by accident:
+
+- It sees only its own workspace, at the usual path. The other workspaces and `~/project` are hidden.
+- It has its own `/tmp` and sees only its own processes. What it leaves running in the background ends with it.
+- It runs as `agent`, and so do the files it creates. `sudo` does not work inside, so install system packages without `--isolated`.
+- If Linux cannot isolate the command, it does not run, and the exit code is 125.
+
+Everything else stays shared: the rest of the home folder with its settings and caches, network ports, `/dev/shm` and Docker. Docker does not know about the hidden folders. A container can mount any folder of the VM, and `-v /tmp/data:/data` means the VM's `/tmp`, not the private one. Folders in the workspace and in `$TMPDIR` work. So `--isolated` prevents accidents between agents that work together. It is not a security boundary. For code you do not trust, use a separate VM.
+
+`bx ws shell` and `bx ws agent` are not isolated.
 
 Use full `bx fork dev alternate && bx start alternate` (232 ms APFS copy-on-write clone) when you need separate kernels or root disks; use `bx ws` when parallel agents should share memory and caches.
 
