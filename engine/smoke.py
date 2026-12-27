@@ -17,6 +17,31 @@ import unittest
 BOX = Path(__file__).resolve().parent / "out" / "boxcrane"
 
 
+def allocated(disk):
+    return os.stat(disk).st_blocks * 512
+
+
+def add_dead_blocks(disk, size):
+    """Leave a stopped disk as deleted files do: free in Linux, stored on the Mac.
+    Writing zeros into the widest hole changes no content."""
+    seek_hole, seek_data = 3, 4  # Darwin. Python 3.9 does not name them here.
+    with open(disk, "r+b") as f:
+        fd, end, at, holes = f.fileno(), os.path.getsize(disk), 0, []
+        while at < end:
+            hole = os.lseek(fd, at, seek_hole)
+            try:
+                at = os.lseek(fd, hole, seek_data)
+            except OSError:  # no data after this hole
+                at = end
+            holes.append((at - hole, hole))
+        width, hole = max(holes)
+        assert width >= size, "no hole is wide enough"
+        start = hole + (width - size) // 2 & -4096
+        for offset in range(start, start + size, 1 << 20):
+            os.pwrite(fd, bytes(1 << 20), offset)
+        os.fsync(fd)
+
+
 class Linux(unittest.TestCase):
     def setUp(self):
         home = tempfile.TemporaryDirectory()
@@ -80,6 +105,17 @@ class Linux(unittest.TestCase):
         self.assertEqual(self.vm("list").stdout, b"")
         self.vm("--name", "../bad", "--", "true", code=125)
         self.vm("--memory", "0", "--", "true", code=125)
+
+    def test_named_disk_returns_dead_blocks(self):
+        self.vm("--name", "lab", "--", "sh", "-c",
+                "head -c 8388608 /dev/urandom >/root/keep; sha256sum /root/keep >/root/sum")
+        disk = self.home / "Library/Application Support/boxcrane/vms/lab/root.img"
+        add_dead_blocks(disk, 256 << 20)
+        before = allocated(disk)
+        # A failing command still saves the disk, so it must also shrink it.
+        self.vm("--name", "lab", "--", "sh", "-c", "sha256sum -c /root/sum; exit 3", code=3)
+        self.assertLess(allocated(disk), before - (200 << 20))
+        self.vm("--name", "lab", "--", "sha256sum", "-c", "/root/sum")
 
     def test_read_only(self):
         project = self.home / "two words"

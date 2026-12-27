@@ -11,6 +11,8 @@ import time
 import unittest
 import urllib.request
 
+from smoke import add_dead_blocks, allocated
+
 BOX = Path(__file__).resolve().parent / "out" / "boxcrane"
 
 
@@ -228,6 +230,20 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
             self.assertEqual(self.guest("true", name="tiny"), b"")
         m("stop", "tiny")
         m("rm", "tiny", "--yes")
+
+    def test_stop_returns_dead_blocks(self):
+        m = self.machine
+        m("start", "dev", "--cpus", "1", "--memory", "512")
+        self.guest("sh", "-c", "head -c 8M /dev/urandom > keep && sha256sum keep > sum")
+        disk = Path(m("config", "dev").decode().strip()).with_name("root.img")
+        m("stop", "dev")
+        add_dead_blocks(disk, 1536 << 20)  # a stop ignores less than 1 GiB
+        before = allocated(disk)
+        m("start", "dev")
+        m("stop", "dev")
+        self.assertLess(allocated(disk), before - (1400 << 20))
+        m("start", "dev")
+        self.guest("sha256sum", "-c", "sum")
 
     def test_ssh_rst_resilience(self):
         self.machine("start", "dev", "--memory", "2048")
