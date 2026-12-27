@@ -49,7 +49,7 @@ After installing Python in the example above, run this from a project directory 
 
 Open <http://127.0.0.1:8080> on the Mac. The guest sees the folder read-only at `/workspace`. Only share files you want the guest and the server to read. Boxcrane refuses your whole home directory and its parents. No Mac folder is shared by default.
 
-`--publish` binds IPv4 loopback on the Mac and connects to guest loopback through a virtio socket. It works offline. One TCP mapping, eight simultaneous clients and a two-minute idle timeout are supported. A separate `--net` switch enables NAT and DHCP for that boot. Treat a networked guest as having access to your network.
+`--publish` binds IPv4 loopback on the Mac and connects to guest loopback through a virtio socket. It works offline. One TCP mapping, eight simultaneous clients and a two-minute idle timeout are supported. It answers even while nobody reads the output of the command, which then waits, as in any pipe. A separate `--net` switch enables NAT and DHCP for that boot. Treat a networked guest as having access to your network.
 
 macOS has 253 addresses for the VMs of all apps and lends each for an hour. So `--net` runs one after another share one MAC address and with that one IP address, and parallel runs use the lowest free `.net-N` slot in `~/Library/Application Support/boxcrane/vms`.
 
@@ -65,7 +65,7 @@ TEST_NET=1 python3 engine/smoke.py
 
 The tests use a temporary home and an empty executable search path. The opt-in test downloads a package and uses it after rebooting offline. For a quick rebuild of just the signed host and guest ramdisk, run `engine/build.sh`. The low-level host also accepts `engine/out/boxcrane-vm KERNEL RAMDISK DISK -- COMMAND` to test a disposable clone of a custom arm64 ext4 root.
 
-On an M6 running macOS 27.2 with Boxcrane's 16 KB-page Linux 6.18.71 kernel (`engine/kernel.sh`), the median elapsed time of 20 successive `engine/out/boxcrane vm -- uname -m` runs was **183 ms**. Each run started a new offline VM using an already prepared local disk and included process startup and shutdown. This is a single-machine measurement.
+On an M6 running macOS 27.2 with Boxcrane's 16 KB-page Linux 6.18.71 kernel (`engine/kernel.sh`), the median elapsed time of 20 `engine/out/boxcrane vm -- uname -m` runs was **104 ms**. With the same kernel before `engine/kernel.patch` it was 185 ms. Each run started a new offline VM using an already prepared local disk and included process startup and shutdown. This is a single-machine measurement.
 
 ## Scope
 
