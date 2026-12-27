@@ -620,7 +620,7 @@ print({c.recv(12) for c in clients})
         self.guest("docker", "update", "--restart", "on-failure", "web")
         self.guest("docker", "start", "web")
         restart()
-        self.assertEqual(self.guest("pgrep", "-xc", "sleep"), b"1\n")
+        self.assertEqual(self.guest("pgrep", "-fxc", "sleep 1000"), b"1\n")
 
         # The next client starts a dockerd that was killed.
         time.sleep(3)
