@@ -487,6 +487,51 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
         self.assertEqual(self.guest("cat", "work"), b"saved\n")
         m("stop", "dev")
 
+    def test_memory_returns(self):
+        m = self.machine
+
+        def guest(*args, **kw):
+            return self.guest(*args, name="returns", **kw)
+
+        m("start", "returns", "--cpus", "2", "--memory", "2048")
+        disk = Path(m("config", "returns").decode().strip()).with_name("root.img")
+        pids = subprocess.check_output(["/usr/sbin/lsof", "-t", "--", str(disk)], text=True).split()
+
+        def held():
+            """MB that macOS would have to compress or swap to get back from the VM."""
+            most = 0
+            for pid in pids:
+                out = subprocess.run(["vmmap", "-summary", pid], capture_output=True, text=True).stdout
+                for line in out.splitlines():
+                    if line.startswith("TOTAL  "):
+                        dirty, swapped = (float(x[:-1]) * {"K": 1 / 1024, "M": 1, "G": 1024}[x[-1]] for x in line.split()[3:5])
+                        most = max(most, dirty + swapped)
+                        break
+            return most
+
+        fill = "b = b'x' * (1200 << 20); assert b.count(b'x') == len(b)"
+        guest("python3", "-c", fill)
+        self.assertGreater(held(), 1000)
+        for _ in range(30):
+            time.sleep(0.5)
+            if held() < 500:
+                break
+        else:
+            self.fail(f"{held():.0f} MB still held 15 s after the process ended")
+        # All of it is there again at once, also while blocks are being reported.
+        for _ in range(8):
+            guest("python3", "-c", "b = b'x' * (1700 << 20); assert b.count(b'x') == len(b)")
+            time.sleep(0.3)
+        self.assertEqual(guest("awk", "/^oom_kill/{print $2}", "/proc/vmstat"), b"0\n")
+
+        # An idle workspace gives up old page cache. A minute lasts 0.1 s here.
+        script = (BOX.parent / "ubuntu-start").read_text()
+        trim = script[script.index("trim_cache() {"):script.index("trim_cache </dev/null")]
+        guest("sudo", "timeout", "3", "bash", "-c", "sleep() { command sleep .1; }\n" + trim +
+              "head -c 900M /dev/zero > /var/tmp/big; sync; cat /var/tmp/big > /dev/null; trim_cache", code=124)
+        cache = guest("awk", "/^(Active|Inactive).file/{s+=$2} END{print int(s/1024)}", "/proc/meminfo")
+        self.assertLess(int(cache), 400)
+
     def test_constrained_machine(self):
         m = self.machine
         m("start", "tiny", "--cpus", "1", "--memory", "512")

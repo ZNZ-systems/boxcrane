@@ -1,0 +1,81 @@
+/// Memory that Linux has freed goes back to the Mac.
+///
+/// The VM gets a virtio balloon that never inflates, so Linux always keeps all of
+/// its RAM. It offers one feature, free page reporting: about two seconds after a
+/// block of memory became free, Linux names it and waits for the answer before it
+/// uses the block again. macOS may then take those pages without having to compress
+/// or swap them. If it did, Linux finds an empty page there. Nothing here polls,
+/// and a VM that frees nothing sends nothing.
+namespace engine
+
+/// Blocks of 16 KB << 2 and larger are reported.
+pub const REPORTING: str = "page_reporting.page_reporting_order=2"
+
+const REPORTING_FEATURE: u32 = 32
+const PAGE: u64 = 16384
+const MADV_FREE: i32 = 5
+const MADV_FREE_REUSABLE: i32 = 7
+
+/// Apple's own balloon cannot report. Devices of our own need macOS 27. Before
+/// that, the VM simply keeps its memory.
+pub fn return_memory(config: Obj) needs { Mac, objc.BlockRuntime } {
+    let .Some(kind) = Mac.find_class(c"VZCustomVirtioDeviceConfiguration") else { return }
+    let .Some(kind_of_provider) = Mac.find_class(c"VZCustomVirtioDeviceDelegateProvider") else { return }
+    let .Some(kind_of_settings) = Mac.find_class(c"VZVirtioDeviceSpecificConfiguration") else { return }
+
+    let class = Mac.new_class(Mac.c_object(), c"BoxcraneMemory", 0)
+    let created = Mac.on_message() { me, _, device => Mac.set_delegate(device, me) }
+    let _ = Mac.add_method(class, Mac.selector(c"customVirtioConfiguration:didCreateDevice:"), Mac.method(created), c"v@:@@")
+    objc.block_release(move created)
+    let reported = Mac.on_message() { _, _, reports => give_back(reports) }
+    let _ = Mac.add_method(class, Mac.selector(c"customVirtioDevice:didReceiveNotificationForQueue:"), Mac.method(reported), c"v@:@@")
+    objc.block_release(move reported)
+    Mac.register_class(class)
+
+    let balloon = Mac.new(kind)
+    Mac.set_device_id(balloon, 5)
+    Mac.set_pci_class(balloon, 0xFF)
+    // Inflate, deflate and reports. Zeroed settings ask for a balloon of no size,
+    // which keeps the first two silent.
+    Mac.set_queue_count(balloon, 3)
+    Mac.set_features(Mac.optional_features(balloon), REPORTING_FEATURE)
+    Mac.set_settings(balloon, Mac.settings(Mac.alloc(kind_of_settings), Mac.zeroes(Mac.c_data(), 16)))
+    // Its own queue, so connections to the VM never wait for it. Linux cannot use
+    // the reported blocks until the answer, so it runs at the priority of the VM.
+    let queue = Mac.queue(c"boxcrane.memory", .Some(Mac.queue_attr_qos(.None, 0x21, 0)))
+    Mac.set_provider(balloon, Mac.provider(Mac.alloc(kind_of_provider), queue, Mac.new(class)))
+    Mac.set_custom_devices(config, list(balloon))
+}
+
+/// Linux may use the blocks again once a report is returned, so that comes last.
+priv fn give_back(reports: Obj) needs { Mac } {
+    let pool = Mac.push_pool()
+    while Mac.next_report(reports) is .Some(report) {
+        let blocks = Mac.read_buffers(report)
+        for i in 0..Mac.count(blocks) {
+            let block = Mac.item(blocks, i)
+            discard(Mac.bytes(block), Mac.length(block) / PAGE)
+        }
+        Mac.return_report(report)
+    }
+    Mac.pop_pool(pool)
+}
+
+/// The VM's memory is mapped here and in Apple's VM process, where Linux wrote it.
+/// Advice about one page clears its "modified" bit in every mapping. For more than
+/// one, XNU only goes through the mapping of the caller, so the pages stay dirty and
+/// macOS compresses them. Hence one page at a time. Only whole pages inside the
+/// block count, as Linux chooses the addresses and the advice is rounded outwards.
+priv fn discard(start: u64, pages: u64) needs { Mac } {
+    if start % PAGE != 0 { return }
+    let state = Vec.filled<u8>(pages, 0)
+    let known = Mac.residency(start, pages * PAGE, mut state.items.slice_mut(0, pages)) == 0
+    for i in 0..pages {
+        // In memory (1), or compressed and swapped (32). The rest was never used.
+        if known && (state[i] & 33) == 0 { continue }
+        // The first makes macOS take these pages before it compresses any others,
+        // the second stops counting them as the VM's dirty memory.
+        let _ = Mac.advise(start + i * PAGE, PAGE, MADV_FREE)
+        let _ = Mac.advise(start + i * PAGE, PAGE, MADV_FREE_REUSABLE)
+    }
+}
