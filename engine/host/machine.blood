@@ -23,6 +23,16 @@ priv fn save(path: str, text: str) needs { std.sys.Fs } fails { Failure } {
     std.sys.write_text(path, text) catch { std.sys.IoError { .. } => fail Failure { message: "cannot write $path" } }
 }
 
+/// Like save(), for a file that the next boot writes again. It does not wait for the
+/// drive, which takes several milliseconds per file.
+priv fn note(path: str, text: str) needs { std.sys.Fs } fails { Failure } {
+    let fresh = "$path.new"
+    let fd = std.sys.Fs.open(fresh, .Truncate) catch { std.sys.IoError { .. } => fail Failure { message: "cannot write $path" } }
+    let wrote = try std.sys.Fs.write_all(fd, text)
+    std.sys.Fs.close_quiet(move fd)
+    if wrote is .Err(_) || (try std.sys.Fs.rename(fresh, path)) is .Err(_) { fail Failure { message: "cannot write $path" } }
+}
+
 @derive(std.Json)
 struct Resources {
     cpus: u64 = 4
@@ -78,7 +88,11 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>) -> u8
         args: ["/usr/bin/tini", "-s", "--", "/bin/bash", "-c", script, "boxcrane", name, public.trim().clone(), if docker { "docker" } else { "off" }],
         env: env.clone(), network: true, publish: 22, save: true,
     }
-    save("$dir/pending", std.json.encode(Resources { cpus, memory, docker }))?
+    // Most starts keep the settings. Then there is nothing to save.
+    let wanted = std.json.encode(Resources { cpus, memory, docker })
+    if (std.sys.Fs.read_text("$dir/settings.json") ?? "") == wanted {
+        std.sys.Fs.remove("$dir/pending") ?? ()
+    } else { save("$dir/pending", wanted)? }
     let code = execute(m, request)?
     if code == 0 { save("$dir/stopped", "clean")? }
     code
@@ -150,16 +164,15 @@ priv fn configure(dir: str, name: str, log: str) -> bool needs { std.sys.Fs } fa
         if parts[0] == "ssh-ed25519" { key = parts[1].clone() }
     }
     if port == 0 || port > 65535 || key.is_empty() { return false }
-    save("$dir/known_hosts", "$name ssh-ed25519 $key\n")?
+    note("$dir/known_hosts", "$name ssh-ed25519 $key\n")?
     let ctl = control_dir()?
     let safe = dir.replace("%", "%%").replace("\\", "\\\\").replace("\"", "\\\"")
-    save("$dir/ssh_config", "Host $name\n  HostName 127.0.0.1\n  Port $port\n  User agent\n  HostKeyAlias $name\n  IdentityFile \"$safe/identity\"\n  IdentitiesOnly yes\n  IdentityAgent none\n  ForwardAgent no\n  BatchMode yes\n  ConnectTimeout 5\n  ServerAliveInterval 20\n  UserKnownHostsFile \"$safe/known_hosts\"\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  UpdateHostKeys no\n  Ciphers aes128-gcm@openssh.com,chacha20-poly1305@openssh.com\n  KexAlgorithms curve25519-sha256,sntrup761x25519-sha512@openssh.com\n  ControlMaster auto\n  ControlPath $ctl/%C\n  ControlPersist 10m\n")?
+    note("$dir/ssh_config", "Host $name\n  HostName 127.0.0.1\n  Port $port\n  User agent\n  HostKeyAlias $name\n  IdentityFile \"$safe/identity\"\n  IdentitiesOnly yes\n  IdentityAgent none\n  ForwardAgent no\n  BatchMode yes\n  ConnectTimeout 5\n  ServerAliveInterval 20\n  UserKnownHostsFile \"$safe/known_hosts\"\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  UpdateHostKeys no\n  Ciphers aes128-gcm@openssh.com,chacha20-poly1305@openssh.com\n  KexAlgorithms curve25519-sha256,sntrup761x25519-sha512@openssh.com\n  ControlMaster auto\n  ControlPath $ctl/%C\n  ControlPersist 10m\n")?
     true
 }
 
 priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Failure } {
     if active(dir) { fail Failure { message: "$name is already running" } }
-    if std.sys.Fs.exists("$dir/ssh_config") ?? false { close_control("$dir/ssh_config", name) }
     let log = "$dir/start-${std.sys.Process.pid()}.log"
     let cmd = std.sys.command(std.sys.Process.self_path() ?? "")
     cmd.args = args.clone()
@@ -195,7 +208,8 @@ priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys
     }
     std.sys.Fs.rename(log, "$dir/boot.log") ?? ()
     std.sys.Fs.rename("$dir/pending", "$dir/settings.json") catch {
-        std.sys.IoError { .. } => fail Failure { message: "$name started, but could not save resource settings" }
+        // Without that file they have not changed.
+        std.sys.IoError { kind, .. } => if !(kind is .NotFound) { fail Failure { message: "$name started, but could not save resource settings" } }
     }
     for line in (std.sys.Fs.read_text("$dir/boot.log") ?? "").split("\n") {
         if line.starts_with("boxcrane: ") { std.sys.Stdio.eprintln(line) }
