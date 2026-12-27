@@ -167,6 +167,46 @@ class Linux(unittest.TestCase):
             kept = self.vm("--name", "lab", "--", "sh", "-c", f"grep -lx new /root/{kind}* | wc -l")
             self.assertEqual(int(kept.stdout), 50, f"{kind} files that kept their content")
 
+    def test_synced_files_survive_dead_host(self):
+        # Every line names its file, so text from another file shows.
+        p = self.start("--name", "lab", "--", "sh", "-ec", """
+            mkdir /root/w; cd /root/w
+            awk 'BEGIN { for (f = 1; f <= 1500; f++) { for (i = 0; i < 500; i++) print f, "synced" >f; close(f) } }'
+            sync
+            ls | xargs sed -i s/synced/edited/
+            sleep 0.2; echo ready; sleep 60""", stdout=subprocess.PIPE)
+        self.assertTrue(select.select([p.stdout], [], [], 15)[0])
+        self.assertEqual(p.stdout.readline(), b"ready\n")
+        p.kill()
+        p.wait(timeout=5)
+        lab = self.home / "Library/Application Support/boxcrane/vms/lab"
+        (lab / ".session").rename(lab / "root.img")
+        # The edits may be lost. The synced text may not.
+        lines = self.vm("--name", "lab", "--", "sh", "-c", """
+            cd /root/w; awk '$1 == FILENAME && /^[0-9]+ (synced|edited)$/ { n++ } END { print n + 0 }' *""").stdout
+        self.assertEqual(int(lines), 1500 * 500, "lines still in their own file")
+
+    def test_replaced_files_are_old_or_new(self):
+        # The host dies while four programs save by rename and a fifth calls fsync.
+        p = self.start("--name", "lab", "--", "sh", "-c", """
+            cd /root; yes old | head -c 1048576 >old; yes new | head -c 1048576 >new
+            for w in 1 2 3 4; do for i in $(seq 25); do cp old saved$w.$i; done; done
+            sync
+            for w in 1 2 3 4; do
+                while :; do for i in $(seq 25); do cp new temp$w; mv temp$w saved$w.$i; done; done &
+            done
+            sleep 0.5; dd if=/dev/zero of=other bs=1 count=1 conv=fsync 2>/dev/null
+            echo ready; wait""", stdout=subprocess.PIPE)
+        self.assertTrue(select.select([p.stdout], [], [], 15)[0])
+        self.assertEqual(p.stdout.readline(), b"ready\n")
+        p.kill()
+        p.wait(timeout=5)
+        lab = self.home / "Library/Application Support/boxcrane/vms/lab"
+        (lab / ".session").rename(lab / "root.img")
+        whole = self.vm("--name", "lab", "--", "sh", "-c", """
+            cd /root; for f in saved*; do cmp -s $f old || cmp -s $f new || continue; echo $f; done | wc -l""").stdout
+        self.assertEqual(int(whole), 100, "files that are whole")
+
     def test_terminal(self):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
