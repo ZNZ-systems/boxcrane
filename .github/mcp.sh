@@ -3,8 +3,8 @@
 #   mcp.sh bundle VERSION BINARY OUTPUT_DIR   boxcrane.mcpb, which MCP clients install
 #   mcp.sh server VERSION BUNDLE              server.json, the registry's entry
 set -euo pipefail
-repo="https://github.com/pzep1/boxcrane"
-site="https://pzep1.github.io/boxcrane"
+repo="https://github.com/ZNZ-systems/boxcrane"
+site="https://znz-systems.github.io/boxcrane"
 summary="Native Linux VMs and workspaces on Apple silicon, written in Blood."
 
 case "$1" in
@@ -52,7 +52,7 @@ server)
   sha256="$(shasum -a 256 "$bundle" | cut -d' ' -f1)"
   jq -n --arg version "$version" --arg summary "$summary" --arg repo "$repo" --arg site "$site" --arg sha256 "$sha256" '{
     "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-    name: "io.github.pzep1/boxcrane",
+    name: "io.github.ZNZ-systems/boxcrane",
     title: "boxcrane",
     description: $summary,
     version: $version,

@@ -10,7 +10,7 @@ The release workflow runs on Apple silicon (`macos-15` in GitHub Actions, and `d
 2. runs `blood check && blood test` and builds the release `boxcrane` CLI, `bx` wrapper, signed `boxcrane-vm` host and its `libboxcrane.dylib`, arm64 Linux `ramdisk`, and bundled agent skills,
 3. publishes a GitHub release with the archive and its checksum,
 4. points the formula in [pzep1/homebrew-tap](https://github.com/pzep1/homebrew-tap) at that archive,
-5. adds `boxcrane.mcpb` to the release and lists it in the [MCP registry](https://registry.modelcontextprotocol.io) as `io.github.pzep1/boxcrane`.
+5. adds `boxcrane.mcpb` to the release and lists it in the [MCP registry](https://registry.modelcontextprotocol.io) as `io.github.ZNZ-systems/boxcrane`.
 
 ### Switching CI & releases fully to Depot CI
 

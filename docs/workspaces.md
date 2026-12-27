@@ -12,7 +12,7 @@ bx start dev --docker
 
 `bx init` downloads and SHA-256 verifies the prebuilt 16 KB Linux kernel and Ubuntu 24.04 ARM64 sparse image, writes `~/.ssh/config.d/boxcrane` (`Host bx-*` with `Include` in `~/.ssh/config`), and installs the `/boxcrane` (Claude Code) and `$boxcrane` (Codex) skills automatically.
 
-To build the kernel, Ubuntu disk, and signed Blood binaries from source instead, see [engine/workspaces.md](https://github.com/pzep1/boxcrane/blob/main/engine/workspaces.md).
+To build the kernel, Ubuntu disk, and signed Blood binaries from source instead, see [engine/workspaces.md](https://github.com/ZNZ-systems/boxcrane/blob/main/engine/workspaces.md).
 
 ## Daily Git + agent workflow
 

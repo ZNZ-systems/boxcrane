@@ -7,8 +7,8 @@ version="${1:-}" sha256="${2:-}"
 cat <<RUBY
 class Boxcrane < Formula
   desc "Native Linux VMs and workspaces on Apple silicon, written in Blood"
-  homepage "https://pzep1.github.io/boxcrane"
-  url "https://github.com/pzep1/boxcrane/releases/download/v${version}/boxcrane-darwin-arm64.tar.gz"
+  homepage "https://znz-systems.github.io/boxcrane"
+  url "https://github.com/ZNZ-systems/boxcrane/releases/download/v${version}/boxcrane-darwin-arm64.tar.gz"
   sha256 "${sha256}"
   license "MIT"
 

@@ -6,10 +6,10 @@
 
 Zero external container CLI · Zero Docker Desktop · Zero background daemons
 
-[Website](https://pzep1.github.io/boxcrane/) · [Quick start](#install) · [Workspaces guide](engine/workspaces.md) · [Benchmarks](benchmarks/git-pnpm/README.md) · [Agent guide](docs/agent-guide.md)
+[Website](https://znz-systems.github.io/boxcrane/) · [Quick start](#install) · [Workspaces guide](engine/workspaces.md) · [Benchmarks](benchmarks/git-pnpm/README.md) · [Agent guide](docs/agent-guide.md)
 
-[![CI](https://github.com/pzep1/boxcrane/actions/workflows/ci.yml/badge.svg)](https://github.com/pzep1/boxcrane/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/pzep1/boxcrane?color=3fb950)](https://github.com/pzep1/boxcrane/releases)
+[![CI](https://github.com/ZNZ-systems/boxcrane/actions/workflows/ci.yml/badge.svg)](https://github.com/ZNZ-systems/boxcrane/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ZNZ-systems/boxcrane?color=3fb950)](https://github.com/ZNZ-systems/boxcrane/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 </div>
@@ -56,7 +56,7 @@ bx start dev --docker
 ### Without Homebrew
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/pzep1/boxcrane/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/ZNZ-systems/boxcrane/main/install.sh | sh
 bx init && bx start dev --docker
 ```
 
@@ -65,7 +65,7 @@ bx init && bx start dev --docker
 Build on Apple silicon with [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23):
 
 ```sh
-git clone https://github.com/pzep1/boxcrane.git && cd boxcrane
+git clone https://github.com/ZNZ-systems/boxcrane.git && cd boxcrane
 brew install lld e2fsprogs
 engine/agents.sh && engine/install-agents.sh && engine/install-skills.sh
 ```
