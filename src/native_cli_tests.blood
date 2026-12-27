@@ -112,3 +112,82 @@ test "validate_machine_args handles version, per-command help, unknown commands,
     assert (try validate_machine_args(["exec", "dev"], true)) is .Err(f) && f.message == "usage: bx exec NAME -- COMMAND"
     assert (try validate_machine_args(["exec", "dev", "--"], true)) is .Err(f) && f.message == "usage: bx exec NAME -- COMMAND"
 }
+
+priv fn refusal(args: Vec<str>, bx: bool = true) -> Failure {
+    match try validate_machine_args(args, bx) {
+        .Err(f) => f.clone(),
+        .Ok(_) => Failure { code: "accepted", message: "accepted" },
+    }
+}
+
+priv fn hint(typed: str, bx: bool) -> str { refusal([typed.clone(), "dev"], bx).hint.clone() }
+
+priv fn usage_of(args: Vec<str>) -> str { refusal(args).message.clone() }
+
+priv fn ws_refusal(args: Vec<str>) -> Failure {
+    match try parse_ws(args) {
+        .Err(f) => long_form(f),
+        .Ok(_) => Failure { code: "accepted", message: "accepted" },
+    }
+}
+
+test "a mistyped command names the one that was meant" {
+    for (typed, meant) in [("strat", "start"), ("stauts", "status"), ("lst", "list"), ("exce", "exec"), ("forwrad", "forward"),
+        ("shel", "shell"), ("ls", "list"), ("remove", "rm"), ("delete", "rm"), ("clone", "fork")] {
+        assert hint(typed, true) == "Did you mean: bx $meant"
+        assert hint(typed, false) == "Did you mean: boxcrane machine $meant"
+    }
+    for typed in ["bogus", "x", "", "kubectl", "a-very-long-word-that-is-no-command-at-all"] {
+        assert hint(typed, true) == "See: bx --help"
+    }
+}
+
+test "every command has help, and says how it is used when a name is missing" {
+    assert validate_machine_args(["version"], true)? == .Some("boxcrane $VERSION\n")
+    for command in ["start", "list", "import", "run", "shell", "agent", "diff", "forward", "ssh", "exec", "config",
+        "ssh-config", "fork", "stop", "rm", "ws", "remote", "ps", "status"] {
+        let .Some(short) = validate_machine_args([command.clone(), "--help"], true)? else { assert false; return }
+        assert short.starts_with("Usage: bx $command") && !short.contains("boxcrane machine")
+        let .Some(long) = validate_machine_args([command.clone(), "--help"], false)? else { assert false; return }
+        assert long.starts_with("Usage: boxcrane machine $command") && !long.contains(" bx $command") && !long.contains("`bx")
+    }
+    assert validate_machine_args(["ws", "exec", "--help"], true)?.is_some()
+    assert validate_machine_args(["remote", "add", "--help"], true)?.is_some()
+    assert validate_machine_args(["ws", "exec", "dev", "a", "--", "ls", "--help"], true)?.is_none()
+
+    assert usage_of(["stop"]) == "usage: bx stop NAME"
+    assert usage_of(["fork", "dev"]) == "usage: bx fork FROM TO"
+    assert usage_of(["import", "dev"]) == "usage: bx import NAME DIR"
+    assert usage_of(["forward", "dev"]) == "usage: bx forward NAME HOST_PORT:GUEST_PORT"
+    assert usage_of(["list", "dev"]) == "usage: bx list [--json]"
+    for line in ["list", "list --json", "ps", "status --json", "ssh-config", "ws", "remote", "init", "stop dev", "rm dev",
+        "start dev --cpus 2", "fork dev copy", "forward dev 8080:3000"] {
+        assert usage_of(line.split(" ")) == "accepted"
+    }
+}
+
+test "messages name the command that was typed" {
+    assert ws_refusal(["bogus"]).hint == "See: boxcrane machine ws --help"
+    assert ws_refusal(["rm", "dev", "a"]).message == "use boxcrane machine ws rm VM WS --yes to delete a workspace"
+    // Only commands change, not a path that happens to hold the word.
+    assert long_form(failed("cannot read /tmp/bx data")).message == "cannot read /tmp/bx data"
+}
+
+test "bx ps and bx status answer for this Mac only when they are asked about it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("boxcrane-fleet")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/remotes.json"
+        assert local_fleet_args(["ps", "--json"], "", file) == .Some(["ps", "--json"])
+        assert local_fleet_args(["--host", "local", "status"], "mini", file) == .Some(["status"])
+        assert local_fleet_args(["ps"], "me@mini", file).is_none()
+        for other in ["list", "exec dev -- ps", "ps --help", "--host nope ps", "--host"] {
+            assert local_fleet_args(other.split(" "), "", file).is_none()
+        }
+        let store = RemoteStore { default: "mini" }
+        store.upsert(RemoteHost { name: "mini", target: "me@mini" })
+        save_remote_store(file, store)?
+        assert local_fleet_args(["ps"], "", file).is_none()
+        assert local_fleet_args(["ps"], "local", file) == .Some(["ps"])
+    }
+}

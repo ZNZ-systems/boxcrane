@@ -100,6 +100,25 @@ class Workspace(unittest.TestCase):
         m("rm", "dev", "--yes")
         self.assertEqual(m("list"), b"")
 
+    def test_messages(self):
+        folder = self.home / "Library/Application Support/boxcrane/machines/dev"
+        folder.mkdir(parents=True, mode=0o700)
+        (folder / "root.img").write_bytes(b"not started here")
+
+        def says(code, message, *args):
+            for name, env in (("bx", {**self.env, "BOXCRANE_BX": "1"}), ("boxcrane machine", self.env)):
+                p = subprocess.run([BOX, "machine", *args], capture_output=True, env=env, timeout=10)
+                self.assertEqual((p.returncode, p.stderr.decode()), (code, message.replace("BX", name) + "\n"))
+
+        says(125, "engine: dev is stopped. Run BX start dev", "exec", "dev", "--", "true")
+        says(125, "engine: use BX rm dev --yes to delete dev and its disk", "rm", "dev")
+        says(125, "engine: no machine named nope", "stop", "nope")
+        says(125, 'engine: "Dev" is not a machine name. Use 1–48 lowercase letters, numbers or hyphens', "stop", "Dev")
+        says(125, "engine: use BX fork FROM TO, with a new lowercase name for TO", "fork", "dev", "Copy")
+        says(2, 'boxcrane: unknown command "strat"\nDid you mean: BX start', "strat", "dev")
+        says(2, "boxcrane: usage: BX stop NAME", "stop")
+        says(2, 'boxcrane: unknown ws command "bogus"\nSee: BX ws --help', "ws", "bogus")
+
     def test_network_address(self):
         m = self.machine
         small = ("--cpus", "1", "--memory", "512")
@@ -176,16 +195,30 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        with subprocess.Popen([BOX, "machine", "forward", "dev", f"{port}:{guest_port}"], env=self.env) as p:
+        with subprocess.Popen([BOX, "machine", "forward", "dev", f"{port}:{guest_port}"], env=self.env,
+                              stderr=subprocess.PIPE) as p:
+            silent = threading.Timer(10, p.kill)
+            silent.start()
             try:
+                self.assertEqual(p.stderr.readline().decode(),
+                                 f"Forwarding 127.0.0.1:{port} to port {guest_port} in dev. Press Ctrl-C to stop.\n")
+                silent.cancel()
+                socket.create_connection(("127.0.0.1", port), timeout=5).close()  # it is really open
                 yield port
             finally:
+                silent.cancel()
                 p.terminate()
                 p.wait(timeout=5)
 
     def test_forward(self):
         self.machine("start", "dev", "--memory", "2048")
         self.machine("forward", "dev", "8000:65536", code=125)
+        # A port in use is no success, so there must be no such line.
+        with socket.create_server(("127.0.0.1", 0)) as taken:
+            p = subprocess.run([BOX, "machine", "forward", "dev", f"{taken.getsockname()[1]}:8888"],
+                               env=self.env, capture_output=True, timeout=10)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertNotIn(b"Forwarding", p.stderr)
         self.guest("tmux", "new", "-d", "echo hello > index.html && python3 -m http.server 8888 --bind 127.0.0.1")
         with self.forward(8888) as port:
             for _ in range(50):
@@ -252,6 +285,47 @@ for cid in (1, 2, 3, 0xffffffff):  # loopback, the Mac, this VM, any
             for line in lines:
                 self.assertRegex(line, "hung up|refused|reset|Broken pipe|No such device|unreachable", lines)
         self.assertEqual(self.guest("echo", "hi"), b"hi\n")
+
+    def test_ready_means_ready(self):
+        # A start does many things at the same time. It may only return once all are done.
+        m = self.machine
+        m("start", "dev", "--cpus", "5", "--memory", "2048")
+        self.assertEqual(self.guest("nproc"), b"5\n")
+        folder = Path(m("config", "dev").decode().strip()).parent
+        host_key = (folder / "known_hosts").read_text()
+
+        # From the next start on, sshd takes a second and the network two.
+        self.guest("sudo", "bash", "-es", data=b"""
+            mv /usr/sbin/sshd /usr/sbin/sshd.real
+            printf '#!/bin/sh\nsleep 1\nexec /usr/sbin/sshd.real "$@"\n' >/usr/sbin/sshd
+            printf '#!/bin/sh\n/opt/boxcrane/busybox ip link set lo up\nsleep 2\ntest ! -e /run/boxcrane/sshd.pid || touch /run/joined\n' >/opt/boxcrane/network
+            chmod 755 /usr/sbin/sshd /opt/boxcrane/network
+        """)
+        m("stop", "dev")
+        m("start", "dev", "--docker")
+        # The start waited for the network, and sshd did not.
+        self.guest("test", "-e", "/run/joined")
+        # dockerd counts the CPUs only once, when it starts.
+        self.assertEqual(self.guest("docker", "info", "--format", "{{.NCPU}}"), b"5\n")
+
+        # Each boot has its own host key, and only root in Linux can read it.
+        self.assertNotEqual((folder / "known_hosts").read_text(), host_key)
+        self.guest("sh", "-c", "cat /proc/*/cmdline /proc/*/environ /run/boxcrane/* 2>/dev/null | grep -aq 'OPENSSH PRIVAT[E]'", code=1)
+        for file in folder.iterdir():
+            if file.name not in ("identity", "root.img"):
+                self.assertNotIn(b"PRIVATE", file.read_bytes(), file)
+        m("stop", "dev")
+
+        # The same settings are not written again.
+        settings = (folder / "settings.json").stat()
+        m("start", "dev")
+        self.assertEqual((folder / "settings.json").stat().st_ino, settings.st_ino)
+
+        # A start that reports an error leaves no VM behind.
+        self.guest("sudo", "sed", "-i", "s#^\\(agent:.*:\\).*#\\1/bin/missing#", "/etc/passwd")
+        self.shutdown()
+        m("start", "dev", code=125)
+        self.assertIn(b"dev  stopped", m("list"))
 
     def test_waits_for_others_to_let_go(self):
         m = self.machine
@@ -653,6 +727,76 @@ regions = [mmap.mmap(-1, mmap.PAGESIZE, private, i % 2 + 1) for i in range(10000
         self.guest("sh", "-c", "sudo tar -C /opt/boxcrane -c busybox | docker import - tiny")
         limits = self.guest("docker", "run", "--rm", "tiny", "/busybox", "sh", "-c", "ulimit -Sn; ulimit -Hn")
         self.assertEqual(limits, b"1024\n524288\n")
+
+    def test_isolated_workspace(self):
+        m = self.machine
+        m("start", "dev", "--cpus", "2", "--memory", "1024", "--docker")
+        m("ws", "create", "dev", "a")
+        m("ws", "create", "dev", "b")
+        self.guest("sh", "-ec", """
+            mkdir project workspaces/.import.half
+            echo b | tee workspaces/b/f workspaces/.tmp/b/f project/f
+            cd workspaces/b && tmux new-session -d "exec sleep 1000" """)
+
+        def inside(script, *args, **kw):
+            return m("ws", "exec", "dev", "a", "--isolated", "--", "sh", "-c", script, "sh", *args, **kw)
+
+        # Only the own workspace exists, by every path.
+        self.assertEqual(inside("cd; ls -A project workspaces workspaces/.tmp"),
+                         b"project:\n\nworkspaces:\n.tmp\na\n\nworkspaces/.tmp:\na\n")
+        for path in ("$HOME/workspaces/b", "../b", "$HOME/workspaces/.tmp/b", "$HOME/project"):
+            inside(f"cat {path}/f", code=1)
+            inside(f"echo lost > {path}/f", code=2)
+        self.assertEqual(self.guest("cat", "workspaces/b/f", "workspaces/.tmp/b/f", "project/f"), b"b\n" * 3)
+        # A file that would vanish with the command cannot be written at all.
+        inside("mkdir ../new", code=1)
+        # The others' processes are neither a target nor a way to their files.
+        inside("pkill sleep", code=1)
+        inside("kill $1", self.guest("pgrep", "-x", "sleep").decode().strip(), code=1)
+        self.assertEqual(inside("cat /proc/[0-9]*/cwd/f /proc/[0-9]*/root/$HOME/workspaces/b/f", code=1), b"")
+        self.guest("pgrep", "-x", "sleep")
+
+        # The own workspace is complete and at its usual path, also for tools that look at the user.
+        self.assertEqual(inside("pwd; id -un; id -u; echo $TMPDIR; echo t > /tmp/t; cat $TMPDIR/t"),
+                         b"/home/agent/workspaces/a\nagent\n1000\n/home/agent/workspaces/.tmp/a\nt\n")
+        inside("echo new > file && git add file && git commit -qm new && git fsck --strict")
+        self.assertEqual(self.guest("stat", "-c", "%U:%G", "workspaces/a/file", "workspaces/.tmp/a/t"), b"agent:agent\n" * 2)
+        self.assertIn(b"+new\n", m("ws", "diff", "dev", "a"))
+        inside("codex sandbox -- true")
+        inside("codex sandbox -- touch denied", code=1)
+        inside("sudo -n true", code=1)  # as before
+        self.guest("sh", "-c", "sudo tar -C /opt/boxcrane -c busybox | docker import - tiny")
+        self.assertEqual(inside('d=$(mktemp -d); cp file "$d"; docker run --rm --network none -v "$PWD:/w" -v "$d:/t" tiny '
+                                "/busybox cat /w/file /t/file"), b"new\nnew\n")
+
+        # Input, output and exit codes are those of the command.
+        data = bytes(range(256)) * 1024
+        self.assertEqual(inside("cat", data=data), data)
+        self.assertEqual(inside('printf "<%s>" "$@"', "a' b", "", "$(id)", "a\nb"), b"<a' b><><$(id)><a\nb>")
+        for script, code in (("exit 42", 42), ("exit 1", 1), ("kill -TERM $$", 143), ("kill -KILL $$", 137)):
+            inside(script, code=code)
+        m("ws", "exec", "dev", "a", "--isolated", "--", "no-such-command", code=127)
+        inside("sleep 2000 &")
+        self.assertEqual(self.guest("sh", "-c", "pgrep -fx 'sleep 2000' || echo none"), b"none\n")
+
+        # Without isolation the command does not run.
+        self.guest("sudo", "sysctl", "-qw", "user.max_user_namespaces=0")
+        p = subprocess.run([BOX, "machine", "ws", "exec", "dev", "a", "--isolated", "--", "touch", "ran"],
+                           env=self.env, capture_output=True, timeout=10)
+        self.assertEqual((p.returncode, p.stdout), (125, b""), p.stderr)
+        self.assertIn(b"--isolated needs", p.stderr)
+        self.guest("test", "!", "-e", "workspaces/a/ran")
+        self.guest("sudo", "sysctl", "-qw", "user.max_user_namespaces=1000")
+
+        # Neither removing the workspace nor stopping the VM waits for such a command.
+        for name, action in (("a", ("ws", "rm", "dev", "a", "--yes")), ("b", ("stop", "dev"))):
+            p = subprocess.Popen([BOX, "machine", "ws", "exec", "dev", name, "--isolated", "--", "sh", "-c",
+                                  "trap '' TERM; echo up; while :; do sleep .1; done"], env=self.env,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            self.addCleanup(p.stdout.close)
+            self.addCleanup(p.kill)
+            self.assertEqual(p.stdout.readline(), b"up\n")
+            m(*action)  # stop fails if the disk could not be made read-only
 
     def test_ssh_rst_resilience(self):
         self.machine("start", "dev", "--memory", "2048")

@@ -1,33 +1,36 @@
 #!/bin/bash
-# Runs inside the Ubuntu machine. Only the public half of the per-Mac key
+# Runs inside the Ubuntu machine. Only the public half of the user's key
 # enters this VM. All SSH server state lives on the /run tmpfs.
+# The user waits for this script, so it uses what bash can do itself where it can.
 set -euo pipefail
+umask 022
 name=$1
-hostname "$name"
-ln -s /proc/self/fd /dev/fd
-ln -s /proc/self/fd/0 /dev/stdin
-ln -s /proc/self/fd/1 /dev/stdout
-ln -s /proc/self/fd/2 /dev/stderr
+echo "$name" >/proc/sys/kernel/hostname
 printf '127.0.0.1 localhost\n127.0.1.1 %s\n' "$name" >/etc/hosts
-chmod 755 /run
 # Enable multi-size Transparent Huge Pages and tune VM dirty writeback when supported.
 for f in /sys/kernel/mm/transparent_hugepage/hugepages-*kB/enabled; do
   [[ -w "$f" ]] && echo always > "$f" 2>/dev/null || true
 done
-sysctl -qw vm.dirty_ratio=60 vm.dirty_background_ratio=30 vm.dirty_expire_centisecs=6000 vm.dirty_writeback_centisecs=1500 vm.vfs_cache_pressure=20 2>/dev/null || true
 # Dev servers watch every file of a project. Linux allows one watch per 130 KB of RAM.
 # Each costs up to 1.4 KB, so with one per 8 KB they can take at most a sixth of it.
 # Ubuntu sets the same max_map_count in /etc/sysctl.d, which only systemd would apply.
 read -r _ ram _ </proc/meminfo
-sysctl -qw fs.inotify.max_user_watches=$((ram / 8)) vm.max_map_count=1048576 || true
+for setting in vm/dirty_ratio=60 vm/dirty_background_ratio=30 vm/dirty_expire_centisecs=6000 vm/dirty_writeback_centisecs=1500 vm/vfs_cache_pressure=20 \
+  fs/inotify/max_user_watches=$((ram / 8)) vm/max_map_count=1048576; do
+  echo "${setting#*=}" 2>/dev/null >"/proc/sys/${setting%=*}" || true
+done
 if [[ -d /etc/security/limits.d && ! -f /etc/security/limits.d/90-boxcrane.conf ]]; then
   printf 'agent soft nofile 65536\nagent hard nofile 65536\n' >/etc/security/limits.d/90-boxcrane.conf
 fi
-tr -d -- "-\n" </proc/sys/kernel/random/uuid >/etc/machine-id
+read -r id </proc/sys/kernel/random/uuid
+printf %s "${id//-/}" >/etc/machine-id
 mkdir -p /run/sshd /run/boxcrane
 printf '%s\n' "$2" > /run/boxcrane/authorized_keys
-chmod 644 /run/boxcrane/authorized_keys
-ssh-keygen -q -t ed25519 -N '' -f /run/boxcrane/host
+# The Mac made this host key for this boot, so that it knows the public half.
+umask 077
+echo "$BX_HOST_KEY" >/run/boxcrane/host
+umask 022
+unset BX_HOST_KEY
 # Each `bx exec` is a session on one shared connection. Past MaxSessions it logs in
 # by itself, which costs ten times the memory. More than 250 do not fit into the
 # ssh process on the Mac, see limit_files(). MaxStartups counts logins under way and
@@ -54,6 +57,24 @@ Subsystem sftp internal-sftp
 CONFIG
 /usr/sbin/sshd -D -e -f /run/boxcrane/sshd_config </dev/null >/dev/null 2>/var/log/boxcrane-ssh.log &
 sshd=$!
+# SSH and forwarded ports use the VM socket, so a workspace is of use without an
+# address. Wait as long as three requests take, then leave the search to the
+# background. All of it is here because the scripts on older disks never change.
+join_network() {
+  timeout 5 /opt/boxcrane/network </dev/null >/dev/null 2>&1 && return
+  /opt/boxcrane/busybox ip link set eth0 up || true
+  /opt/boxcrane/busybox udhcpc -f -i eth0 -s /opt/boxcrane/lease -t 3 -T 2 -A 5 </dev/null >>/run/dhcp.log 2>&1 &
+  echo 'boxcrane: macOS gave no network address. Shell, exec and forward work. The network comes up by itself once an address is free.' >&2
+}
+join_network &
+network=$!
+# The kernel starts with one CPU because it boots faster that way. Add the others before
+# anything counts them: dockerd does so once, when it starts.
+for cpu in /sys/devices/system/cpu/cpu[1-9]*/online; do
+  echo 1 2>/dev/null >"$cpu" || true
+done
+[[ $(</sys/devices/system/cpu/online) == "$(</sys/devices/system/cpu/present)" ]] ||
+  echo "boxcrane: Linux could not start all CPUs, only $(</sys/devices/system/cpu/online)." >&2
 docker_log=/var/log/boxcrane-docker.log
 docker_holder= docker_pid=
 # Docker's socket is there from the start, but dockerd starts with its first client.
@@ -68,6 +89,8 @@ start_docker() {
       [[ -n $(grep -LE '"RestartPolicy":\{"Name":"(no)?"' "${containers[@]/%/hostconfig.json}" 2>&1) ]]; }; then
     when=now
   fi
+  # Containers that dockerd starts by itself may need the network at once.
+  [[ $when == later ]] || wait "$network"
   # With these settings dockerd must make the socket itself, or keeps containers elsewhere.
   if ! grep -qsE '"(hosts|group|data-root)"' /etc/docker/daemon.json; then
     (exec -a docker-socket /proc/1/exe "$when" "$(type -P dockerd)" -H fd://) </dev/null >>"$docker_log" 2>&1 &
@@ -82,6 +105,7 @@ start_docker() {
   else
     [[ -z $docker_holder ]] || kill -KILL "$docker_holder"
     docker_holder= when=now
+    wait "$network"
     dockerd </dev/null >>"$docker_log" 2>&1 &
     docker_pid=$!
     for i in {1..1500}; do
@@ -102,6 +126,7 @@ if [[ $3 == docker ]]; then
   start_docker
   set -e
 fi
+wait "$network" || true
 for i in {1..250}; do
   [[ -e /run/boxcrane/sshd.pid ]] && break
   sleep .01
@@ -127,7 +152,7 @@ trim_cache </dev/null >/dev/null 2>&1 &
 echo $$ > /run/boxcrane/init.pid
 stop_requested=0
 trap 'stop_requested=1' USR1 TERM INT
-cat /run/boxcrane/host.pub
+echo ready
 while [[ $stop_requested -eq 0 && ! -e /run/boxcrane/stop ]]; do
   wait "$sshd" && break || true
   kill -0 "$sshd" 2>/dev/null || break
