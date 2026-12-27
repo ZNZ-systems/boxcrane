@@ -71,7 +71,6 @@ priv fn settings(dir: str) -> Resources needs { std.sys.Fs } fails { Failure } {
 priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>) -> u8
     needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, wire.Sockets, objc.BlockRuntime } fails { Failure } {
     let name = args[2].clone()
-    reserve(dir, true)?
     let limits = settings(dir)?
     let cpus = limits.cpus
     let memory = limits.memory
@@ -94,6 +93,16 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>) -> u8
     }
     await_disk(disk)?
     let script = std.sys.Fs.read_text("$folder/ubuntu-start") ?? ""
+    let signals = std.sys.Signals.open([std.sys.Signal.Term]) catch {
+        std.sys.IoError { .. } => fail Failure { message: "cannot monitor signals" }
+    }
+    defer std.sys.Signals.close(move signals) ?? ()
+    let .Some(told) = std.sys.Signals.poll_fd(signals) else { fail Failure { message: "cannot wait for signals" } }
+    let fd = told.raw_fd()
+    let born = std.sys.Clock.now()
+    let watcher = Mac.once() { leave_when_told(fd, born) }
+    Mac.submit(Mac.queue(c"boxcrane.end", .None), watcher)
+    objc.once_block_release(move watcher)
     // Persistent machines sync guest barriers via fsync. ext4 replays its
     // journal after an unexpected host exit.
     let m = Machine {
@@ -122,6 +131,14 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>) -> u8
     let code = attend(m, vm, request, payload_of(m, request)?)?.code
     if code == 0 { save("$dir/stopped", "clean")? }
     code
+}
+
+/// give_up() sends this signal, perhaps to a VM that macOS is still starting.
+priv fn leave_when_told(signals: i32, born: u64) needs { Mac, std.sys.Clock, std.sys.Process } {
+    let fds: [u64; 1] = [watch(signals)]
+    if Mac.poll(mut fds, 1, -1) <= 0 || (fds[0] >> 48) != 1 { return }
+    if std.sys.Clock.now() < born + 5_000_000_000 { linger(true) }
+    std.sys.Process.exit(125)
 }
 
 priv fn control_dir() -> str needs { std.sys.Fs } fails { Failure } {
@@ -197,11 +214,16 @@ priv fn configure(dir: str, name: str, log: str) -> bool needs { std.sys.Fs } fa
     true
 }
 
+/// A host that failed has written why and freed the folder. It may stay a moment.
+priv fn has_failed(dir: str, log: str) -> bool needs { Mac, std.sys.Fs } {
+    (std.sys.Fs.read_text(log) ?? "").contains("engine: ") && !active(dir)
+}
+
 /// Waits up to a minute until the start script says that the workspace is ready.
-priv fn is_ready(mut child: std.sys.IoChild, log: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn is_ready(mut child: std.sys.IoChild, dir: str, log: str) -> bool needs { Mac, std.sys.Fs, std.sys.Clock } {
     for _ in 0..12000 {
         if (std.sys.Fs.read_text(log) ?? "").contains("\nready\n") { return true }
-        if (child.try_wait() ?? .None).is_some() { break }
+        if (child.try_wait() ?? .None).is_some() || has_failed(dir, log) { break }
         std.sys.Clock.sleep(std.time.millis(5))
     }
     false
@@ -217,9 +239,19 @@ priv fn complaint(log: str) -> str needs { std.sys.Fs } {
 }
 
 /// Ends the VM host of a failed start. IoChild.abort does not end a detached child.
-priv fn give_up(move child: std.sys.IoChild) needs { std.sys.Process, std.sys.ProcSys } {
+/// The host frees the folder at once and may stay a moment, see linger().
+priv fn give_up(move child: std.sys.IoChild, dir: str, log: str) needs { Mac, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    let leaving = has_failed(dir, log)
     match child.detach() {
-        .Ok(pid) => if pid > 0 { let _ = std.sys.ProcSys.kill(pid.to_i32(), std.sys.SIGKILL) },
+        .Ok(pid) => {
+            if pid == 0 || leaving { return }
+            let _ = std.sys.ProcSys.kill(pid.to_i32(), std.os.SIGTERM)
+            for _ in 0..400 {
+                if !active(dir) { return }
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            let _ = std.sys.ProcSys.kill(pid.to_i32(), std.sys.SIGKILL)
+        },
         .Err(std.sys.IoDetachError { child: c, .. }) => c.abort(),
     }
 }
@@ -237,12 +269,12 @@ priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys
     let ready = false
     for _ in 0..12000 {
         std.sys.Clock.sleep(std.time.millis(5))
-        if (child.try_wait() ?? .None).is_some() { break }
+        if (child.try_wait() ?? .None).is_some() || has_failed(dir, log) { break }
         let text = std.sys.Fs.read_text(log) ?? ""
         if !text.ends_with("\n") { continue }
         let known = try configure(dir, name, text)
         if known is .Err(err) {
-            give_up(move child)
+            give_up(move child, dir, log)
             fail err.clone()
         }
         if known is .Ok(ok) && ok { ready = true; break }
@@ -252,14 +284,14 @@ priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys
     let probe: Result<(), Failure> = .Ok(())
     if ready {
         probe = try checked("/usr/bin/ssh", ["-F", "$dir/ssh_config", "-o", "ConnectTimeout=60", name.clone(), "true"])
-        ready = is_ready(mut child, log)
+        ready = is_ready(mut child, dir, log)
     }
     if !ready {
-        give_up(move child)
+        give_up(move child, dir, log)
         fail Failure { message: "could not start $name. ${complaint(log)} See $log" }
     }
     if probe is .Err(err) {
-        give_up(move child)
+        give_up(move child, dir, log)
         fail err.clone()
     }
     match child.detach() {
@@ -275,7 +307,10 @@ priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys
         std.sys.IoError { kind, .. } => if !(kind is .NotFound) { fail Failure { message: "$name started, but could not save resource settings" } }
     }
     for line in (std.sys.Fs.read_text("$dir/boot.log") ?? "").split("\n") {
-        if line.starts_with("boxcrane: ") { std.sys.Stdio.eprintln(line) }
+        if !line.starts_with("boxcrane: ") { continue }
+        // Then the network cannot come up by itself, as the guest believes.
+        let advice = if line.contains("no network address") { no_interface_left() } else { Option<str>.None }
+        std.sys.Stdio.eprintln(if advice is .Some(text) { "boxcrane: $text Shell, exec and forward work." } else { line.clone() })
     }
     std.sys.Stdio.write_out("$name is ready.\n") ?? ()
 }
@@ -327,7 +362,11 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>) -> u8
     if !valid_name(args[2]) { fail Failure { message: "\"${args[2]}\" is not a machine name. Use 1–48 lowercase letters, numbers or hyphens" } }
     let name = args[2].clone()
     let dir = "$root/$name"
-    if args[0] == "--serve" { return run_machine(dir, folder, args, env)? }
+    if args[0] == "--serve" {
+        reserve(dir, true)?
+        // Nobody waits for this process, so after any failure it can stay a moment.
+        return run_machine(dir, folder, args, env) catch { Failure { message, .. } => fail Failure { message, early: true } }
+    }
     limit_files()
     if args[1] == "start" { std.sys.Fs.create_dir_mode(dir, 448) ?? () }
     let .Ok(info) = try std.sys.Fs.stat(dir) else { fail Failure { message: "no machine named $name" } }
