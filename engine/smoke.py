@@ -435,6 +435,78 @@ class Linux(unittest.TestCase):
         self.assertEqual(slow_err, [])
         self.assertEqual(bytes(slow_got), slow_payload)
 
+    def shell(self, *args):
+        """A shell on a new terminal, once it is ready."""
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        p = self.start(*args, stdin=slave, stdout=slave, stderr=slave)
+        self.expect(master, b"# ")
+        return p, master
+
+    def expect(self, master, word):
+        data = bytearray()
+        until = time.monotonic() + 5
+        while not data.endswith(word):
+            self.assertTrue(select.select([master], [], [], max(0, until - time.monotonic()))[0], data[-99:])
+            data += os.read(master, 1)
+        return bytes(data)
+
+    def answers(self, port):
+        for _ in range(3):
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
+                s.settimeout(2)
+                self.assertEqual(s.recv(9), b"hi\n")
+
+    def test_unread_output(self):
+        # macOS serves no socket of a VM while one of them is full.
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            port = reserved.getsockname()[1]
+        serve = "nc -lk -p 8000 -e echo hi >/dev/null 2>&1 & until grep -q ':1F40 ' /proc/net/tcp*; do sleep 0.02; done; "
+        for stream in (1, 2):
+            p = self.start("--publish", f"{port}:8000", "--", "sh", "-c",
+                           serve + f"echo ready; seq 170000 >&{stream}; echo end >&{3 - stream}; exit 5",
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(p.stdout.readline(), b"ready\n")
+            time.sleep(.5)
+            self.answers(port)
+            full, other = (p.stdout, p.stderr) if stream == 1 else (p.stderr, p.stdout)
+            self.assertFalse(select.select([other], [], [], 0)[0], "the command did not wait for its reader")
+            self.assertEqual(full.read(), "".join(f"{i}\n" for i in range(1, 170001)).encode())
+            self.assertEqual(other.read(), b"end\n")
+            self.assertEqual(p.wait(timeout=5), 5)
+
+        # A paused terminal. Ctrl-C must still reach the program.
+        p, master = self.shell("--publish", f"{port}:8000")
+        os.write(master, serve.encode() + b"echo rea''dy; yes\n")
+        self.expect(master, b"ready\r\n")
+        time.sleep(.5)
+        self.answers(port)
+        os.write(master, b"\x03")
+        time.sleep(.1)
+        os.write(master, b"exit 8\n")
+        self.expect(master, b"exit 8\r\n")
+        self.assertEqual(p.wait(timeout=5), 8)
+
+    def test_large_paste(self):
+        # More than a terminal holds, while the program does not read but prints.
+        p, master = self.shell()
+        os.write(master, b"stty -echo; echo rea''dy; yes | head -c 60000; cat; exit 8\n")
+        self.expect(master, b"ready\r\n")
+        lines = b"".join(b"%05d %s\n" % (i, b"x" * 68) for i in range(1000))
+
+        def paste():
+            for at in range(0, len(lines), 1000):
+                os.write(master, lines[at:at + 1000])
+            os.write(master, b"\x04")
+
+        threading.Thread(target=paste, daemon=True).start()
+        self.expect(master, b"y\r\n00000 ")
+        seen = b"00000 " + self.expect(master, b"00999 " + b"x" * 68 + b"\r\n")
+        self.assertEqual(seen.replace(b"\r", b""), lines)
+        self.assertEqual(p.wait(timeout=5), 8)
+
     def test_network_address(self):
         # Every new MAC takes one of macOS's 253 addresses for an hour.
         show = ("--net", "--memory", "256", "--", "cat", "/sys/class/net/eth0/address")
