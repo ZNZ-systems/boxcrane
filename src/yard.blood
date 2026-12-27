@@ -1,0 +1,582 @@
+/// The Yard shows the fleet as a container port. Every running container is a
+/// stack of chips in its own colour:
+///
+///   - each chip is a fixed amount of memory, the same for every stack
+///   - white chips are CPU at work, as a share of the CPUs the container has
+///   - chips passing underneath are network traffic, in and out
+///   - the crane hangs over the selected container, and drops new chips in
+namespace boxcrane
+
+const YARD_GAP: u64 = 3
+const YARD_MIN_BAY: u64 = 10
+const YARD_MAX_BAY: u64 = 27
+const YARD_DROP: f64 = 0.45
+const YARD_STAGGER: f64 = 0.010
+const YARD_RAIL_ROWS: u64 = 3
+
+const YARD_DIM: u64 = 1
+const YARD_WHITE: u64 = 2
+const YARD_STEEL: u64 = 3
+const YARD_SERIES: u64 = 4
+
+pub struct YardBay {
+    pub name: str
+    pub color: u64 = 0
+    pub cpus: f64 = 1.0
+    pub cpu: f64 = 0.0
+    pub memory: f64 = 0.0
+    pub receive: f64 = 0.0
+    pub send: f64 = 0.0
+    pub facts: Vec<str> = []
+    pub births: Vec<f64> = []
+    pub seen: bool = false
+}
+
+pub struct Yard {
+    pub paused: bool = false
+    pub clock: f64 = 0.0
+    pub last_ns: u64 = 0
+    pub bays: Vec<YardBay> = []
+    pub unit: f64 = 1_048_576.0
+    pub cursor: str = ""
+    pub first: u64 = 0
+    pub crane: f64 = 0.0
+    pub arrive: f64 = 0.0
+}
+
+priv struct YardGrid {
+    x: u64 = 0
+    y: u64 = 0
+    width: u64 = 0
+    height: u64 = 0
+    levels: u64 = 0
+    bay_width: u64 = 0
+    left: u64 = 0
+    names: Vec<str> = []
+}
+
+@derive(Copy)
+priv struct YardSlot {
+    x: u64
+    width: u64
+    level: u64
+    seed: u32
+}
+
+priv struct YardChip {
+    x: f64
+    y: f64
+    width: f64
+    height: f64
+    fill: u64
+    label: str = ""
+}
+
+priv struct Cell {
+    text: str = " "
+    ink: Ink = Ink {}
+}
+
+@overflow(wrap)
+priv fn mix_bits(v0: u32) -> u32 {
+    let v = v0
+    v = v ^ (v >> 16)
+    v = v * 0x45d9f3b
+    v = v ^ (v >> 16)
+    v = v * 0x45d9f3b
+    v ^ (v >> 16)
+}
+
+@overflow(wrap)
+priv fn bay_seed(name: str) -> u32 {
+    mix_bits(preferred_slot(name).to_u32() * 2_654_435_761 + name.len().to_u32())
+}
+
+@overflow(wrap)
+priv fn next_seed(seed: u32) -> u32 { mix_bits(seed + 0x9e3779b9) }
+
+@overflow(wrap)
+priv fn flicker_hash(seed: u32, step: i64) -> u32 {
+    mix_bits(seed ^ (step.to_u32() * 2_654_435_761))
+}
+
+@overflow(wrap)
+priv fn label_pick(seed: u32, turn: u32) -> u32 { mix_bits(seed + turn * 7919) }
+
+priv fn yard_slots(name: str, width: u64, levels: u64) -> Vec<YardSlot> {
+    let seed = bay_seed(name)
+    let slots: Vec<YardSlot> = []
+    for level in 0..levels {
+        let row: Vec<YardSlot> = []
+        let x: u64 = 0
+        while x < width {
+            seed = next_seed(seed)
+            let w: u64 = 4 + (seed % 5).to_u64()
+            if width > x + w && width - x - w < 4 || x + w >= width {
+                w = width - x
+                if w > 9 { w = w / 2 }
+            }
+            if w == 0 { break }
+            row.push(YardSlot { x, width: w, level, seed })
+            x += w
+        }
+        row.sort_by { a, b => mix_bits(a.seed).cmp(mix_bits(b.seed)) }
+        for slot in row { slots.push(slot) }
+    }
+    slots
+}
+
+priv fn yard_facts(c: RawContainer, bay: YardBay) -> Vec<str> {
+    let name = bay.name.clone()
+    let facts: Vec<str> = [name.clone(), "${(bay.cpu + 0.5).to_u64()}%", compact_short(bay.memory), "↓", "↑", "·"]
+    for part in name.replace("_", "-").split("-") {
+        if !part.is_empty() && part != name { facts.push(part.clone()) }
+    }
+    for p in c.configuration.published_ports { facts.push(":${p.host_port}") }
+    if bay.receive >= 1000.0 { facts.push("↓${compact_short(bay.receive)}") }
+    if bay.send >= 1000.0 { facts.push("↑${compact_short(bay.send)}") }
+    let ip = c.address()
+    if !ip.is_empty() {
+        let parts = ip.split(".")
+        if parts.len() > 1 { facts.push(".${parts[parts.len() - 1]}") }
+    }
+    facts
+}
+
+priv fn compact_short(bytes: f64) -> str {
+    let text = compact(bytes).replace(" ", "")
+    if text.ends_with("B") && text.len() > 1 { text[0..text.len() - 1].clone() } else { text }
+}
+
+priv fn YardGrid.bay_x(g: YardGrid, i: u64) -> u64 { g.left + i * (g.bay_width + YARD_GAP) }
+
+priv fn YardGrid.center(g: YardGrid, name: str) -> Option<f64> {
+    for i in 0..g.names.len() {
+        if g.names[i] == name { return .Some(g.bay_x(i).to_f64() + g.bay_width.to_f64() / 2.0) }
+    }
+    .None
+}
+
+priv fn Yard.bay_index(y: Yard, name: str) -> Option<u64> {
+    for i in 0..y.bays.len() { if y.bays[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn Yard.choose_unit(mut y: Yard, g: YardGrid) {
+    let biggest: f64 = 0.0
+    for bay in y.bays { if bay.memory > biggest { biggest = bay.memory } }
+    if biggest <= 0.0 {
+        if y.unit < 1_048_576.0 { y.unit = 1_048_576.0 }
+        return
+    }
+    let capacity = yard_slots("", g.bay_width, g.levels).len().to_f64()
+    if capacity <= 0.0 { return }
+    let denom = if y.unit > 1.0 { y.unit } else { 1.0 }
+    let chips = biggest / denom
+    if y.unit > 0.0 && chips <= capacity * 0.95 && chips >= capacity * 0.3 { return }
+    let u: f64 = 16_384.0
+    while biggest / u > capacity * 0.8 { u = u * 2.0 }
+    y.unit = u
+}
+
+priv fn State.yard_grid(mut s: State) -> Option<YardGrid> {
+    if s.width < 60 || s.height < 10 { return .None }
+    let .Some(y) = s.yard.clone() else { return .None }
+    let f = frame(s)
+    let y_top = f.header_y + 2
+    if f.footer_y <= y_top + 4 { return .None }
+    let height = f.footer_y - y_top - 4
+    if height < YARD_RAIL_ROWS + 5 { return .None }
+    let g = YardGrid {
+        x: f.pad,
+        y: y_top,
+        width: s.width - 2 * f.pad,
+        height,
+        levels: height - YARD_RAIL_ROWS - 2,
+    }
+    let count = y.bays.len()
+    if count == 0 { return .Some(g) }
+    let fit = std.num.max((g.width + YARD_GAP) / (YARD_MIN_BAY + YARD_GAP), 1)
+    let visible = std.num.min(count, fit)
+    let raw_w = (g.width - (visible - 1) * YARD_GAP) / visible
+    g.bay_width = std.num.clamp(raw_w, YARD_MIN_BAY, YARD_MAX_BAY)
+    let first = std.num.min(y.first, count - visible)
+    for i in 0..count {
+        if y.bays[i].name == y.cursor {
+            if i < first { first = i }
+            if i >= first + visible { first = i + 1 - visible }
+        }
+    }
+    y.first = first
+    s.yard = .Some(move y)
+    let cur = s.yard.clone()
+    if cur is .Some(yy) {
+        for i in first..first + visible { g.names.push(yy.bays[i].name.clone()) }
+    }
+    let used = visible * g.bay_width + (visible - 1) * YARD_GAP
+    g.left = if g.width > used { (g.width - used) / 2 } else { 0 }
+    .Some(g)
+}
+
+/// Opens the Yard on the currently focused running container.
+pub fn State.open_yard(mut s: State) {
+    let cursor = if s.focused() is .Some(c) && c.running() { c.name() } else { "" }
+    s.yard = .Some(Yard { last_ns: s.clock_ns, cursor })
+    s.sync_yard()
+}
+
+pub fn State.close_yard(mut s: State) {
+    s.yard = .None
+}
+
+/// Advances animations and eases the crane toward the chosen bay.
+pub fn State.advance_yard(mut s: State) {
+    let .Some(y) = s.yard.clone() else { return }
+    let step = if s.clock_ns > y.last_ns { std.f64.min((s.clock_ns - y.last_ns).to_f64() / 1.0e9, 0.25) } else { 0.0 }
+    y.last_ns = s.clock_ns
+    if y.paused {
+        s.yard = .Some(move y)
+        return
+    }
+    y.clock = y.clock + step
+    s.yard = .Some(move y)
+    s.sync_yard()
+    if s.yard_grid() is .Some(g) {
+        if s.yard.clone() is .Some(yy) {
+            if g.center(yy.cursor) is .Some(target) {
+                if yy.crane == 0.0 { yy.crane = target }
+                yy.crane = yy.crane + (target - yy.crane) * (1.0 - std.f64.exp(-step * 7.0))
+            }
+            s.yard = .Some(move yy)
+        }
+    }
+}
+
+/// Matches the Yard's bays to the containers running now.
+pub fn State.sync_yard(mut s: State) {
+    let .Some(y) = s.yard.clone() else { return }
+    for b in mut y.bays { b.seen = false }
+    for c in s.shot.containers {
+        if !c.running() { continue }
+        let name = c.name()
+        let idx = y.bay_index(name)
+        let bay = if idx is .Some(i) { y.bays[i].clone() } else { YardBay { name: name.clone() } }
+        bay.seen = true
+        bay.color = (s.slots.lookup(name) ?? preferred_slot(name)) % 10
+        let cpus = c.configuration.resources.cpus
+        bay.cpus = if cpus > 0 { cpus.to_f64() } else { 1.0 }
+        if s.histories.get_view(name) is .Some(h) && !h.readings.is_empty() {
+            let r = h.readings[h.readings.len() - 1]
+            bay.cpu = r.cpu
+            bay.memory = r.memory
+            bay.receive = r.receive
+            bay.send = r.send
+        }
+        bay.facts = yard_facts(c, bay)
+        if idx is .Some(i) { y.bays[i] = move bay } else { y.bays.push(move bay) }
+    }
+    y.bays = y.bays.filter { b => b.seen }
+    y.bays.sort_by { a, b => a.name.cmp(b.name) }
+    if y.bay_index(y.cursor).is_none() && !y.bays.is_empty() { y.cursor = y.bays[0].name.clone() }
+    s.yard = .Some(move y)
+    let .Some(g) = s.yard_grid() else { return }
+    let .Some(yy) = s.yard.clone() else { return }
+    yy.choose_unit(g)
+    for b in mut yy.bays {
+        let cap = yard_slots(b.name, g.bay_width, g.levels).len()
+        let want: u64 = if b.memory > 0.0 && yy.unit > 0.0 {
+            let raw = std.f64.round(b.memory / yy.unit)
+            let clamped = if raw < 1.0 { 1u64 } else { raw.to_u64() }
+            std.num.min(clamped, cap)
+        } else { 0 }
+        if b.births.len() > want {
+            b.births = b.births.slice(0, want)
+        } else {
+            let have = b.births.len()
+            for i in have..want {
+                b.births.push(yy.clock + (i - have).to_f64() * YARD_STAGGER)
+                yy.arrive = yy.clock
+            }
+        }
+    }
+    if g.center(yy.cursor) is .Some(target) && yy.crane == 0.0 { yy.crane = target }
+    s.yard = .Some(move yy)
+}
+
+pub fn State.yard_key(mut s: State, key: str) {
+    let .Some(y) = s.yard.clone() else { return }
+    match key {
+        "q" | "ctrl+c" => { s.quit = true },
+        "esc" | "y" => { s.yard = .None },
+        "left" | "h" | "shift+tab" => {
+            if !y.bays.is_empty() {
+                let at = y.bay_index(y.cursor) ?? 0
+                y.cursor = y.bays[(at + y.bays.len() - 1) % y.bays.len()].name.clone()
+                s.yard = .Some(move y)
+            }
+        },
+        "right" | "l" | "tab" => {
+            if !y.bays.is_empty() {
+                let at = y.bay_index(y.cursor) ?? 0
+                y.cursor = y.bays[(at + 1) % y.bays.len()].name.clone()
+                s.yard = .Some(move y)
+            }
+        },
+        "space" | " " | "p" => {
+            y.paused = !y.paused
+            s.yard = .Some(move y)
+        },
+        "enter" => {
+            let target = y.cursor.clone()
+            s.yard = .None
+            s.filter = ""
+            s.go(CONTAINERS)
+            if s.items(CONTAINERS).find_index({ i => i.name == target }) is .Some(at) { s.cursors[CONTAINERS] = at }
+        },
+        _ => {},
+    }
+}
+
+pub fn State.yard_click(mut s: State, x: u64) {
+    let .Some(g) = s.yard_grid() else { return }
+    let .Some(y) = s.yard.clone() else { return }
+    for i in 0..g.names.len() {
+        let bx = g.x + g.bay_x(i)
+        if x >= bx && x < bx + g.bay_width {
+            y.cursor = g.names[i].clone()
+            s.yard = .Some(move y)
+            return
+        }
+    }
+}
+
+priv fn flicker(seed: u32, t0: f64) -> f64 {
+    let t = t0 + (seed % 97).to_f64() / 97.0
+    let step = std.f64.floor(t)
+    let s0 = step.to_i64()
+    let v0 = (flicker_hash(seed, s0) % 10_000).to_f64() / 10_000.0
+    let v1 = (flicker_hash(seed, s0 + 1) % 10_000).to_f64() / 10_000.0
+    let f = t - step
+    let smooth = f * f * (3.0 - 2.0 * f)
+    v0 * (1.0 - smooth) + v1 * smooth
+}
+
+priv fn yard_label(facts: Vec<str>, slot: YardSlot, t: f64) -> str {
+    if slot.width <= 2 || facts.is_empty() { return "" }
+    let room = slot.width - 2
+    let turn = std.f64.floor(t / 9.0 + (slot.seed % 50).to_f64() / 50.0).to_u32()
+    let pick = label_pick(slot.seed, turn)
+    let plain = ""
+    let count = facts.len().to_u32()
+    for i in 0..count {
+        let fact = facts[((pick + i) % count).to_u64()].clone()
+        let w = cells(fact)
+        if w > room { continue }
+        if w > 1 || ((pick >> 8) % 5) == 0 { return fact }
+        if plain.is_empty() { plain = fact }
+    }
+    plain
+}
+
+priv fn yard_traffic(bay: YardBay, left: f64, row: f64, width: f64, t: f64) -> Vec<YardChip> {
+    let out: Vec<YardChip> = []
+    let half = width / 2.0
+    let lanes: [(f64, str, f64, f64); 2] = [
+        (bay.receive, "↓", left, -1.0),
+        (bay.send, "↑", left + half, 1.0),
+    ]
+    for (rate, label, from, dir) in lanes {
+        if rate < 200.0 { continue }
+        let w: f64 = 3.0
+        let size = std.f64.min(std.f64.max(std.f64.log10(rate) - 2.0, 0.0), 5.0)
+        let max_c = std.num.max((half / (w + 1.0)).to_u64(), 1)
+        let count = std.num.clamp(1 + (size / 2.0).to_u64(), 1, max_c)
+        let speed = (1.5 + size * 1.4) * dir
+        for i in 0..count {
+            let at = std.f64.rem_euclid(t * speed + i.to_f64() * half / count.to_f64(), half)
+            if at > half - w { continue }
+            out.push(YardChip { x: from + at, y: row, width: w, height: 1.0, fill: YARD_SERIES + bay.color, label: label.clone() })
+        }
+    }
+    out
+}
+
+priv fn Yard.crane_chips(y: Yard, g: YardGrid) -> Vec<YardChip> {
+    if g.names.is_empty() { return [] }
+    let x = y.crane
+    let out: Vec<YardChip> = [
+        YardChip { x: 0.0, y: 0.42, width: g.width.to_f64(), height: 0.12, fill: YARD_STEEL },
+        YardChip { x: x - 3.0, y: 0.15, width: 6.0, height: 0.66, fill: YARD_STEEL },
+    ]
+    let .Some(idx) = y.bay_index(y.cursor) else { return out }
+    let bay = y.bays[idx].clone()
+    let rope: f64 = 1.0
+    let max_label = if g.bay_width > 3 { g.bay_width - 3 } else { 1 }
+    let label = if cells(bay.name) <= max_label { bay.name.clone() } else { ui.tokens.fit(bay.name, max_label, .Right) }
+    let load = (std.num.min(cells(label), max_label) + 3).to_f64()
+    let cx = std.f64.max(std.f64.min(x - load / 2.0, g.width.to_f64() - load), 0.0)
+    out.push(YardChip { x: x - 1.6, y: 0.8, width: 0.16, height: rope, fill: YARD_STEEL })
+    out.push(YardChip { x: x + 1.44, y: 0.8, width: 0.16, height: rope, fill: YARD_STEEL })
+    out.push(YardChip { x: cx, y: 0.7 + rope, width: load, height: 1.0, fill: YARD_SERIES + bay.color, label })
+    out
+}
+
+priv fn Yard.scene(y: Yard, g: YardGrid) -> Vec<YardChip> {
+    let empty: Vec<YardChip> = []
+    let chips: Vec<YardChip> = []
+    let t = y.clock
+    let ground = (YARD_RAIL_ROWS + g.levels - 1).to_f64()
+    for i in 0..g.names.len() {
+        let name = g.names[i].clone()
+        let .Some(idx) = y.bay_index(name) else { continue }
+        let bay = y.bays[idx].clone()
+        let left = g.bay_x(i).to_f64()
+        let slots = yard_slots(name, g.bay_width, g.levels)
+        let working = std.f64.min(bay.cpu / (100.0 * bay.cpus), 1.0)
+        for n in 0..slots.len() {
+            let slot = slots[n]
+            let chip = YardChip { x: left + slot.x.to_f64(), y: ground - slot.level.to_f64(), width: slot.width.to_f64(), height: 1.0, fill: YARD_DIM }
+            if n >= bay.births.len() {
+                if slot.seed % 100 < 26 { empty.push(move chip) }
+                continue
+            }
+            let age = t - bay.births[n]
+            if age < 0.0 { continue }
+            if age < YARD_DROP {
+                let fall = 1.0 - age / YARD_DROP
+                chip.y = chip.y - fall * fall * (chip.y - 1.0)
+            }
+            chip.fill = YARD_SERIES + bay.color
+            if age > YARD_DROP && flicker(slot.seed, t * 1.6) < working { chip.fill = YARD_WHITE }
+            chip.label = yard_label(bay.facts, slot, t)
+            chips.push(move chip)
+        }
+        chips.append_move(yard_traffic(bay, left, ground + 2.0, g.bay_width.to_f64(), t))
+    }
+    let out = empty
+    for c in chips { out.push(c.clone()) }
+    for c in y.crane_chips(g) { out.push(c.clone()) }
+    out
+}
+
+priv fn yard_fill(t: Theme, light: bool, fill: u64) -> Tint {
+    if fill == YARD_DIM { return mix(t.surface, t.faint, 42) }
+    if fill == YARD_WHITE { return if light { rgb(0x14161a) } else { rgb(0xffffff) } }
+    if fill == YARD_STEEL { return t.faint }
+    t.series[(fill - YARD_SERIES) % 10]
+}
+
+priv fn draw_yard_cells(y: Yard, g: YardGrid, t: Theme, light: bool) -> Vec<Line> {
+    let grid: Vec<Vec<Cell>> = []
+    for _ in 0..g.height {
+        let row: Vec<Cell> = []
+        for _ in 0..g.width { row.push(Cell {}) }
+        grid.push(move row)
+    }
+    for chip in y.scene(g) {
+        let fill = yard_fill(t, light, chip.fill)
+        let row_i = std.f64.round(chip.y).to_i64()
+        let left_i = std.f64.round(chip.x).to_i64()
+        let right_i = std.f64.round(chip.x + chip.width).to_i64()
+        if chip.height < 0.5 {
+            if row_i >= 0 && row_i.to_u64() < g.height {
+                let ry = row_i.to_u64()
+                for xi in left_i..right_i {
+                    if xi >= 0 && xi.to_u64() < g.width { grid[ry][xi.to_u64()] = Cell { text: "─", ink: ink(fill) } }
+                }
+            }
+            continue
+        }
+        if chip.width < 1.0 {
+            let cy = std.f64.round(chip.y + chip.height / 2.0).to_i64()
+            if cy >= 0 && cy.to_u64() < g.height && left_i >= 0 && left_i.to_u64() < g.width {
+                grid[cy.to_u64()][left_i.to_u64()] = Cell { text: "│", ink: ink(fill) }
+            }
+            continue
+        }
+        let end_i = right_i - 1
+        if row_i < 0 || row_i.to_u64() >= g.height || end_i <= left_i { continue }
+        let ry = row_i.to_u64()
+        if ry % 2 == 1 && !light { fill = mix(fill, rgb(0), 14) }
+        for xi in left_i..end_i {
+            if xi >= 0 && xi.to_u64() < g.width { grid[ry][xi.to_u64()] = Cell { text: " ", ink: Ink { back: fill } } }
+        }
+        let room = (end_i - left_i).to_u64()
+        let lw = cells(chip.label)
+        if !chip.label.is_empty() && lw <= room {
+            let fg = ink_for(fill)
+            let start_i = left_i + ((room - lw) / 2).to_i64()
+            let cur_i = start_i
+            for ch in chip.label.chars() {
+                let one = ""
+                std.text.push_char(mut one, ch)
+                let cw = cells(one)
+                if cur_i >= 0 && cur_i.to_u64() < g.width {
+                    grid[ry][cur_i.to_u64()] = Cell { text: one, ink: Ink { color: fg, back: fill, bold: true } }
+                }
+                cur_i += cw.to_i64()
+            }
+        }
+    }
+    let out: Vec<Line> = []
+    for row in grid {
+        let l = Line {}
+        for cell in row { l.add(cell.text, cell.ink) }
+        out.push(move l)
+    }
+    out
+}
+
+/// Draws the Yard view across the whole terminal.
+pub fn draw_yard(s: State) -> Vec<Line> {
+    let t = s.theme
+    let copy = s.clone()
+    let .Some(g) = copy.yard_grid() else {
+        return [line("boxcrane: the yard needs a taller window. esc goes back", ink(t.text))]
+    }
+    let .Some(y) = copy.yard.clone() else { return [] }
+    let f = frame(copy)
+    let rows: Vec<Line> = []
+    for _ in 0..copy.height { rows.push(Line {}) }
+    let inner = copy.width - 2 * f.pad
+    rows[f.header_y] = indented(header(copy, inner), f.pad)
+    let light = copy.theme_name == "harbor-light"
+
+    if y.bays.is_empty() {
+        rows[g.y + g.height / 2] = indented(line("The yard is empty. Containers show up here as soon as they run.", ink(t.muted)), f.pad)
+    } else {
+        let picture = draw_yard_cells(y, g, t, light)
+        for i in 0..picture.len() {
+            if g.y + i < rows.len() { rows[g.y + i] = indented(picture[i], f.pad) }
+        }
+        let names = Line {}
+        let figures = Line {}
+        names.gap(g.left)
+        figures.gap(g.left)
+        for i in 0..g.names.len() {
+            if i > 0 {
+                names.gap(YARD_GAP)
+                figures.gap(YARD_GAP)
+            }
+            let name = g.names[i].clone()
+            let chosen = name == y.cursor
+            let name_ink = if chosen { ink(t.text).strong() } else { ink(t.text) }
+            names.join(line(name, name_ink).fill(g.bay_width))
+            if y.bay_index(name) is .Some(bi) {
+                let b = y.bays[bi].clone()
+                let fig = "${(b.cpu + 0.5).to_u64()}%  ${compact(b.memory)}"
+                figures.join(line(fig, ink(t.muted)).fill(g.bay_width))
+            } else {
+                figures.gap(g.bay_width)
+            }
+        }
+        if g.y + g.height + 1 < rows.len() { rows[g.y + g.height + 1] = indented(names.cut(inner), f.pad) }
+        if g.y + g.height + 2 < rows.len() { rows[g.y + g.height + 2] = indented(figures.cut(inner), f.pad) }
+    }
+
+    let unit_text = compact(y.unit).replace(".0", "")
+    let left = if y.paused { line("paused", ink(t.warn)) } else { line("1 chip = $unit_text of memory   white = CPU at work", ink(t.faint)) }
+    let keys = key_hints(t, [("←/→", "choose"), ("enter", "open"), ("space", "pause"), ("esc", "back")])
+    rows[f.footer_y] = indented(apart(left, keys, inner), f.pad)
+    rows
+}

@@ -129,7 +129,7 @@ From this repository on the Mac, use a fresh machine to work on the Blood CLI. T
 bx start build --cpus 4 --memory 4096
 engine/blood-tools.sh build
 bx import build .
-bx run build -- bash -ec 'cd blood && blood pkg fetch && blood check && blood test && blood build -o /tmp/boxcrane'
+bx run build -- bash -ec 'blood pkg fetch && blood check && blood test && blood build -o /tmp/boxcrane'
 bx exec build -- /tmp/boxcrane --version
 ```
 

@@ -4,7 +4,7 @@
 
 **Linux development environments for Apple silicon Macs.**
 
-[Website](https://pzep1.github.io/boxcrane/) · [Set up Ubuntu](engine/workspaces.md) · [Agent skills](engine/workspaces.md#install-agent-skills) · [Reproduce the benchmark](benchmarks/git-pnpm/README.md) · [Container dashboard](#install) · [Try the demo](https://pzep1.github.io/boxcrane/#dashboard)
+[Website](https://pzep1.github.io/boxcrane/) · [Set up Ubuntu](engine/workspaces.md) · [Agent skills](engine/workspaces.md#install-agent-skills) · [Reproduce the benchmark](benchmarks/git-pnpm/README.md) · [Container dashboard](#install)
 
 </div>
 
@@ -72,7 +72,7 @@ Without Homebrew:
 curl -fsSL https://raw.githubusercontent.com/pzep1/boxcrane/main/install.sh | sh
 ```
 
-**To look around first, [try it in your browser](https://pzep1.github.io/boxcrane/#dashboard)** or run `boxcrane --demo`. Both use made-up containers, so you can press anything.
+**To look around first, run `boxcrane --demo`** (or `blood run -- --demo` from source). It uses made-up containers, so you can press anything.
 
 For real containers you need an Apple silicon Mac and Apple's `container`, which Homebrew installs along with boxcrane. Start its services once with `container system start`, then run `boxcrane`.
 
@@ -112,7 +112,7 @@ Values that look like secrets stay hidden until you press `v`, so screenshots ar
 
 <img src="docs/media/yard.gif" alt="The Yard: every container is a stack of chips in its own colour" width="100%">
 
-**The Yard** is your fleet as a container port. Each container is a stack in its own colour. A chip is a fixed amount of memory, white chips are CPU at work, and the chips passing underneath are network traffic. In terminals that can show images, such as Ghostty and Kitty, the chips are pictures. Other terminals get a version made of characters.
+**The Yard** is your fleet as a container port. Each container is a stack in its own colour. A chip is a fixed amount of memory, white chips are CPU at work, and the chips passing underneath are network traffic.
 
 ## Give your agent a computer
 
@@ -164,6 +164,6 @@ Nine themes, your own commands, and a few settings. Pick a theme with `ctrl+p`, 
 
 ## Contributing
 
-Issues and pull requests are welcome. `go run ./cmd/boxcrane --demo` is all you need to start, and [CONTRIBUTING.md](CONTRIBUTING.md) has the rest.
+boxcrane is written 100% in [Blood](https://github.com/anomalyco/blood). Issues and pull requests are welcome. `blood run -- --demo` is all you need to start, and [CONTRIBUTING.md](CONTRIBUTING.md) has the rest.
 
-The Yard was inspired by [terminal-activity](https://github.com/govijr/terminal-activity), and the app by [lazydocker](https://github.com/jesseduffield/lazydocker). Licensed under the [MIT License](LICENSE). The bundled font, JetBrains Mono, has [its own license](internal/raster/fonts/OFL.txt).
+The Yard was inspired by [terminal-activity](https://github.com/govijr/terminal-activity), and the app by [lazydocker](https://github.com/jesseduffield/lazydocker). Licensed under the [MIT License](LICENSE).

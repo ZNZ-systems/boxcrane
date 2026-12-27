@@ -10,9 +10,8 @@
 
 ## Checklist
 
-- [ ] `gofmt -l .` prints nothing
-- [ ] `go vet ./...` passes
-- [ ] `go build ./...` passes
-- [ ] `go test -race ./...` passes
+- [ ] `blood check` passes
+- [ ] `blood test` passes
+- [ ] `blood build -o boxcrane` succeeds
 - [ ] Added/updated tests for the change
 - [ ] Updated the README/docs if behavior or keys changed
