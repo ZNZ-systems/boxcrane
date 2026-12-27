@@ -66,35 +66,64 @@ priv fn guarded(args: Vec<str>, who: Person) -> u8
     }
 }
 
-/// Standard input, read a line at a time.
-pub struct Inbox {
-    poll: std.sys.Poller
-    buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+/// Line-oriented byte buffer that scans with SIMD and compacts consumed
+/// prefixes so pipelined streams stay bounded in memory.
+pub struct LineBuffer {
+    pub buffer: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Where in the buffer the next line starts, and how far it was searched.
-    from: u64 = 0
-    seen: u64 = 0
-    ended: bool = false
+    pub from: u64 = 0
+    pub seen: u64 = 0
+    pub ended: bool = false
 }
 
-priv fn Inbox.line(mut i: Inbox) -> Option<str> {
-    while i.seen < i.buffer.len() {
-        if i.buffer.view_of()[i.seen] == '\n' {
-            let line = std.sys.decode_utf8_lossy(i.buffer.view_of()[i.from..i.seen].to_vec())
-            i.seen += 1
-            i.from = i.seen
-            if i.from == i.buffer.len() {
-                i.buffer.clear()
-                i.from = 0
-                i.seen = 0
+pub fn LineBuffer.compact(mut b: LineBuffer) {
+    if b.from == 0 { return }
+    let len = b.buffer.len()
+    if b.from == len {
+        b.buffer.clear()
+        b.from = 0
+        b.seen = 0
+        return
+    }
+    let rem = len - b.from
+    b.buffer.copy_within(0, b.from, rem)
+    b.buffer.truncate(rem)
+    b.seen -= b.from
+    b.from = 0
+}
+
+pub fn LineBuffer.next_line(mut b: LineBuffer) -> Option<str> {
+    let len = b.buffer.len()
+    if b.seen < len {
+        let bs = b.buffer.view_of()
+        let nl = std.bytes.find_byte(bs, b.seen, len, '\n')
+        if nl < len {
+            let line = std.text.from_utf8_lossy(bs[b.from..nl])
+            b.seen = nl + 1
+            b.from = b.seen
+            if b.from == len {
+                b.buffer.clear()
+                b.from = 0
+                b.seen = 0
+            } else if b.from >= 4096 && b.from * 2 >= len {
+                b.compact()
             }
             return .Some(line)
         }
-        i.seen += 1
+        b.seen = len
     }
-    if !i.ended || i.from == i.buffer.len() { return .None }
-    let rest = std.sys.decode_utf8_lossy(i.buffer.view_of()[i.from..i.buffer.len()].to_vec())
-    i.from = i.buffer.len()
+    if !b.ended || b.from == b.buffer.len() { return .None }
+    let rest = std.text.from_utf8_lossy(b.buffer.view_of()[b.from..b.buffer.len()])
+    b.buffer.clear()
+    b.from = 0
+    b.seen = 0
     .Some(rest)
+}
+
+/// Standard input, read a line at a time.
+pub struct Inbox {
+    poll: std.sys.Poller
+    lines: LineBuffer = LineBuffer {}
 }
 
 /// Lines of standard input, until it ends or a signal asks this process to stop.
@@ -103,8 +132,8 @@ pub layer Lines.Stdin(move inbox: Shared<Mutex<Inbox>>): Lines needs { std.sys.S
         inbox.with_mutex { mut i =>
             let ready: Vec<std.sys.PollEvent> = []
             loop {
-                if i.line() is .Some(line) { break .Some(line) }
-                if i.ended { break .None }
+                if i.lines.next_line() is .Some(line) { break .Some(line) }
+                if i.lines.ended { break .None }
                 ready.clear()
                 if (try std.sys.Poll.wait(mut i.poll, mut ready, .None)).is_err() { break .None }
                 let stop = false
@@ -114,7 +143,10 @@ pub layer Lines.Stdin(move inbox: Shared<Mutex<Inbox>>): Lines needs { std.sys.S
                     if event.token.raw == ON_INPUT { input = true }
                 }
                 if stop { break .None }
-                if input && (std.sys.Stdio.read_in_max(mut i.buffer, 65_536) ?? 0) == 0 { i.ended = true }
+                if input {
+                    if i.lines.from > 0 { i.lines.compact() }
+                    if (std.sys.Stdio.read_in_max(mut i.lines.buffer, 65_536) ?? 0) == 0 { i.lines.ended = true }
+                }
             }
         }
     }
@@ -184,7 +216,9 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, Cli.Live, Reach.Live } {
         let args = std.os.args()
         if !args.is_empty() && (args[0] == "vm" || args[0] == "machine") {
-            provide { std.sys.ProcSys, Account.Live(std.sys.Env.var("HOME") ?? "") } {
+            let acct = Shared.new_mutex<AccountCache>(AccountCache {})
+            defer Shared.release_mutex(move acct)
+            provide { std.sys.ProcSys, Account.Live(std.sys.Env.var("HOME") ?? "", acct.share()) } {
                 return try { native_vm(args.slice(1, args.len()), args[0] == "machine")? } catch {
                     Failure { code, message, hint, output } => report(Failure { code, message, hint, output }, false)
                 }
@@ -204,7 +238,9 @@ pub fn main() -> u8 {
             let journal = if setting("NO_ACTIVITY").is_empty() && !demo_mode { "$folder/activity.jsonl" } else { "" }
             let places = Places { settings: folder.clone(), journal: if demo_mode { "" } else { "$folder/activity.jsonl" } }
             let variables = environment()
-            return provide { Journal.File(move journal), Account.Live(move home), Variables.Of(move variables) } {
+            let acct = Shared.new_mutex<AccountCache>(AccountCache {})
+            defer Shared.release_mutex(move acct)
+            return provide { Journal.File(move journal), Account.Live(move home, acct.share()), Variables.Of(move variables) } {
                 try {
                     let settings = load_settings(places)?
                     provide { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys } {
@@ -226,11 +262,11 @@ pub fn main() -> u8 {
             in_tty: std.sys.Stdio.is_tty(0), out_tty: std.sys.Stdio.is_tty(1),
         }
         let home = std.sys.Env.var("HOME") ?? ""
-        let folder = settings_folder(home)
-        let journal = if setting("NO_ACTIVITY").is_empty() { "$folder/activity.jsonl" } else { "" }
-        let places = Places { settings: folder.clone(), journal: "$folder/activity.jsonl" }
+        let journal = if setting("NO_ACTIVITY").is_empty() { "${settings_folder(home)}/activity.jsonl" } else { "" }
         let variables = if args[0] == "up" || args[0] == "down" { environment() } else { Map.new() }
-        provide { Journal.File(move journal), Account.Live(move home), Variables.Of(move variables) } {
+        let acct = Shared.new_mutex<AccountCache>(AccountCache {})
+        defer Shared.release_mutex(move acct)
+        provide { Journal.File(move journal), Account.Live(move home, acct.share()), Variables.Of(move variables) } {
             try {
                 if args[0] == "mcp" {
                     run_mcp(args.slice(1, args.len()), who)?
