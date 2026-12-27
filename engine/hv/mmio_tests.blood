@@ -1,0 +1,247 @@
+namespace hv
+
+layer Lines.Loose: Lines {
+    fn set(spi: u32, up: bool) {}
+}
+
+/// Counts how often the line went up, plus 1000 while it is up. A level that is set twice
+/// or for another device gives a wrong sum.
+layer Lines.Watched(move sum: Shared<Atomic<u64>>): Lines {
+    fn set(spi: u32, up: bool) {
+        Shared.with(sum) { s => let _ = if up { s.fetch_add(994 + spi.to_u64(), std.sync.Ordering.SeqCst) } else { s.fetch_sub(1000, std.sync.Ordering.SeqCst) } }
+    }
+}
+
+priv fn so_far(sum: Shared<Atomic<u64>>) -> u64 { Shared.with(sum) { s => s.load(std.sync.Ordering.SeqCst) } }
+
+priv fn some_device(ram: Ram) -> Virtio {
+    Virtio.new(ram, Kind { id: 2, features: 0x204, config: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], queues: [256, 8] }, 7)
+}
+
+priv fn Virtio.set(v: Virtio, at: u64, word: u64) -> Event needs { Lines, std.sys.Stdio } { v.write(at, 4, word) }
+
+priv fn Virtio.set_long(v: Virtio, at: u64, value: u64) needs { Lines, std.sys.Stdio } {
+    let _ = v.set(at, value & 0xFFFF_FFFF)
+    let _ = v.set(at + 4, value >> 32)
+}
+
+/// As Linux begins, up to where it sets up the queues.
+priv fn Virtio.agree(v: Virtio, features: u64) needs { Lines, std.sys.Stdio } {
+    let _ = v.set(0x70, 0)
+    let _ = v.set(0x70, 1)
+    let _ = v.set(0x70, 3)
+    for half in 0..2 {
+        let _ = v.set(0x24, half)
+        let _ = v.set(0x20, (features >> (32 * half)) & 0xFFFF_FFFF)
+    }
+    let _ = v.set(0x70, 11)
+}
+
+priv fn Virtio.set_queue(v: Virtio, i: u64, p: Place) needs { Lines, std.sys.Stdio } {
+    let _ = v.set(0x30, i)
+    let _ = v.set(0x38, p.size.to_u64())
+    v.set_long(0x80, p.descriptors)
+    v.set_long(0x90, p.available)
+    v.set_long(0xA0, p.used)
+    let _ = v.set(0x44, 1)
+}
+
+const AGREED: u64 = 0x1_3000_0204
+
+test "mmio: a driver finds the device and starts it" {
+    provide { Memory, Lines.Loose, std.sys.Stdio.Null } {
+        let d = driver(8)
+        let v = some_device(d.ram)
+        let who = [v.read(0, 4), v.read(4, 4), v.read(8, 4)]
+        let offered = v.read(0x10, 4)
+        let _ = v.set(0x14, 1)
+        let offered_high = v.read(0x10, 4)
+        let _ = v.set(0x14, 2)
+        let offered_none = v.read(0x10, 4)
+        v.agree(AGREED)
+        let status = v.read(0x70, 4)
+        v.set_queue(1, d.place())
+        let ready = v.read(0x44, 4)
+        let most = v.read(0x34, 4)
+        let _ = v.set(0x30, 0)
+        let other = (v.read(0x44, 4), v.read(0x34, 4))
+        let early = v.set(0x70, 11)
+        let start = v.set(0x70, 15)
+        let again = v.set(0x70, 15)
+        let ring = v.set(0x50, 1)
+        let nowhere = v.set(0x50, 2)
+        let features = v.features()
+        v.drop()
+        assert who == [0x7472_6976u64, 2, 2]
+        assert offered == 0x3000_0204 && offered_high == 1 && offered_none == 0
+        assert status == 11 && ready == 1 && most == 8 && other == (0u64, 256u64)
+        assert early == .Nothing && start == .Start && again == .Nothing
+        assert ring == .Ring(1) && nowhere == .Nothing
+        assert features == AGREED
+    }
+}
+
+test "mmio: no agreement on features that we did not offer, or without version 1" {
+    provide { Memory, Lines.Loose, std.sys.Stdio.Null } {
+        let d = driver(8)
+        let v = some_device(d.ram)
+        let ok = true
+        for bad in [0x204u64, 0x1_0000_0001, 0x4_1_0000_0000, 0xFFFF_FFFF_FFFF_FFFF, 0] {
+            v.agree(bad)
+            if v.read(0x70, 4) != 3 { ok = false }
+            // Then nothing starts, and no queue opens.
+            v.set_queue(1, d.place())
+            if v.read(0x44, 4) != 0 || v.set(0x70, 15) != .Nothing { ok = false }
+        }
+        v.agree(AGREED)
+        // Too late to change them.
+        let _ = v.set(0x20, 0)
+        let kept = v.features()
+        v.drop()
+        assert ok && kept == AGREED
+    }
+}
+
+test "mmio: the line is up until the guest has seen every reason" {
+    let sum: Shared<Atomic<u64>> = Shared.new_atomic(0)
+    let seen: Vec<u64> = []
+    let level: Vec<u64> = []
+    provide { Memory, Lines.Watched(sum.share()), std.sys.Stdio.Null } {
+        let v = some_device(some_ram())
+        seen.push(v.read(0x60, 4))
+        v.raise(QUEUES)
+        v.raise(CONFIG)
+        seen.push(v.read(0x60, 4))
+        level.push(so_far(sum))
+        let _ = v.set(0x64, 1)
+        seen.push(v.read(0x60, 4))
+        level.push(so_far(sum))
+        let _ = v.set(0x64, 0xFFFF_FFFF)
+        let _ = v.set(0x64, 0xFFFF_FFFF)
+        seen.push(v.read(0x60, 4))
+        level.push(so_far(sum))
+        v.raise(QUEUES)
+        level.push(so_far(sum))
+        let _ = v.set(0x70, 0)
+        let _ = v.set(0x70, 0)
+        seen.push(v.read(0x60, 4))
+        level.push(so_far(sum))
+        v.drop()
+    }
+    Shared.release_atomic(move sum)
+    assert seen == [0u64, 3, 2, 0, 0]
+    assert level == [1001u64, 1001, 1, 1002, 2]
+}
+
+test "mmio: a reset in the middle of a request closes everything" {
+    provide { Memory, Lines.Loose, std.sys.Stdio.Null } {
+        let d = driver(8)
+        let v = some_device(d.ram)
+        v.agree(AGREED)
+        v.set_queue(1, d.place())
+        let _ = v.set(0x70, 15)
+        d.describe(DESCRIPTORS, 0, DATA, 1, 0, 0) ?? ()
+        d.send(0) ?? ()
+        d.send(0) ?? ()
+        let r = Request {}
+        let took = v.queue(1).with { mut q => q.next(mut r) ?? false }
+        let reset = v.set(0x70, 0)
+        // The device comes back from its work.
+        let after = v.queue(1).with { mut q =>
+            q.hand_back(r, 1) ?? ()
+            (q.publish() ?? true, q.next(mut r) ?? true, q.rest() ?? true)
+        }
+        let used = d.ram.load32(USED) ?? 9
+        let state = [v.read(0x70, 4), v.read(0x44, 4), v.features()]
+        // Its old places are forgotten too.
+        v.agree(AGREED)
+        let _ = v.set(0x30, 1)
+        let _ = v.set(0x44, 1)
+        let empty = v.read(0x44, 4)
+        let broken = v.read(0x70, 4)
+        // And a new start works.
+        v.agree(AGREED)
+        v.set_queue(1, d.place())
+        let start = v.set(0x70, 15)
+        let first = v.queue(1).with { mut q => q.next(mut r) ?? false }
+        v.drop()
+        assert took && reset == .Reset
+        assert after == (false, false, false) && used == 0
+        assert state == [0u64, 0, 0]
+        assert empty == 0 && broken == 75
+        assert start == .Start && first
+    }
+}
+
+test "mmio: a queue that cannot be asks for a reset" {
+    provide { Memory, Lines.Loose, std.sys.Stdio.Null } {
+        let d = driver(8)
+        let v = some_device(d.ram)
+        let good = d.place()
+        let ok = true
+        for bad in [
+            Place { size: 16, ..good }, Place { size: 0, ..good }, Place { size: 7, ..good }, Place { size: 0xFFFF_FFFF, ..good },
+            Place { descriptors: 0, ..good }, Place { available: std.u64.MAX, ..good }, Place { used: BASE + SIZE, ..good }, Place { used: USED + 2, ..good },
+        ] {
+            v.agree(AGREED)
+            v.set_queue(1, bad)
+            if v.read(0x44, 4) != 0 || v.read(0x70, 4) != 75 || v.read(0x60, 4) != 2 { ok = false }
+            let _ = v.set(0x70, 0)
+            if v.read(0x70, 4) != 0 || v.read(0x60, 4) != 0 { ok = false }
+        }
+        // An open one stays where it is.
+        v.agree(AGREED)
+        v.set_queue(1, good)
+        v.set_queue(1, Place { descriptors: 0, ..good })
+        let kept = (v.read(0x44, 4), v.read(0x70, 4))
+        let _ = v.set(0x44, 0)
+        let closed = v.read(0x44, 4)
+        v.drop()
+        assert ok && kept == (1u64, 11u64) && closed == 0
+    }
+}
+
+test "mmio: the configuration is read whole, or as 0" {
+    provide { Memory, Lines.Loose, std.sys.Stdio.Null } {
+        let v = some_device(some_ram())
+        let got = [v.read(0x100, 8), v.read(0x104, 4), v.read(0x109, 1), v.read(0x102, 8), v.read(0x103, 8), v.read(0x10A, 1), v.read(0x1FF, 8)]
+        let _ = v.write(0x100, 8, 99)
+        let kept = v.read(0x100, 1)
+        v.drop()
+        assert got == [0x0807_0605_0403_0201u64, 0x0807_0605, 10, 0x0A09_0807_0605_0403, 0, 0, 0]
+        assert kept == 1
+    }
+}
+
+test "mmio: any write to any register, in any order" (seed: u64) {
+    provide { Memory, Lines.Loose, std.sys.Stdio.Null } {
+        let d = driver(8)
+        let v = some_device(d.ram)
+        let x = seed * 104729 + 1
+        let r = Request {}
+        let good = d.place()
+        for _ in 0..20000 {
+            let at = (scramble(mut x) % 0x90) * 4
+            let value = match (x >> 40) % 6 { 0 => x, 1 => (x >> 8) % 4, 2 => good.descriptors, 3 => good.available, 4 => good.used, _ => (x >> 8) % 256 }
+            if x % 50 == 0 { v.agree(AGREED); v.set_queue((x >> 9) % 2, good) }
+            match v.write(at, if x % 31 == 0 { 8 } else { 4 }, value) {
+                .Ring(i) => {
+                    try {
+                        v.queue(i).with { mut q =>
+                            for _ in 0..4 { if q.next(mut r)? { q.hand_back(r, 0)? } }
+                            if q.publish()? { v.raise(QUEUES) }
+                            let _ = q.rest()?
+                        }
+                    } catch { Broken { why } => v.complain(why) }
+                },
+                _ => {},
+            }
+            let _ = v.read(at, 1 << ((x >> 50) % 4))
+            if x % 7 == 0 { d.ram.store32(BASE + (x >> 20) % 0x9000 & ~3, x.to_u32()) ?? () }
+        }
+        let _ = v.set(0x70, 0)
+        let status = v.read(0x70, 4)
+        v.drop()
+        assert status == 0
+    }
+}

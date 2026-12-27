@@ -1,0 +1,239 @@
+/// The registers of a virtio device at an address in memory, version 2: [virtio 1.2] 4.2.
+/// They are the same for all devices. What makes a device its own is its Kind, and what
+/// it does when write() answers an Event.
+///
+/// The guest may write any register at any time, in any order and from several CPUs. Three
+/// locks, always taken in this order: registers, queue, line. A device holds the lock of a
+/// queue while it works on its requests, so a reset waits for that, and afterwards nobody
+/// touches the RAM that the guest had lent.
+namespace hv
+
+/// Interrupts to the guest. A level: the line stays up until the guest has seen the reason.
+pub shareable service Lines {
+    fn set(spi: u32, up: bool);
+}
+
+pub struct Kind {
+    /// [virtio 1.2] 5: 1 is a network card, 2 a disk, 4 entropy, 5 a balloon, 19 a socket.
+    pub id: u32
+    /// Its own. Those of the queues are added.
+    pub features: u64 = 0
+    /// What the guest reads as its configuration, little endian.
+    pub config: Vec<u8> = []
+    /// The most places that each queue may have, powers of two.
+    pub queues: Vec<u32>
+}
+
+/// What the device has to do after a write to its registers.
+@derive(Copy, Eq)
+pub enum Event {
+    Nothing
+    /// The guest is ready. Before this, no device may send anything of its own.
+    Start
+    /// There may be requests in this queue.
+    Ring { queue: u64 }
+    /// All queues are closed and forgotten.
+    Reset
+}
+
+/// Reasons for an interrupt: queues have moved on, the configuration changed.
+pub const QUEUES: u32 = 1
+pub const CONFIG: u32 = 2
+
+const VERSION_1: u64 = 0x1_0000_0000
+/// Bits of the status.
+const DRIVER_OK: u32 = 4
+const FEATURES_OK: u32 = 8
+const NEEDS_RESET: u32 = 64
+
+priv struct Registers {
+    status: u32 = 0
+    /// Which half of the features the guest reads and writes.
+    offered_half: u32 = 0
+    accepted_half: u32 = 0
+    accepted: u64 = 0
+    queue: u32 = 0
+    places: Vec<Place>
+}
+
+priv struct Line {
+    reasons: u32 = 0
+    broken: bool = false
+    /// A guest may break its queues all day, so say so only once.
+    said: bool = false
+}
+
+pub linear struct Virtio {
+    priv ram: Ram
+    priv kind: Kind
+    priv spi: u32
+    priv registers: Mutex<Registers>
+    priv queues: Vec<Mutex<Queue>>
+    priv line: Mutex<Line>
+}
+
+pub fn Virtio.new(ram: Ram, move kind: Kind, spi: u32) -> Virtio {
+    let queues: Vec<Mutex<Queue>> = Vec.new_linear<Mutex<Queue>>()
+    for _ in kind.queues { queues.push_linear(Mutex.new(Queue.closed(ram))) }
+    let places = Vec.filled(kind.queues.len(), Place {})
+    kind.features |= VERSION_1 | INDIRECT | EVENT_INDEX
+    Virtio { ram, kind, spi, registers: Mutex.new(Registers { places }), queues, line: Mutex.new(Line {}) }
+}
+
+pub fn Virtio.drop(move v: Virtio) {
+    let Virtio { ram, kind, spi, registers, queues, line } = move v
+    let _ = Mutex.into_inner(move registers)
+    let _ = Mutex.into_inner(move line)
+    Vec.drain_with(move queues) { move q => let _ = Mutex.into_inner(move q) }
+}
+
+pub fn Virtio.ram(v: Virtio) -> Ram { v.ram }
+
+/// What the guest and we have agreed on. Good from Start until Reset.
+pub fn Virtio.features(v: Virtio) -> u64 { v.registers.with { mut r => r.accepted } }
+
+/// A queue, for whoever holds its lock. It has no requests until the guest has set it up.
+/// If it breaks, say so with complain().
+pub fn Virtio.queue(v: Virtio, i: u64) -> view Mutex<Queue> { v.queues[i] }
+
+/// Interrupts the guest, for QUEUES or CONFIG. From any thread.
+pub fn Virtio.raise(v: Virtio, reason: u32) needs { Lines } {
+    v.line.with { mut l =>
+        if l.reasons == 0 { Lines.set(v.spi, true) }
+        l.reasons |= reason
+    }
+}
+
+/// Tells the guest that the device is of no use until it resets it.
+pub fn Virtio.complain(v: Virtio, why: str) needs { Lines, std.sys.Stdio } {
+    let first = v.line.with { mut l =>
+        let first = !l.said
+        l.said = true
+        l.broken = true
+        first
+    }
+    if first { std.sys.Stdio.eprintln("boxcrane-vm: virtio device ${v.kind.id}: $why") }
+    v.raise(CONFIG)
+}
+
+/// `n` is how many bytes the guest reads. It gets 0 for what does not exist.
+pub fn Virtio.read(v: Virtio, at: u64, n: u64) -> u64 needs { Lines } {
+    if at >= 0x100 {
+        // Only as Linux reads it, so nothing here can be split or half outside.
+        let from = at - 0x100
+        let value: u64 = 0
+        if from + n <= v.kind.config.len() { for i in 0..n { value |= v.kind.config[from + i].to_u64() << (8 * i) } }
+        return value
+    }
+    if n != 4 { return 0 }
+    match at {
+        0x000 => 0x7472_6976, // "virt"
+        0x004 => 2,
+        0x008 => v.kind.id.to_u64(),
+        0x00C => 0x5258_4342, // "BCXR"
+        0x060 => v.line.with { mut l => l.reasons.to_u64() },
+        0x070 => {
+            let status = v.registers.with { mut r => r.status }
+            if v.line.with({ mut l => l.broken }) { status |= NEEDS_RESET }
+            status.to_u64()
+        },
+        // There is no shared memory: a length of -1.
+        0x0B0 | 0x0B4 | 0x0B8 | 0x0BC => 0xFFFF_FFFF,
+        // 0x0FC, the generation of the configuration, stays 0 as that never changes.
+        _ => v.registers.with { mut r => match at {
+            0x010 => half(v.kind.features, r.offered_half),
+            0x034 => if r.queue < v.kind.queues.len() { v.kind.queues[r.queue].to_u64() } else { 0 },
+            0x044 => if r.queue < v.queues.len() && v.queues[r.queue].with({ mut q => q.is_open() }) { 1 } else { 0 },
+            _ => 0,
+        } },
+    }
+}
+
+/// What the guest writes that makes no sense is ignored, as a real device would.
+pub fn Virtio.write(v: Virtio, at: u64, n: u64, value: u64) -> Event needs { Lines, std.sys.Stdio } {
+    if n != 4 { return .Nothing }
+    let word = value.to_u32()
+    match at {
+        // The two of every request come first. They do not wait for the registers.
+        0x050 => if word < v.queues.len() { return .Ring { queue: word.to_u64() } },
+        0x064 => v.line.with { mut l =>
+            let before = l.reasons
+            l.reasons &= ~word
+            if before != 0 && l.reasons == 0 { Lines.set(v.spi, false) }
+        },
+        _ => return v.registers.with { mut r => v.configure(mut r, at, word) },
+    }
+    .Nothing
+}
+
+priv fn Virtio.configure(v: Virtio, mut r: Registers, at: u64, word: u32) -> Event needs { Lines, std.sys.Stdio } {
+    match at {
+        0x014 => r.offered_half = word,
+        0x024 => r.accepted_half = word,
+        0x020 => if (r.status & FEATURES_OK) == 0 { set_half(mut r.accepted, r.accepted_half, word) },
+        0x030 => r.queue = word,
+        0x070 => return v.enter(mut r, word),
+        _ => if r.queue < v.queues.len() {
+            let p = r.places[r.queue]
+            match at {
+                0x038 => p.size = word,
+                0x044 => v.set_up(r, r.queue.to_u64(), word == 1),
+                0x080 => set_half(mut p.descriptors, 0, word),
+                0x084 => set_half(mut p.descriptors, 1, word),
+                0x090 => set_half(mut p.available, 0, word),
+                0x094 => set_half(mut p.available, 1, word),
+                0x0A0 => set_half(mut p.used, 0, word),
+                0x0A4 => set_half(mut p.used, 1, word),
+                _ => {},
+            }
+            r.places[r.queue] = p
+        },
+    }
+    .Nothing
+}
+
+/// The guest writes how far it has come, or 0 to begin again.
+priv fn Virtio.enter(v: Virtio, mut r: Registers, status: u32) -> Event needs { Lines, std.sys.Stdio } {
+    if status == 0 {
+        for i in 0..v.queues.len() { v.queues[i].with { mut q => q.close() } }
+        r = Registers { places: Vec.filled(v.queues.len(), Place {}) }
+        v.line.with { mut l =>
+            if l.reasons != 0 { Lines.set(v.spi, false) }
+            l.reasons = 0
+            l.broken = false
+        }
+        return .Reset
+    }
+    // Without this bit in the answer, the guest knows that we do not agree.
+    let agreed = (r.accepted & ~v.kind.features) == 0 && (r.accepted & VERSION_1) != 0
+    let now = if agreed { status } else { status & ~FEATURES_OK }
+    let starts = (now & DRIVER_OK) != 0 && (now & FEATURES_OK) != 0 && (r.status & DRIVER_OK) == 0
+    r.status = now & 0xFF & ~NEEDS_RESET
+    if starts { .Start } else { .Nothing }
+}
+
+/// An open queue keeps what it was opened with, whatever is written to the registers.
+priv fn Virtio.set_up(v: Virtio, r: Registers, i: u64, open: bool) needs { Lines, std.sys.Stdio } {
+    if open && (r.status & FEATURES_OK) == 0 { return }
+    try {
+        v.queues[i].with { mut q =>
+            if !open { q.close(); return }
+            if q.is_open() { return }
+            let place = r.places[i]
+            if place.size > v.kind.queues[i] { fail Broken { why: "a queue of ${place.size} places" } }
+            q = Queue.open(v.ram, place, r.accepted)?
+        }
+    } catch { Broken { why } => v.complain("queue $i: $why") }
+}
+
+priv fn half(value: u64, which: u32) -> u64 {
+    if which > 1 { return 0 }
+    (value >> (32 * which)) & 0xFFFF_FFFF
+}
+
+priv fn set_half(mut value: u64, which: u32, word: u32) {
+    if which > 1 { return }
+    let shift = 32 * which
+    let low: u64 = 0xFFFF_FFFF
+    value = (value & ~(low << shift)) | (word.to_u64() << shift)
+}
