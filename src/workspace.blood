@@ -1,0 +1,393 @@
+/// Shared-VM multi-agent workspaces (`bx ws`). Multiple agents share one
+/// running Linux VM (one kernel, one page cache, one pnpm/cargo/uv store, and
+/// one Docker daemon) while keeping each workspace's files, Git snapshot,
+/// TMPDIR, optional `/tmp` mount namespace, and tmux session isolated.
+namespace boxcrane
+
+pub fn ws_help() -> str {
+    "Usage: bx ws COMMAND\n\n  list VM [--json]                      list workspaces inside a running VM\n  create VM WS                          create an empty workspace in ~/workspaces/WS\n  import VM WS DIR                      copy Git HEAD into ~/workspaces/WS\n  fork VM SRC DST                       instant in-VM clone (0 extra VM RAM)\n  exec VM WS [--isolated] -- CMD...     run a command in ~/workspaces/WS\n  run VM WS [--isolated] -- CMD...      alias for exec\n  shell VM WS                           open or reattach tmux session ws-WS\n  agent VM WS                           start or reattach Codex in tmux session ws-WS\n  diff VM WS                            export a Git patch against boxcrane-base\n  rm VM WS --yes                        delete a workspace and its temp directory\n\nShared caches (~/.local/share/pnpm, ~/.cargo, ~/.cache, Docker) stay shared\nacross workspaces in the same VM. Use --isolated for a private /tmp mount\nnamespace via unshare.\n"
+}
+
+pub fn valid_ws_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 48 || name.byte(0) == '-' { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false }
+    }
+    true
+}
+
+priv fn ws_quote(text: str) -> str {
+    "'${text.replace("'", "'\\''")}'"
+}
+
+const WS_LIST_SCRIPT: str = """
+set -eu
+json="$$1"
+root="$$HOME/workspaces"
+if [ "$$json" = "1" ]; then
+  printf '['
+  first=1
+  if [ -d "$$root" ]; then
+    for d in "$$root"/*; do
+      [ -d "$$d" ] || continue
+      name=$$(basename "$$d")
+      case "$$name" in .*) continue ;; esac
+      dirty=false
+      commits=0
+      if [ -d "$$d/.git" ]; then
+        if [ -n "$$(git -C "$$d" status --porcelain 2>/dev/null || true)" ]; then dirty=true; fi
+        commits=$$(git -C "$$d" rev-list --count boxcrane-base..HEAD 2>/dev/null || echo 0)
+      fi
+      if [ "$$first" -eq 0 ]; then printf ','; fi
+      first=0
+      printf '{"name":"%s","dirty":%s,"commits":%s}' "$$name" "$$dirty" "$$commits"
+    done
+  fi
+  printf ']\n'
+else
+  found=0
+  if [ -d "$$root" ]; then
+    for d in "$$root"/*; do
+      [ -d "$$d" ] || continue
+      name=$$(basename "$$d")
+      case "$$name" in .*) continue ;; esac
+      found=1
+      state="clean"
+      commits=0
+      if [ -d "$$d/.git" ]; then
+        if [ -n "$$(git -C "$$d" status --porcelain 2>/dev/null || true)" ]; then state="dirty"; fi
+        commits=$$(git -C "$$d" rev-list --count boxcrane-base..HEAD 2>/dev/null || echo 0)
+      else
+        state="plain"
+      fi
+      printf '%s  %s  +%s commits\n' "$$name" "$$state" "$$commits"
+    done
+  fi
+  if [ "$$found" -eq 0 ]; then
+    echo 'No workspaces yet. Create one with: bx ws import VM NAME DIR'
+  fi
+fi
+"""
+
+const WS_CREATE_SCRIPT: str = """
+set -eu
+ws="$$1"
+root="$$HOME/workspaces"
+dst="$$root/$$ws"
+tmp="$$root/.tmp/$$ws"
+if [ -e "$$dst" ] || [ -L "$$dst" ]; then
+  echo "Workspace $$ws already exists." >&2
+  exit 1
+fi
+mkdir -p "$$root" "$$tmp"
+stage=$$(mktemp -d "$$root/.create.XXXXXXXX")
+trap 'rm -rf -- "$$stage"' EXIT
+(
+  cd "$$stage"
+  git init -q -b main
+  git config user.email agent@localhost
+  git config user.name 'Boxcrane Agent'
+  git commit --allow-empty -qm 'Empty workspace'
+  git tag boxcrane-base
+)
+mv -Tn -- "$$stage" "$$dst"
+echo "Created workspace $$ws at ~/workspaces/$$ws"
+"""
+
+const WS_IMPORT_SCRIPT: str = """
+set -eu
+ws="$$1"
+root="$$HOME/workspaces"
+dst="$$root/$$ws"
+tmp="$$root/.tmp/$$ws"
+if [ -e "$$dst" ] || [ -L "$$dst" ]; then
+  echo "Workspace $$ws already exists." >&2
+  exit 1
+fi
+mkdir -p "$$root" "$$tmp"
+stage=$$(mktemp -d "$$root/.import.XXXXXXXX")
+trap 'rm -rf -- "$$stage"' EXIT
+tar -xzf - --no-same-owner -C "$$stage"
+(
+  cd "$$stage"
+  git init -q -b main
+  git config user.email agent@localhost
+  git config user.name 'Boxcrane Agent'
+  git add -f --all
+  git commit --allow-empty -qm 'Imported snapshot'
+  git tag boxcrane-base
+)
+mv -Tn -- "$$stage" "$$dst"
+test ! -d "$$stage"
+echo "Imported HEAD into ~/workspaces/$$ws"
+"""
+
+const WS_IMPORT_PIPE: str = """
+set -eo pipefail
+dir="$$1"
+shift
+/usr/bin/git -C "$$dir" archive --format=tar.gz -1 HEAD | "$$@"
+"""
+
+const WS_FORK_SCRIPT: str = """
+set -eu
+src_name="$$1"
+dst_name="$$2"
+root="$$HOME/workspaces"
+src="$$root/$$src_name"
+dst="$$root/$$dst_name"
+tmp="$$root/.tmp/$$dst_name"
+if [ ! -d "$$src" ]; then
+  echo "No workspace named $$src_name." >&2
+  exit 1
+fi
+if [ -e "$$dst" ] || [ -L "$$dst" ]; then
+  echo "Workspace $$dst_name already exists." >&2
+  exit 1
+fi
+mkdir -p "$$root" "$$tmp"
+stage=$$(mktemp -d "$$root/.fork.XXXXXXXX")
+trap 'rm -rf -- "$$stage"' EXIT
+rmdir "$$stage"
+cp -a --reflink=auto "$$src" "$$stage"
+mv -Tn -- "$$stage" "$$dst"
+echo "Forked $$src_name -> $$dst_name at ~/workspaces/$$dst_name"
+"""
+
+const WS_DIFF_SCRIPT: str = """
+set -eu
+ws="$$1"
+dst="$$HOME/workspaces/$$ws"
+if [ ! -d "$$dst" ]; then
+  echo "No workspace named $$ws." >&2
+  exit 1
+fi
+cd "$$dst"
+stage=$$(mktemp -d)
+trap 'rm -rf -- "$$stage"' EXIT
+export GIT_INDEX_FILE="$$stage/index"
+if [ -f .git/index ] && cp -p .git/index "$$GIT_INDEX_FILE" && git reset --mixed -q HEAD 2>/dev/null; then
+  :
+else
+  rm -f "$$GIT_INDEX_FILE"
+  git read-tree HEAD
+fi
+git add --all
+git diff --cached --binary --no-ext-diff --no-textconv boxcrane-base
+"""
+
+const WS_RM_SCRIPT: str = """
+set -eu
+ws="$$1"
+root="$$HOME/workspaces"
+dst="$$root/$$ws"
+tmp="$$root/.tmp/$$ws"
+if [ ! -e "$$dst" ] && [ ! -e "$$tmp" ]; then
+  echo "No workspace named $$ws." >&2
+  exit 1
+fi
+if command -v tmux >/dev/null 2>&1; then
+  tmux kill-session -t "ws-$$ws" 2>/dev/null || true
+fi
+rm -rf -- "$$dst" "$$tmp"
+echo "Removed workspace $$ws."
+"""
+
+const WS_EXEC_SCRIPT: str = """
+set -eu
+ws="$$1"
+isolated="$$2"
+shift 2
+dst="$$HOME/workspaces/$$ws"
+tmp="$$HOME/workspaces/.tmp/$$ws"
+if [ ! -d "$$dst" ]; then
+  echo "No workspace named $$ws. Create one with: bx ws import VM $$ws DIR" >&2
+  exit 1
+fi
+mkdir -p "$$tmp"
+export TMPDIR="$$tmp"
+export BOXCRANE_WORKSPACE="$$ws"
+cd "$$dst"
+if [ "$$isolated" = "1" ]; then
+  exec unshare --user --map-root-user --mount -- /bin/sh -c 'mount --bind "$$1" /tmp && shift && exec "$$@"' _ "$$tmp" "$$@"
+fi
+exec "$$@"
+"""
+
+const WS_TTY_SCRIPT: str = """
+set -eu
+ws="$$1"
+mode="$$2"
+dst="$$HOME/workspaces/$$ws"
+tmp="$$HOME/workspaces/.tmp/$$ws"
+if [ ! -d "$$dst" ]; then
+  echo "No workspace named $$ws. Create one with: bx ws import VM $$ws DIR" >&2
+  exit 1
+fi
+mkdir -p "$$tmp"
+export TMPDIR="$$tmp"
+export BOXCRANE_WORKSPACE="$$ws"
+cd "$$dst"
+if [ "$$mode" = "agent" ]; then
+  exec tmux new-session -A -s "ws-$$ws" -c "$$dst" -e "TMPDIR=$$tmp" -e "BOXCRANE_WORKSPACE=$$ws" codex
+fi
+exec tmux new-session -A -s "ws-$$ws" -c "$$dst" -e "TMPDIR=$$tmp" -e "BOXCRANE_WORKSPACE=$$ws"
+"""
+
+/// Parsed `bx ws` command plan.
+pub struct WsPlan {
+    pub vm: str
+    pub needs_tty: bool = false
+    pub import_dir: str = ""
+    pub guest_args: Vec<str> = []
+}
+
+/// Parses `bx ws` arguments (after `ws`) into a validated guest command plan.
+pub fn parse_ws(args: Vec<str>) -> WsPlan fails { Failure } {
+    if args.is_empty() { fail invalid("missing ws command", "See: bx ws --help") }
+    let action = args[0].clone()
+    match action {
+        "list" => {
+            let json = args.len() == 3 && args[2] == "--json"
+            if args.len() < 2 || args.len() > 3 || (args.len() == 3 && !json) {
+                fail invalid("usage: bx ws list VM [--json]")
+            }
+            if !valid_ws_name(args[1]) { fail invalid("supply a lowercase machine name") }
+            WsPlan {
+                vm: args[1].clone(),
+                guest_args: ["/bin/sh", "-c", WS_LIST_SCRIPT.clone(), "boxcrane", if json { "1" } else { "0" }],
+            }
+        },
+        "create" => {
+            if args.len() != 3 { fail invalid("usage: bx ws create VM WS") }
+            if !valid_ws_name(args[1]) { fail invalid("supply a lowercase machine name") }
+            if !valid_ws_name(args[2]) { fail invalid("workspace name must be 1–48 lowercase letters, numbers or hyphens") }
+            WsPlan {
+                vm: args[1].clone(),
+                guest_args: ["/bin/sh", "-c", WS_CREATE_SCRIPT.clone(), "boxcrane", args[2].clone()],
+            }
+        },
+        "import" => {
+            if args.len() != 4 { fail invalid("usage: bx ws import VM WS DIR") }
+            if !valid_ws_name(args[1]) { fail invalid("supply a lowercase machine name") }
+            if !valid_ws_name(args[2]) { fail invalid("workspace name must be 1–48 lowercase letters, numbers or hyphens") }
+            if args[3].is_empty() { fail invalid("DIR must not be empty") }
+            WsPlan {
+                vm: args[1].clone(),
+                import_dir: args[3].clone(),
+                guest_args: ["/bin/sh", "-c", WS_IMPORT_SCRIPT.clone(), "boxcrane", args[2].clone()],
+            }
+        },
+        "fork" => {
+            if args.len() != 4 { fail invalid("usage: bx ws fork VM SRC DST") }
+            if !valid_ws_name(args[1]) { fail invalid("supply a lowercase machine name") }
+            if !valid_ws_name(args[2]) || !valid_ws_name(args[3]) {
+                fail invalid("workspace names must be 1–48 lowercase letters, numbers or hyphens")
+            }
+            if args[2] == args[3] { fail invalid("source and destination workspace must differ") }
+            WsPlan {
+                vm: args[1].clone(),
+                guest_args: ["/bin/sh", "-c", WS_FORK_SCRIPT.clone(), "boxcrane", args[2].clone(), args[3].clone()],
+            }
+        },
+        "diff" => {
+            if args.len() != 3 { fail invalid("usage: bx ws diff VM WS") }
+            if !valid_ws_name(args[1]) { fail invalid("supply a lowercase machine name") }
+            if !valid_ws_name(args[2]) { fail invalid("workspace name must be 1–48 lowercase letters, numbers or hyphens") }
+            WsPlan {
+                vm: args[1].clone(),
+                guest_args: ["/bin/sh", "-c", WS_DIFF_SCRIPT.clone(), "boxcrane", args[2].clone()],
+            }
+        },
+        "rm" => {
+            if args.len() != 4 || args[3] != "--yes" {
+                fail invalid("use bx ws rm VM WS --yes to delete a workspace")
+            }
+            if !valid_ws_name(args[1]) { fail invalid("supply a lowercase machine name") }
+            if !valid_ws_name(args[2]) { fail invalid("workspace name must be 1–48 lowercase letters, numbers or hyphens") }
+            WsPlan {
+                vm: args[1].clone(),
+                guest_args: ["/bin/sh", "-c", WS_RM_SCRIPT.clone(), "boxcrane", args[2].clone()],
+            }
+        },
+        "shell" | "agent" => {
+            if args.len() != 3 { fail invalid("usage: bx ws $action VM WS") }
+            if !valid_ws_name(args[1]) { fail invalid("supply a lowercase machine name") }
+            if !valid_ws_name(args[2]) { fail invalid("workspace name must be 1–48 lowercase letters, numbers or hyphens") }
+            WsPlan {
+                vm: args[1].clone(),
+                needs_tty: true,
+                guest_args: ["/bin/sh", "-c", WS_TTY_SCRIPT.clone(), "boxcrane", args[2].clone(), action],
+            }
+        },
+        "exec" | "run" => {
+            if args.len() < 5 { fail invalid("usage: bx ws $action VM WS [--isolated] -- CMD...") }
+            if !valid_ws_name(args[1]) { fail invalid("supply a lowercase machine name") }
+            if !valid_ws_name(args[2]) { fail invalid("workspace name must be 1–48 lowercase letters, numbers or hyphens") }
+            let isolated = false
+            let idx: u64 = 3
+            while idx < args.len() && args[idx] != "--" {
+                if args[idx] == "--isolated" {
+                    isolated = true
+                    idx += 1
+                } else {
+                    fail invalid("unknown option ${args[idx]} before --", "See: bx ws --help")
+                }
+            }
+            if idx >= args.len() || args[idx] != "--" || idx + 1 >= args.len() {
+                fail invalid("usage: bx ws $action VM WS [--isolated] -- CMD...")
+            }
+            let guest: Vec<str> = ["/bin/sh", "-c", WS_EXEC_SCRIPT.clone(), "boxcrane", args[2].clone(), if isolated { "1" } else { "0" }]
+            for j in (idx + 1)..args.len() { guest.push(args[j].clone()) }
+            WsPlan { vm: args[1].clone(), guest_args: move guest }
+        },
+        _ => fail invalid("unknown ws command \"$action\"", "See: bx ws --help"),
+    }
+}
+
+/// Builds the local host argv to execute a parsed `WsPlan` using `vm_bin`
+/// (`boxcrane-vm`) or `ssh_config` (for interactive TTY sessions).
+pub fn build_ws_argv(plan: WsPlan, vm_bin: str, ssh_config: str) -> Vec<str> {
+    if plan.needs_tty {
+        let line = "exec"
+        for a in plan.guest_args { line.push(" ${ws_quote(a)}") }
+        return ["/usr/bin/ssh", "-F", ssh_config.clone(), "-tt", plan.vm.clone(), move line]
+    }
+    if !plan.import_dir.is_empty() {
+        let out: Vec<str> = ["/bin/bash", "-c", WS_IMPORT_PIPE.clone(), "boxcrane", plan.import_dir.clone(), vm_bin.clone(), "--machine", "exec", plan.vm.clone(), "--"]
+        for a in plan.guest_args { out.push(a.clone()) }
+        return out
+    }
+    let out: Vec<str> = [vm_bin.clone(), "--machine", "exec", plan.vm.clone(), "--"]
+    for a in plan.guest_args { out.push(a.clone()) }
+    out
+}
+
+/// Runs a `bx ws ...` command against a local Boxcrane VM.
+pub fn run_ws(args: Vec<str>, vm_bin: str) -> u8 needs { std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Stdio } fails { Failure } {
+    if args.is_empty() || args.len() == 1 && (args[0] == "-h" || args[0] == "--help") {
+        let help = if (std.sys.Env.var("BOXCRANE_BX") ?? "") == "1" { ws_help() } else { ws_help().replace("bx ws", "boxcrane machine ws") }
+        say(help)?
+        return 0
+    }
+    let plan = parse_ws(args)?
+    let ssh_config = ""
+    if plan.needs_tty {
+        let cmd = std.sys.command(vm_bin.clone())
+        cmd.args = ["--machine", "config", plan.vm.clone()]
+        let r = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => fail failed("cannot launch $vm_bin")
+        }
+        if !(r.status is .Code { code: 0 }) {
+            let msg = r.stderr.trim()
+            fail failed(if msg.is_empty() { "${plan.vm} is not running" } else { msg })
+        }
+        ssh_config = r.stdout.trim()
+    }
+    let argv = build_ws_argv(plan, vm_bin, ssh_config)
+    let program = argv[0].clone()
+    let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_DFL)
+    let _ = try std.sys.exec_replace(program, argv, std.sys.Env.snapshot())
+    fail failed("cannot start $program")
+}
