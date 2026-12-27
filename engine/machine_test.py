@@ -264,6 +264,28 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
         one, three = (statistics.median(took[n]) * 1000 for n in (1, 3))
         self.assertLess(three, one + 20, f"one write {one:.1f} ms, three writes {three:.1f} ms")
 
+    def test_guest_cannot_use_forwarder(self):
+        """The forwarder in Linux runs as root and serves only the Mac. With Boxcrane's kernel no
+        program of the VM can reach it anyway. A kernel with CONFIG_VSOCKETS_LOOPBACK tests the check."""
+        self.machine("start", "dev", "--cpus", "1", "--memory", "512")
+        call = """import socket
+for cid in (1, 2, 3, 0xffffffff):  # loopback, the Mac, this VM, any
+    for port in (1024, 1025, 1026):
+        s = socket.socket(socket.AF_VSOCK)
+        s.settimeout(3)
+        try:
+            s.connect((cid, port))
+            s.sendall(b"\\1")  # asks for a stream to the SSH server
+            print(cid, port, s.recv(99) or "hung up")
+        except OSError as e:
+            print(cid, port, e.strerror)"""
+        for user in ("agent", "nobody", "root"):
+            lines = self.guest("sudo", "-u", user, "python3", "-c", call).decode().splitlines()
+            self.assertEqual(len(lines), 12, lines)
+            for line in lines:
+                self.assertRegex(line, "hung up|refused|reset|Broken pipe|No such device|unreachable", lines)
+        self.assertEqual(self.guest("echo", "hi"), b"hi\n")
+
     def test_ready_means_ready(self):
         # A start does many things at the same time. It may only return once all are done.
         m = self.machine
