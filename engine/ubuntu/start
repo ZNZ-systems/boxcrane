@@ -53,6 +53,17 @@ Subsystem sftp internal-sftp
 CONFIG
 /usr/sbin/sshd -D -e -f /run/boxcrane/sshd_config </dev/null >/dev/null 2>/var/log/boxcrane-ssh.log &
 sshd=$!
+# SSH and forwarded ports use the VM socket, so a workspace is of use without an
+# address. Wait as long as three requests take, then leave the search to the
+# background. All of it is here because the scripts on older disks never change.
+join_network() {
+  timeout 5 /opt/boxcrane/network </dev/null >/dev/null 2>&1 && return
+  /opt/boxcrane/busybox ip link set eth0 up || true
+  /opt/boxcrane/busybox udhcpc -f -i eth0 -s /opt/boxcrane/lease -t 3 -T 2 -A 5 </dev/null >>/run/dhcp.log 2>&1 &
+  echo 'boxcrane: macOS gave no network address. Shell, exec and forward work. The network comes up by itself once an address is free.' >&2
+}
+join_network &
+network=$!
 # The kernel starts with one CPU because it boots faster that way. Add the others before
 # anything counts them: dockerd does so once, when it starts.
 for cpu in /sys/devices/system/cpu/cpu[1-9]*/online; do
@@ -74,6 +85,8 @@ start_docker() {
       [[ -n $(grep -LE '"RestartPolicy":\{"Name":"(no)?"' "${containers[@]/%/hostconfig.json}" 2>&1) ]]; }; then
     when=now
   fi
+  # Containers that dockerd starts by itself may need the network at once.
+  [[ $when == later ]] || wait "$network"
   # With these settings dockerd must make the socket itself, or keeps containers elsewhere.
   if ! grep -qsE '"(hosts|group|data-root)"' /etc/docker/daemon.json; then
     (exec -a docker-socket /proc/1/exe "$when" "$(type -P dockerd)" -H fd://) </dev/null >>"$docker_log" 2>&1 &
@@ -88,6 +101,7 @@ start_docker() {
   else
     [[ -z $docker_holder ]] || kill -KILL "$docker_holder"
     docker_holder= when=now
+    wait "$network"
     dockerd </dev/null >>"$docker_log" 2>&1 &
     docker_pid=$!
     for i in {1..1500}; do
@@ -108,6 +122,7 @@ if [[ $3 == docker ]]; then
   start_docker
   set -e
 fi
+wait "$network" || true
 for i in {1..250}; do
   [[ -e /run/boxcrane/sshd.pid ]] && break
   sleep .01
