@@ -131,18 +131,24 @@ pub fn theme_named(name: str) -> Theme {
 /// A name's preferred colour. It depends only on the name, so a container usually
 /// looks the same from one day to the next.
 pub fn preferred_slot(name: str) -> u64 {
+    let bs: [u8] = name
     let hash: u32 = 2_166_136_261
-    for i in 0..name.len() { hash = (hash ^ name.byte(i).to_u32()).wrapping_mul(16_777_619) }
+    for i in 0..bs.len() { hash = (hash ^ bs[i].to_u32()).wrapping_mul(16_777_619) }
     (hash ^ (hash >> 15)).to_u64() % 1000 % 10
+}
+
+pub fn slot_of(slots: Map<str, u64>, name: str) -> u64 {
+    if slots.get_view(name) is .Some(slot) { return slot.to_owned() }
+    preferred_slot(name)
 }
 
 /// Gives every name a colour, the next free one when two want the same. Those
 /// already given never change.
 pub fn assign_slots(mut slots: Map<str, u64>, names: Vec<str>) {
     let taken: [u64; 10] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    for name in names { if slots.lookup(name) is .Some(slot) { taken[slot] += 1 } }
+    for name in names { if slots.get_view(name) is .Some(slot) { taken[slot] += 1 } }
     for name in names {
-        if slots.contains(name) { continue }
+        if slots.get_view(name).is_some() { continue }
         let first = preferred_slot(name)
         let best = first
         for i in 0..10u64 {
@@ -160,11 +166,14 @@ pub struct Span {
 }
 
 /// One line of the screen.
+@derive(std.Default)
 pub struct Line { pub spans: Vec<Span> = [] }
 
 pub fn cells(text: str) -> u64 { ui.tokens.str_width_with(text, .Unicode) }
 
 pub fn line(text: str, i: Ink) -> Line { Line { spans: [Span { text: text.clone(), ink: i }] } }
+
+pub fn line_owned(move text: str, i: Ink) -> Line { Line { spans: [Span { text: move text, ink: i }] } }
 
 pub fn Line.add(mut l: Line, text: str, i: Ink) {
     if text.is_empty() { return }
@@ -172,9 +181,30 @@ pub fn Line.add(mut l: Line, text: str, i: Ink) {
     if !l.spans.is_empty() && l.spans[l.spans.len() - 1].ink == i { l.spans[l.spans.len() - 1].text.push(text) } else { l.spans.push(Span { text: text.clone(), ink: i }) }
 }
 
-pub fn Line.gap(mut l: Line, n: u64) { l.add(blanks(n), Ink {}) }
+pub fn Line.add_owned(mut l: Line, move text: str, i: Ink) {
+    if text.is_empty() { return }
+    if !l.spans.is_empty() && l.spans[l.spans.len() - 1].ink == i { l.spans[l.spans.len() - 1].text.push(text) } else { l.spans.push(Span { text: move text, ink: i }) }
+}
 
-pub fn Line.join(mut l: Line, other: Line) { for s in other.spans { l.spans.push(s.clone()) } }
+pub fn Line.gap(mut l: Line, n: u64) {
+    if n == 0 { return }
+    if n <= 256 {
+        let i = Ink {}
+        if !l.spans.is_empty() && l.spans[l.spans.len() - 1].ink == i { l.spans[l.spans.len() - 1].text.push(SPACES_256[0..n]) }
+        else { l.spans.push(Span { text: SPACES_256[0..n], ink: i }) }
+    } else { l.add_owned(blanks(n), Ink {}) }
+}
+
+pub fn Line.join(mut l: Line, other: Line) {
+    if other.spans.is_empty() { return }
+    l.spans.reserve(other.spans.len())
+    for s in other.spans { l.spans.push(s.clone()) }
+}
+
+pub fn Line.join_move(mut l: Line, move other: Line) {
+    if other.spans.is_empty() { return }
+    l.spans.append_move(move other.spans)
+}
 
 pub fn Line.width(l: Line) -> u64 {
     let n: u64 = 0
@@ -188,9 +218,18 @@ pub fn Line.plain(l: Line) -> str {
     out
 }
 
+priv fn Line.exceeds(l: Line, width: u64) -> bool {
+    let n: u64 = 0
+    for s in l.spans {
+        n += cells(s.text)
+        if n > width { return true }
+    }
+    false
+}
+
 /// At most `width` cells of it, with a … where something is missing.
 pub fn Line.cut(l: Line, width: u64) -> Line {
-    if l.width() <= width { return l.clone() }
+    if !l.exceeds(width) { return l.clone() }
     let out = Line {}
     let room = width
     for s in l.spans {
@@ -200,33 +239,48 @@ pub fn Line.cut(l: Line, width: u64) -> Line {
             room -= n
             continue
         }
-        out.add(ui.tokens.fit(s.text, room, .Right), s.ink)
+        out.add_owned(ui.tokens.fit(s.text, room, .Right), s.ink)
         if n == room && cells(s.text) == room { out.spans[out.spans.len() - 1].text = short(s.text, room) }
         break
     }
     out
 }
 
+pub fn Line.cut_move(move l: Line, width: u64) -> Line {
+    if !l.exceeds(width) { return l }
+    l.cut(width)
+}
+
 /// `text` cut to `width` cells, always ending in a …
 priv fn short(text: str, width: u64) -> str {
     if width == 0 { return "" }
-    let out = ""
+    let len = text.len()
+    let at: u64 = 0
     let used: u64 = 0
-    for c in text.chars() {
-        let one = ""
-        std.text.push_char(mut one, c)
-        let n = cells(one)
+    while at < len {
+        let d = std.text.decode_char(text, at)
+        if d.len == 0 { break }
+        let n = ui.tokens.scalar_width(d.c)
         if used + n > width - 1 { break }
-        out.push(one)
+        at += d.len
         used += n
     }
-    out.push("…")
-    out
+    let out = std.bytes.Bytes.with_capacity(at + 3)
+    if at > 0 { out.push_str(text[0..at]) }
+    out.push_str("…")
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Exactly `width` cells of it.
 pub fn Line.fill(l: Line, width: u64) -> Line {
     let out = l.cut(width)
+    let n = out.width()
+    if n < width { out.gap(width - n) }
+    out
+}
+
+pub fn Line.fill_move(move l: Line, width: u64) -> Line {
+    let out = l.cut_move(width)
     let n = out.width()
     if n < width { out.gap(width - n) }
     out
@@ -239,21 +293,56 @@ pub fn Line.on(l: Line, back: Tint, width: u64) -> Line {
     out
 }
 
-pub fn blanks(n: u64) -> str {
-    let out = ""
-    for _ in 0..n { out.push(" ") }
+pub fn Line.on_move(move l: Line, back: Tint, width: u64) -> Line {
+    let out = l.fill_move(width)
+    for s in mut out.spans { if s.ink.back == DEFAULT_TINT { s.ink.back = back } }
     out
+}
+
+const SPACES_256: str = "                                                                                                                                                                                                                                                                "
+
+pub fn blanks(n: u64) -> str {
+    if n == 0 { return "" }
+    if n <= 256 { return SPACES_256[0..n] }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let rem = n
+    while rem >= 256 {
+        out.push_str(SPACES_256)
+        rem -= 256
+    }
+    if rem > 0 { out.push_str(SPACES_256[0..rem]) }
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// `text` with blanks before it, at least `width` cells wide.
 pub fn pad_left(text: str, width: u64) -> str {
     let n = cells(text)
-    if n >= width { text.clone() } else { "${blanks(width - n)}$text" }
+    if n >= width { return text.clone() }
+    let pad = width - n
+    let out = std.bytes.Bytes.with_capacity(pad + text.len())
+    let rem = pad
+    while rem >= 256 {
+        out.push_str(SPACES_256)
+        rem -= 256
+    }
+    if rem > 0 { out.push_str(SPACES_256[0..rem]) }
+    out.push_str(text)
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 pub fn pad_right(text: str, width: u64) -> str {
     let n = cells(text)
-    if n >= width { text.clone() } else { "$text${blanks(width - n)}" }
+    if n >= width { return text.clone() }
+    let pad = width - n
+    let out = std.bytes.Bytes.with_capacity(text.len() + pad)
+    out.push_str(text)
+    let rem = pad
+    while rem >= 256 {
+        out.push_str(SPACES_256)
+        rem -= 256
+    }
+    if rem > 0 { out.push_str(SPACES_256[0..rem]) }
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Two lines at the edges of a row, with one cell free on the right.
@@ -263,37 +352,209 @@ pub fn edges(left: Line, right: Line, width: u64) -> Line {
     let out = left.fill(room)
     out.gap(1)
     out.join(right)
-    out.cut(width)
+    out.cut_move(width)
+}
+
+pub fn edges_move(move left: Line, move right: Line, width: u64) -> Line {
+    let taken = right.width() + 2
+    let room = if width > taken + 4 { width - taken } else { 4 }
+    let out = left.fill_move(room)
+    out.gap(1)
+    out.join_move(move right)
+    out.cut_move(width)
+}
+
+pub fn is_ascii_str(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0..bs.len() { if bs[i] >= 128 { return false } }
+    true
+}
+
+@inline
+pub fn ascii_lower_byte(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// Zero-alloc case-insensitive substring match when `needle_lower` is already lowercased ASCII.
+/// Falls back to `.lower()` only when `needle_ascii` is false or `hay` contains non-ASCII and did not match directly.
+pub fn contains_ci_lower(hay: str, needle_lower: str, needle_ascii: bool) -> bool {
+    if needle_lower.is_empty() { return true }
+    if !needle_ascii { return hay.lower().contains(needle_lower) }
+    let h: [u8] = hay
+    let n: [u8] = needle_lower
+    let nlen = n.len()
+    let hlen = h.len()
+    if nlen > hlen {
+        let hi: u8 = 0
+        for i in 0..hlen { hi = hi | h[i] }
+        return if hi >= 128 { hay.lower().contains(needle_lower) } else { false }
+    }
+    let first = n[0]
+    let mask: u8 = if first >= 'a' && first <= 'z' { 32 } else { 0 }
+    let limit = hlen - nlen + 1
+    let hi: u8 = 0
+    let i: u64 = 0
+    while i < limit {
+        let b = h[i]
+        hi = hi | b
+        if (b | mask) == first {
+            let j: u64 = 1
+            while j < nlen && ascii_lower_byte(h[i + j]) == n[j] { j += 1 }
+            if j == nlen { return true }
+        }
+        i += 1
+    }
+    while i < hlen {
+        hi = hi | h[i]
+        i += 1
+    }
+    if hi >= 128 { hay.lower().contains(needle_lower) } else { false }
+}
+
+/// Zero-alloc case-insensitive substring match for raw `needle`.
+pub fn contains_ci(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let n: [u8] = needle
+    let nlen = n.len()
+    for k in 0..nlen { if n[k] >= 128 { return hay.lower().contains(needle.lower()) } }
+    let h: [u8] = hay
+    let hlen = h.len()
+    if nlen > hlen {
+        for i in 0..hlen { if h[i] >= 128 { return hay.lower().contains(needle.lower()) } }
+        return false
+    }
+    let first = ascii_lower_byte(n[0])
+    let first_up = if first >= 'a' && first <= 'z' { first - 32 } else { first }
+    let limit = hlen - nlen + 1
+    let non_ascii = false
+    let i: u64 = 0
+    while i < limit {
+        let b = h[i]
+        if b >= 128 { non_ascii = true }
+        else if b == first || b == first_up {
+            let j: u64 = 1
+            while j < nlen && ascii_lower_byte(h[i + j]) == ascii_lower_byte(n[j]) { j += 1 }
+            if j == nlen { return true }
+        }
+        i += 1
+    }
+    if !non_ascii {
+        while i < hlen {
+            if h[i] >= 128 { non_ascii = true; break }
+            i += 1
+        }
+    }
+    if non_ascii { hay.lower().contains(needle.lower()) } else { false }
+}
+
+/// Zero-alloc ASCII case-insensitive search from byte offset `from` (precondition: `needle_lower` is non-empty lowercased ASCII).
+pub fn find_ascii_ci_from(hay: str, needle_lower: str, from: u64) -> Option<u64> {
+    let h: [u8] = hay
+    let n: [u8] = needle_lower
+    let nlen = n.len()
+    let hlen = h.len()
+    if nlen == 0 { return .Some(from) }
+    if from > hlen || nlen > hlen - from { return .None }
+    let first = n[0]
+    let first_up = if first >= 'a' && first <= 'z' { first - 32 } else { first }
+    let limit = hlen - nlen + 1
+    let i = from
+    while i < limit {
+        let b = h[i]
+        if b == first || b == first_up {
+            let j: u64 = 1
+            while j < nlen && ascii_lower_byte(h[i + j]) == n[j] { j += 1 }
+            if j == nlen { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_printable_ascii_range(bs: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        let b = bs[i]
+        if b < 32 || b >= 127 { return false }
+        i += 1
+    }
+    true
+}
+
+@inline
+priv fn is_cluster_special(c: u32, cw: u64) -> bool {
+    cw == 0
+        || (c >= 0x1F1E6 && c <= 0x1F1FF)
+        || (c >= 0x1F3FB && c <= 0x1F3FF)
+        || (c >= 0x1100 && c <= 0x11FF)
+        || (c >= 0xA960 && c <= 0xA97F)
+        || (c >= 0xD7B0 && c <= 0xD7FF)
 }
 
 /// Breaks a text at spaces where it can and within a word where it must.
 pub fn wrap(text: str, width: u64) -> Vec<str> {
     let room = std.num.max(width, 1)
-    let out: Vec<str> = []
-    let now = ""
-    for word in text.split(" ") {
-        let rest = word.clone()
-        if !now.is_empty() && cells(now) + 1 + cells(rest) <= room {
-            now.push(" ")
-            now.push(rest)
+    let bs: [u8] = text
+    let len = bs.len()
+    let out: Vec<str> = if len > room { Vec.with_capacity<str>(len / room + 2) } else { [] }
+    let now_start: u64 = 0
+    let now_end: u64 = 0
+    let now_w: u64 = 0
+    let pos: u64 = 0
+    let done = false
+    while !done {
+        let w_start = pos
+        let w_end = std.bytes.find_byte(bs, pos, len, ' ')
+        if w_end < len { pos = w_end + 1 } else { done = true }
+        let ascii = is_printable_ascii_range(bs, w_start, w_end)
+        let rest_w = if ascii { w_end - w_start } else { ui.tokens.str_width_range_with(text, w_start, w_end, .Unicode, 0u64) }
+        if now_end > now_start && now_w + 1 + rest_w <= room {
+            now_end = w_end
+            now_w = now_w + 1 + rest_w
             continue
         }
-        if !now.is_empty() { out.push(now.clone()) }
-        while cells(rest) > room {
-            let head = ""
-            for c in rest.chars() {
-                let one = ""
-                std.text.push_char(mut one, c)
-                if cells(head) + cells(one) > room { break }
-                head.push(one)
+        if now_end > now_start { out.push(text[now_start..now_end].clone()) }
+        let r_start = w_start
+        if ascii {
+            while w_end - r_start > room {
+                out.push(text[r_start..r_start + room].clone())
+                r_start += room
             }
-            if head.is_empty() { break }
-            out.push(head.clone())
-            rest = rest[head.len()..rest.len()].clone()
+            rest_w = w_end - r_start
+        } else {
+            while rest_w > room {
+                let h_end = r_start
+                let head_w: u64 = 0
+                let special = false
+                let prev_zwj = false
+                while h_end < w_end {
+                    let d = std.text.decode_char(text, h_end)
+                    if d.len == 0 { break }
+                    let cw = ui.tokens.scalar_width(d.c)
+                    let cur_special = prev_zwj || is_cluster_special(d.c, cw)
+                    if cur_special { special = true }
+                    if head_w + cw > room { break }
+                    h_end += d.len
+                    if special {
+                        head_w = ui.tokens.str_width_range_with(text, r_start, h_end, .Unicode, 0u64)
+                    } else {
+                        head_w += cw
+                    }
+                    prev_zwj = d.c == 0x200D
+                }
+                if h_end == r_start { break }
+                out.push(text[r_start..h_end].clone())
+                r_start = h_end
+                if special {
+                    rest_w = ui.tokens.str_width_range_with(text, r_start, w_end, .Unicode, 0u64)
+                } else {
+                    rest_w -= head_w
+                }
+            }
         }
-        now = rest
+        now_start = r_start
+        now_end = w_end
+        now_w = rest_w
     }
-    out.push(now)
+    out.push(text[now_start..now_end].clone())
     out
 }
 
@@ -312,7 +573,7 @@ pub fn compact(bytes: f64) -> str {
     if unit > 0 && value < 10.0 { "${one_decimal(value)} ${units[unit]}" } else { "${(value + 0.5).to_u64()} ${units[unit]}" }
 }
 
-const BARS: [str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+pub const BARS: [str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
 
 pub fn peak(values: Vec<f64>) -> f64 {
     let top: f64 = 0.0
@@ -325,7 +586,7 @@ pub fn peak(values: Vec<f64>) -> f64 {
 pub fn chart(values: Vec<f64>, width: u64, height: u64, scale: f64, t: Theme, color: Tint) -> Vec<Line> {
     let low = mix(t.surface, color, 85)
     let idle = mix(t.faint, t.surface, 50)
-    let levels: Vec<u64> = []
+    let levels: Vec<u64> = Vec.with_capacity<u64>(width)
     let skip = if values.len() > width { values.len() - width } else { 0 }
     for _ in 0..width - (values.len() - skip) { levels.push(0) }
     for i in skip..values.len() {
@@ -333,7 +594,7 @@ pub fn chart(values: Vec<f64>, width: u64, height: u64, scale: f64, t: Theme, co
         // The lowest eighth is the baseline, so an idle series is a thin line.
         levels.push(1 + (ratio * (height * 8 - 1).to_f64() + 0.5).to_u64())
     }
-    let out: Vec<Line> = []
+    let out: Vec<Line> = Vec.with_capacity<Line>(height)
     for row in 0..height {
         let floor = (height - 1 - row) * 8
         let share = ((height - 1 - row) * 200 + 100) / (height * 2)
@@ -345,7 +606,7 @@ pub fn chart(values: Vec<f64>, width: u64, height: u64, scale: f64, t: Theme, co
                 l.add(BARS[n], color_here)
             }
         }
-        out.push(l)
+        out.push(move l)
     }
     out
 }

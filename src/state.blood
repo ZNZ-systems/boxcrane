@@ -112,6 +112,7 @@ pub struct State {
     pub loaded: bool = false
     pub histories: Map<str, History> = Map.new()
     pub slots: Map<str, u64> = Map.new()
+    pub container_idx: Map<str, u64> = Map.new()
 
     pub active: u64 = CONTAINERS
     pub cursors: [u64; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -128,6 +129,16 @@ pub struct State {
     pub search: str = ""
     pub searching: bool = false
     pub match_at: u64 = 0
+    pub search_hits: Vec<u64> = []
+    priv search_cache_query: str = ""
+    priv search_cache_kind: u64 = 0
+    priv search_cache_len: u64 = 0
+    priv search_cache_tab: u64 = 0
+    priv search_cache_active: u64 = 0
+    priv search_cache_cursor: u64 = 0
+    priv search_cache_key: str = ""
+    priv search_cache_sig: u64 = 0
+    priv search_cache_valid: bool = false
     pub ask: Option<Ask> = .None
     pub menu: Option<Menu> = .None
     pub confirm: Option<Confirm> = .None
@@ -200,44 +211,87 @@ pub struct LogSettings { pub tail: u64 = 200, pub since: str = "5m" }
 @derive(std.Json)
 pub struct OwnCommand { pub name: str, pub args: Vec<str>, pub attach: bool = false }
 
-priv fn matches(name: str, filter: str) -> bool { filter.is_empty() || name.lower().contains(filter.lower()) }
+priv fn matches(name: str, filter: str) -> bool { filter.is_empty() || contains_ci(name, filter) }
 
 /// The items of a kind that the filter lets through.
 pub fn State.items(s: State, kind: u64) -> Vec<Item> {
     if kind >= s.shot.lists.len() { return [] }
     if s.filter.is_empty() { return s.shot.lists[kind].clone() }
-    s.shot.lists[kind].filter { i => matches(i.name, s.filter) }
+    let ascii = is_ascii_str(s.filter)
+    let needle = s.filter.lower()
+    let out: Vec<Item> = []
+    for i in s.shot.lists[kind] { if contains_ci_lower(i.name, needle, ascii) { out.push(i.clone()) } }
+    out
 }
 
 pub fn State.count(s: State, kind: u64) -> u64 {
     if kind >= s.shot.lists.len() { return 0 }
+    if s.filter.is_empty() { return s.shot.lists[kind].len() }
+    let ascii = is_ascii_str(s.filter)
+    let needle = s.filter.lower()
     let n: u64 = 0
-    for i in s.shot.lists[kind] { if matches(i.name, s.filter) { n += 1 } }
+    for i in s.shot.lists[kind] { if contains_ci_lower(i.name, needle, ascii) { n += 1 } }
     n
 }
 
-pub fn State.selected(s: State) -> Option<Item> {
-    let at = s.cursors[s.active]
-    let n: u64 = 0
+/// Index into `s.shot.lists[s.active]` of the selected item, without cloning it.
+pub fn State.selected_index(s: State) -> Option<u64> {
     if s.active >= s.shot.lists.len() { return .None }
-    for i in s.shot.lists[s.active] {
-        if !matches(i.name, s.filter) { continue }
-        if n == at { return .Some(i.clone()) }
+    let list = s.shot.lists[s.active]
+    let at = s.cursors[s.active]
+    if s.filter.is_empty() {
+        return if at < list.len() { .Some(at) } else { .None }
+    }
+    let ascii = is_ascii_str(s.filter)
+    let needle = s.filter.lower()
+    let n: u64 = 0
+    for idx in 0..list.len() {
+        if !contains_ci_lower(list[idx].name, needle, ascii) { continue }
+        if n == at { return .Some(idx) }
         n += 1
     }
     .None
 }
 
-pub fn State.container(s: State, name: str) -> Option<RawContainer> {
-    for c in s.shot.containers { if c.name() == name { return .Some(c.clone()) } }
+pub fn State.selected(s: State) -> Option<Item> {
+    let idx = s.selected_index()?
+    .Some(s.shot.lists[s.active][idx].clone())
+}
+
+/// Index into `s.shot.containers` for `name` in O(1) via `container_idx`.
+pub fn State.container_index(s: State, name: str) -> Option<u64> {
+    if s.container_idx.get_view(name) is .Some(i_view) {
+        let i = i_view.to_owned()
+        if i < s.shot.containers.len() {
+            let c = s.shot.containers[i]
+            if (if c.id.is_empty() { c.configuration.id == name } else { c.id == name }) { return .Some(i) }
+        }
+    }
+    if s.container_idx.len() == s.shot.containers.len() { return .None }
+    for i in 0..s.shot.containers.len() {
+        let c = s.shot.containers[i]
+        if (if c.id.is_empty() { c.configuration.id == name } else { c.id == name }) { return .Some(i) }
+    }
     .None
+}
+
+pub fn State.container(s: State, name: str) -> Option<RawContainer> {
+    let i = s.container_index(name)?
+    .Some(s.shot.containers[i].clone())
+}
+
+/// Index into `s.shot.containers` for the focused container, without cloning.
+pub fn State.focused_index(s: State) -> Option<u64> {
+    let idx = s.selected_index()?
+    let item = s.shot.lists[s.active][idx]
+    if item.container.is_empty() { .None } else { s.container_index(item.container) }
 }
 
 /// The container the right side is about: the selected one, or the one behind the
 /// selected service.
 pub fn State.focused(s: State) -> Option<RawContainer> {
-    let item = s.selected()?
-    if item.container.is_empty() { .None } else { s.container(item.container) }
+    let idx = s.focused_index()?
+    .Some(s.shot.containers[idx].clone())
 }
 
 pub fn tabs_of(kind: u64) -> Vec<u64> {
@@ -251,11 +305,17 @@ pub fn tabs_of(kind: u64) -> Vec<u64> {
 }
 
 pub fn State.tab(s: State) -> u64 {
-    let all = tabs_of(s.active)
-    all[std.num.min(s.tabs[s.active], all.len() - 1)]
+    let idx = s.tabs[s.active]
+    match s.active {
+        CONTAINERS | SERVICES => if idx >= 4 { INSPECT } else { idx },
+        IMAGES | VOLUMES | NETWORKS => if idx == 0 { OVERVIEW } else { INSPECT },
+        MACHINES => if idx == 0 { OVERVIEW } else if idx == 1 { LOGS } else { INSPECT },
+        SYSTEM => if idx == 0 { OVERVIEW } else { LOGS },
+        _ => OVERVIEW,
+    }
 }
 
-pub fn State.color_of(s: State, name: str) -> Tint { s.theme.series[s.slots.lookup(name) ?? preferred_slot(name)] }
+pub fn State.color_of(s: State, name: str) -> Tint { s.theme.series[slot_of(s.slots, name)] }
 
 /// What to fetch for the Processes or Inspect tab: a key that changes with the
 /// selection, and the command.
@@ -329,20 +389,52 @@ pub fn State.say(mut s: State, text: str, bad: bool = false) {
     s.note_at = s.clock_ns
 }
 
+priv fn State.cursor_name(s: State, kind: u64) -> str {
+    if kind >= s.shot.lists.len() { return "" }
+    let list = s.shot.lists[kind]
+    let at = s.cursors[kind]
+    if s.filter.is_empty() { return if at < list.len() { list[at].name.clone() } else { "" } }
+    let ascii = is_ascii_str(s.filter)
+    let needle = s.filter.lower()
+    let n: u64 = 0
+    for i in list {
+        if !contains_ci_lower(i.name, needle, ascii) { continue }
+        if n == at { return i.name.clone() }
+        n += 1
+    }
+    ""
+}
+
+priv fn State.find_filtered_index(s: State, kind: u64, target: str) -> Option<u64> {
+    if target.is_empty() || kind >= s.shot.lists.len() { return .None }
+    let list = s.shot.lists[kind]
+    if s.filter.is_empty() {
+        for i in 0..list.len() { if list[i].name == target { return .Some(i) } }
+        return .None
+    }
+    let ascii = is_ascii_str(s.filter)
+    let needle = s.filter.lower()
+    let n: u64 = 0
+    for i in list {
+        if !contains_ci_lower(i.name, needle, ascii) { continue }
+        if i.name == target { return .Some(n) }
+        n += 1
+    }
+    .None
+}
+
 /// Takes in a new reading of everything, and keeps the selection on the same thing.
 pub fn State.take(mut s: State, move shot: Snapshot) {
-    let before: Vec<str> = []
-    for kind in 0..KINDS {
-        let items = s.items(kind)
-        before.push(if s.cursors[kind] < items.len() { items[s.cursors[kind]].name.clone() } else { "" })
-    }
+    let before: Vec<str> = Vec.with_capacity<str>(KINDS)
+    for kind in 0..KINDS { before.push(s.cursor_name(kind)) }
     let has_problem = shot.problem.is_some()
     if shot.problem is .Some(f) && s.loaded && f.code != "services_stopped" && f.code != "cli_missing" { s.say(f.message, true) }
     s.shot = move shot
     s.loaded = true
+    s.container_idx.clear()
+    for i in 0..s.shot.containers.len() { s.container_idx.insert(s.shot.containers[i].name(), i) }
     for kind in 0..KINDS {
-        let items = s.items(kind)
-        if items.find_index({ i => i.name == before[kind] }) is .Some(at) { s.cursors[kind] = at }
+        if s.find_filtered_index(kind, before[kind]) is .Some(at) { s.cursors[kind] = at }
     }
     s.settle()
     if !has_problem {
@@ -559,13 +651,181 @@ priv fn State.filter_key(mut s: State, key: str) {
     }
 }
 
+priv fn line_sig(text: str) -> u64 {
+    let bs: [u8] = text
+    let len = bs.len()
+    let h: u64 = 14_695_981_039_346_656_037 ^ len
+    let head = std.num.min(len, 24)
+    for i in 0..head { h = (h ^ bs[i].to_u64()).wrapping_mul(1_099_511_628_211) }
+    if len > 24 {
+        for i in (len - 24)..len { h = (h ^ bs[i].to_u64()).wrapping_mul(1_099_511_628_211) }
+    }
+    h
+}
+
+priv fn lines_sig(lines: Vec<str>) -> u64 {
+    let n = lines.len()
+    if n == 0 { return 0 }
+    let a = line_sig(lines[0])
+    let b = line_sig(lines[n - 1])
+    let c = line_sig(lines[n / 2])
+    a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ c.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+}
+
+priv fn deque_sig(lines: std.VecDeque<str>) -> u64 {
+    let n = lines.len()
+    if n == 0 { return 0 }
+    let a = if lines.get(0) is .Some(v) { line_sig(v.to_owned()) } else { 0 }
+    let b = if lines.get(n - 1) is .Some(v) { line_sig(v.to_owned()) } else { 0 }
+    let c = if lines.get(n / 2) is .Some(v) { line_sig(v.to_owned()) } else { 0 }
+    a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ c.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+}
+
+priv fn scan_hits(lines: Vec<str>, query: str, mut out: Vec<u64>) {
+    out.clear()
+    if query.is_empty() || lines.is_empty() { return }
+    let ascii = is_ascii_str(query)
+    let needle = query.lower()
+    for i in 0..lines.len() {
+        if contains_ci_lower(lines[i], needle, ascii) { out.push(i) }
+    }
+}
+
+priv fn scan_hits_deque(lines: std.VecDeque<str>, query: str, mut out: Vec<u64>) {
+    out.clear()
+    if query.is_empty() || lines.is_empty() { return }
+    let ascii = is_ascii_str(query)
+    let needle = query.lower()
+    for i in 0..lines.len() {
+        if lines.get(i) is .Some(v) && contains_ci_lower(v.to_owned(), needle, ascii) { out.push(i) }
+    }
+}
+
+priv fn count_hits(lines: Vec<str>, query: str) -> u64 {
+    if query.is_empty() || lines.is_empty() { return 0 }
+    let ascii = is_ascii_str(query)
+    let needle = query.lower()
+    let n: u64 = 0
+    for i in 0..lines.len() {
+        if contains_ci_lower(lines[i], needle, ascii) { n += 1 }
+    }
+    n
+}
+
+priv fn count_hits_deque(lines: std.VecDeque<str>, query: str) -> u64 {
+    if query.is_empty() || lines.is_empty() { return 0 }
+    let ascii = is_ascii_str(query)
+    let needle = query.lower()
+    let n: u64 = 0
+    for i in 0..lines.len() {
+        if lines.get(i) is .Some(v) && contains_ci_lower(v.to_owned(), needle, ascii) { n += 1 }
+    }
+    n
+}
+
+priv fn State.search_cache_matches(s: State) -> bool {
+    if !s.search_cache_valid || s.search != s.search_cache_query { return false }
+    if s.output is .Some(o) {
+        return s.search_cache_kind == 1
+            && s.search_cache_len == o.lines.len()
+            && s.search_cache_key == o.title
+            && s.search_cache_sig == deque_sig(o.lines)
+    }
+    let tab = s.tab()
+    if s.search_cache_tab != tab || s.search_cache_active != s.active || s.search_cache_cursor != s.cursors[s.active] { return false }
+    match tab {
+        LOGS => s.search_cache_kind == 2
+            && s.search_cache_len == s.log.len()
+            && s.search_cache_key == s.log_key
+            && s.search_cache_sig == deque_sig(s.log),
+        PROCESSES | INSPECT => s.search_cache_kind == 3
+            && s.search_cache_len == s.text.len()
+            && s.search_cache_key == s.text_key
+            && s.search_cache_sig == lines_sig(s.text),
+        _ => s.search_cache_kind == 0 && s.search_cache_len == 0,
+    }
+}
+
+priv fn State.clear_search_cache(mut s: State) {
+    s.search_hits.clear()
+    s.search_cache_valid = false
+}
+
+/// Ensures `s.search_hits` matches the current query and buffer without cloning the buffer.
+pub fn State.sync_search(mut s: State) {
+    if s.search.is_empty() {
+        s.clear_search_cache()
+        return
+    }
+    if s.search_cache_matches() { return }
+    let hits = std.mem.take(mut s.search_hits)
+    let kind: u64 = 0
+    let len: u64 = 0
+    let sig: u64 = 0
+    let key = ""
+    if s.output is .Some(o) {
+        kind = 1
+        len = o.lines.len()
+        sig = deque_sig(o.lines)
+        key = o.title.clone()
+        scan_hits_deque(o.lines, s.search, mut hits)
+    } else {
+        match s.tab() {
+            LOGS => {
+                kind = 2
+                len = s.log.len()
+                sig = deque_sig(s.log)
+                key = s.log_key.clone()
+                scan_hits_deque(s.log, s.search, mut hits)
+            },
+            PROCESSES | INSPECT => {
+                kind = 3
+                len = s.text.len()
+                sig = lines_sig(s.text)
+                key = s.text_key.clone()
+                scan_hits(s.text, s.search, mut hits)
+            },
+            _ => hits.clear(),
+        }
+    }
+    s.search_hits = move hits
+    s.search_cache_query = s.search.clone()
+    s.search_cache_kind = kind
+    s.search_cache_len = len
+    s.search_cache_tab = s.tab()
+    s.search_cache_active = s.active
+    s.search_cache_cursor = s.cursors[s.active]
+    s.search_cache_key = move key
+    s.search_cache_sig = sig
+    s.search_cache_valid = true
+}
+
+/// Number of lines matching `s.search`, O(1) when cached and zero-alloc otherwise.
+pub fn State.found_count(s: State) -> u64 {
+    if s.search.is_empty() { return 0 }
+    if s.search_cache_matches() { return s.search_hits.len() }
+    if s.output is .Some(o) { return count_hits_deque(o.lines, s.search) }
+    match s.tab() {
+        LOGS => count_hits_deque(s.log, s.search),
+        PROCESSES | INSPECT => count_hits(s.text, s.search),
+        _ => 0,
+    }
+}
+
 /// The lines that contain what is searched for.
 pub fn State.found(s: State) -> Vec<u64> {
+    if s.search.is_empty() { return [] }
+    if s.search_cache_matches() { return s.search_hits.clone() }
     let out: Vec<u64> = []
-    if s.search.is_empty() { return out }
-    let needle = s.search.lower()
-    let lines = s.body_text()
-    for i in 0..lines.len() { if lines[i].lower().contains(needle) { out.push(i) } }
+    if s.output is .Some(o) {
+        scan_hits_deque(o.lines, s.search, mut out)
+        return out
+    }
+    match s.tab() {
+        LOGS => scan_hits_deque(s.log, s.search, mut out),
+        PROCESSES | INSPECT => scan_hits(s.text, s.search, mut out),
+        _ => {},
+    }
     out
 }
 
@@ -577,20 +837,21 @@ priv fn State.search_key(mut s: State, key: str) {
     if key == "esc" {
         s.searching = false
         s.search = ""
+        s.clear_search_cache()
         return
     }
     if s.edit(key) {
         s.search = s.typing.clone()
-        let hits = s.found()
-        s.match_at = if hits.is_empty() { 0 } else { hits.len() - 1 }
-        s.show_match(hits)
+        s.sync_search()
+        s.match_at = if s.search_hits.is_empty() { 0 } else { s.search_hits.len() - 1 }
+        s.show_match_at()
     }
 }
 
 /// Scrolls so that the current match is in the middle.
-priv fn State.show_match(mut s: State, hits: Vec<u64>) {
-    if s.match_at >= hits.len() { return }
-    let line = hits[s.match_at]
+priv fn State.show_match_at(mut s: State) {
+    if s.match_at >= s.search_hits.len() { return }
+    let line = s.search_hits[s.match_at]
     let half = s.page() / 2
     s.offset = if line > half { line - half } else { 0 }
     s.follow = false
@@ -601,9 +862,9 @@ pub fn State.page(s: State) -> u64 { frame(s).text_h }
 
 /// Where scrolling ends.
 pub fn State.bottom(s: State) -> u64 {
-    let lines = body(s, frame(s)).len()
-    let page = s.page()
-    if lines > page { lines - page } else { 0 }
+    let f = frame(s)
+    let lines = body_len(s, f)
+    if lines > f.text_h { lines - f.text_h } else { 0 }
 }
 
 priv fn State.scroll(mut s: State, by: i64) {
@@ -625,6 +886,7 @@ priv fn State.fresh(mut s: State) {
     s.follow = true
     s.output = .None
     s.search = ""
+    s.clear_search_cache()
 }
 
 priv fn State.move_by(mut s: State, down: bool) {
@@ -643,9 +905,14 @@ pub fn State.open_tab(mut s: State, tab: u64) {
 
 priv fn State.command(mut s: State, key: str) {
     if !s.search.is_empty() && (key == "n" || key == "N" || key == "esc") {
-        let hits = s.found()
-        if key == "esc" { s.search = "" } else if key == "n" && s.match_at > 0 { s.match_at -= 1 } else if key == "N" && s.match_at + 1 < hits.len() { s.match_at += 1 }
-        if key != "esc" { s.show_match(hits) }
+        if key == "esc" {
+            s.search = ""
+            s.clear_search_cache()
+            return
+        }
+        s.sync_search()
+        if key == "n" && s.match_at > 0 { s.match_at -= 1 } else if key == "N" && s.match_at + 1 < s.search_hits.len() { s.match_at += 1 }
+        s.show_match_at()
         return
     }
     if s.output is .Some(o) && key == "esc" {
@@ -667,6 +934,7 @@ priv fn State.command(mut s: State, key: str) {
             s.searching = true
             s.typing = ""
             s.search = ""
+            s.clear_search_cache()
         },
         "esc" => if !s.filter.is_empty() {
             s.filter = ""
