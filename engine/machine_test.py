@@ -1,11 +1,13 @@
 """Run after agents.sh on Apple silicon. No access to the user's VM store."""
 import concurrent.futures
+import contextlib
 import fcntl
 import json
 import os
 from pathlib import Path
 import signal
 import socket
+import statistics
 import struct
 import subprocess
 import tempfile
@@ -17,6 +19,19 @@ import urllib.request
 from smoke import add_dead_blocks, allocated
 
 BOX = Path(__file__).resolve().parent / "out" / "boxcrane"
+PANIC = """echo 2 >/proc/sys/vm/panic_on_oom
+cd /sys/fs/cgroup; echo +memory >cgroup.subtree_control; mkdir small
+echo 4M >small/memory.max; echo $$ >small/cgroup.procs; tail /dev/zero"""
+
+# For each line with a number N it replies with N small writes. Python leaves Nagle on.
+PIECES = b"""import socketserver
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        for line in self.rfile:
+            for _ in range(int(line)):
+                self.wfile.write(b"x")
+socketserver.ThreadingTCPServer(("127.0.0.1", 8889), Handler).serve_forever()
+"""
 
 
 class Workspace(unittest.TestCase):
@@ -30,7 +45,10 @@ class Workspace(unittest.TestCase):
     def machine(self, *args, data=None, code=0):
         p = subprocess.run([BOX, "machine", *args], input=data, capture_output=True,
                            env=self.env, timeout=90)
-        self.assertEqual(p.returncode, code, p.stderr)
+        if code is None:
+            self.assertNotEqual(p.returncode, 0, p.stdout)
+        else:
+            self.assertEqual(p.returncode, code, p.stderr)
         return p.stdout
 
     def guest(self, *args, name="dev", **kw):
@@ -152,30 +170,65 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
         self.assertEqual((repo / "bin").read_bytes(), bytes(512))
         self.guest("git", "-C", "project", "diff", "--cached", "--exit-code")
 
+    @contextlib.contextmanager
+    def forward(self, guest_port):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        with subprocess.Popen([BOX, "machine", "forward", "dev", f"{port}:{guest_port}"], env=self.env) as p:
+            try:
+                yield port
+            finally:
+                p.terminate()
+                p.wait(timeout=5)
+
     def test_forward(self):
         self.machine("start", "dev", "--memory", "2048")
         self.machine("forward", "dev", "8000:65536", code=125)
         self.guest("tmux", "new", "-d", "echo hello > index.html && python3 -m http.server 8888 --bind 127.0.0.1")
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        with subprocess.Popen([BOX, "machine", "forward", "dev", f"{port}:8888"], env=self.env) as p:
-            try:
-                for _ in range(50):
-                    try:
-                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as res:
-                            self.assertEqual(res.read(), b"hello\n")
-                            break
-                    except OSError:
-                        time.sleep(.1)
-                else:
-                    self.fail("no answer from Linux")
-            finally:
-                p.terminate()
-                p.wait(timeout=5)
+        with self.forward(8888) as port:
+            for _ in range(50):
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as res:
+                        self.assertEqual(res.read(), b"hello\n")
+                        break
+                except OSError:
+                    time.sleep(.1)
+            else:
+                self.fail("no answer from Linux")
         with self.assertRaises(OSError):
             with socket.create_connection(("127.0.0.1", port), timeout=1):
                 pass
+
+        # Replies in small writes cross two guest sockets, server to sshd and sshd to the
+        # relay. Neither may wait 40 ms or more for a delayed ACK.
+        self.guest("sh", "-c", "cat > pieces.py", data=PIECES)
+        self.guest("tmux", "new", "-d", "python3 pieces.py")
+        with self.forward(8889) as port:
+            for _ in range(50):
+                try:
+                    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+                    s.sendall(b"1\n")
+                    if s.recv(1) == b"x":
+                        break
+                    s.close()
+                except OSError:
+                    pass
+                time.sleep(.1)
+            else:
+                self.fail("no answer from Linux")
+            took = {1: [], 3: []}
+            with s:
+                for i in range(40):
+                    pieces = 3 if i % 2 else 1
+                    t0 = time.monotonic()
+                    s.sendall(b"%d\n" % pieces)
+                    got = b""
+                    while len(got) < pieces:
+                        got += s.recv(8) or self.fail("connection closed")
+                    took[pieces].append(time.monotonic() - t0)
+        one, three = (statistics.median(took[n]) * 1000 for n in (1, 3))
+        self.assertLess(three, one + 20, f"one write {one:.1f} ms, three writes {three:.1f} ms")
 
     def test_waits_for_others_to_let_go(self):
         m = self.machine
@@ -219,6 +272,103 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
             for i in range(5):
                 forks([f"stopping-{i}-{j}" for j in range(3)])
             stop.result()
+
+    def test_import_rules_and_failures(self):
+        m = self.machine
+        m("start", "dev", "--cpus", "2", "--memory", "2048")
+
+        def git(repo, *args):
+            return subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@localhost",
+                                   "-c", "protocol.file.allow=always", *args], cwd=repo, env=self.env,
+                                  check=True, capture_output=True).stdout
+
+        def new(name, files):
+            repo = self.home / name
+            for path, data in files.items():
+                file = repo / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(data)
+            git(repo, "init", "-q", "-b", "main")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", "init")
+            return repo
+
+        def nothing():
+            self.assertEqual(self.guest("sh", "-c", "ls -A | grep -E '^(project|[.]import)' || true"), b"")
+
+        # Without archive rules Linux holds the same tree as the Mac.
+        plain = new("plain", {"a b/ü.txt": b"text\n", "run.sh": b"#!/bin/sh\n", "zero": bytes(20480),
+                              "noise": os.urandom(300_000), "kept.log": b"tracked\n", ".gitignore": b"*.log\n"})
+        (plain / "run.sh").chmod(0o755)
+        (plain / "link").symlink_to("run.sh")
+        git(plain, "add", "-Af")
+        git(plain, "commit", "-qm", "modes")
+        m("import", "dev", plain)
+        self.assertEqual(self.guest("git", "-C", "project", "rev-parse", "HEAD^{tree}", "boxcrane-base^{tree}"),
+                         git(plain, "rev-parse", "HEAD^{tree}") * 2)
+        self.assertEqual(self.guest("git", "-C", "project", "status", "--porcelain"), b"")
+        self.guest("git", "-C", "project", "fsck", "--strict")
+        self.assertEqual(m("diff", "dev"), b"")
+        self.guest("rm", "-rf", "project")
+
+        # Archive rules decide what leaves the Mac, wherever they are written.
+        rules = new("rules", {".gitattributes": b"tree.env export-ignore\nversion export-subst\n",
+                              "version": b"$Format:%H$\n", "a.txt": b"a\n",
+                              "tree.env": b"SECRET", "info.env": b"SECRET", "global.env": b"SECRET"})
+        git(rules, "submodule", "add", "-q", str(plain), "sub")
+        git(rules, "commit", "-qm", "submodule")
+        (rules / ".git/info/attributes").write_text("info.env export-ignore\n")
+        settings = self.home / ".config/git"
+        settings.mkdir(parents=True)
+        (settings / "attributes").write_text("global.env export-ignore\n")
+        m("import", "dev", rules)
+        self.assertEqual(self.guest("git", "-C", "project", "ls-files").split(),
+                         [b".gitattributes", b".gitmodules", b"a.txt", b"version"])
+        self.assertEqual(self.guest("cat", "project/version"), git(rules, "rev-parse", "HEAD"))
+        self.guest("sh", "-c", "! grep -r SECRET project")
+        self.guest("rm", "-rf", "project")
+
+        # Nothing appears if the archive stops, even exactly between two files.
+        m("import", "dev", self.home, code=None)
+        nothing()
+        torn = new("torn", {"a": os.urandom(8704), "b": b"lost\n"})
+        lost = git(torn, "rev-parse", "HEAD:b").decode().strip()
+        (torn / ".git/objects" / lost[:2] / lost[2:]).unlink()
+        part = subprocess.run(["git", "archive", "HEAD"], cwd=torn, env=self.env, capture_output=True)
+        self.assertTrue(part.returncode and len(part.stdout) == 10240, part)
+        m("import", "dev", torn, code=None)
+        nothing()
+
+        # The same for a full disk and a lost connection.
+        big = new("big", {f"{i}.bin": os.urandom(1 << 20) for i in range(64)})
+        self.guest("sh", "-c", "fallocate -l $(($(df --output=avail -B1 . | tail -1) - 100000000)) fill")
+        m("import", "dev", big, code=None)
+        nothing()
+        self.guest("rm", "fill")
+        with subprocess.Popen([BOX, "machine", "import", "dev", big], env=self.env, start_new_session=True,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as p:
+            self.guest("sh", "-c", "until ls .import.*/*.bin; do sleep .001; done")
+            os.killpg(p.pid, signal.SIGKILL)
+        self.guest("sh", "-c", "while ls -d .import.*; do sleep .01; done")
+        nothing()
+        m("import", "dev", big)
+        self.assertEqual(m("diff", "dev"), b"")
+
+        # If Linux crashes, the import says so.
+        self.guest("rm", "-rf", "project")
+        self.guest("sudo", "tee", "/usr/local/bin/tar", data=f"#!/bin/sh\nexec sudo sh -c '{PANIC}'\n".encode())
+        self.guest("sudo", "sh", "-c", "chmod 755 /usr/local/bin/tar; sync")
+        p = subprocess.run([BOX, "machine", "import", "dev", big], env=self.env, capture_output=True, timeout=30)
+        self.assertEqual(p.returncode, 255, p.stderr)
+        self.assertIn(b"Linux crashed: Out of memory", p.stderr)
+        for _ in range(50):
+            if b"stopped" in m("list"):
+                break
+            time.sleep(.02)
+        m("start", "dev")
+        self.guest("sudo", "rm", "/usr/local/bin/tar")
+        self.guest("test", "!", "-e", "project")
+        m("import", "dev", big)
 
     def test_large_repo_import_and_diff(self):
         m = self.machine
@@ -318,9 +468,7 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
         time.sleep(.3)
         self.assertIsNone(waiting.poll())
         t0 = time.monotonic()
-        self.guest("sudo", "sh", "-c", """echo 2 >/proc/sys/vm/panic_on_oom
-            cd /sys/fs/cgroup; echo +memory >cgroup.subtree_control; mkdir small
-            echo 4M >small/memory.max; echo $$ >small/cgroup.procs; tail /dev/zero""", code=255)
+        self.guest("sudo", "sh", "-c", PANIC, code=255)
         self.assertEqual(waiting.wait(timeout=5), 255)
         self.assertLess(time.monotonic() - t0, 5)
         for _ in range(50):
@@ -420,6 +568,23 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
         m("start", "dev")
         self.assertEqual(containers()[::3], ["true 0", "true 0"])
         self.assertEqual(self.guest("cat", "log"), b"saved\nsaved\n")
+
+    def test_docker_build(self):
+        # A layer that writes into a folder from an earlier layer needs file
+        # capabilities and other extended attributes on the ext4 disk.
+        self.machine("start", "dev", "--memory", "2048", "--docker")
+        self.guest("sh", "-ec", "sudo tar -C /opt/boxcrane -c busybox | docker import - base; mkdir app; cat > app/Dockerfile",
+                   data=b"""FROM base
+WORKDIR /app
+COPY package.json ./
+RUN ["/busybox", "cp", "package.json", "installed"]
+COPY . .
+RUN ["/busybox", "touch", "installed"]
+CMD ["/busybox", "cat", "installed", "server.js"]
+""")
+        self.guest("sh", "-ec", "cd app; echo one > package.json; echo two > server.js; docker build -t app .")
+        self.assertEqual(self.guest("docker", "run", "--rm", "--network", "none", "app"), b"one\ntwo\n")
+        self.guest("sh", "-ec", "cp /bin/true tool; sudo setcap cap_net_raw+ep tool; getcap tool | grep cap_net_raw")
 
     @unittest.skipUnless(os.environ.get("TEST_NET"), "needs Docker Hub")
     def test_compose(self):
