@@ -119,6 +119,8 @@ bx start dev
 
 Stopping ends all processes, including detached agents. It keeps files. It also gives the space of deleted files back to the Mac, once about 1 GiB can be reclaimed. A machine that is never stopped does not shrink. A fork shares those blocks with its source, so stop both to free them. Removing a stopped machine deletes its local disk and SSH identity. Disks are at `~/Library/Application Support/boxcrane/machines/NAME/root.img`. The sibling `boot.log` records startup errors. The disk is writable while running. Abrupt host exits rely on ext4 journal recovery. Never edit a mounted image on the Mac.
 
+Each workspace keeps its MAC address, so it normally gets the same IP address at the next start. Forks and copies get their own. If macOS gives no address, for example because other VMs use all 253, the workspace starts after about 5 seconds and says so. `shell`, `exec` and `forward` work without one, and the network comes up by itself later. `/run/dhcp.log` in the guest shows the attempts.
+
 Use trusted workloads. The guest user has passwordless sudo, Docker access when enabled and outbound networking through NAT, including access to reachable LAN services. SSH and Boxcrane tunnels bind only to loopback. Other services started inside the VM choose their own bind addresses.
 
 ## Build Boxcrane in a workspace
