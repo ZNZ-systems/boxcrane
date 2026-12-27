@@ -36,7 +36,7 @@ bcvm=./engine/out/boxcrane
 - Before that, the guest gives blocks of deleted files back to the Mac, so the sparse image can shrink.
 - If Linux crashes or reboots, the VM ends at once with exit code 125 and one line that says why. With `--net` the command prints that line at once but exits two seconds later, so that macOS can finish making the network interface. Otherwise macOS would keep it for ever. A named disk then keeps its previous contents. A power-off from inside Linux ends the VM too.
 - The host locks the named directory for the session. A boot waits for clones in progress. Cloning refuses to overwrite another disk. Saved disks live in `~/Library/Application Support/boxcrane/vms/NAME/root.img`.
-- A shell gets a Linux PTY and the initial terminal dimensions. Ctrl-C interrupts the foreground Linux job. With an explicit command, stdout, stderr and exit status pass through separately. Use `-i` for binary stdin.
+- A shell gets a Linux PTY and the initial terminal dimensions. Ctrl-C interrupts the foreground Linux job. With an explicit command, stdout, stderr and exit status pass through separately. Use `-i` for binary stdin, which the command gets as a pipe.
 
 ## Run a project locally
 
