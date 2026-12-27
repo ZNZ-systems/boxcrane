@@ -166,7 +166,16 @@ const PORT: u32 = 1024
 /// it hung up because it restarted. credit is -1 if the guest does not know it.
 pub struct Line { pub fd: i32, pub credit: i32, pub story: i32 }
 
-pub fn boot(m: Machine) -> Line needs { wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
+/// A VM that macOS is starting, which takes 70 ms. Time for other work.
+pub struct Booting {
+    priv vm: Obj
+    priv queue: Obj
+    priv console: i32
+    /// Where clients of the published port are already waiting, see listen_early().
+    pub door: i32 = -1
+}
+
+pub fn power_on(m: Machine) -> Booting needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
     // Keep detached workspaces at interactive priority so macOS does not demote vCPUs.
     let _ = Mac.set_qos(0x21, 0)
     let _ = Mac.begin_activity(Mac.proc_info(Mac.c_proc_info()), 0x0000_00FF_00EF_FFFF, ns("boxcrane vm"))
@@ -221,14 +230,21 @@ pub fn boot(m: Machine) -> Line needs { wire.Sockets, Mac, objc.BlockRuntime, st
     let go = Mac.once() { start_on_queue(vm, console) }
     Mac.sync(queue, go)
     objc.once_block_release(move go)
+    Booting { vm, queue, console: ends[0] }
+}
 
+/// Waits until Linux is up, and calls it.
+pub fn call(b: Booting, m: Machine) -> Line needs { wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
+    let vm = b.vm
+    let queue = b.queue
+    let hear = b.console
     let said = ""
     let born = false
     loop {
         if said.len() > 4096 { fail Failure { message: "unexpected boot output" } }
-        wait_for(ends[0], "boot")?
+        wait_for(hear, "boot")?
         let letter: [u8; 1] = [0]
-        if Mac.read(ends[0], mut letter, 1) <= 0 { fail Failure { message: "the VM ended before it was ready: ${said.trim()}" } }
+        if Mac.read(hear, mut letter, 1) <= 0 { fail Failure { message: "the VM ended before it was ready: ${said.trim()}" } }
         if letter[0] == 'R' { break }
         if letter[0] == '!' { fail Failure { message: "the VM did not start: ${said.trim()}" } }
         said.push(std.sys.decode_utf8_lossy([letter[0]]))
@@ -241,11 +257,10 @@ pub fn boot(m: Machine) -> Line needs { wire.Sockets, Mac, objc.BlockRuntime, st
 
     let fd = connect_port(vm, queue, PORT)?
     let credit = connect_port(vm, queue, wire.CREDIT) ?? -1
-    if m.ssh || m.publish > 0 { publish(vm, queue, m.publish)? }
+    if b.door >= 0 { publish(vm, queue, b.door)? } else if m.publish > 0 { publish(vm, queue, listen_early(m.publish)?)? }
     let _ = Mac.option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
     let story: [i32; 2] = [0, 0]
     if Mac.pipe(mut story) != 0 { fail Failure { message: "no pipe for the console" } }
-    let hear = ends[0]
     let tell = story[1]
     let watcher = Mac.once() { lookout(vm, queue, hear, fd, tell) }
     Mac.submit(Mac.queue(c"boxcrane.console", .Some(Mac.queue_attr_qos(.None, 0x21, 0))), watcher)

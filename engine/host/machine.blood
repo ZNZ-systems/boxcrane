@@ -33,6 +33,26 @@ priv fn note(path: str, text: str) needs { std.sys.Fs } fails { Failure } {
     if wrote is .Err(_) || (try std.sys.Fs.rename(fresh, path)) is .Err(_) { fail Failure { message: "cannot write $path" } }
 }
 
+priv fn make_key(path: str) needs { std.sys.Process } fails { Failure } {
+    checked("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "boxcrane", "-f", path.clone()])?
+}
+
+/// Makes the host key for this boot, tells the launcher its public half and answers
+/// the private one. That goes to the guest over the VM channel, and no copy stays here.
+priv fn host_key(dir: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let path = "$dir/host"
+    std.sys.Fs.remove(path) ?? ()
+    std.sys.Fs.remove("$path.pub") ?? ()
+    make_key(path)?
+    let secret = std.sys.Fs.read_text(path) ?? ""
+    let public = std.sys.Fs.read_text("$path.pub") ?? ""
+    std.sys.Fs.remove(path) ?? ()
+    std.sys.Fs.remove("$path.pub") ?? ()
+    if secret.is_empty() || public.is_empty() { fail Failure { message: "cannot make a host key in $dir" } }
+    std.sys.Stdio.write_out(public) ?? ()
+    secret
+}
+
 @derive(std.Json)
 struct Resources {
     cpus: u64 = 4
@@ -73,27 +93,33 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>) -> u8
         clone_disk("$folder/ubuntu.img", disk)?
     }
     await_disk(disk)?
-    let key = "$dir/identity"
-    if !saved_disk(key)? { checked("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "boxcrane", "-f", key.clone()])? }
-    let public = std.sys.Fs.read_text("$key.pub") ?? ""
     let script = std.sys.Fs.read_text("$folder/ubuntu-start") ?? ""
-    if public.is_empty() || script.is_empty() { fail Failure { message: "missing SSH public key or Ubuntu startup script" } }
     // Persistent machines sync guest barriers via fsync. ext4 replays its
     // journal after an unexpected host exit.
     let m = Machine {
         kernel: "$folder/kernel", ramdisk: "$folder/ramdisk", disk, ssh: true,
         network: true, mac: mac_of(dir), save: true, cpus, memory: memory * 1048576,
     }
+    let vm = power_on(m)?
+    // All this fits into the time that macOS needs to start the VM.
+    vm.door = listen_early(0)?
+    let key = "$dir/identity"
+    if !saved_disk(key)? { make_key(key)? }
+    let public = std.sys.Fs.read_text("$key.pub") ?? ""
+    if public.is_empty() || script.is_empty() { fail Failure { message: "missing SSH public key or Ubuntu startup script" } }
+    // Not an argument, because every program in the guest can read those.
+    let vars = env.clone()
+    vars.push("BX_HOST_KEY=${host_key(dir)?.trim()}")
     let request = wire.Request {
         args: ["/usr/bin/tini", "-s", "--", "/bin/bash", "-c", script, "boxcrane", name, public.trim().clone(), if docker { "docker" } else { "off" }],
-        env: env.clone(), network: true, publish: 22, save: true,
+        env: vars, network: true, publish: 22, save: true,
     }
     // Most starts keep the settings. Then there is nothing to save.
     let wanted = std.json.encode(Resources { cpus, memory, docker })
     if (std.sys.Fs.read_text("$dir/settings.json") ?? "") == wanted {
         std.sys.Fs.remove("$dir/pending") ?? ()
     } else { save("$dir/pending", wanted)? }
-    let code = execute(m, request)?
+    let code = attend(m, vm, request, payload_of(m, request)?)?.code
     if code == 0 { save("$dir/stopped", "clean")? }
     code
 }
@@ -152,8 +178,8 @@ priv fn last_words(dir: str) -> str needs { std.sys.Fs } {
     ""
 }
 
-/// Read only the port allocated by the Mac and the guest's public host key
-/// received over our private VM channel. Never use an unauthenticated key scan.
+/// Read only the port allocated by the Mac and the public half of the host key that
+/// goes to the guest over our private VM channel. Never use an unauthenticated key scan.
 priv fn configure(dir: str, name: str, log: str) -> bool needs { std.sys.Fs } fails { Failure } {
     let port: u64 = 0
     let key = ""
@@ -169,6 +195,25 @@ priv fn configure(dir: str, name: str, log: str) -> bool needs { std.sys.Fs } fa
     let safe = dir.replace("%", "%%").replace("\\", "\\\\").replace("\"", "\\\"")
     note("$dir/ssh_config", "Host $name\n  HostName 127.0.0.1\n  Port $port\n  User agent\n  HostKeyAlias $name\n  IdentityFile \"$safe/identity\"\n  IdentitiesOnly yes\n  IdentityAgent none\n  ForwardAgent no\n  BatchMode yes\n  ConnectTimeout 5\n  ServerAliveInterval 20\n  UserKnownHostsFile \"$safe/known_hosts\"\n  GlobalKnownHostsFile /dev/null\n  StrictHostKeyChecking yes\n  UpdateHostKeys no\n  Ciphers aes128-gcm@openssh.com,chacha20-poly1305@openssh.com\n  KexAlgorithms curve25519-sha256,sntrup761x25519-sha512@openssh.com\n  ControlMaster auto\n  ControlPath $ctl/%C\n  ControlPersist 10m\n")?
     true
+}
+
+/// Waits up to a minute until the start script says that the workspace is ready.
+priv fn is_ready(mut child: std.sys.IoChild, log: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..12000 {
+        if (std.sys.Fs.read_text(log) ?? "").contains("\nready\n") { return true }
+        if (child.try_wait() ?? .None).is_some() { break }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+/// What went wrong, without the two lines that every start writes.
+priv fn complaint(log: str) -> str needs { std.sys.Fs } {
+    let kept: Vec<str> = []
+    for line in (std.sys.Fs.read_text(log) ?? "").split("\n") {
+        if !line.starts_with("PORT ") && !line.starts_with("ssh-ed25519 ") { kept.push(line.clone()) }
+    }
+    std.text.join(kept, "\n").trim().clone()
 }
 
 priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Failure } {
@@ -189,12 +234,17 @@ priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys
         if !text.ends_with("\n") { continue }
         if (try configure(dir, name, text)) is .Ok(ok) && ok { ready = true; break }
     }
+    // macOS is still starting the VM. This login waits for its SSH server, and leaves
+    // a connection for the next commands. It fails when the VM host ends.
+    let probe: Result<(), Failure> = .Ok(())
+    if ready {
+        probe = try checked("/usr/bin/ssh", ["-F", "$dir/ssh_config", "-o", "ConnectTimeout=60", name.clone(), "true"])
+        ready = is_ready(mut child, log)
+    }
     if !ready {
         child.abort()
-        let text = std.sys.Fs.read_text(log) ?? ""
-        fail Failure { message: "could not start $name. ${text.trim()} See $log" }
+        fail Failure { message: "could not start $name. ${complaint(log)} See $log" }
     }
-    let probe = try checked("/usr/bin/ssh", ["-F", "$dir/ssh_config", name.clone(), "true"])
     if probe is .Err(err) {
         child.abort()
         fail err.clone()
@@ -272,7 +322,7 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>) -> u8
     if args[1] == "rm" {
         if args.len() != 4 || args[3] != "--yes" { fail Failure { message: "use machine rm NAME --yes to delete $name and its disk" } }
         let code = manage(root, args.slice(1, args.len()))?
-        for file in ["identity", "identity.pub", "known_hosts", "ssh_config", "boot.log", "settings.json", "pending", "stopped"] {
+        for file in ["identity", "identity.pub", "known_hosts", "ssh_config", "boot.log", "settings.json", "pending", "stopped", "host", "host.pub"] {
             std.sys.Fs.remove("$dir/$file") ?? ()
         }
         return code
