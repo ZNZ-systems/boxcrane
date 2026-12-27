@@ -1,0 +1,336 @@
+/// Runs the commands of `bx exec` and `bx run`, which come here without SSH. See
+/// engine/wire/commands.blood for what the two sides say.
+///
+/// engine/ubuntu/start runs this program again as `commands`. That process is root's. It
+/// holds the socket, on which only root may call, and lets `su` log agent in. The login
+/// runs `serve`: one process with the rights, groups, limits and environment of that
+/// user, as sshd would give them. It cannot do more than its user. For each call it makes
+/// one more process, which starts the command and stays until it has ended.
+namespace guest
+
+const COMMANDS: str = "/run/boxcrane/commands"
+const COMMAND_SERVER: str = "/run/boxcrane/boxcrane-exec"
+
+/// `serve` says on its standard output that it is there, and that the next call shall get
+/// a new login. If it ends without a word and sooner than this, the login has failed. Until
+/// the next try, calls are sent away at once and use SSH.
+const SERVING: u8 = 'S'
+const AGAIN: u8 = 'A'
+const FAILED: u64 = 1_000_000_000
+
+/// Between SIGTERM and SIGKILL. Test runners and Compose need seconds to stop what
+/// they started elsewhere. Whoever tries again should not wait long for a port.
+const GRACE: u64 = 5_000_000_000
+
+pub extern service Session {
+    fn lead() -> i32 = "setsid";
+    fn syscall(number: i64, ...process: i64, flags: i64) -> i64 = "syscall";
+    fn signal_open(number: i64, ...open: i64, signal: i64, info: i64, flags: i64) -> i64 = "syscall";
+    fn option_of(fd: i32, layer: i32, name: i32, @ptr mut value: [i32], @ptr mut n: [u32]) -> i32 = "getsockopt";
+}
+
+pub fn hold_commands() needs { Linux, Pty, Daemon, std.sys.Fs, std.sys.ProcSys, std.sys.Clock } fails { Broken } {
+    take_name("boxcrane-login")
+    std.sys.Fs.remove(COMMANDS) ?? ()
+    let usual = Daemon.umask(0o177)
+    let listener = bind_unix(STREAM, COMMANDS)?
+    let _ = Daemon.umask(usual)
+    must(Linux.listen(listener, 128), "listening")?
+    // Only root may open /proc/1/exe, so agent gets a copy.
+    std.sys.Fs.remove(COMMAND_SERVER) ?? ()
+    try { publish_program()? } catch { std.sys.IoError { .. } => fail Broken { what: "copying the program" } }
+    // The first login comes at once, so that it is ready. Later ones wait for a caller.
+    let first = true
+    while first || readable(listener, -1) {
+        first = false
+        let began = std.sys.Clock.now()
+        let news = std.sys.PipePair { read: -1, write: -1 }
+        let _ = try std.sys.ProcSys.pipe2(mut news, std.os.O_CLOEXEC)
+        let child = Linux.fork_child()
+        if child == 0 {
+            let _ = Linux.dup2(listener, 0)
+            let _ = Linux.dup2(news.write, 1)
+            // No shell runs, so no .profile is read. sshd does not read it either.
+            let _ = try std.sys.exec_replace("/usr/bin/su", ["su", "-l", "-s", COMMAND_SERVER, "-c", "serve", "agent"], std.sys.EnvMap.empty())
+            Pty.exit(127)
+        }
+        let _ = Pty.close(news.write)
+        let word: [u8; 1] = [0]
+        let there = Linux.read(news.read, mut word, 1) == 1 && word[0] == SERVING
+        // `su` would now wait for the end of the server, only to close the session. The
+        // commands that still run by then belong to it. It would also stop for good if
+        // someone paused the server.
+        if child > 0 {
+            let _ = std.sys.ProcSys.kill(child, std.sys.SIGKILL)
+            let status: [i32; 1] = [0]
+            let _ = Pty.wait(child, mut status, 0)
+        }
+        // This read ends with the server.
+        let again = there && Linux.read(news.read, mut word, 1) == 1 && word[0] == AGAIN
+        let _ = Pty.close(news.read)
+        let now = std.sys.Clock.now()
+        if again || there && now - began > FAILED { continue }
+        let end = now + FAILED
+        while now < end {
+            if readable(listener, ((end - now) / 1_000_000).to_i32() + 1) { let _ = Pty.close(Linux.accept(listener, .None, .None, CLOEXEC)) }
+            now = std.sys.Clock.now()
+        }
+    }
+}
+
+priv fn publish_program() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let program = std.sys.Fs.read("/proc/self/exe")?
+    let fd = std.sys.Fs.open(COMMAND_SERVER, .Truncate)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.write_all(fd, program)?
+    std.sys.set_file_mode(fd, 0o755)?
+}
+
+priv struct Login { shell: str, home: str, env: std.sys.EnvMap, seen: str }
+
+/// The login process, with the socket as its standard input.
+pub fn serve_commands() needs { Session, Linux, Pty, wire.Sockets, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Clock } {
+    for fd in 3..256 { let _ = Pty.close(fd.to_i32()) }
+    let me = login()
+    let _ = std.sys.ProcSys.signal(std.os.SIGCHLD, std.os.SIG_IGN)
+    let nothing = Linux.open(c"/dev/null", 2 | CLOEXEC)
+    if nothing < 0 || Linux.write(1, [SERVING], 1) != 1 { return }
+    while readable(0, -1) {
+        // What makes a login has changed. The next call gets a new one, as with SSH.
+        if traces() != me.seen { let _ = Linux.write(1, [AGAIN], 1); return }
+        let caller = Linux.accept(0, .None, .None, CLOEXEC)
+        if caller < 0 { let none: [u64; 1] = [0]; let _ = Pty.poll(mut none, 0, 10); continue }
+        if from_root(caller) && !needs_sshd(me) && Linux.fork_child() == 0 {
+            // Not just closed, or the next pipe would get these numbers.
+            let _ = Linux.dup2(nothing, 0)
+            let _ = Linux.dup2(nothing, 1)
+            let _ = std.sys.ProcSys.signal(std.os.SIGCHLD, std.os.SIG_DFL)
+            let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
+            serve_command(caller, me)
+            Pty.exit(0)
+        }
+        let _ = Pty.close(caller)
+    }
+}
+
+priv fn login() -> Login needs { std.sys.Env, std.sys.Fs } {
+    let seen = traces()
+    let all = std.sys.Env.snapshot()
+    let home = std.sys.EnvMap.get(all, "HOME") ?? "/"
+    let shell = "/bin/sh"
+    for line in (std.sys.Fs.read_text("/etc/passwd") ?? "").split("\n") {
+        let parts = line.split(":")
+        if parts.len() == 7 && parts[0] == "agent" && !parts[6].is_empty() { shell = parts[6].clone() }
+    }
+    // Bash reads .bashrc for a command only if SSH_CLIENT is set, and scripts ask for it.
+    // The command comes through a VM socket, so there is no port to name.
+    let env = std.sys.EnvMap.unset(move all, "MAIL") // sshd leaves it out
+    for (key, value) in [("SHELL", shell.clone()), ("SSH_CLIENT", "127.0.0.1 0 22"), ("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 22")] {
+        env = std.sys.EnvMap.set(move env, key, value) ?? std.sys.EnvMap.empty()
+    }
+    Login { shell, home, env, seen }
+}
+
+/// All files that a login depends on, with the time of their last change.
+priv fn traces() -> str needs { std.sys.Fs } {
+    let paths: Vec<str> = ["/etc/passwd", "/etc/shadow", "/etc/group", "/etc/environment", "/etc/default/locale", "/etc/login.defs", "/etc/pam.d", "/etc/security", "/etc/security/limits.conf", "/etc/security/pam_env.conf"]
+    for item in std.sys.Fs.list("/etc/security/limits.d") ?? [] { paths.push("/etc/security/limits.d/${item.name}") }
+    let seen = ""
+    for path in paths {
+        if (try std.sys.Fs.stat(path)) is .Ok(info) { seen.push("$path ${info.inode} ${info.changed.ns} ") }
+    }
+    seen
+}
+
+/// Only sshd knows what to do with these.
+priv fn needs_sshd(me: Login) -> bool needs { std.sys.Fs } {
+    for path in ["/etc/nologin", "/etc/ssh/sshrc", "${me.home}/.ssh/rc", "${me.home}/.pam_environment"] {
+        if std.sys.Fs.exists(path) ?? true { return true }
+    }
+    !(std.sys.Fs.exists(me.shell) ?? false)
+}
+
+/// Whether the guest's forwarder calls. Nobody else could open the socket.
+priv fn from_root(caller: i32) -> bool needs { Session } {
+    // SO_PEERCRED: process, user, group.
+    let who: [i32; 3] = [-1, -1, -1]
+    let size: [u32; 1] = [12]
+    Session.option_of(caller, 1, 17, mut who, mut size) == 0 && who[1] == 0
+}
+
+/// Bytes on their way, from `at`.
+priv struct Held { bytes: std.bytes.Bytes = std.bytes.Bytes.new(), at: u64 = 0 }
+
+priv fn left(h: Held) -> u64 { h.bytes.len() - h.at }
+
+priv fn hold(mut h: Held, data: [u8]) {
+    if h.at == h.bytes.len() { h.bytes.clear(); h.at = 0 }
+    if h.at > wire.INPUT_WINDOW {
+        let n = left(h)
+        h.bytes.copy_within(0, h.at, n)
+        h.bytes.resize(n, 0)
+        h.at = 0
+    }
+    h.bytes.push_bytes(data)
+}
+
+priv fn frame(mut h: Held, kind: str, data: [u8]) {
+    let head = std.bytes.Bytes.new()
+    head.push_str(kind)
+    head.push_u32_le(data.len().to_u32())
+    hold(mut h, head.view_of())
+    h.bytes.push_bytes(data)
+}
+
+/// Writes what `fd`, which never blocks, takes now. False if nobody reads it any more.
+priv fn pour(mut h: Held, fd: i32) -> bool needs { Linux } {
+    while left(h) > 0 {
+        let sent = Linux.write_try(fd, h.bytes.view_range(h.at, h.bytes.len()), left(h)) catch {
+            std.os.Errno { code } => return code == std.os.EAGAIN || code == std.os.EINTR
+        }
+        h.at += sent.to_u64()
+    }
+    true
+}
+
+/// One call, from its first word to its end.
+priv fn serve_command(line: i32, me: Login) needs { Session, Linux, Pty, wire.Sockets, std.sys.Fs, std.sys.ProcSys, std.sys.Clock } {
+    let ends: [i32; 6] = [-1; 6]
+    for i in 0..3 {
+        let pair = std.sys.PipePair { read: -1, write: -1 }
+        if (try std.sys.ProcSys.pipe2(mut pair, std.os.O_CLOEXEC)) is .Err(_) { return }
+        ends[2 * i] = pair.read
+        ends[2 * i + 1] = pair.write
+    }
+    // Before this word, the Mac can still use SSH.
+    if Linux.write(line, "H", 1) != 1 { return }
+    let head = read_exactly(line, 5) catch { Broken { .. } => return }
+    let size = head[1].to_u64() | (head[2].to_u64() << 8) | (head[3].to_u64() << 16) | (head[4].to_u64() << 24)
+    if head[0] != 'R' || size > wire.LINE_LIMIT { return }
+    let text = std.sys.decode_utf8_lossy(read_exactly(line, size) catch { Broken { .. } => return })
+    let child = Linux.fork_child()
+    if child == 0 {
+        let _ = Session.lead()
+        let _ = Linux.dup2(ends[0], 0)
+        let _ = Linux.dup2(ends[3], 1)
+        let _ = Linux.dup2(ends[5], 2)
+        start_shell(me, text)
+    }
+    if child < 0 {
+        let why = Held {}
+        frame(mut why, "E", std.bytes.of_str("boxcrane: Linux cannot start another process for this user\n").view_of())
+        frame(mut why, "Q", std.bytes.of_str("255").view_of())
+        let _ = pour(mut why, line)
+        return
+    }
+    for i in [0u64, 3, 5] { let _ = Pty.close(ends[i]) }
+    let input = ends[1]
+    let output = ends[2]
+    let errors = ends[4]
+    for fd in [line, input] { let _ = try wire.Sockets.fcntl(fd, std.os.F_SETFL, std.os.O_NONBLOCK | (if fd == line { 2 } else { 1 })) }
+    let ended = Session.syscall(434, child.to_i64(), 0).to_i32() // pidfd_open
+    let alive = true
+    let last = false
+    let typed = Held {}
+    let all_typed = false
+    let taken: u64 = 0
+    let said = Held {}
+    let buffer = Vec.filled<u8>(wire.FRAME, 0)
+    let rest: u64 = 0 // of the frame that is arriving
+    let kind: u8 = 0
+    let start = std.bytes.Bytes.new()
+    loop {
+        // As sshd: a call lasts until the command has ended and nobody else holds its output.
+        if !alive && output < 0 && errors < 0 && !last {
+            let status: [i32; 1] = [0]
+            let _ = Pty.wait(child, mut status, 0)
+            // A death by signal is 255 too, as with SSH.
+            frame(mut said, "Q", std.bytes.of_str(if (status[0] & 127) != 0 { "255" } else { "${(status[0] >> 8) & 255}" }).view_of())
+            last = true
+        }
+        // A failure shows again below, as the end of the line.
+        let _ = pour(mut said, line)
+        if last && left(said) == 0 {
+            // Closing with unread input would cut the stream before the Mac has the exit code.
+            let _ = wire.Sockets.shutdown(line, 1)
+            while readable(line, -1) && Linux.read(line, mut buffer.items.slice_mut(0, wire.FRAME), wire.FRAME) > 0 {}
+            return
+        }
+        if left(said) == 0 && taken >= wire.INPUT_BATCH {
+            frame(mut said, "C", Vec.filled<u8>(taken / wire.INPUT_BATCH, 0).view_of())
+            taken %= wire.INPUT_BATCH
+            let _ = pour(mut said, line)
+        }
+        // One frame at a time, so a slow client holds the command back and not this memory.
+        let free = left(said) == 0
+        let fds: [u64; 5] = [
+            watch(line, if free { 1 } else { 5 }), watch(output, if free { 1 } else { 0 }), watch(errors, if free { 1 } else { 0 }),
+            watch(input, if left(typed) > 0 { 4 } else { 0 }), watch(ended, if alive { 1 } else { 0 }),
+        ]
+        if Pty.poll(mut fds, 5, -1) < 0 { continue }
+        if fds[4] >> 48 != 0 { alive = false }
+        if (fds[0] >> 48) & 25 != 0 {
+            let n = Linux.read_try(line, mut buffer.items.slice_mut(0, wire.FRAME), wire.FRAME) catch {
+                std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1 } else { 0 }
+            }
+            let at: u64 = 0
+            let gone = n == 0
+            while n > 0 && at < n.to_u64() {
+                if rest == 0 {
+                    start.push_byte(buffer[at])
+                    at += 1
+                    if start.len() < 5 { continue }
+                    kind = start.byte(0)
+                    rest = start.byte(1).to_u64() | (start.byte(2).to_u64() << 8) | (start.byte(3).to_u64() << 16) | (start.byte(4).to_u64() << 24)
+                    start.clear()
+                    if rest > wire.FRAME { gone = true; break }
+                    if kind == 'X' && output >= 0 { let _ = Pty.close(output); output = -1 }
+                    if kind == 'I' && rest == 0 { all_typed = true }
+                    continue
+                }
+                let more = std.num.min(rest, n.to_u64() - at)
+                if kind == 'I' && input >= 0 { hold(mut typed, buffer.view_of()[at..at + more]) }
+                at += more
+                rest -= more
+            }
+            if gone || left(typed) > 2 * wire.INPUT_WINDOW {
+                let _ = Pty.close(line)
+                for fd in [input, output, errors] { if fd >= 0 { let _ = Pty.close(fd) } }
+                if last { return }
+                return end_session(child, [], -1)
+            }
+        }
+        if input >= 0 && left(typed) > 0 {
+            let before = left(typed)
+            let open = pour(mut typed, input)
+            taken += before - left(typed)
+            // Nobody will read the rest. Without new credit, the client stops sending.
+            if !open { let _ = Pty.close(input); input = -1; typed = Held {} }
+        }
+        if input >= 0 && all_typed && left(typed) == 0 { let _ = Pty.close(input); input = -1 }
+        if left(said) == 0 && fds[1] >> 48 != 0 && output >= 0 { pass_frame(mut said, "O", mut output, mut buffer) }
+        if left(said) == 0 && fds[2] >> 48 != 0 { pass_frame(mut said, "E", mut errors, mut buffer) }
+    }
+}
+
+priv fn pass_frame(mut said: Held, kind: str, mut from: i32, mut buffer: Vec<u8>) needs { Linux, Pty } {
+    let n = Linux.read(from, mut buffer.items.slice_mut(0, wire.FRAME), wire.FRAME)
+    if n > 0 { frame(mut said, kind, buffer.view_of()[0..n.to_u64()]) } else { let _ = Pty.close(from); from = -1 }
+}
+
+/// The child: becomes the user's shell, as sshd starts it.
+priv fn start_shell(me: Login, line: str) needs { Linux, Pty, std.sys.ProcSys } {
+    let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_DFL)
+    provide { std.mem.Arena } {
+        if Linux.chdir(std.ffi.CStr.from_str(me.home) ?? c"/") != 0 {
+            let _ = Linux.chdir(c"/")
+            complain("Could not chdir to home directory ${me.home}")
+        }
+    }
+    let parts = me.shell.split("/")
+    let _ = try std.sys.exec_replace(me.shell, [parts[parts.len() - 1].clone(), "-c", line.clone()], me.env)
+    complain("${me.shell}: cannot be run")
+    Pty.exit(1)
+}
+
+priv fn complain(text: str) needs { Linux } { let line = "$text\n"; let _ = Linux.write(2, std.bytes.of_str(line), line.len()) }
