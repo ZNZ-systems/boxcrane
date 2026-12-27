@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import resource
 import signal
 import socket
 import statistics
@@ -493,6 +494,62 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
             self.assertEqual(self.guest("true", name="tiny"), b"")
         m("stop", "tiny")
         m("rm", "tiny", "--yes")
+
+    def test_many_calls_at_once(self):
+        files, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (files, hard))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (4096, hard))
+        self.machine("start", "dev", "--cpus", "1", "--memory", "512")
+        calls = []
+        self.addCleanup(lambda: [p.kill() for p in calls])
+
+        def call(script, *args, files=4096):
+            p = subprocess.Popen([BOX, "machine", "exec", "dev", "--", "sh", "-c", script, "sh", *args], env=self.env,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (files, hard)))
+            calls.append(p)
+            return p
+
+        def finish(running, data):
+            with concurrent.futures.ThreadPoolExecutor(len(running)) as pool:
+                ended = list(pool.map(lambda p, text: p.communicate(text, timeout=60), running, data))
+            return [(p.returncode, *output) for p, output in zip(running, ended)]
+
+        # One ssh process on the Mac serves the calls. It inherits the caller's file
+        # limit, 256 in a terminal, and quits at file number 1024. Calls that do not
+        # fit must neither fail nor end those that run.
+        config = Path(self.machine("config", "dev").decode().strip())
+
+        def end_ssh():
+            subprocess.run(["/usr/bin/ssh", "-F", config, "-O", "exit", "dev"], env=self.env, check=True, capture_output=True)
+
+        for files in (4096, 256):
+            end_ssh()
+            finish([call("true", files=files)], [b""])
+            running = [call("echo up; cat", files=files) for _ in range(270)]
+            for p in running:
+                self.assertEqual(p.stdout.readline(), b"up\n")
+            ended = finish(running, [b"done"] * len(running))
+            self.assertEqual({(code, out) for code, out, _ in ended}, {(0, b"done")})
+
+        # sshd must not drop logins at random while others are under way.
+        port = next(line.split()[1] for line in config.read_text().splitlines() if line.split()[0] == "Port")
+        logins = [socket.create_connection(("127.0.0.1", int(port)), timeout=5) for _ in range(60)]
+        for sock in logins:
+            with sock:
+                self.assertTrue(sock.recv(64).startswith(b"SSH-2.0-"))
+
+        # The answers belong to the right calls. Without a shared connection all calls
+        # log in at once, and ssh says so. With one it adds nothing.
+        data = [f"{i} ".encode() * 1000 for i in range(60)]
+        for shared in (True, True, False):
+            if not shared:
+                end_ssh()
+            running = [call('cat; echo "$1" >&2; exit "$1"', str(i), files=256) for i in range(60)]
+            for i, (code, out, err) in enumerate(finish(running, data)):
+                self.assertEqual((code, out), (i, data[i]), err)
+                if shared:
+                    self.assertEqual(err, f"{i}\n".encode())
 
     def test_stop_returns_dead_blocks(self):
         m = self.machine
