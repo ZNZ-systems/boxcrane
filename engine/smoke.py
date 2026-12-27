@@ -1,5 +1,6 @@
 """Real Apple silicon integration tests. All VM state is under a temporary HOME."""
 import concurrent.futures
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -116,6 +117,20 @@ class Linux(unittest.TestCase):
         self.vm("--name", "lab", "--", "sh", "-c", "sha256sum -c /root/sum; exit 3", code=3)
         self.assertLess(allocated(disk), before - (200 << 20))
         self.vm("--name", "lab", "--", "sha256sum", "-c", "/root/sum")
+
+    def test_copies_at_once(self):
+        self.vm("--name", "lab", "--", "sh", "-c", "echo saved >/root/n")
+        with concurrent.futures.ThreadPoolExecutor(10) as pool:
+            list(pool.map(lambda i: self.vm("clone", "lab", f"copy{i}"), range(20)))
+        self.assertEqual(self.vm("--name", "copy19", "--", "cat", "/root/n").stdout, b"saved\n")
+        # A boot waits for a copy in progress, and a copy that was killed holds nothing.
+        folder = self.home / "Library/Application Support/boxcrane/vms/lab"
+        fd = os.open(folder, os.O_RDONLY)
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        timer = threading.Timer(.5, os.close, [fd])
+        timer.start()
+        self.vm("--name", "lab", "--", "grep", "saved", "/root/n")
+        self.assertTrue(timer.finished.is_set())
 
     def test_read_only(self):
         project = self.home / "two words"

@@ -9,16 +9,32 @@ pub fn valid_name(name: str) -> bool {
     true
 }
 
-pub fn lock_folder(path: str) -> i32 needs { Mac } fails { Failure } {
+/// LOCK_SH, LOCK_EX and LOCK_UN, the first two with LOCK_NB.
+const READ: i32 = 5
+const OWN: i32 = 6
+const LET_GO: i32 = 8
+/// Nanoseconds to wait for a process that should let go within one second.
+const PATIENCE: u64 = 10_000_000_000
+
+/// Locks a folder until this process exits, however it exits. A VM or `rm` owns
+/// its folder. A copy and `list` only read it, side by side and for milliseconds.
+/// So fail at once if someone owns the folder, and wait while others read it.
+pub fn lock_folder(path: str, how: i32 = OWN) -> i32 needs { Mac, std.sys.Clock } fails { Failure } {
     provide { std.mem.Arena } {
         let fd = Mac.open(std.ffi.CStr.from_str(path) ?? c"", 0)
         if fd < 0 { fail Failure { message: "cannot open $path" } }
-        // LOCK_EX | LOCK_NB, held until the host exits (including abnormal exit).
-        if Mac.lock(fd, 6) != 0 {
-            let _ = Mac.close(fd)
-            fail Failure { message: "this VM is already running" }
+        let end = std.sys.Clock.now() + PATIENCE
+        while std.sys.Clock.now() < end {
+            if Mac.lock(fd, how) == 0 { return fd }
+            if Mac.lock(fd, READ) != 0 {
+                let _ = Mac.close(fd)
+                fail Failure { message: "this VM is already running" }
+            }
+            let _ = Mac.lock(fd, LET_GO)
+            std.sys.Clock.sleep(std.time.millis(5))
         }
-        fd
+        let _ = Mac.close(fd)
+        fail Failure { message: "$path is still being copied" }
     }
 }
 
@@ -42,7 +58,7 @@ pub fn mac_of(folder: str) -> str needs { std.sys.Fs } {
 
 /// The MAC address of the lowest slot that no other VM of this user holds. The lock
 /// ends with this process, so runs one after another share one address.
-pub fn lend_mac(root: str) -> str needs { Mac, std.sys.Fs } {
+pub fn lend_mac(root: str) -> str needs { Mac, std.sys.Fs, std.sys.Clock } {
     for i in 0..253 {
         let slot = "$root/.net-$i"
         std.sys.Fs.create_dir_mode(slot, 448) ?? ()
@@ -56,6 +72,23 @@ pub fn clone_disk(base: str, disk: str) needs { Mac } fails { Failure } {
         let a = std.ffi.CStr.from_str(base) ?? c""
         let b = std.ffi.CStr.from_str(disk) ?? c""
         if Mac.clone_file(a, b, 0) != 0 { fail Failure { message: "cannot clone $base to $disk (use the same APFS volume)" } }
+    }
+}
+
+/// Apple's VM process outlives the host that started it by up to 0.3 s and keeps
+/// its disk locked, so a start right after a stop or a crash would fail. The next
+/// VM may only have the disk once that lock is gone.
+pub fn await_disk(disk: str) needs { Mac, std.sys.Clock } fails { Failure } {
+    provide { std.mem.Arena } {
+        let fd = Mac.open(std.ffi.CStr.from_str(disk) ?? c"", 0)
+        if fd < 0 { fail Failure { message: "cannot open $disk" } }
+        defer { let _ = Mac.close(fd) }
+        let end = std.sys.Clock.now() + PATIENCE
+        while std.sys.Clock.now() < end {
+            if Mac.lock(fd, READ) == 0 { return }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        fail Failure { message: "another process still uses $disk" }
     }
 }
 
@@ -82,14 +115,14 @@ pub fn saved_disk(path: str) -> bool needs { std.sys.Fs } fails { Failure } {
 }
 
 /// Lock the directory, whose inode stays the same across atomic disk replaces.
-pub fn reserve(dir: str, create: bool) needs { Mac, std.sys.Fs } fails { Failure } {
+pub fn reserve(dir: str, create: bool, how: i32 = OWN) needs { Mac, std.sys.Fs, std.sys.Clock } fails { Failure } {
     if create { std.sys.Fs.create_dir_mode(dir, 448) ?? () }
     let .Ok(info) = try std.sys.Fs.stat(dir) else { fail Failure { message: "cannot open $dir" } }
     if info.kind != .Dir { fail Failure { message: "expected a directory at $dir" } }
-    let _ = lock_folder(dir)?
+    let _ = lock_folder(dir, how)?
 }
 
-pub fn manage(root: str, args: Vec<str>) -> u8 needs { Mac, std.sys.Fs, std.sys.Stdio } fails { Failure } {
+pub fn manage(root: str, args: Vec<str>) -> u8 needs { Mac, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Failure } {
     if args.len() == 1 && args[0] == "list" {
         let names: Vec<str> = []
         if std.sys.Fs.exists(root) ?? false {
@@ -107,7 +140,7 @@ pub fn manage(root: str, args: Vec<str>) -> u8 needs { Mac, std.sys.Fs, std.sys.
         fail Failure { message: "use boxcrane vm list, vm clone FROM TO or vm rm NAME --yes" }
     }
     let dir = "$root/${args[1]}"
-    reserve(dir, false)?
+    reserve(dir, false, if copy { READ } else { OWN })?
     let source = "$dir/root.img"
     if !saved_disk(source)? { fail Failure { message: "no saved disk for ${args[1]}" } }
     if copy {

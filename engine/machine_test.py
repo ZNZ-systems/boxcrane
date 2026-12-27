@@ -1,4 +1,6 @@
 """Run after agents.sh on Apple silicon. No access to the user's VM store."""
+import concurrent.futures
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -7,6 +9,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import urllib.request
@@ -173,6 +176,49 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
         with self.assertRaises(OSError):
             with socket.create_connection(("127.0.0.1", port), timeout=1):
                 pass
+
+    def test_waits_for_others_to_let_go(self):
+        m = self.machine
+        folder = self.home / "Library/Application Support/boxcrane/machines/dev"
+        folder.mkdir(parents=True, mode=0o700)
+        subprocess.run(["/bin/cp", "-c", BOX.with_name("ubuntu.img"), folder / "root.img"], check=True)
+
+        def held(path, how, seconds, *args, **kw):
+            """Runs a command while this process keeps a lock for a while."""
+            fd = os.open(path, os.O_RDONLY)
+            fcntl.flock(fd, how | fcntl.LOCK_NB)
+            timer = threading.Timer(seconds, os.close, [fd])
+            timer.start()
+            started = time.monotonic()
+            try:
+                m(*args, **kw)
+                return time.monotonic() - started
+            finally:
+                timer.join()
+
+        def forks(names):
+            with concurrent.futures.ThreadPoolExecutor(10) as pool:
+                list(pool.map(lambda name: m("fork", "dev", name), names))
+
+        # Several copies of a stopped disk may be made at once, but never while
+        # someone owns it. Removing it waits for the copies.
+        forks([f"stopped-{i}" for i in range(10)])
+        self.assertLess(held(folder, fcntl.LOCK_EX, 2, "start", "dev", code=125), 1)
+        copy = folder.with_name("stopped-0")
+        self.assertGreater(held(copy, fcntl.LOCK_SH, .5, "rm", "stopped-0", "--yes"), .4)
+        self.assertFalse((copy / "root.img").exists())
+
+        # Apple's VM process keeps the disk locked for a moment after a stop.
+        self.assertGreater(held(folder / "root.img", fcntl.LOCK_EX, .5, "start", "dev",
+                                "--cpus", "1", "--memory", "512"), .4)
+        self.assertEqual(self.guest("echo", "up"), b"up\n")
+
+        # A machine that is shutting down has no SSH server, but is not stopped yet.
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            stop = pool.submit(m, "stop", "dev")
+            for i in range(5):
+                forks([f"stopping-{i}-{j}" for j in range(3)])
+            stop.result()
 
     def test_large_repo_import_and_diff(self):
         m = self.machine

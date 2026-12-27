@@ -77,7 +77,7 @@ bx list --json
 bx shell alternate
 ```
 
-Fork creates an APFS disk clone that shares storage until files change. A live fork syncs the guest first and gives crash-consistent disk state. Stop the source first for a clean database snapshot. Each clone gets new SSH keys and default resource limits. **Everything saved on the disk, including login tokens, is copied.** Fork before signing in if tasks should have separate credentials. RAM, processes, tmux sessions, /tmp and /run are excluded.
+Fork creates an APFS disk clone that shares storage until files change. A live fork syncs the guest first and gives crash-consistent disk state. Stop the source first for a clean database snapshot. Several forks can run at once, also while the source starts or stops. Each clone gets new SSH keys and default resource limits. **Everything saved on the disk, including login tokens, is copied.** Fork before signing in if tasks should have separate credentials. RAM, processes, tmux sessions, /tmp and /run are excluded.
 
 Back in the original Mac checkout, review either workspace's changes. The patch includes commits since import, working tree edits, deletions and new non-ignored files, including binary files. It leaves the guest's Git index alone.
 
