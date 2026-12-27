@@ -54,20 +54,11 @@ Run `engine/install-skills.sh` from this repository to [install the Boxcrane ski
 
 Boxcrane boots Linux directly through Apple’s Virtualization framework with a Blood host (`boxcrane-vm`) and Blood Linux PID 1 (`ramdisk`), with zero background daemons when stopped. You can also [open a disposable Alpine shell](engine/README.md) with `boxcrane vm`.
 
-## 100% Blood
+## Written in Blood
 
-Everything in this repository — the CLI, live TUI, the Yard, Compose runner, MCP server, Virtualization host, Linux PID 1 init, and static site generator — is written in [Blood](https://github.com/anomalyco/blood).
+Everything in this repository — the CLI, live TUI, the Yard, Compose runner, MCP server, Virtualization host (`boxcrane-vm`), Linux PID 1 (`ramdisk`), and static site builder — is written in [Blood](https://github.com/anomalyco/blood).
 
-Measured head-to-head on an M6 against the previous Go `0.7.0` release:
-
-| Metric | Go 0.7.0 | Blood 0.8.0 | Change |
-| --- | ---: | ---: | ---: |
-| Binary size | 9.46 MB | **3.51 MB** | **2.7× smaller** |
-| CLI cold start (`--version` / `--help`, 25-run median) | 3.25 ms | **1.63–1.65 ms** | **2.0× faster** |
-| MCP server RSS (idle → after 60 calls) | 12.61 → 15.02 MB | **2.97 → 3.27 MB** | **4.2–4.6× less RAM** |
-| MCP 60 JSON-RPC calls (`ping` + `tools/list`) | 2.25 ms | **0.79 ms** | **2.8× faster** |
-| Live TUI `--demo` RSS (120×36 PTY) | 15.47 MB | **6.75 MB** | **2.3× less RAM** |
-| The Yard `yard --demo` RSS (12 fps) | 20.11 MB | **7.22 MB** | **2.8× less RAM** |
+On an Apple M6: **3.5 MB** CLI binary (`734 KB` signed VM host, `523 KB` Linux PID 1 ramdisk), **1.6 ms** CLI startup, **3.0 MB** MCP server RSS (`0.79 ms` for 60 JSON-RPC calls), **6.8 MB** live TUI RSS (`7.2 MB` in the Yard), and **0** background daemons when stopped.
 
 ## Install
 
@@ -86,7 +77,7 @@ blood pkg fetch && blood build --release -o boxcrane
 
 For Ubuntu workspaces (`bx`), follow [engine/workspaces.md](engine/workspaces.md) (`engine/agents.sh && engine/install-agents.sh`).
 
-Or install the latest tagged release via Homebrew (`v0.7.0` is the prior Go release; `v0.8.0` switches Homebrew and GitHub Releases to the Blood binary + signed `boxcrane-vm`):
+Or install a tagged release via Homebrew:
 
 ```sh
 brew install pzep1/tap/boxcrane
