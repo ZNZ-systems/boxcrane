@@ -1,0 +1,453 @@
+/// VM sockets: what the Mac and the guest say to each other, by section 5.10 of virtio 1.2.
+///
+/// This file only keeps the connections and decides. It touches no memory of the guest, no
+/// descriptor and no thread, so all of it can be tested without a VM.
+///
+/// Only the Mac calls. Each connection has a slot in the table, and whoever uses the table
+/// has a descriptor for it. A connection has two ends that close on their own: the slot is
+/// free again once the guest has forgotten the connection and the descriptor is closed.
+///
+/// The guest is hostile. Whatever it sends is answered, ignored, or ends that one connection.
+/// Nothing here waits, and nothing grows with the number of its packets: what the Mac still
+/// has to say is kept as flags of the connection, never as a list of packets.
+namespace hv.vsock
+
+/// The address (CID) of the Mac, by the specification.
+pub const MAC: u64 = 2
+/// Bytes of a header in front of the data.
+pub const HEADER: u64 = 44
+
+const STREAM: u16 = 1
+
+const REQUEST: u16 = 1
+const RESPONSE: u16 = 2
+const RESET: u16 = 3
+const SHUTDOWN: u16 = 4
+const DATA: u16 = 5
+const CREDIT_UPDATE: u16 = 6
+const CREDIT_REQUEST: u16 = 7
+
+/// Flags of SHUTDOWN: its sender takes no more, or sends no more.
+const DEAF: u32 = 1
+const MUTE: u32 = 2
+const BOTH: u32 = 3
+
+/// How much of one connection may be on its way out of the guest. Linux takes the smaller of
+/// this and the size of its own socket, which is 2 MiB for forwarded ports.
+pub const WINDOW: u32 = 2_097_152
+/// Connections at once.
+pub const MOST: u64 = 4096
+/// Slots that are used in turn before one is used again. Then its number is new for long.
+const SPREAD: u64 = 64
+/// Answers to packets for connections that do not exist. More are dropped. The guest gets
+/// one with its next packet.
+const STRAYS: u64 = 128
+/// Less credit than this is not worth a buffer of the guest, if more is about to come.
+const PIECE: u32 = 65536
+/// How long the guest may take to forget a connection that the Mac has closed. As in Linux.
+const FORGET: u64 = 8_000_000_000
+
+pub const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@derive(Copy, Eq, Show)
+pub struct Header {
+    pub from_cid: u64 = 0
+    pub to_cid: u64 = 0
+    pub from: u32 = 0
+    pub to: u32 = 0
+    /// Bytes of data behind the header.
+    pub len: u32 = 0
+    pub kind: u16 = STREAM
+    pub op: u16 = 0
+    pub flags: u32 = 0
+    /// The size of the sender's buffer (buf_alloc), and how much has ever left it (fwd_cnt).
+    pub room: u32 = 0
+    pub taken: u32 = 0
+}
+
+/// The 44 bytes as they lie in memory. The last word has only four of them.
+pub fn Header.from_words(w: [u64; 6]) -> Header {
+    Header {
+        from_cid: w[0], to_cid: w[1], from: w[2].to_u32(), to: (w[2] >> 32).to_u32(),
+        len: w[3].to_u32(), kind: (w[3] >> 32).to_u16(), op: (w[3] >> 48).to_u16(),
+        flags: w[4].to_u32(), room: (w[4] >> 32).to_u32(), taken: w[5].to_u32(),
+    }
+}
+
+pub fn Header.to_words(h: Header) -> [u64; 6] {
+    [
+        h.from_cid, h.to_cid, h.from.to_u64() | (h.to.to_u64() << 32),
+        h.len.to_u64() | (h.kind.to_u64() << 32) | (h.op.to_u64() << 48),
+        h.flags.to_u64() | (h.room.to_u64() << 32), h.taken.to_u64(),
+    ]
+}
+
+@derive(Copy, Eq, Show)
+priv enum Phase {
+    Free
+    /// The guest has not answered yet.
+    Calling
+    Open
+    /// The guest has forgotten it, or will with the reset that it is owed.
+    Over
+}
+
+/// What the Mac still has to say. Several of the same are one.
+const OWES_REQUEST: u32 = 1
+const OWES_RESET: u32 = 2
+const OWES_SHUTDOWN: u32 = 4
+const OWES_CREDIT: u32 = 8
+const OWES_QUESTION: u32 = 16
+
+@derive(Copy)
+priv struct Conn {
+    phase: Phase = .Free
+    /// The Mac's port: the slot in the lower half, and above it how often it was used. So a
+    /// late packet of an old connection never reaches a new one, and nobody has to search.
+    number: u32
+    port: u32 = 0
+    owes: u32 = 0
+    /// What each side has ended, in flags of SHUTDOWN, as seen from that side.
+    mac_ended: u32 = 0
+    guest_ended: u32 = 0
+    /// Bytes to the guest: sent, and taken from its buffer of the size `room`. All counters
+    /// start again at 0 after 4 GiB, so only differences mean anything.
+    sent: u32 = 0
+    taken: u32 = 0
+    room: u32 = 0
+    asked: u32 = 0
+    /// Bytes from the guest: received, passed on to the descriptor, and what it knows of that.
+    received: u32 = 0
+    passed: u32 = 0
+    told: u32 = 0
+    /// The descriptor may have data for the guest.
+    readable: bool = false
+    /// It is closed.
+    closed: bool = false
+    /// It has its turn in Table.turns. This belongs to the slot and outlives a connection.
+    listed: bool = false
+    deadline: u64 = NEVER
+}
+
+@derive(Copy, Eq)
+priv struct Stray { from: u32, to: u32, kind: u16 }
+
+pub struct Table {
+    priv guest: u64
+    priv all: Vec<Conn> = []
+    priv free: std.VecDeque<u32> = std.VecDeque.new()
+    /// Slots that have something for the guest, each of them once.
+    priv turns: std.VecDeque<u32> = std.VecDeque.new()
+    priv strays: std.VecDeque<Stray> = std.VecDeque.new()
+    /// No deadline is earlier.
+    priv soon: u64 = NEVER
+}
+
+/// What a packet of the guest means for the descriptor of `slot`.
+@derive(Copy, Eq, Show)
+pub enum News {
+    Nothing
+    /// The guest has taken the call.
+    Taken
+    /// So many bytes of data go to the descriptor. Say passed() when they are there.
+    Data { len: u32 }
+    /// The guest sends no more. The descriptor hears of it after all data.
+    Mute
+    /// The guest takes no more.
+    Deaf
+    /// It is over, or the call was refused. Pass on what is left, close the descriptor, and
+    /// say closed().
+    Over
+}
+
+@derive(Copy, Eq, Show)
+pub struct Heard { pub slot: u32 = 0, pub news: News = .Nothing }
+
+/// What goes into the next free buffer of the guest.
+@derive(Copy, Eq, Show)
+pub enum Next {
+    Nothing
+    /// Only this header.
+    Word { header: Header }
+    /// Up to `most` bytes from the descriptor of `slot`. Call sent() for each buffer that got
+    /// some, and in any case finish with was_read().
+    Read { slot: u32, most: u32 }
+}
+
+pub fn Table.new(guest: u64) -> Table { Table { guest } }
+
+/// Bytes sent but not yet taken by the guest.
+priv fn under_way(c: Conn) -> u32 { c.sent.wrapping_sub(c.taken) }
+
+/// How much may be read from the descriptor for the guest now.
+priv fn allowance(c: Conn) -> u32 {
+    if !(c.phase is .Open) || !c.readable || (c.mac_ended & MUTE) != 0 || (c.guest_ended & DEAF) != 0 { return 0 }
+    let used = under_way(c)
+    if used >= c.room { return 0 }
+    let left = c.room - used
+    // Once the guest has taken what is under way, it offers all of its room again. A few
+    // bytes now would only take one of its buffers from others.
+    if used > 0 && left < std.num.min(c.room / 4, PIECE) { 0 } else { left }
+}
+
+priv fn enlist(mut t: Table, slot: u32) {
+    let i = slot.to_u64()
+    if t.all[i].listed || (t.all[i].owes == 0 && allowance(t.all[i]) == 0) { return }
+    t.all[i].listed = true
+    t.turns.push_back(slot)
+}
+
+priv fn free_if_done(mut t: Table, slot: u32) {
+    let i = slot.to_u64()
+    if !(t.all[i].phase is .Over) || !t.all[i].closed || t.all[i].owes != 0 { return }
+    t.all[i].phase = .Free
+    t.free.push_back(slot)
+}
+
+priv fn set_deadline(mut t: Table, slot: u32, at: u64) {
+    t.all[slot.to_u64()].deadline = at
+    t.soon = std.num.min(t.soon, at)
+}
+
+/// Calls a port of the guest. None if there are too many connections. If the guest has not
+/// answered by `until`, expired() names the slot.
+pub fn Table.call(mut t: Table, port: u32, until: u64) -> Option<u32> {
+    let slot: u32 = 0
+    if t.all.len() < MOST && (t.all.len() < SPREAD || t.free.is_empty()) {
+        slot = t.all.len().to_u32()
+        t.all.push(Conn { number: slot })
+    } else {
+        let .Some(old) = t.free.pop_front() else { return .None }
+        slot = old
+    }
+    let i = slot.to_u64()
+    let times = (t.all[i].number >> 16) + 1
+    if times > 0x7FFF { times = 1 }
+    t.all[i] = Conn { phase: .Calling, number: (times << 16) | slot, port, owes: OWES_REQUEST, listed: t.all[i].listed }
+    set_deadline(mut t, slot, until)
+    enlist(mut t, slot)
+    .Some(slot)
+}
+
+/// Whether the guest still counts on this connection.
+priv fn lives(c: Conn) -> bool { c.phase is .Calling | .Open }
+
+/// Takes in one packet. `space` is how many bytes the guest's buffer has after the header.
+pub fn Table.receive(mut t: Table, h: Header, space: u64) -> Heard {
+    // Nobody else is on this wire.
+    if h.from_cid != t.guest || h.to_cid != MAC { return Heard {} }
+    let slot = h.to & 0xFFFF
+    let i = slot.to_u64()
+    if h.kind != STREAM || i >= t.all.len() || t.all[i].number != h.to || t.all[i].port != h.from || !lives(t.all[i]) {
+        // A connection that is over may still owe its reset. Then that is the answer.
+        let owed = i < t.all.len() && t.all[i].number == h.to && t.all[i].owes != 0
+        if h.op != RESET && !owed { refuse(mut t, h) }
+        return Heard {}
+    }
+    if h.op == RESET { return end(mut t, slot, 0) }
+
+    // Every packet carries the credit. A count that goes back, or beyond what was sent, is
+    // a lie or a mistake, and the old one stays.
+    t.all[i].room = h.room
+    if h.taken.wrapping_sub(t.all[i].taken) <= under_way(t.all[i]) { t.all[i].taken = h.taken }
+
+    let calling = t.all[i].phase is .Calling
+    let news: News = .Nothing
+    if h.op == RESPONSE && calling {
+        t.all[i].phase = .Open
+        t.all[i].deadline = NEVER
+        news = .Taken
+    } else if h.op == DATA {
+        let held = t.all[i].received.wrapping_sub(t.all[i].passed)
+        if calling || (t.all[i].guest_ended & MUTE) != 0 || h.len.to_u64() > space || h.len > WINDOW - held { return end(mut t, slot, OWES_RESET) }
+        t.all[i].received = t.all[i].received.wrapping_add(h.len)
+        if (t.all[i].mac_ended & DEAF) != 0 {
+            // Sent before the guest knew. Nobody reads it any more.
+            t.all[i].passed = t.all[i].passed.wrapping_add(h.len)
+        } else if h.len > 0 { news = .Data(h.len) }
+    } else if h.op == SHUTDOWN {
+        if calling { return end(mut t, slot, OWES_RESET) }
+        let before = t.all[i].guest_ended
+        let ended = before | (h.flags & BOTH)
+        t.all[i].guest_ended = ended
+        // All its data is here, so the guest may forget the connection at once. It would
+        // wait eight seconds and then do so anyway, however slow the reader is.
+        if ended == BOTH { return end(mut t, slot, OWES_RESET) }
+        if ended != before { news = if ended == MUTE { .Mute } else { .Deaf } }
+    } else if h.op == CREDIT_REQUEST {
+        if !calling { t.all[i].owes |= OWES_CREDIT }
+    } else if h.op == REQUEST {
+        return end(mut t, slot, OWES_RESET)
+    }
+    enlist(mut t, slot)
+    Heard { slot, news }
+}
+
+/// The guest's side of a connection is over. `owes` is what it still has to hear.
+priv fn end(mut t: Table, slot: u32, owes: u32) -> Heard {
+    let i = slot.to_u64()
+    t.all[i].phase = .Over
+    t.all[i].owes = owes
+    t.all[i].deadline = NEVER
+    let closed = t.all[i].closed
+    enlist(mut t, slot)
+    free_if_done(mut t, slot)
+    if closed { Heard {} } else { Heard { slot, news: .Over } }
+}
+
+priv fn refuse(mut t: Table, h: Header) {
+    let answer = Stray { from: h.to, to: h.from, kind: h.kind }
+    if t.strays.len() >= STRAYS { return }
+    // One reset ends all that came before it.
+    if t.strays.back() is .Some(last) && last == answer { return }
+    t.strays.push_back(answer)
+}
+
+/// Whether next() has anything. Only then is a buffer of the guest needed.
+pub fn Table.has_next(t: Table) -> bool { !t.strays.is_empty() || !t.turns.is_empty() }
+
+/// Decides what goes into the guest's next buffer. Connections take turns.
+pub fn Table.next(mut t: Table) -> Next {
+    if t.strays.pop_front() is .Some(s) {
+        return .Word(Header { from_cid: MAC, to_cid: t.guest, from: s.from, to: s.to, kind: s.kind, op: RESET })
+    }
+    while t.turns.pop_front() is .Some(slot) {
+        let i = slot.to_u64()
+        t.all[i].listed = false
+        let owes = t.all[i].owes
+        // Data carries the credit along.
+        let most = allowance(t.all[i])
+        if (owes & (OWES_RESET | OWES_REQUEST | OWES_SHUTDOWN)) == 0 && most > 0 { return .Read { slot, most } }
+        if owes == 0 { continue }
+        let op = CREDIT_REQUEST
+        let flags: u32 = 0
+        let paid = OWES_QUESTION | OWES_CREDIT
+        if (owes & OWES_RESET) != 0 { op = RESET; paid = owes }
+        else if (owes & OWES_REQUEST) != 0 { op = REQUEST; paid = OWES_REQUEST }
+        else if (owes & OWES_SHUTDOWN) != 0 { op = SHUTDOWN; flags = t.all[i].mac_ended; paid = OWES_SHUTDOWN | OWES_CREDIT }
+        else if (owes & OWES_QUESTION) == 0 { op = CREDIT_UPDATE }
+        t.all[i].owes = owes & ~paid
+        let header = header_of(mut t, slot, op, 0)
+        header.flags = flags
+        enlist(mut t, slot)
+        free_if_done(mut t, slot)
+        return .Word(header)
+    }
+    .Nothing
+}
+
+priv fn header_of(mut t: Table, slot: u32, op: u16, len: u32) -> Header {
+    let guest = t.guest
+    let i = slot.to_u64()
+    t.all[i].told = t.all[i].passed
+    let c = t.all[i]
+    Header { from_cid: MAC, to_cid: guest, from: c.number, to: c.port, len, op, room: WINDOW, taken: c.passed }
+}
+
+/// The header for one buffer of the guest that got `len` bytes. All of them together are at
+/// most what next() allowed.
+pub fn Table.sent(mut t: Table, slot: u32, len: u32) -> Header {
+    let i = slot.to_u64()
+    t.all[i].sent = t.all[i].sent.wrapping_add(len)
+    t.all[i].owes &= ~OWES_CREDIT
+    // Linux says what it has taken only once almost all of its room is used up, and by then
+    // the stream stands still. So ask after each half of it.
+    if t.all[i].sent.wrapping_sub(t.all[i].asked) >= std.num.max(t.all[i].room / 2, 1) {
+        t.all[i].asked = t.all[i].sent
+        t.all[i].owes |= OWES_QUESTION
+    }
+    header_of(mut t, slot, DATA, len)
+}
+
+/// Ends what next() began with Read. `dry`: the descriptor has no more for now.
+pub fn Table.was_read(mut t: Table, slot: u32, dry: bool) {
+    if dry { t.all[slot.to_u64()].readable = false }
+    enlist(mut t, slot)
+}
+
+/// The descriptor may have data, or its end.
+pub fn Table.readable(mut t: Table, slot: u32) {
+    t.all[slot.to_u64()].readable = true
+    enlist(mut t, slot)
+}
+
+/// So many bytes of the guest are with the descriptor now.
+pub fn Table.passed(mut t: Table, slot: u32, len: u64) {
+    let i = slot.to_u64()
+    // Never more than there was, even if the descriptor was given up in between.
+    let held = t.all[i].received.wrapping_sub(t.all[i].passed)
+    t.all[i].passed = t.all[i].passed.wrapping_add(std.num.min(len, held.to_u64()).to_u32())
+    if !(t.all[i].phase is .Open) || (t.all[i].guest_ended & MUTE) != 0 { return }
+    // The guest stops when it believes that its window is full.
+    let window = std.num.min(WINDOW, t.all[i].room)
+    if t.all[i].passed.wrapping_sub(t.all[i].told) >= std.num.max(window / 4, 1) {
+        t.all[i].owes |= OWES_CREDIT
+        enlist(mut t, slot)
+    }
+}
+
+/// The program on the Mac sends no more: a read has met the end.
+pub fn Table.mac_is_mute(mut t: Table, slot: u32, now: u64) { mac_ends(mut t, slot, MUTE, now) }
+
+/// It takes no more: a write has failed. What the guest still sends is thrown away.
+pub fn Table.mac_is_deaf(mut t: Table, slot: u32, now: u64) { mac_ends(mut t, slot, DEAF, now) }
+
+/// The descriptor is closed. The slot must not be used for it any more.
+pub fn Table.closed(mut t: Table, slot: u32, now: u64) {
+    t.all[slot.to_u64()].closed = true
+    mac_ends(mut t, slot, BOTH, now)
+    free_if_done(mut t, slot)
+}
+
+priv fn mac_ends(mut t: Table, slot: u32, what: u32, now: u64) {
+    let i = slot.to_u64()
+    let before = t.all[i].mac_ended
+    let ended = before | what
+    t.all[i].mac_ended = ended
+    if (what & DEAF) != 0 { t.all[i].passed = t.all[i].received }
+    if ended == before { return }
+    if t.all[i].phase is .Calling {
+        // The guest may not even know of the call yet, but it can answer at any moment.
+        let _ = end(mut t, slot, OWES_RESET)
+    } else if t.all[i].phase is .Open {
+        t.all[i].owes |= OWES_SHUTDOWN
+        // Linux resets it once its program has read everything.
+        if ended == BOTH { set_deadline(mut t, slot, now.saturating_add(FORGET)) }
+        enlist(mut t, slot)
+    }
+}
+
+/// When expired() has to be called, or NEVER.
+pub fn Table.deadline(t: Table) -> u64 { t.soon }
+
+/// Ends one connection whose time is over and whose descriptor is still there. Close that and
+/// say closed(). Call this until it answers None.
+pub fn Table.expired(mut t: Table, now: u64) -> Option<u32> {
+    if now < t.soon { return .None }
+    t.soon = NEVER
+    for i in 0..t.all.len() {
+        let at = t.all[i].deadline
+        if at > now { t.soon = std.num.min(t.soon, at); continue }
+        if end(mut t, i.to_u32(), OWES_RESET).news is .Over {
+            // There may be more.
+            t.soon = now
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// The guest has reset the device and knows nothing any more. Answers the slots whose
+/// descriptors are still there. Pass on what is left, close them, and say closed().
+pub fn Table.forgotten(mut t: Table) -> Vec<u32> {
+    t.strays.clear()
+    let left: Vec<u32> = []
+    for i in 0..t.all.len() {
+        if t.all[i].phase is .Free { continue }
+        if end(mut t, i.to_u32(), 0).news is .Over { left.push(i.to_u32()) }
+    }
+    left
+}
+
+/// Connections whose slot is taken.
+pub fn Table.count(t: Table) -> u64 { t.all.len() - t.free.len() }
