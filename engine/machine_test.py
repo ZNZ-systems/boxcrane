@@ -1154,6 +1154,22 @@ print({c.recv(12) for c in clients})
             client.wait(timeout=10)
             time.sleep(.5)
 
+    def test_container_removal_is_quick(self):
+        # Linux waits for several timer ticks when a container's network goes away.
+        # At 100 ticks per second this took 4 to 6 times as long as without a network.
+        self.machine("start", "dev", "--memory", "2048", "--docker")
+        self.guest("sh", "-ec", "sudo tar -C /opt/boxcrane -c busybox | docker import - base")
+        times = json.loads(self.guest("python3", "-c", """
+import json, subprocess, time
+def run(network):
+    start = time.monotonic()
+    subprocess.run(["docker", "run", "--rm", "--network", network, "base", "/busybox", "true"], check=True)
+    return time.monotonic() - start
+print(json.dumps([[run("none"), run("bridge")] for _ in range(6)]))
+"""))
+        without, bridge = (min(t) for t in zip(*times))
+        self.assertLess(bridge, 2.5 * without)
+
     @unittest.skipUnless(os.environ.get("TEST_NET"), "needs Docker Hub")
     def test_compose(self):
         self.machine("start", "dev", "--memory", "4096", "--docker")
