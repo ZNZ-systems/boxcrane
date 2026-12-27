@@ -93,6 +93,11 @@ pub fn Project.service(p: Project, name: str) -> Option<Service> {
     .None
 }
 
+pub fn Project.has_service(p: Project, name: str) -> bool {
+    for s in p.services { if s.name == name { return true } }
+    false
+}
+
 pub fn Project.network(p: Project, key: str) -> Option<Network> {
     for n in p.networks { if n.key == key { return .Some(n.clone()) } }
     .None
@@ -147,30 +152,32 @@ pub fn load_project(path: str) -> Project needs { std.sys.Fs, Variables, Account
 /// Lowercase letters, digits, dashes and underscores, not starting with the last two.
 priv fn project_name(value: str) -> str {
     let lower = value.lower()
-    let out = ""
-    for i in 0..lower.len() {
-        let c = lower.byte(i)
-        let plain = c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
-        if plain || (c == '-' || c == '_') && !out.is_empty() { out.push(lower[i..i + 1]) }
+    let b: [u8] = lower
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0..b.len() {
+        let c = b[i]
+        let plain = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if plain || ((c == '-' || c == '_') && !out.is_empty()) { out.push_byte(c) }
     }
-    out
+    std.bytes.Bytes.into_str_lossy(move out)
 }
 
 /// Names end up in file names and commands.
 priv fn usable(name: str) -> bool {
-    for i in 0..name.len() {
-        let c = name.byte(i)
-        let plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_'
-        if !plain && (i == 0 || c != '.' && c != '-') { return false }
+    let b: [u8] = name
+    for i in 0..b.len() {
+        let c = b[i]
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !plain && (i == 0 || (c != '.' && c != '-')) { return false }
     }
-    !name.is_empty()
+    !b.is_empty()
 }
 
 pub fn parse_project(text: str, dir: str, mut r: Reading) -> Project needs { std.sys.Fs, Variables, Account } fails { Failure } {
     let top = read_yaml(text, mut r)?
     let p = Project { dir: dir.clone() }
     if top is .Null { return p }
-    let given = top.get("name").text()
+    let given = if top.get_view("name") is .Some(v) { v.text() } else { "" }
     p.name = project_name(if given.is_empty() { last_part(dir) } else { given })
     if p.name.is_empty() {
         // Without a name, containers and volumes would get names as plain as "db",
@@ -179,45 +186,78 @@ pub fn parse_project(text: str, dir: str, mut r: Reading) -> Project needs { std
     }
     for key in ["include", "secrets", "configs"] { if top.has(key) { r.warn("$key is not supported") } }
 
-    for entry in top.get("networks").pairs() {
-        let (external, name) = outside(entry, p.scoped(entry.key))
-        let config = entry.value.get("ipam").get("config").items()
-        p.networks.push(Network {
-            key: entry.key.clone(), name, external, internal: entry.value.get("internal").text() == "true",
-            subnet: if config.is_empty() { "" } else { config[0].get("subnet").text() },
-        })
-    }
-    for entry in top.get("volumes").pairs() {
-        let (external, name) = outside(entry, p.scoped(entry.key))
-        p.volumes.push(Volume { key: entry.key.clone(), name, external })
-    }
-    let declared = !p.volumes.is_empty()
-
-    let services = top.get("services")
-    if top.has("services") && !services.is_table() { fail invalid("services must be a mapping") }
-    for entry in services.pairs() {
-        let s = read_service(mut p, entry, declared, mut r) catch { f => fail invalid("service ${entry.key}: ${f.message}") }
-        p.services.push(move s)
-    }
-    for s in p.services {
-        for name in s.depends_on {
-            if p.service(name).is_none() { fail invalid("service ${s.name} depends on $name, which does not exist") }
+    let net_by_key: Map<str, u64> = Map.new()
+    if top.get_view("networks") is .Some(.Table(net_pairs)) {
+        p.networks.reserve(net_pairs.len())
+        for entry in net_pairs {
+            let (external, name) = outside(entry, p.scoped(entry.key))
+            let subnet = ""
+            if entry.value.get_view("ipam") is .Some(ipam) {
+                if ipam.get_view("config") is .Some(.List(config)) && !config.is_empty() {
+                    if config[0].get_view("subnet") is .Some(sn) { subnet = sn.text() }
+                }
+            }
+            let internal = if entry.value.get_view("internal") is .Some(v) { v.text_is("true") } else { false }
+            let idx = p.networks.len()
+            if !net_by_key.contains_str(entry.key) { net_by_key.insert(entry.key.clone(), idx) }
+            p.networks.push(Network { key: entry.key.clone(), name, external, internal, subnet })
         }
     }
+    let vol_by_key: Map<str, u64> = Map.new()
+    if top.get_view("volumes") is .Some(.Table(vol_pairs)) {
+        p.volumes.reserve(vol_pairs.len())
+        for entry in vol_pairs {
+            let (external, name) = outside(entry, p.scoped(entry.key))
+            let idx = p.volumes.len()
+            if !vol_by_key.contains_str(entry.key) { vol_by_key.insert(entry.key.clone(), idx) }
+            p.volumes.push(Volume { key: entry.key.clone(), name, external })
+        }
+    }
+    let declared = !p.volumes.is_empty()
+    let has_custom_nets = for n in p.networks { if n.key != "default" { break true } } else { false }
+
+    if top.get_view("services") is .Some(services_node) {
+        let .Table(svc_pairs) = services_node else { fail invalid("services must be a mapping") }
+        p.services.reserve(svc_pairs.len())
+        let service_names: Set<str> = Set.new()
+        for entry in svc_pairs {
+            let s = read_service(mut p, entry, declared, has_custom_nets, mut net_by_key, mut vol_by_key, mut r) catch {
+                f => fail invalid("service ${entry.key}: ${f.message}"),
+            }
+            service_names.insert(s.name.clone())
+            p.services.push(move s)
+        }
+        for s in p.services {
+            for name in s.depends_on {
+                if !service_names.contains(name) { fail invalid("service ${s.name} depends on $name, which does not exist") }
+            }
+        }
+    }
+    r.warnings.sort()
     p
 }
 
 priv fn last_part(path: str) -> str {
-    let parts = path.split("/")
-    parts[parts.len() - 1].clone()
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '/' { return path[i + 1..b.len()].clone() }
+    }
+    path.clone()
 }
 
 /// Whether a network or volume belongs to somebody else, and its name.
 priv fn outside(entry: Pair, scoped: str) -> (bool, str) {
-    let flag = entry.value.get("external")
-    let external = entry.value.has("external") && flag.text() != "false"
-    let nested = flag.get("name").text()
-    let name = if nested.is_empty() { entry.value.get("name").text() } else { nested }
+    let external = false
+    let nested = ""
+    if entry.value.get_view("external") is .Some(flag) {
+        external = !flag.text_is("false")
+        if flag.get_view("name") is .Some(nv) { nested = nv.text() }
+    }
+    let name = if nested.is_empty() {
+        if entry.value.get_view("name") is .Some(nv) { nv.text() } else { "" }
+    } else { nested }
     if !name.is_empty() { (external, name) } else if external { (true, entry.key.clone()) } else { (false, scoped.clone()) }
 }
 
@@ -226,89 +266,198 @@ priv fn first_of(a: str, b: str) -> str { if a.is_empty() { b.clone() } else { a
 /// Leaving these out changes how a service behaves, so it should not be a surprise.
 const UNSUPPORTED: [str; 12] = ["privileged", "devices", "gpus", "pid", "ipc", "links", "extends", "secrets", "configs", "sysctls", "security_opt", "restart"]
 
-priv fn read_service(mut p: Project, entry: Pair, declared: bool, mut r: Reading) -> Service needs { std.sys.Fs, Account } fails { Failure } {
-    let f = entry.value.clone()
-    let name = entry.key.clone()
-    if !f.is_table() { fail invalid("it is empty") }
-    if !usable(name) { fail invalid("a service name uses letters, digits, dots, dashes and underscores") }
-    let container_name = f.get("container_name").text()
-    if !container_name.is_empty() && !usable(container_name) { fail invalid("container_name \"$container_name\" is not a valid name") }
-    let s = Service {
-        name: name.clone(), container_name,
-        image: f.get("image").text(), working_dir: f.get("working_dir").text(), user: f.get("user").text(), platform: f.get("platform").text(),
-        init: f.get("init").text() == "true", read_only: f.get("read_only").text() == "true",
-        cap_add: f.get("cap_add").texts(), cap_drop: f.get("cap_drop").texts(), tmpfs: f.get("tmpfs").texts(), dns: f.get("dns").texts(),
-        profiles: f.get("profiles").texts(), labels: f.get("labels").assignments(), environment: f.get("environment").assignments(),
-        entrypoint: f.get("entrypoint").words(), command: f.get("command").words(), shm_size: size_for_cli(f.get("shm_size").text()),
+priv fn unsupported_slot(key: str) -> Option<u64> {
+    match key {
+        "privileged" => .Some(0),
+        "devices" => .Some(1),
+        "gpus" => .Some(2),
+        "pid" => .Some(3),
+        "ipc" => .Some(4),
+        "links" => .Some(5),
+        "extends" => .Some(6),
+        "secrets" => .Some(7),
+        "configs" => .Some(8),
+        "sysctls" => .Some(9),
+        "security_opt" => .Some(10),
+        "restart" => .Some(11),
+        _ => .None,
     }
-    for key in UNSUPPORTED {
-        let value = f.get(key).text()
-        if !f.has(key) || value == "no" || value == "false" { continue }
+}
+
+priv fn read_service(
+    mut p: Project, entry: Pair, declared: bool, has_custom_nets: bool,
+    mut net_by_key: Map<str, u64>, mut vol_by_key: Map<str, u64>, mut r: Reading,
+) -> Service needs { std.sys.Fs, Account } fails { Failure } {
+    let .Table(pairs) = entry.value else { fail invalid("it is empty") }
+    let name = entry.key.clone()
+    if !usable(name) { fail invalid("a service name uses letters, digits, dots, dashes and underscores") }
+
+    let s = Service { name: name.clone() }
+    // Track 1-based last index for composite or multi-dependent fields.
+    let unsup: [u64; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let build_i: u64 = 0
+    let ports_i: u64 = 0
+    let volumes_i: u64 = 0
+    let env_file_i: u64 = 0
+    let deploy_i: u64 = 0
+    let mem_limit_i: u64 = 0
+    let cpus_i: u64 = 0
+    let network_mode_i: u64 = 0
+    let networks_i: u64 = 0
+    let extra_hosts_i: u64 = 0
+    let depends_on_i: u64 = 0
+    let healthcheck_i: u64 = 0
+
+    for i in 0..pairs.len() {
+        let key = pairs[i].key
+        let val = pairs[i].value
+        let idx1 = i + 1
+        match key {
+            "container_name" => s.container_name = val.text(),
+            "image" => s.image = val.text(),
+            "working_dir" => s.working_dir = val.text(),
+            "user" => s.user = val.text(),
+            "platform" => s.platform = val.text(),
+            "init" => s.init = val.text_is("true"),
+            "read_only" => s.read_only = val.text_is("true"),
+            "cap_add" => s.cap_add = val.texts(),
+            "cap_drop" => s.cap_drop = val.texts(),
+            "tmpfs" => s.tmpfs = val.texts(),
+            "dns" => s.dns = val.texts(),
+            "profiles" => s.profiles = val.texts(),
+            "labels" => s.labels = val.assignments(),
+            "environment" => s.environment = val.assignments(),
+            "entrypoint" => s.entrypoint = val.words(),
+            "command" => s.command = val.words(),
+            "shm_size" => s.shm_size = size_for_cli(val.text()),
+            "build" => build_i = idx1,
+            "ports" => ports_i = idx1,
+            "volumes" => volumes_i = idx1,
+            "env_file" => env_file_i = idx1,
+            "deploy" => deploy_i = idx1,
+            "mem_limit" => mem_limit_i = idx1,
+            "cpus" => cpus_i = idx1,
+            "network_mode" => network_mode_i = idx1,
+            "networks" => networks_i = idx1,
+            "extra_hosts" => extra_hosts_i = idx1,
+            "depends_on" => depends_on_i = idx1,
+            "healthcheck" => healthcheck_i = idx1,
+            _ => if unsupported_slot(key) is .Some(slot) { unsup[slot] = idx1 },
+        }
+    }
+
+    if !s.container_name.is_empty() && !usable(s.container_name) {
+        fail invalid("container_name \"${s.container_name}\" is not a valid name")
+    }
+    for slot in 0..12u64 {
+        let pos = unsup[slot]
+        if pos == 0 { continue }
+        let val = pairs[pos - 1].value
+        if val.text_is("no") || val.text_is("false") { continue }
+        let key = UNSUPPORTED[slot]
         r.warn(if key == "restart" { "$name: restart is ignored, containers do not come back by themselves" } else { "$name: $key is not supported" })
     }
-    r.warnings.sort()
 
-    if f.has("build") {
-        let options = f.get("build")
+    if build_i > 0 {
+        let options = pairs[build_i - 1].value
         s.build = options.text()
-        if options.is_table() {
-            s.build = first_of(options.get("context").text(), ".")
-            s.dockerfile = options.get("dockerfile").text()
-            s.build_target = options.get("target").text()
-            s.build_args = options.get("args").assignments()
+        if options is .Table(_) {
+            let ctx = if options.get_view("context") is .Some(v) { v.text() } else { "" }
+            s.build = first_of(ctx, ".")
+            if options.get_view("dockerfile") is .Some(v) { s.dockerfile = v.text() }
+            if options.get_view("target") is .Some(v) { s.build_target = v.text() }
+            if options.get_view("args") is .Some(v) { s.build_args = v.assignments() }
         }
         s.build = p.path(s.build)
     }
     if s.image.is_empty() && s.build.is_empty() { fail invalid("it needs an image or a build") }
 
-    s.ports = read_ports(name, f.get("ports"), mut r)?
-    read_volumes(mut p, mut s, f.get("volumes"), declared)?
-    for item in f.get("env_file").many() {
-        let path = p.path(if item.is_table() { item.get("path").text() } else { item.text() })
-        if item.get("required").text() == "false" && !(std.sys.Fs.exists(path) ?? false) { continue }
-        s.env_files.push(path)
+    if ports_i > 0 { s.ports = read_ports(name, pairs[ports_i - 1].value, mut r)? }
+    if volumes_i > 0 { read_volumes(mut p, mut s, pairs[volumes_i - 1].value, declared, mut vol_by_key)? }
+    if env_file_i > 0 {
+        let ef_node = pairs[env_file_i - 1].value
+        match ef_node {
+            .List(items) => for item in items { add_env_file(p, mut s, item) },
+            .Null => {},
+            _ => add_env_file(p, mut s, ef_node),
+        }
     }
 
-    let deploy = f.get("deploy")
-    let limits = deploy.get("resources").get("limits")
-    s.memory = size_for_cli(first_of(f.get("mem_limit").text(), limits.get("memory").text()))
-    let cpus = first_of(f.get("cpus").text(), limits.get("cpus").text())
+    let mem_limit = if mem_limit_i > 0 { pairs[mem_limit_i - 1].value.text() } else { "" }
+    let cpus_top = if cpus_i > 0 { pairs[cpus_i - 1].value.text() } else { "" }
+    let limits_mem = ""
+    let limits_cpus = ""
+    if deploy_i > 0 {
+        let deploy = pairs[deploy_i - 1].value
+        if deploy.get_view("resources") is .Some(res) {
+            if res.get_view("limits") is .Some(limits) {
+                if limits.get_view("memory") is .Some(v) { limits_mem = v.text() }
+                if limits.get_view("cpus") is .Some(v) { limits_cpus = v.text() }
+            }
+        }
+        if deploy.get_view("replicas") is .Some(rep) {
+            let replicas = rep.text()
+            if !replicas.is_empty() && replicas != "1" { r.warn("$name: one container runs, not $replicas") }
+        }
+    }
+    s.memory = size_for_cli(if !mem_limit.is_empty() { mem_limit } else { limits_mem })
+    let cpus = if !cpus_top.is_empty() { cpus_top } else { limits_cpus }
     if !cpus.is_empty() {
         let value = std.num.parse_f64(cpus) catch { std.Malformed { .. } => fail invalid("cpus is not a number: $cpus") }
         // A VM has whole CPUs.
         let whole = value.to_u64()
         s.cpus = std.num.max(if value > whole.to_f64() { whole + 1 } else { whole }, 1)
     }
-    let replicas = deploy.get("replicas").text()
-    if !replicas.is_empty() && replicas != "1" { r.warn("$name: one container runs, not $replicas") }
 
-    let mode = f.get("network_mode").text()
+    let mode = if network_mode_i > 0 { pairs[network_mode_i - 1].value.text() } else { "" }
     if mode == "none" {
         s.no_network = true
     } else {
         if !mode.is_empty() { r.warn("$name: network_mode $mode is not supported") }
-        s.networks = if mode.is_empty() { f.get("networks").names() } else { [] }
+        if mode.is_empty() && networks_i > 0 { s.networks = pairs[networks_i - 1].value.names() }
         if s.networks.is_empty() { s.networks = ["default"] }
-        let known = !p.networks.filter({ n => n.key != "default" }).is_empty()
         for key in s.networks {
-            if p.network(key).is_some() { continue }
-            if key != "default" && known { fail invalid("network $key is not defined") }
+            if net_by_key.contains_str(key) { continue }
+            if key != "default" && has_custom_nets { fail invalid("network $key is not defined") }
+            let idx = p.networks.len()
+            net_by_key.insert(key.clone(), idx)
             p.networks.push(Network { key: key.clone(), name: p.scoped(key) })
         }
     }
-    for item in f.get("extra_hosts").assignments() {
-        let at = item.find("=") ?? (item.find(":") ?? item.len())
-        s.extra_hosts.push("${item[0..at]}:${if at < item.len() { item[at + 1..item.len()].clone() } else { "" }}")
+    if extra_hosts_i > 0 {
+        for item in pairs[extra_hosts_i - 1].value.assignments() {
+            let at = item.find("=") ?? (item.find(":") ?? item.len())
+            s.extra_hosts.push("${item[0..at]}:${if at < item.len() { item[at + 1..item.len()].clone() } else { "" }}")
+        }
     }
 
-    s.depends_on = f.get("depends_on").names()
-    for dependency in f.get("depends_on").pairs() {
-        let condition = dependency.value.get("condition").text()
-        if !condition.is_empty() && condition != "service_started" { s.conditions.push((dependency.key.clone(), condition)) }
+    if depends_on_i > 0 {
+        let dep_node = pairs[depends_on_i - 1].value
+        s.depends_on = dep_node.names()
+        if dep_node is .Table(dep_pairs) {
+            for dependency in dep_pairs {
+                if dependency.value.get_view("condition") is .Some(cond_node) {
+                    let condition = cond_node.text()
+                    if !condition.is_empty() && condition != "service_started" {
+                        s.conditions.push((dependency.key.clone(), condition))
+                    }
+                }
+            }
+        }
     }
-    s.healthcheck = read_healthcheck(f.get("healthcheck"))?
+    if healthcheck_i > 0 { s.healthcheck = read_healthcheck(pairs[healthcheck_i - 1].value)? }
     adapt_postgres(mut s)
     s
+}
+
+priv fn add_env_file(p: Project, mut s: Service, item: Node) needs { std.sys.Fs, Account } {
+    let raw = if item is .Table(_) {
+        if item.get_view("path") is .Some(v) { v.text() } else { "" }
+    } else { item.text() }
+    let path = p.path(raw)
+    let optional = if item.get_view("required") is .Some(v) { v.text_is("false") } else { false }
+    if optional && !(std.sys.Fs.exists(path) ?? false) { return }
+    s.env_files.push(path)
 }
 
 /// Volumes here are ext4 disks with a lost+found folder in them, and PostgreSQL
@@ -326,8 +475,9 @@ priv fn adapt_postgres(mut s: Service) {
 }
 
 priv fn read_healthcheck(f: Node) -> Option<Healthcheck> fails { Failure } {
-    if !f.is_table() || f.get("disable").text() == "true" { return .None }
-    let given = f.get("test")
+    if !f.is_table() { return .None }
+    if f.get_view("disable") is .Some(v) && v.text_is("true") { return .None }
+    let .Some(given) = f.get_view("test") else { return .None }
     let probe: Vec<str> = []
     if given is .Text(script) { probe = ["/bin/sh", "-c", script.clone()] } else {
         let words = given.texts()
@@ -339,16 +489,19 @@ priv fn read_healthcheck(f: Node) -> Option<Healthcheck> fails { Failure } {
     check.interval = check_time(f, "interval", check.interval)?
     check.timeout = check_time(f, "timeout", check.timeout)?
     check.start_period = check_time(f, "start_period", check.start_period)?
-    let retries = f.get("retries").text()
-    if !retries.is_empty() {
-        check.retries = std.num.parse_u64(retries) catch { std.Malformed { .. } | std.Overflow { .. } => fail invalid("healthcheck retries is not a number: $retries") }
+    if f.get_view("retries") is .Some(rv) {
+        let retries = rv.text()
+        if !retries.is_empty() {
+            check.retries = std.num.parse_u64(retries) catch { std.Malformed { .. } | std.Overflow { .. } => fail invalid("healthcheck retries is not a number: $retries") }
+        }
     }
     .Some(check)
 }
 
 /// Zero means the default, as in Docker.
 priv fn check_time(f: Node, key: str, otherwise: u64) -> u64 fails { Failure } {
-    let text = f.get(key).text()
+    let .Some(node) = f.get_view(key) else { return otherwise }
+    let text = node.text()
     if text.is_empty() { return otherwise }
     let .Some(ms) = parse_duration(text) else { fail invalid("healthcheck $key is not a duration: $text") }
     if ms == 0 { otherwise } else { ms }
@@ -362,17 +515,18 @@ priv fn Project.path(p: Project, value: str) -> str needs { Account } {
 }
 
 priv fn read_ports(service: str, node: Node, mut r: Reading) -> Vec<str> fails { Failure } {
-    let out: Vec<str> = []
-    for item in node.items() {
+    let .List(items) = node else { return [] }
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for item in items {
         let value = item.text()
         let protocol = ""
-        if item.is_table() {
-            value = item.get("target").text()
-            let published = item.get("published").text()
-            let address = item.get("host_ip").text()
+        if item is .Table(_) {
+            value = if item.get_view("target") is .Some(v) { v.text() } else { "" }
+            let published = if item.get_view("published") is .Some(v) { v.text() } else { "" }
+            let address = if item.get_view("host_ip") is .Some(v) { v.text() } else { "" }
             if !published.is_empty() { value = "$published:$value" }
             if !address.is_empty() { value = "$address:$value" }
-            protocol = item.get("protocol").text()
+            if item.get_view("protocol") is .Some(v) { protocol = v.text() }
         }
         if (try value.find("/")) is .Ok(at) {
             protocol = value[at + 1..value.len()].clone()
@@ -410,20 +564,25 @@ pub fn expand_range(value: str) -> Vec<str> fails { Failure } {
     ["$prefix${host_from + n}:${from + n}" for n in 0..to - from + 1]
 }
 
-priv fn read_volumes(mut p: Project, mut s: Service, node: Node, declared: bool) needs { Account } fails { Failure } {
-    for item in node.items() {
+priv fn read_volumes(mut p: Project, mut s: Service, node: Node, declared: bool, mut vol_by_key: Map<str, u64>) needs { Account } fails { Failure } {
+    let .List(items) = node else { return }
+    s.volumes.reserve(items.len())
+    for item in items {
         let source = ""
         let target = ""
         let read_only = false
         let bind = false
-        if item.is_table() {
-            source = item.get("source").text()
-            target = item.get("target").text()
-            read_only = item.get("read_only").text() == "true"
-            bind = item.get("type").text() == "bind"
-            if item.get("type").text() == "tmpfs" {
-                s.tmpfs.push(target)
-                continue
+        if item is .Table(_) {
+            if item.get_view("source") is .Some(v) { source = v.text() }
+            if item.get_view("target") is .Some(v) { target = v.text() }
+            if item.get_view("read_only") is .Some(v) { read_only = v.text_is("true") }
+            if item.get_view("type") is .Some(v) {
+                let kind = v.text()
+                if kind == "tmpfs" {
+                    s.tmpfs.push(target)
+                    continue
+                }
+                bind = kind == "bind"
             }
         } else {
             let parts = item.text().split(":")
@@ -438,15 +597,19 @@ priv fn read_volumes(mut p: Project, mut s: Service, node: Node, declared: bool)
             while inside.starts_with("_") { inside = inside[1..inside.len()].clone() }
             let key = "${s.name}_$inside"
             source = p.scoped(key)
+            let idx = p.volumes.len()
+            if !vol_by_key.contains_str(key) { vol_by_key.insert(key.clone(), idx) }
             p.volumes.push(Volume { key, name: source.clone() })
         } else if bind || source.starts_with(".") || source.starts_with("/") || source.starts_with("~") {
             source = p.path(source)
         } else {
-            let known = p.volumes.find_index { v => v.key == source }
-            if known is .Some(i) { source = p.volumes[i].name.clone() } else {
+            if vol_by_key.lookup_str(source) is .Some(i) { source = p.volumes[i].name.clone() } else {
                 if declared { fail invalid("volume $source is not defined") }
-                p.volumes.push(Volume { key: source.clone(), name: p.scoped(source) })
-                source = p.scoped(source)
+                let scoped = p.scoped(source)
+                let idx = p.volumes.len()
+                vol_by_key.insert(source.clone(), idx)
+                p.volumes.push(Volume { key: source.clone(), name: scoped.clone() })
+                source = scoped
             }
         }
         s.volumes.push("$source:$target${if read_only { ":ro" } else { "" }}")
@@ -455,8 +618,9 @@ priv fn read_volumes(mut p: Project, mut s: Service, node: Node, declared: bool)
 
 /// Converts "512m", "1gb" and "1073741824" to what the CLI accepts.
 pub fn size_for_cli(given: str) -> str {
-    let value = given.trim().upper()
-    if value.is_empty() { return "" }
+    let trimmed = given.trim()
+    if trimmed.is_empty() { return "" }
+    let value = trimmed.upper()
     let bytes: Option<u64> = try std.num.parse_u64(value)
     if bytes is .Some(n) { return "${std.num.max(n / 1_048_576, 1)}M" }
     if value.ends_with("B") && value.len() > 2 {
@@ -473,10 +637,17 @@ pub fn Project.build_args(p: Project, s: Service) -> Vec<str> {
     let args: Vec<str> = ["build", "--tag", p.image_of(s)]
     if !s.dockerfile.is_empty() {
         // Compose looks for the file in the context, the CLI in the working folder.
-        args.append_move(["--file", if s.dockerfile.starts_with("/") { s.dockerfile.clone() } else { std.path.normalize(std.path.join(s.build, s.dockerfile)) }])
+        args.push("--file")
+        args.push(if s.dockerfile.starts_with("/") { s.dockerfile.clone() } else { std.path.normalize(std.path.join(s.build, s.dockerfile)) })
     }
-    if !s.build_target.is_empty() { args.append_move(["--target", s.build_target.clone()]) }
-    for value in s.build_args { args.append_move(["--build-arg", value.clone()]) }
+    if !s.build_target.is_empty() {
+        args.push("--target")
+        args.push(s.build_target.clone())
+    }
+    for value in s.build_args {
+        args.push("--build-arg")
+        args.push(value.clone())
+    }
     args.push(s.build.clone())
     args
 }
@@ -484,14 +655,31 @@ pub fn Project.build_args(p: Project, s: Service) -> Vec<str> {
 /// Creates and starts a service's container. `hosts` is the file with its
 /// neighbours' addresses, if any.
 pub fn Project.run_args(p: Project, s: Service, hosts: str) -> Vec<str> needs { std.sys.Fs, Variables } {
-    let args: Vec<str> = ["run"]
-    if !p.runs_to_completion(s) { args.push("--detach") }
-    args.append_move([
-        "--name", p.container_of(s), "--label", "$LABEL_PROJECT=${p.name}", "--label", "$LABEL_SERVICE=${s.name}",
-        "--label", "$LABEL_CONFIG=${p.fingerprint(s)}",
-    ])
-    if !hosts.is_empty() { args.append_move(["--volume", "$hosts:/etc/hosts:ro"]) }
-    args.append_move(p.options(s))
+    let one_shot = p.runs_to_completion(s)
+    let opts = p.options(s)
+    let env_hashes: Map<str, (u64, [u8; 32])> = Map.new()
+    let fp = p.fingerprint_with(s, opts, mut env_hashes)
+    p.run_args_with(s, hosts, one_shot, fp, move opts)
+}
+
+/// Same as `run_args`, reusing already-computed `one_shot`, `fp`, and `opts`.
+pub fn Project.run_args_with(p: Project, s: Service, hosts: str, one_shot: bool, fp: str, move opts: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = Vec.with_capacity(12 + opts.len())
+    args.push("run")
+    if !one_shot { args.push("--detach") }
+    args.push("--name")
+    args.push(p.container_of(s))
+    args.push("--label")
+    args.push("$LABEL_PROJECT=${p.name}")
+    args.push("--label")
+    args.push("$LABEL_SERVICE=${s.name}")
+    args.push("--label")
+    args.push("$LABEL_CONFIG=$fp")
+    if !hosts.is_empty() {
+        args.push("--volume")
+        args.push("$hosts:/etc/hosts:ro")
+    }
+    args.append_move(move opts)
     args
 }
 
@@ -505,71 +693,210 @@ pub fn Project.runs_to_completion(p: Project, s: Service) -> bool {
     false
 }
 
+priv fn hash_framed(mut h: std.crypto.Sha256, mut scratch: std.bytes.Bytes, s: str) {
+    scratch.clear()
+    scratch.push_u64(s.len())
+    scratch.push_byte(':')
+    h.update(scratch.view_of())
+    let b: [u8] = s
+    h.update(b)
+}
+
 /// What LABEL_CONFIG would say now. It covers what the options point at too: the
 /// contents of env files, and variables passed on from the Mac.
 pub fn Project.fingerprint(p: Project, s: Service) -> str needs { std.sys.Fs, Variables } {
-    let all = std.bytes.Bytes.new()
-    for option in p.options(s) { all.push_str("${option.len()}:$option") }
+    let opts = p.options(s)
+    let env_hashes: Map<str, (u64, [u8; 32])> = Map.new()
+    p.fingerprint_with(s, opts, mut env_hashes)
+}
+
+/// Fingerprints `s` using precomputed `opts` and a shared `env_file` SHA-256 cache.
+pub fn Project.fingerprint_with(
+    p: Project, s: Service, opts: [str], mut env_hashes: Map<str, (u64, [u8; 32])>,
+) -> str needs { std.sys.Fs, Variables } {
+    let h = std.crypto.Sha256.new()
+    let scratch = std.bytes.Bytes.with_capacity(32)
+    for option in opts { hash_framed(mut h, mut scratch, option) }
     for path in s.env_files {
-        let data = std.sys.Fs.read(path) ?? []
-        all.push_str("${data.len()}:")
-        all.push_bytes(data)
+        let entry = if env_hashes.lookup_str(path) is .Some(cached) {
+            cached
+        } else {
+            let data = std.sys.Fs.read(path) ?? []
+            let computed = (data.len(), std.crypto.sha256(data))
+            env_hashes.insert(path.clone(), computed)
+            computed
+        }
+        scratch.clear()
+        scratch.push_u64(entry.0)
+        scratch.push_byte(':')
+        h.update(scratch.view_of())
+        h.update(entry.1)
     }
     for entry in s.environment {
         if entry.contains("=") { continue }
         let value = Variables.get(entry) ?? ""
-        all.push_str("${value.len()}:$value")
+        hash_framed(mut h, mut scratch, value)
     }
-    let sum = std.crypto.sha256(all.view_of())
-    let digits = std.bytes.Bytes.new()
-    for i in 0..8 { digits.push_hex(sum[i].to_u64(), 2, .Lower) }
+    let sum = h.finish()
+    let digits = std.bytes.Bytes.with_capacity(16)
+    for i in 0..8u64 { digits.push_hex(sum[i].to_u64(), 2, .Lower) }
     std.bytes.Bytes.into_str_lossy(move digits)
 }
 
+priv fn push_flag_all(mut args: Vec<str>, flag: str, values: [str]) {
+    for value in values {
+        args.push(flag.clone())
+        args.push(value.clone())
+    }
+}
+
+priv fn push_flag(mut args: Vec<str>, flag: str, value: str) {
+    if !value.is_empty() {
+        args.push(flag.clone())
+        args.push(value.clone())
+    }
+}
+
 priv fn Project.options(p: Project, s: Service) -> Vec<str> {
-    let args: Vec<str> = []
-    if s.no_network { args.append_move(["--network", "none"]) }
-    for key in s.networks { args.append_move(["--network", if p.network(key) is .Some(n) { n.name.clone() } else { key.clone() }]) }
-    for (flag, values) in [
-        ("--publish", s.ports.clone()), ("--env-file", s.env_files.clone()), ("--env", s.environment.clone()), ("--volume", s.volumes.clone()),
-        ("--tmpfs", s.tmpfs.clone()), ("--label", s.labels.clone()), ("--dns", s.dns.clone()), ("--cap-add", s.cap_add.clone()), ("--cap-drop", s.cap_drop.clone()),
-    ] { for value in values { args.append_move([flag.clone(), value.clone()]) } }
-    for (flag, value) in [
-        ("--workdir", s.working_dir.clone()), ("--user", s.user.clone()), ("--memory", s.memory.clone()), ("--shm-size", s.shm_size.clone()), ("--platform", s.platform.clone()),
-    ] { if !value.is_empty() { args.append_move([flag.clone(), value.clone()]) } }
-    if s.cpus > 0 { args.append_move(["--cpus", "${s.cpus}"]) }
+    let net_names: Map<str, str> = Map.with_capacity(p.networks.len())
+    for n in p.networks {
+        if !net_names.contains_str(n.key) { net_names.insert(n.key.clone(), n.name.clone()) }
+    }
+    p.options_with_nets(s, net_names)
+}
+
+pub fn Project.options_with_nets(p: Project, s: Service, net_names: Map<str, str>) -> Vec<str> {
+    let cap = 8 + s.networks.len() * 2 + (s.ports.len() + s.env_files.len() + s.environment.len() + s.volumes.len() + s.tmpfs.len() + s.labels.len() + s.dns.len() + s.cap_add.len() + s.cap_drop.len()) * 2 + s.entrypoint.len() + s.command.len()
+    let args: Vec<str> = Vec.with_capacity(cap)
+    if s.no_network {
+        args.push("--network")
+        args.push("none")
+    }
+    for key in s.networks {
+        args.push("--network")
+        if net_names.get_view_str(key) is .Some(name) { args.push(name.to_owned()) } else { args.push(key.clone()) }
+    }
+    push_flag_all(mut args, "--publish", s.ports)
+    push_flag_all(mut args, "--env-file", s.env_files)
+    push_flag_all(mut args, "--env", s.environment)
+    push_flag_all(mut args, "--volume", s.volumes)
+    push_flag_all(mut args, "--tmpfs", s.tmpfs)
+    push_flag_all(mut args, "--label", s.labels)
+    push_flag_all(mut args, "--dns", s.dns)
+    push_flag_all(mut args, "--cap-add", s.cap_add)
+    push_flag_all(mut args, "--cap-drop", s.cap_drop)
+    push_flag(mut args, "--workdir", s.working_dir)
+    push_flag(mut args, "--user", s.user)
+    push_flag(mut args, "--memory", s.memory)
+    push_flag(mut args, "--shm-size", s.shm_size)
+    push_flag(mut args, "--platform", s.platform)
+    if s.cpus > 0 {
+        args.push("--cpus")
+        args.push("${s.cpus}")
+    }
     if s.init { args.push("--init") }
     if s.read_only { args.push("--read-only") }
     // The CLI takes one word as the entrypoint. The rest lead the arguments.
-    if !s.entrypoint.is_empty() { args.append_move(["--entrypoint", s.entrypoint[0].clone()]) }
+    if !s.entrypoint.is_empty() {
+        args.push("--entrypoint")
+        args.push(s.entrypoint[0].clone())
+    }
     args.push(p.image_of(s))
-    if s.entrypoint.len() > 1 { args.append_cloned(s.entrypoint.slice(1, s.entrypoint.len())) }
-    args.append_cloned(s.command)
+    for i in 1..s.entrypoint.len() { args.push(s.entrypoint[i].clone()) }
+    for word in s.command { args.push(word.clone()) }
     args
+}
+
+priv fn Project.service_index(p: Project) -> Map<str, u64> {
+    let idx: Map<str, u64> = Map.with_capacity(p.services.len())
+    for i in 0..p.services.len() {
+        if !idx.contains_str(p.services[i].name) { idx.insert(p.services[i].name.clone(), i) }
+    }
+    idx
+}
+
+priv fn visit_idx(p: Project, idx: Map<str, u64>, start: u64, mut visited: Vec<bool>, mut out: Vec<u64>) {
+    if visited[start] { return }
+    visited[start] = true
+    let stack: Vec<(u64, u64)> = [(start, 0u64)]
+    while !stack.is_empty() {
+        let top = stack.len() - 1
+        let (u, next_dep) = stack[top]
+        let deps = p.services[u].depends_on
+        if next_dep < deps.len() {
+            stack[top] = (u, next_dep + 1)
+            if idx.lookup_str(deps[next_dep]) is .Some(v) && !visited[v] {
+                visited[v] = true
+                stack.push((v, 0u64))
+            }
+        } else {
+            let _ = try stack.pop()
+            out.push(u)
+        }
+    }
+}
+
+priv fn mark_reachable(p: Project, idx: Map<str, u64>, start: u64, mut wanted: Vec<bool>) {
+    if wanted[start] { return }
+    wanted[start] = true
+    let stack: Vec<u64> = [start]
+    while !stack.is_empty() {
+        let .Ok(u) = try stack.pop() else { break }
+        for dep in p.services[u].depends_on {
+            if idx.lookup_str(dep) is .Some(v) && !wanted[v] {
+                wanted[v] = true
+                stack.push(v)
+            }
+        }
+    }
+}
+
+/// Indices into `p.services` in dependency-first order (O(N + E), no Service clones).
+pub fn Project.ordered_indices(p: Project) -> Vec<u64> {
+    let n = p.services.len()
+    let idx = p.service_index()
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { visit_idx(p, idx, i, mut visited, mut out) }
+    out
 }
 
 /// Dependencies before dependents. Services that do not depend on each other keep
 /// their order in the file, and a circle is broken rather than followed.
 pub fn Project.ordered(p: Project) -> Vec<Service> {
-    let out: Vec<Service> = []
-    let visited: Set<str> = Set.new()
-    for s in p.services { visit(p, s.name, mut visited, mut out) }
+    let order = p.ordered_indices()
+    let out: Vec<Service> = Vec.with_capacity(order.len())
+    for i in order { out.push(p.services[i].clone()) }
     out
 }
 
-priv fn visit(p: Project, name: str, mut visited: Set<str>, mut out: Vec<Service>) {
-    if !visited.insert(name.clone()) { return }
-    let .Some(s) = p.service(name) else { return }
-    for dependency in s.depends_on { visit(p, dependency, mut visited, mut out) }
-    out.push(s)
+/// Indices of the named services and their transitive dependencies in start order.
+pub fn Project.select_indices(p: Project, names: Vec<str>) -> Vec<u64> {
+    let n = p.services.len()
+    let idx = p.service_index()
+    let wanted: Vec<bool> = Vec.filled(n, false)
+    if names.is_empty() {
+        for i in 0..n {
+            if p.services[i].profiles.is_empty() { mark_reachable(p, idx, i, mut wanted) }
+        }
+    } else {
+        for name in names {
+            if idx.lookup_str(name) is .Some(i) { mark_reachable(p, idx, i, mut wanted) }
+        }
+    }
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { visit_idx(p, idx, i, mut visited, mut order) }
+    let out: Vec<u64> = Vec.with_capacity(order.len())
+    for i in order { if wanted[i] { out.push(i) } }
+    out
 }
 
 /// The named services and everything they depend on, in start order. Without names,
 /// all of them except those behind a profile.
 pub fn Project.select(p: Project, names: Vec<str>) -> Vec<Service> {
-    let wanted: Set<str> = Set.new()
-    let chosen: Vec<Service> = []
-    for s in p.services { if names.is_empty() && s.profiles.is_empty() { visit(p, s.name, mut wanted, mut chosen) } }
-    for name in names { visit(p, name, mut wanted, mut chosen) }
-    p.ordered().filter { s => wanted.contains(s.name) }
+    let indices = p.select_indices(names)
+    let out: Vec<Service> = Vec.with_capacity(indices.len())
+    for i in indices { out.push(p.services[i].clone()) }
+    out
 }
