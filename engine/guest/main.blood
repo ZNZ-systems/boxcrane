@@ -33,6 +33,9 @@ pub extern service Linux {
     fn chdir(path: std.ffi.CStr) -> i32 = "chdir";
     fn dup2(fd: i32, to: i32) -> i32 = "dup2";
     fn sync() = "sync";
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open";
+    fn trim(fd: i32, command: u32, @ptr mut range: [u64]) -> i32 = "ioctl";
+    fn statfs(path: std.ffi.CStr, @ptr mut result: [u64]) -> i32 = "statfs";
 }
 
 /// Something that must work for the VM to be of any use.
@@ -139,6 +142,7 @@ priv fn serve(fd: i32) needs { wire.Sockets, std.sys.Fs, Linux, std.sys.ProcSys,
     let text = std.sys.decode_utf8_lossy(read_exactly(fd, len)?)
     let request = std.json.decode<wire.Request>(text) catch { std.json.Bad { .. } => fail Broken { what: "the request is not readable" } }
     if request.args.is_empty() { fail Broken { what: "missing command" } }
+    let before = space()
     if request.share {
         std.sys.Fs.make_dir_all("/workspace") ?? ()
         // MS_RDONLY | MS_NOSUID | MS_NODEV. The host also enforces read-only.
@@ -169,8 +173,42 @@ priv fn serve(fd: i32) needs { wire.Sockets, std.sys.Fs, Linux, std.sys.ProcSys,
         Linux.sync()
         // Flush and close the journal before the host commits this disk.
         must(Linux.mount(c"/dev/vda", c"/", c"ext4", 33, .None), "making disk read-only")?
+        give_back(request.stored, before.used)
     }
     send(fd, "Q", "$code")?
+}
+
+/// KiB on the disk.
+struct Space { total: u64, used: u64 }
+
+priv fn space() -> Space needs { Linux } {
+    // struct statfs: type, block size, blocks, free blocks.
+    let info: [u64; 16] = [0; 16]
+    let _ = Linux.statfs(c"/", mut info)
+    Space { total: info[2] * info[1] / 1024, used: (info[2] - info[3]) * info[1] / 1024 }
+}
+
+/// Tells the Mac which blocks deleted files left behind, so the sparse image
+/// shrinks. Only safe here: every deletion is on the disk and nothing writes, so
+/// a crash cannot bring back a file whose blocks are gone. Best effort, the disk
+/// is already saved.
+priv fn give_back(stored: u64, used_before: u64) needs { Linux, Pty, std.sys.Fs } {
+    let now = space()
+    let few = now.total / 64
+    let counter = std.sys.Fs.read_text("/sys/fs/ext4/vda/session_write_kbytes") ?? ""
+    let written = std.num.parse_u64(counter.trim()) ?? now.total
+    // A trim walks the whole disk, so skip it when few blocks can be dead: this
+    // boot neither wrote nor freed many, and the Mac stores few that are not used.
+    // The first test alone would let many short boots add up. The second alone
+    // would miss them behind a file that is reserved but not written.
+    if written < few && used_before < now.used + few && stored + written < now.used + few { return }
+    let root = Linux.open(c"/", 0x80000)
+    if root < 0 { return }
+    defer { let _ = Pty.close(root) }
+    // FITRIM with struct fstrim_range: start, length, shortest extent. Each free
+    // extent costs about 50 us, so leave those under 1 MiB.
+    let range: [u64; 3] = [0, 0xFFFF_FFFF_FFFF_FFFF, 1_048_576]
+    let _ = Linux.trim(root, 0xC018_5879, mut range)
 }
 
 /// Runs the command and passes on what it prints, as it prints it.
