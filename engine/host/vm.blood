@@ -126,14 +126,17 @@ pub struct Machine {
 
 const PORT: u32 = 1024
 
-/// Boots a VM and answers the socket to the program inside it.
-pub fn boot(m: Machine) -> i32 needs { wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
+/// The socket to the program inside a VM, and where to read what Linux said if
+/// it hung up because it restarted.
+pub struct Line { pub fd: i32, pub story: i32 }
+
+pub fn boot(m: Machine) -> Line needs { wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
     // Keep detached workspaces at interactive priority so macOS does not demote vCPUs.
     let _ = Mac.set_qos(0x21, 0)
     let _ = Mac.begin_activity(Mac.proc_info(Mac.c_proc_info()), 0x0000_00FF_00EF_FFFF, ns("boxcrane vm"))
     let loader = Mac.loader(Mac.alloc(Mac.c_loader()), Mac.url(Mac.c_url(), ns(m.kernel)))
     Mac.set_ramdisk(loader, Mac.url(Mac.c_url(), ns(m.ramdisk)))
-    Mac.set_command_line(loader, ns("console=hvc0 quiet loglevel=1 panic=1 rdinit=/init audit=0 selinux=0 rcupdate.rcu_expedited=1"))
+    Mac.set_command_line(loader, ns("console=hvc0 quiet loglevel=1 panic=-1 rdinit=/init audit=0 selinux=0 rcupdate.rcu_expedited=1"))
 
     // The console: the guest writes one letter there once it listens.
     let ends: [i32; 2] = [0, 0]
@@ -181,6 +184,7 @@ pub fn boot(m: Machine) -> i32 needs { wire.Sockets, Mac, objc.BlockRuntime, std
     objc.once_block_release(move go)
 
     let said = ""
+    let born = false
     loop {
         if said.len() > 4096 { fail Failure { message: "unexpected boot output" } }
         wait_for(ends[0], "boot")?
@@ -189,12 +193,24 @@ pub fn boot(m: Machine) -> i32 needs { wire.Sockets, Mac, objc.BlockRuntime, std
         if letter[0] == 'R' { break }
         if letter[0] == '!' { fail Failure { message: "the VM did not start: ${said.trim()}" } }
         said.push(std.sys.decode_utf8_lossy([letter[0]]))
+        if said.ends_with(wire.BORN) {
+            if born { fail Failure { message: "the VM did not start: ${verdict(said)}" } }
+            born = true
+            said = ""
+        }
     }
 
     let fd = connect_port(vm, queue, PORT)?
     if m.ssh || m.publish > 0 { publish(vm, queue, m.publish)? }
     let _ = Mac.option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
-    fd
+    let story: [i32; 2] = [0, 0]
+    if Mac.pipe(mut story) != 0 { fail Failure { message: "no pipe for the console" } }
+    let hear = ends[0]
+    let tell = story[1]
+    let watcher = Mac.once() { lookout(vm, queue, hear, fd, tell) }
+    Mac.submit(Mac.queue(c"boxcrane.console", .Some(Mac.queue_attr_qos(.None, 0x21, 0))), watcher)
+    objc.once_block_release(move watcher)
+    Line { fd, story: story[0] }
 }
 
 pub fn connect_port(vm: Obj, queue: Obj, port: u32) -> i32 needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {

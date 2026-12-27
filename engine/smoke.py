@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import signal
 import socket
 import struct
 import subprocess
@@ -423,6 +424,57 @@ class Linux(unittest.TestCase):
         held.kill()
         held.wait(timeout=5)
         self.assertEqual(self.vm(*show).stdout, first)
+
+    # Out of memory in a small cgroup, which panics with panic_on_oom=2. Fast.
+    PANIC = ("echo 2 >/proc/sys/vm/panic_on_oom; cd /sys/fs/cgroup; echo +memory >cgroup.subtree_control; "
+             "mkdir small; echo 4M >small/memory.max; echo $$ >small/cgroup.procs; tail /dev/zero")
+
+    def crash(self, *args):
+        t0 = time.monotonic()
+        p = self.vm(*args, code=125)
+        self.assertLess(time.monotonic() - t0, 5)
+        self.assertEqual(p.stderr.count(b"\n"), 1, p.stderr)
+        return p
+
+    def test_guest_reboot(self):
+        # macOS boots the guest again and tells nobody. The host must not wait for ever.
+        p = self.crash("--", "sh", "-c", "echo before; busybox reboot -f")
+        self.assertEqual(p.stdout, b"before\n")
+        self.assertIn(b"Linux restarted", p.stderr)
+        # A power-off is not a crash.
+        self.assertIn(b"the VM hung up", self.crash("--", "busybox", "poweroff", "-f").stderr)
+
+    def test_guest_panic(self):
+        self.vm("--name", "crash", "--", "sh", "-c", "echo safe >/root/n")
+        p = self.crash("--name", "crash", "--", "sh", "-c", "echo dirty >/root/n; sync; " + self.PANIC)
+        self.assertIn(b"Linux crashed: Out of memory", p.stderr)
+        # The disk of a crashed session is thrown away, and the next one starts normally.
+        self.assertEqual(self.vm("--name", "crash", "--", "cat", "/root/n").stdout, b"safe\n")
+        self.vm("rm", "crash", "--yes")
+
+    def test_console(self):
+        # Nothing that a program prints on the console may look like a restart,
+        # and more than a pipe holds must not stop the guest.
+        p = self.vm("--", "sh", "-c", "for i in 1 2 3; do echo 'boxcrane: boot' >/dev/hvc0; echo R >/dev/hvc0; done; "
+                    "echo 'Kernel panic - not syncing: joke' >/dev/hvc0; "
+                    "head -c 300000 /dev/zero | tr '\\0' x >/dev/hvc0; echo 'boxcrane: boot' >/dev/hvc0; "
+                    "sleep .3; echo fine; exit 5", code=5)
+        self.assertEqual((p.stdout, p.stderr), (b"fine\n", b""))
+
+    def test_console_full(self):
+        # While the console is full, the only CPU spins and cannot answer the host's
+        # question whether it is new. So the host must read on. Freezing it fills the pipe.
+        p = self.start("--cpus", "1", "--", "sh", "-c",
+                       "echo ready; timeout 2 yes 'boxcrane: boot' >/dev/hvc0; echo fine",
+                       stdout=subprocess.PIPE)
+        self.assertEqual(p.stdout.readline(), b"ready\n")
+        for _ in range(30):
+            p.send_signal(signal.SIGSTOP)
+            time.sleep(.03)
+            p.send_signal(signal.SIGCONT)
+            time.sleep(.02)
+        self.assertEqual(p.wait(timeout=6), 0)
+        self.assertEqual(p.stdout.read(), b"fine\n")
 
     @unittest.skipUnless(os.environ.get("TEST_NET"), "set TEST_NET=1 to contact Alpine")
     def test_packages(self):
