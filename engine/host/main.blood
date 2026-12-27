@@ -71,14 +71,19 @@ priv fn pump(fd: i32, into: i32) needs { Mac } {
 priv struct Outcome {
     code: u8
     broken_pipe: bool = false
+    /// The error that kept some of the output from being written, or 0.
+    lost: i32 = 0
 }
 
-/// Passes on what the command prints until it ends, and answers its exit code. If this only
-/// fills the `log` of a workspace, a full disk is no reason to end the VM.
+/// Passes on what the command prints until it ends, and answers its exit code. When output
+/// cannot be written, the rest of it is dropped, but the command still runs to its end and
+/// its disk is saved. If this only fills the `log` of a workspace, that is not even an error.
 priv fn follow(line: Line, input: bool, log: bool, stop: i32 = -1) -> Outcome needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
     let guest = line.fd
     let fd = buffered(guest)?
     let owed: u64 = 0
+    let out: i32 = 0
+    let err: i32 = 0
     if input {
         let task = Mac.once() { feed(guest) }
         Mac.submit(Mac.queue(c"boxcrane.stdin", .None), task)
@@ -96,23 +101,23 @@ priv fn follow(line: Line, input: bool, log: bool, stop: i32 = -1) -> Outcome ne
         if len > 1_048_576 { fail Failure { message: "oversized guest frame" } }
         let data = read_exactly(fd, len)?
         match head[0] {
-            'O' => {
-                let wrong = put(1, data)
-                if wrong == std.os.EPIPE {
+            'O' => if out == 0 {
+                out = put(1, data)
+                if out == std.os.EPIPE {
                     let _ = Mac.close(fd)
                     break Outcome { code: 141, broken_pipe: true }
                 }
-                if wrong != 0 && !log { fail Failure { message: unwritten(wrong) } }
+                if log { out = 0 }
             },
-            'E' => {
-                let wrong = put(2, data)
-                if wrong != 0 && wrong != std.os.EPIPE && !log { fail Failure { message: unwritten(wrong) } }
+            'E' => if err == 0 {
+                err = put(2, data)
+                if log || err == std.os.EPIPE { err = 0 }
             },
             'F' => fail Failure { message: "guest setup or disk flush failed" },
             'Q' => {
                 let code = std.num.parse_u64(std.sys.decode_utf8_lossy(data)) ?? 256
                 if code > 255 { fail Failure { message: "invalid exit status" } }
-                break Outcome { code: code.to_u8(), broken_pipe: false }
+                break Outcome { code: code.to_u8(), lost: if out != 0 { out } else { err } }
             },
             _ => fail Failure { message: "the VM said something unknown" },
         }
@@ -176,7 +181,9 @@ priv fn session(line: Line, request: wire.Request, payload: str, log: bool) -> O
 }
 
 pub fn execute(m: Machine, request: wire.Request) -> u8 needs { wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Signals } fails { Failure } {
-    execute_vm(m, request)?.code
+    let res = execute_vm(m, request)?
+    if res.lost != 0 { fail Failure { message: unwritten(res.lost) } }
+    res.code
 }
 
 priv fn run(args: Vec<str>) -> u8 needs { wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Tty, std.sys.Signals } fails { Failure } {
@@ -282,6 +289,7 @@ priv fn run(args: Vec<str>) -> u8 needs { wire.Sockets, Mac, objc.BlockRuntime, 
     if request.save && !res.broken_pipe {
         std.sys.Fs.rename(disk, target) catch { std.sys.IoError { .. } => fail Failure { message: "could not commit $target" } }
     }
+    if res.lost != 0 { fail Failure { message: unwritten(res.lost) } }
     res.code
 }
 
@@ -293,6 +301,12 @@ pub fn spoken(message: str) -> str needs { std.sys.Env } {
 
 pub fn main() -> u8 {
     provide { wire.Sockets, std.sys.Host, std.sys.ProcSys, Mac, objc.BlockSys, objc.DarwinBlockRuntime } {
+        // Whoever starts this may have closed 0, 1 or 2. The next file to be opened would get
+        // that number, perhaps the disk of a VM, and messages would be written into it.
+        loop {
+            let fd = Mac.open(c"/dev/null", 2)
+            if fd < 0 || fd > 2 { let _ = Mac.close(fd); break }
+        }
         // Detached VM servers run with SIG_DFL from spawn_io(reset_sigpipe: true);
         // ignore SIGPIPE process-wide so a reset client socket cannot kill the VM.
         let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
