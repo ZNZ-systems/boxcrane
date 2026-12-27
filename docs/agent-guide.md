@@ -55,7 +55,7 @@ Everything else exits 0 on success. On failure, --json prints
 
     2  invalid            the request is wrong; fix it
     3  not_found          no such container
-    4  timeout            the condition did not come true in time
+    4  timeout            it did not happen, or finish, in time
     5  services_stopped   run: container system start
     5  cli_missing        run: brew install container
     1  not_running, not_a_sandbox, failed

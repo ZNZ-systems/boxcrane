@@ -127,7 +127,8 @@ pub struct Inbox {
 }
 
 /// Lines of standard input, until it ends or a signal asks this process to stop.
-pub layer Lines.Stdin(move inbox: Shared<Mutex<Inbox>>): Lines needs { std.sys.Stdio, std.sys.Poll } {
+pub layer Lines.Stdin(move inbox: Shared<Mutex<Inbox>>, move waker: std.sys.Waker): Lines needs { std.sys.Stdio, std.sys.Poll } {
+    defer std.sys.Waker.release(move waker)
     fn next() -> LineEvent {
         inbox.with_mutex { mut i =>
             let ready: Vec<std.sys.PollEvent> = []
@@ -150,10 +151,25 @@ pub layer Lines.Stdin(move inbox: Shared<Mutex<Inbox>>): Lines needs { std.sys.S
             }
         }
     }
+    fn stop_asked() -> bool {
+        inbox.with_mutex { mut i =>
+            // Input that has ended stays readable for ever.
+            let _ = try std.sys.Poll.deregister(mut i.poll, 0)
+            let ready: Vec<std.sys.PollEvent> = []
+            loop {
+                if (try std.sys.Poll.wait(mut i.poll, mut ready, .None)).is_err() { break true }
+                if ready.any({ e => e.token.raw == ON_SIGNAL }) { break true }
+                if ready.any({ e => e.token.raw == ON_DONE }) { break false }
+            }
+        }
+    }
+    fn wake() { waker.wake() }
 }
 
+pub layer Quit.Live: Quit needs { std.sys.ProcSys } { fn now() { std.sys.ProcSys._exit(0) } }
+
 priv fn run_mcp(args: Vec<str>, who: Person) -> u8
-    needs { Cli, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals, std.sys.Poll, Account, Journal, Reach, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
+    needs { Cli, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Signals, std.sys.Poll, Quit, Account, Journal, Reach, std.tasks.Tasks } fails { Failure, std.sys.IoError } {
     let known: Vec<Flag> = [
         Flag { name: "json", help: "answer in JSON" },
         Flag { name: "read-only", help: "offer only tools that change nothing" },
@@ -176,12 +192,13 @@ priv fn run_mcp(args: Vec<str>, who: Person) -> u8
         std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: ON_SIGNAL }, std.sys.Interest.of(.Readable))?
     }
     std.sys.Poll.register(mut poll, 0, std.sys.Token { raw: ON_INPUT }, std.sys.Interest.of(.Readable))?
+    let waker = poll.waker(std.sys.Token { raw: ON_DONE })?
     let inbox = Shared.new_mutex<Inbox>(Inbox { poll: move poll })
     let offer = Offer {
         version: VERSION, read_only: given.on("read-only"), sandbox_only: given.on("sandbox-only"),
         owner: who.owner.clone(), keep_owner: who.keep_owner,
     }
-    provide { Lines.Stdin(move inbox), Wire.Stdout(Shared.new_mutex<u64>(0)) } { serve(offer) }
+    provide { Lines.Stdin(move inbox, move waker), Wire.Stdout(Shared.new_mutex<u64>(0)) } { serve(offer) }
     0
 }
 
@@ -194,9 +211,11 @@ priv fn environment() -> Map<str, str> needs { std.sys.Env } {
     out
 }
 
-/// Whether a command makes or changes something that must not be left half done.
+/// Whether a command makes or changes something that must not be left half done, or
+/// starts a child process that can run for long.
 priv fn needs_guard(args: Vec<str>) -> bool {
-    args[0] == "wait" || args[0] == "events" || args[0] == "up" || args[0] == "down" || args[0] == "sandbox" && args.len() > 1 && (args[1] == "run" || args[1] == "create" || args[1] == "exec" || args[1] == "shell")
+    let guarded_sandbox: Vec<str> = ["run", "create", "exec", "shell", "read", "write", "snapshot"]
+    args[0] == "wait" || args[0] == "events" || args[0] == "up" || args[0] == "down" || args[0] == "sandbox" && args.len() > 1 && guarded_sandbox.contains(args[1])
 }
 
 /// Parses top-level interactive UI modes: `boxcrane`, `boxcrane --demo`, `boxcrane yard [--demo]`.
@@ -269,7 +288,7 @@ pub fn main() -> u8 {
         provide { Journal.File(move journal), Account.Live(move home, acct.share()), Variables.Of(move variables) } {
             try {
                 if args[0] == "mcp" {
-                    run_mcp(args.slice(1, args.len()), who)?
+                    provide { std.sys.ProcSys, Quit.Live } { run_mcp(args.slice(1, args.len()), who)? }
                 } else if needs_guard(args) {
                     guarded(args, who)?
                 } else {
