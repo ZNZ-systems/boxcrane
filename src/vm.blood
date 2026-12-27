@@ -42,22 +42,22 @@ pub fn vm_args(args: Vec<str>) -> Vec<str> needs { Account, std.sys.Fs } fails {
 }
 
 pub fn machine_help() -> str {
-    "Usage: boxcrane machine [--host NAME|local] COMMAND\n\n  start NAME [--cpus N] [--memory MiB] [--docker|--no-docker]   boot Ubuntu in the background\n  list [--json]       show workspaces on this Mac\n  import NAME DIR     copy Git HEAD into ~/project, without history\n  run NAME -- CMD     run a command in ~/project\n  shell NAME          open or reattach a persistent tmux shell\n  agent NAME          start or reattach Codex in ~/project (tmux)\n  diff NAME           export a Git patch against the imported snapshot\n  forward NAME H:G    tunnel localhost port H to Linux port G\n  ssh NAME            open a Linux shell\n  exec NAME -- CMD    run a command and return its exit code\n  config NAME         print the OpenSSH config path for ssh -F and scp -F\n  fork FROM TO        clone the disk, including any saved credentials\n  stop NAME           shut down, keeping the disk\n  rm NAME --yes       delete a stopped machine\n  ws COMMAND          manage isolated multi-agent workspaces inside one VM\n  remote COMMAND      manage remote Mac mini / always-on bx hosts\n\nRun engine/agents.sh once. Settings persist. Default: 4 CPUs, 8192 MiB, 64 GiB sparse disk, NAT.\n"
+    "Usage: boxcrane machine [--host NAME|local] COMMAND\n\n  init [OPTIONS]      download Ubuntu base image, set up ~/.ssh/config.d/boxcrane & skills\n  start NAME [--cpus N] [--memory MiB] [--docker|--no-docker]   boot Ubuntu in the background\n  list [--json]       show workspaces on this Mac\n  import NAME DIR     copy Git HEAD into ~/project, without history\n  run NAME -- CMD     run a command in ~/project\n  shell NAME          open or reattach a persistent tmux shell\n  agent NAME          start or reattach Codex in ~/project (tmux)\n  diff NAME           export a Git patch against the imported snapshot\n  forward NAME H:G    tunnel localhost port H to Linux port G\n  ssh NAME            open a Linux shell\n  exec NAME -- CMD    run a command and return its exit code\n  config NAME         print the OpenSSH config path for ssh -F and scp -F\n  ssh-config          refresh ~/.ssh/config.d/boxcrane (Host bx-*)\n  fork FROM TO        clone the disk, including any saved credentials\n  stop NAME           shut down, keeping the disk\n  rm NAME --yes       delete a stopped machine\n  ws COMMAND          manage isolated multi-agent workspaces inside one VM\n  remote COMMAND      manage remote Mac mini / always-on bx hosts\n\nSettings persist. Default: 4 CPUs, 8192 MiB, 64 GiB sparse disk, NAT.\n"
 }
 
 pub fn native_vm(args: Vec<str>, machine: bool) -> u8 needs { std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Fs, std.sys.Stdio, Account } fails { Failure } {
     let run_args = args.clone()
+    let home = std.sys.Env.var("HOME") ?? ""
     if machine {
         let (explicit_host, cmd_args) = split_host_flag(args)?
         if cmd_args.is_empty() || cmd_args.len() == 1 && (cmd_args[0] == "-h" || cmd_args[0] == "--help") {
             if (std.sys.Env.var("BOXCRANE_BX") ?? "") == "1" {
-                say(machine_help().replace("boxcrane machine", "bx").replace("Run engine/agents.sh once. ", ""))?
+                say(machine_help().replace("boxcrane machine", "bx"))?
             } else {
                 say(machine_help())?
             }
             return 0
         }
-        let home = std.sys.Env.var("HOME") ?? ""
         let store_path = remotes_path(home)
         if cmd_args[0] == "remote" {
             return run_remote_cmd(cmd_args.slice(1, cmd_args.len()), store_path)?
@@ -73,7 +73,19 @@ pub fn native_vm(args: Vec<str>, machine: bool) -> u8 needs { std.sys.Process, s
         return 0
     }
     let folder = std.path.parent(std.sys.Process.self_path() ?? "") ?? ""
-    let path = "$folder/boxcrane-vm"
+    if machine && !run_args.is_empty() && run_args[0] == "init" {
+        return run_init(run_args.slice(1, run_args.len()), folder, home)?
+    }
+    if machine && !run_args.is_empty() && run_args[0] == "ssh-config" {
+        let target = sync_ssh_config(home)?
+        say("SSH config ready: $target (Host bx-*)\n")?
+        return 0
+    }
+    if machine && !run_args.is_empty() && run_args[0] == "start" && !has_ubuntu_runtime(folder, home) && (std.sys.Env.var("BOXCRANE_NO_AUTO_INIT") ?? "") != "1" {
+        let _ = run_init([], folder, home)?
+    }
+    let runtime = if machine { resolve_vm_runtime_dir(folder, home) } else { folder }
+    let path = "$runtime/boxcrane-vm"
     if machine && !run_args.is_empty() && run_args[0] == "ws" {
         return run_ws(run_args.slice(1, run_args.len()), path)?
     }
@@ -81,6 +93,27 @@ pub fn native_vm(args: Vec<str>, machine: bool) -> u8 needs { std.sys.Process, s
     if machine {
         argv.push("--machine")
         for word in run_args { argv.push(word.clone()) }
+        if !run_args.is_empty() && (run_args[0] == "start" || run_args[0] == "stop" || run_args[0] == "rm") {
+            let cmd = std.sys.command(path.clone())
+            cmd.args = argv.slice(1, argv.len())
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+                stdin: .Inherit, stdout: .Inherit, stderr: .Inherit,
+                own_group: false, reset_sigpipe: true, detached: false,
+            }) catch {
+                std.sys.IoError { .. } => fail failed("cannot launch $path. Run `bx init` or `engine/agents.sh` first")
+            }
+            let status = child.wait() catch {
+                std.sys.IoError { .. } => fail failed("failed waiting for $path")
+            }
+            let code: u8 = match status {
+                .Code { code } => code,
+                _ => 1,
+            }
+            if code == 0 && (std.sys.Fs.exists("$home/.ssh/config.d/boxcrane") ?? false) {
+                let _ = try sync_ssh_config(home)
+            }
+            return code
+        }
     } else {
         for word in vm_args(run_args)? { argv.push(word.clone()) }
     }

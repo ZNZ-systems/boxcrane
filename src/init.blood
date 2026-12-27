@@ -1,0 +1,403 @@
+/// Turnkey onboarding for `bx`: downloads & SHA-256 verifies prebuilt Ubuntu
+/// workspace images on first run, manages `~/.ssh/config.d/boxcrane` (`Host bx-*`),
+/// and installs Claude Code + Codex skills without requiring a repo checkout.
+namespace boxcrane
+
+pub fn init_help() -> str {
+    "Usage: bx init [OPTIONS]\n\nPrepare this Mac for Boxcrane Ubuntu workspaces:\n  1. Download and SHA-256 verify the 16 KB Linux kernel + Ubuntu base image (if missing)\n  2. Configure ~/.ssh/config.d/boxcrane (Host bx-*) and Include in ~/.ssh/config\n  3. Install the Boxcrane skill for Claude Code (~/.claude/skills) and Codex (~/.agents/skills)\n\nOptions:\n  --images-dir DIR    store runtime images in DIR\n  --release-url URL   override release download base URL (or BOXCRANE_RELEASE_URL)\n  --no-images         skip downloading kernel + Ubuntu base image\n  --no-ssh            skip ~/.ssh/config.d/boxcrane setup\n  --no-skills         skip Claude Code + Codex skill installation\n  --force             re-download images and overwrite existing skills\n"
+}
+
+const DEFAULT_SKILL_MD: str = """
+---
+name: boxcrane
+description: Develop, test, or run services in a local Boxcrane Ubuntu workspace on an Apple silicon Mac. Use when the user requests Boxcrane, bx, or a task in an existing Boxcrane VM, including forks and patch review.
+---
+
+# Work inside Boxcrane
+
+Keep the agent and its login on the Mac. Run project tools, edits, builds and tests on the Linux disk. If already inside the intended guest, work directly in `~/project` and leave host commands to the Mac.
+
+## Choose a workspace
+
+- On the Mac, run `bx list --json` (or `bx init` on first use).
+- Start a workspace with `bx start NAME`, import committed HEAD with `bx import NAME .`, and run commands with `bx run NAME -- CMD`.
+- For parallel agents sharing one VM's RAM, page cache, and package stores, use `bx ws import VM WS .`, `bx ws fork VM SRC DST`, `bx ws exec VM WS [--isolated] -- CMD`, and `bx ws diff VM WS`.
+- For full kernel/disk isolation, use `bx fork FROM TO` then `bx start TO`.
+- Export patches with `bx diff NAME` and verify with `git apply --check` before applying on the Mac.
+"""
+
+pub fn runtime_dir_default(home: str) -> str {
+    "$home/Library/Application Support/boxcrane/runtime"
+}
+
+/// Resolves which directory holds `boxcrane-vm` alongside `kernel` and `ubuntu.img`.
+/// Prefers `bin_dir` if images are already beside the binary; otherwise checks
+/// `~/Library/Application Support/boxcrane/runtime` (used for read-only Homebrew installs).
+pub fn resolve_vm_runtime_dir(bin_dir: str, home: str) -> str needs { std.sys.Fs } {
+    if (std.sys.Fs.exists("$bin_dir/ubuntu.img") ?? false) && (std.sys.Fs.exists("$bin_dir/kernel") ?? false) {
+        return bin_dir.clone()
+    }
+    let rt = runtime_dir_default(home)
+    if (std.sys.Fs.exists("$rt/boxcrane-vm") ?? false)
+        && (std.sys.Fs.exists("$rt/ubuntu.img") ?? false)
+        && (std.sys.Fs.exists("$rt/kernel") ?? false) {
+        return rt
+    }
+    bin_dir.clone()
+}
+
+pub fn has_ubuntu_runtime(bin_dir: str, home: str) -> bool needs { std.sys.Fs } {
+    let dir = resolve_vm_runtime_dir(bin_dir, home)
+    (std.sys.Fs.exists("$dir/ubuntu.img") ?? false) && (std.sys.Fs.exists("$dir/kernel") ?? false)
+}
+
+/// Parses a `SHA256SUMS` file (`<64-hex>  <filename>` or `<64-hex> *<filename>`).
+pub fn parse_sha256sums(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let sp = line.find(" ") ?? 0
+        if sp != 64 { continue }
+        let hash = line[0..64].lower()
+        let ok_hex = true
+        for i in 0..64u64 {
+            let c = hash.byte(i)
+            if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { ok_hex = false; break }
+        }
+        if !ok_hex { continue }
+        let rest = line[64..line.len()].trim()
+        if rest.starts_with("*") { rest = rest[1..rest.len()].clone() }
+        if rest.starts_with("./") { rest = rest[2..rest.len()].clone() }
+        if !rest.is_empty() { out.insert(move rest, move hash) }
+    }
+    out
+}
+
+priv fn write_private_file(path: str, content: str) needs { std.sys.Fs } fails { Failure } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => fail failed("cannot create $dir")
+        }
+    }
+    let next = "$path.new"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(next), .Truncate, 0o600) catch {
+        std.sys.IoError { .. } => fail failed("cannot write $next")
+    }
+    let wrote = try std.sys.Fs.write_all(fd, content)
+    std.sys.Fs.close_quiet(move fd)
+    if wrote is .Err(_) {
+        std.sys.Fs.remove(next) ?? ()
+        fail failed("cannot write $next")
+    }
+    std.sys.Fs.rename(next, path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.remove(next) ?? ()
+            fail failed("cannot install $path")
+        },
+    }
+}
+
+/// Inserts `Include config.d/boxcrane` at the top of `existing` (above any
+/// `Host *` wildcard) if not already present. Pure function for easy testing.
+pub fn ensure_ssh_include_text(existing: str) -> (str, bool) {
+    for raw in existing.split("\n") {
+        let line = raw.trim()
+        if line == "Include config.d/boxcrane" || line == "Include ~/.ssh/config.d/boxcrane" || line == "Include config.d/*" {
+            return (existing.clone(), false)
+        }
+    }
+    let header = "Include config.d/boxcrane\n"
+    if existing.trim().is_empty() {
+        return (move header, true)
+    }
+    ("$header\n$existing", true)
+}
+
+/// Rewrites a machine's `ssh_config` (`Host <name>`) into a `Host bx-<name>` entry.
+pub fn rewrite_host_block(name: str, cfg: str) -> str {
+    let out: Vec<str> = []
+    let replaced = false
+    for raw in cfg.split("\n") {
+        let trimmed = raw.trim()
+        if !replaced && trimmed.starts_with("Host ") {
+            out.push("Host bx-$name")
+            replaced = true
+        } else {
+            out.push(raw.clone())
+        }
+    }
+    if !replaced { return "" }
+    std.text.join(out, "\n").trim()
+}
+
+/// Builds the full contents of `~/.ssh/config.d/boxcrane` from all machines in
+/// `$home/Library/Application Support/boxcrane/machines`.
+pub fn render_ssh_config_d(home: str) -> str needs { std.sys.Fs } {
+    let root = "$home/Library/Application Support/boxcrane/machines"
+    let blocks: Vec<str> = []
+    if (try std.sys.Fs.list(root)) is .Ok(entries) {
+        let names: Vec<str> = []
+        for e in entries {
+            if e.kind == .Dir { names.push(e.name.clone()) }
+        }
+        names.sort_by { a, b => a.cmp(b) }
+        for name in names {
+            let path = "$root/$name/ssh_config"
+            let raw = std.sys.Fs.read_text(path) ?? ""
+            if raw.trim().is_empty() { continue }
+            let block = rewrite_host_block(name, raw)
+            if !block.is_empty() { blocks.push(move block) }
+        }
+    }
+    let header = "# Managed by Boxcrane (`bx init` / `bx ssh-config`). Do not edit by hand.\n"
+    if blocks.is_empty() {
+        return "$header# Start a workspace with `bx start dev`, then connect with `ssh bx-dev`.\n"
+    }
+    "$header\n${std.text.join(blocks, "\n\n")}\n"
+}
+
+/// Writes `~/.ssh/config.d/boxcrane` (`0600`) and ensures `~/.ssh/config`
+/// includes it at the top (with `0700` dirs and `0600` files).
+pub fn sync_ssh_config(home: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let ssh_dir = "$home/.ssh"
+    let conf_d = "$ssh_dir/config.d"
+    std.sys.Fs.create_dir_mode(ssh_dir, 448) ?? ()
+    std.sys.Fs.create_dir_mode(conf_d, 448) ?? ()
+    let target = "$conf_d/boxcrane"
+    write_private_file(target, render_ssh_config_d(home))?
+
+    let main_cfg = "$ssh_dir/config"
+    let existing = std.sys.Fs.read_text(main_cfg) ?? ""
+    let (updated, changed) = ensure_ssh_include_text(existing)
+    if changed {
+        write_private_file(main_cfg, updated)?
+    }
+    target
+}
+
+priv fn load_skill_source(bin_dir: str) -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = [
+        "$bin_dir/skills/boxcrane/SKILL.md",
+        "$bin_dir/../skills/boxcrane/SKILL.md",
+        "$bin_dir/../../skills/boxcrane/SKILL.md",
+    ]
+    for p in candidates {
+        let text = std.sys.Fs.read_text(p) ?? ""
+        if !text.trim().is_empty() { return text }
+    }
+    DEFAULT_SKILL_MD.clone()
+}
+
+/// Installs the Boxcrane `SKILL.md` for Claude Code (`~/.claude/skills/boxcrane`)
+/// and Codex (`~/.agents/skills/boxcrane`). Refuses to clobber symlinks or
+/// modified files unless `force` is true (checking both targets before writing).
+pub fn install_agent_skills(home: str, bin_dir: str, force: bool) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
+    let content = load_skill_source(bin_dir)
+    let targets: Vec<str> = [
+        "$home/.claude/skills/boxcrane/SKILL.md",
+        "$home/.agents/skills/boxcrane/SKILL.md",
+    ]
+    // Check both destinations before writing either (refuse symlinks or modified files).
+    if !force {
+        for dest in targets {
+            let parent = std.path.parent(dest) ?? ""
+            if std.sys.Fs.exists(parent) ?? false {
+                let pfd = std.sys.Fs.open(parent, .ReadNonBlockNoFollow) catch {
+                    std.sys.IoError { .. } => fail failed("refusing to replace symlink or unreadable path at $parent (pass --force to override)")
+                }
+                std.sys.Fs.close_quiet(move pfd)
+            }
+            if std.sys.Fs.exists(dest) ?? false {
+                let dfd = std.sys.Fs.open(dest, .ReadNonBlockNoFollow) catch {
+                    std.sys.IoError { .. } => fail failed("refusing to replace symlink at $dest (pass --force to override)")
+                }
+                std.sys.Fs.close_quiet(move dfd)
+                let current = std.sys.Fs.read_text(dest) ?? ""
+                if current != content {
+                    fail failed("refusing to replace modified skill at $dest (pass --force to overwrite)")
+                }
+            }
+        }
+    }
+    let installed: Vec<str> = []
+    for dest in targets {
+        let parent = std.path.parent(dest) ?? ""
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { .. } => fail failed("cannot create $parent")
+            }
+        }
+        std.sys.write_text(dest, content) catch {
+            std.sys.IoError { .. } => fail failed("cannot write $dest")
+        }
+        installed.push(parent)
+    }
+    installed
+}
+
+priv fn run_cmd(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Failure } {
+    let cmd = std.sys.command(program.clone())
+    cmd.args = args.clone()
+    let r = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail failed("cannot start $program")
+    }
+    if !(r.status is .Code { code: 0 }) {
+        let msg = r.stderr.trim()
+        fail failed(if msg.is_empty() { "$program exited with non-zero status" } else { "$program failed: $msg" })
+    }
+    r.stdout
+}
+
+priv fn sha256_file(path: str) -> str needs { std.sys.Process } fails { Failure } {
+    let out = run_cmd("/usr/bin/shasum", ["-a", "256", path.clone()])?
+    let sp = out.find(" ") ?? 0
+    if sp != 64 { fail failed("unexpected shasum output for $path") }
+    out[0..64].lower()
+}
+
+priv fn copy_runtime_binaries(bin_dir: str, rt_dir: str) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    if bin_dir == rt_dir { return }
+    for name in ["boxcrane-vm", "ramdisk", "ubuntu-start"] {
+        let src = "$bin_dir/$name"
+        if !(std.sys.Fs.exists(src) ?? false) { continue }
+        let dst = "$rt_dir/$name"
+        // Prefer APFS clone (`cp -c`) to preserve codesign & use 0 extra blocks; fall back to plain `cp`.
+        let cp_clone = try run_cmd("/bin/cp", ["-c", "-f", src.clone(), dst.clone()])
+        if cp_clone is .Err(_) {
+            let _ = run_cmd("/bin/cp", ["-f", src, dst])?
+        }
+    }
+}
+
+priv fn fetch_runtime_images(bin_dir: str, home: str, target_dir: str, release_url: str, force: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let dest = if !target_dir.is_empty() {
+        target_dir.clone()
+    } else if (std.sys.Fs.exists("$bin_dir/ubuntu.img") ?? false) && (std.sys.Fs.exists("$bin_dir/kernel") ?? false) {
+        bin_dir.clone()
+    } else {
+        runtime_dir_default(home)
+    }
+    if !force && (std.sys.Fs.exists("$dest/ubuntu.img") ?? false) && (std.sys.Fs.exists("$dest/kernel") ?? false) {
+        copy_runtime_binaries(bin_dir, dest)?
+        return dest
+    }
+    std.sys.Fs.create_dir_mode(dest, 448) ?? ()
+    std.sys.Fs.make_dir_all(dest) catch {
+        std.sys.IoError { .. } => fail failed("cannot create runtime directory $dest")
+    }
+    let stage = "$dest/.init-${std.sys.Process.pid()}"
+    std.sys.Fs.remove_tree(stage) ?? ()
+    std.sys.Fs.make_dir_all(stage) catch {
+        std.sys.IoError { .. } => fail failed("cannot create staging directory $stage")
+    }
+    defer { std.sys.Fs.remove_tree(stage) ?? () }
+
+    let base_url = if !release_url.is_empty() {
+        release_url.clone()
+    } else {
+        "https://github.com/pzep1/boxcrane/releases/download/v$VERSION"
+    }
+    say("Fetching SHA256SUMS from $base_url...\n")?
+    let sums_path = "$stage/SHA256SUMS"
+    let _ = run_cmd("/usr/bin/curl", ["-fsSL", "--retry", "3", "-o", sums_path.clone(), "$base_url/SHA256SUMS"])?
+    let sums_text = std.sys.Fs.read_text(sums_path) catch {
+        std.sys.IoError { .. } => fail failed("cannot read downloaded SHA256SUMS"),
+        std.Malformed { .. } => fail failed("downloaded SHA256SUMS is not valid UTF-8"),
+    }
+    let sums = parse_sha256sums(sums_text)
+    let .Some(want_kernel) = sums.lookup("kernel") else {
+        fail failed("SHA256SUMS is missing an entry for kernel")
+    }
+    let .Some(want_ubuntu) = sums.lookup("ubuntu.img.zst") else {
+        fail failed("SHA256SUMS is missing an entry for ubuntu.img.zst")
+    }
+
+    say("Downloading 16 KB Linux kernel...\n")?
+    let k_path = "$stage/kernel"
+    let _ = run_cmd("/usr/bin/curl", ["-fsSL", "--retry", "3", "-o", k_path.clone(), "$base_url/kernel"])?
+    let got_kernel = sha256_file(k_path)?
+    if got_kernel != want_kernel {
+        fail failed("kernel checksum mismatch (expected $want_kernel, got $got_kernel)")
+    }
+
+    say("Downloading Ubuntu 24.04 ARM64 workspace image...\n")?
+    let zst_path = "$stage/ubuntu.img.zst"
+    let _ = run_cmd("/usr/bin/curl", ["-fsSL", "--retry", "3", "-o", zst_path.clone(), "$base_url/ubuntu.img.zst"])?
+    let got_ubuntu = sha256_file(zst_path)?
+    if got_ubuntu != want_ubuntu {
+        fail failed("ubuntu.img.zst checksum mismatch (expected $want_ubuntu, got $got_ubuntu)")
+    }
+
+    say("Decompressing sparse Ubuntu disk...\n")?
+    let img_path = "$stage/ubuntu.img"
+    let zstd = if std.sys.Fs.exists("/opt/homebrew/bin/zstd") ?? false {
+        "/opt/homebrew/bin/zstd"
+    } else if std.sys.Fs.exists("/usr/local/bin/zstd") ?? false {
+        "/usr/local/bin/zstd"
+    } else {
+        "zstd"
+    }
+    let _ = run_cmd(zstd, ["-d", "--sparse", "-f", "-o", img_path.clone(), zst_path]) catch {
+        Failure { message, .. } => fail Failure { code: "failed", message: "failed to decompress ubuntu.img.zst ($message)", hint: "Install zstd (brew install zstd) or run engine/agents.sh to build locally" }
+    }
+    let _ = run_cmd("/bin/chmod", ["600", k_path.clone(), img_path.clone()])?
+    std.sys.Fs.rename(k_path, "$dest/kernel") catch {
+        std.sys.IoError { .. } => fail failed("cannot install $dest/kernel")
+    }
+    std.sys.Fs.rename(img_path, "$dest/ubuntu.img") catch {
+        std.sys.IoError { .. } => fail failed("cannot install $dest/ubuntu.img")
+    }
+    copy_runtime_binaries(bin_dir, dest)?
+    dest
+}
+
+pub fn run_init(args: Vec<str>, bin_dir: str, home: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Failure } {
+    let images_dir = ""
+    let release_url = std.sys.Env.var("BOXCRANE_RELEASE_URL") ?? ""
+    let do_images = true
+    let do_ssh = true
+    let do_skills = true
+    let force = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        match a {
+            "-h" | "--help" => {
+                say(init_help())?
+                return 0
+            },
+            "--no-images" => do_images = false,
+            "--no-ssh" => do_ssh = false,
+            "--no-skills" => do_skills = false,
+            "--force" => force = true,
+            "--images-dir" => {
+                if i >= args.len() { fail invalid("--images-dir requires a path") }
+                images_dir = args[i].clone()
+                i += 1
+            },
+            "--release-url" => {
+                if i >= args.len() { fail invalid("--release-url requires a URL") }
+                release_url = args[i].clone()
+                i += 1
+            },
+            _ => fail invalid("unknown option $a", "See: bx init --help"),
+        }
+    }
+    if do_images {
+        let dest = fetch_runtime_images(bin_dir, home, images_dir, release_url, force)?
+        say("Runtime ready: $dest\n")?
+    }
+    if do_ssh {
+        let ssh_file = sync_ssh_config(home)?
+        say("SSH config ready: $ssh_file (Host bx-*)\n")?
+    }
+    if do_skills {
+        let dirs = install_agent_skills(home, bin_dir, force)?
+        for d in dirs { say("Skill ready: $d\n")? }
+    }
+    say("Boxcrane is ready. Start a workspace with: bx start dev\n")?
+    0
+}

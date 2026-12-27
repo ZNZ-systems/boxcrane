@@ -13,20 +13,26 @@ class Boxcrane < Formula
   license "MIT"
 
   depends_on arch: :arm64
-  depends_on "container"
   depends_on :macos
+  depends_on "zstd"
 
   def install
-    libexec.install "boxcrane", "boxcrane-vm", "ramdisk", "ubuntu-start"
+    libexec.install "boxcrane", "bx", "boxcrane-vm", "ramdisk", "ubuntu-start", "skills"
     bin.install_symlink libexec/"boxcrane"
+    bin.install_symlink libexec/"bx"
   end
 
   def caveats
     <<~EOS
-      Start Apple's container services once before using the container dashboard:
-        container system start
+      Initialize Ubuntu workspaces, ~/.ssh/config.d/boxcrane (Host bx-*), and agent skills:
+        bx init
+        bx start dev
+        bx shell dev
 
-      To look around without them:
+      For the optional Apple container dashboard:
+        brew install container && container system start
+
+      To try the dashboard demo without Apple's container CLI:
         boxcrane --demo
     EOS
   end
@@ -35,6 +41,7 @@ class Boxcrane < Formula
     assert_match version.to_s, shell_output("#{bin}/boxcrane --version")
     assert_match "boxcrane for agents", shell_output("#{bin}/boxcrane guide")
     assert_match "start NAME", shell_output("#{bin}/boxcrane machine --help")
+    assert_match "init [OPTIONS]", shell_output("#{bin}/bx --help")
   end
 end
 RUBY
