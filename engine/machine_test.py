@@ -233,6 +233,96 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
         one, three = (statistics.median(took[n]) * 1000 for n in (1, 3))
         self.assertLess(three, one + 20, f"one write {one:.1f} ms, three writes {three:.1f} ms")
 
+    def test_forward_command(self):
+        """The process of the VM passes the data on. The command only keeps the port open."""
+        self.machine("start", "dev", "--memory", "2048")
+        self.guest("sh", "-c", "cat > echo.py", data=b"""import socket, socketserver, threading
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        while data := self.request.recv(65536):
+            self.request.sendall(data)
+class Six(socketserver.ThreadingTCPServer):
+    address_family = socket.AF_INET6
+threading.Thread(target=Six(("::1", 7006), Handler).serve_forever).start()
+socketserver.ThreadingTCPServer(("127.0.0.1", 7004), Handler).serve_forever()
+""")
+        self.guest("tmux", "new", "-d", "python3 echo.py")
+        self.guest("sh", "-c", "until grep -q ':1B5C ' /proc/net/tcp; do sleep .05; done")
+        ports, commands = [], []
+
+        def forward(guest_port=7004):
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                ports.append(sock.getsockname()[1])
+            p = subprocess.Popen([BOX, "machine", "forward", "dev", f"{ports[-1]}:{guest_port}"], env=self.env,
+                                 stderr=subprocess.PIPE)
+            self.addCleanup(p.stderr.close)
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+            commands.append(p)
+            for _ in range(100):
+                with contextlib.suppress(OSError):
+                    s = socket.create_connection(("127.0.0.1", ports[-1]), timeout=5)
+                    self.addCleanup(s.close)
+                    echo(s)
+                    return p, s
+                time.sleep(.05)
+            self.fail("no answer from Linux")
+
+        def echo(s):
+            s.sendall(b"hello")
+            self.assertEqual(s.recv(5, socket.MSG_WAITALL), b"hello")
+
+        def uses_ssh(p):
+            return subprocess.run(["/bin/ps", "-o", "comm=", "-p", str(p.pid)], capture_output=True,
+                                  text=True, check=True).stdout.strip().endswith("ssh")
+
+        p, s = forward(7006)  # SSH reaches only servers on 127.0.0.1.
+        self.assertFalse(uses_ssh(p))
+        self.machine("forward", "dev", f"{ports[-1]}:7004", code=125)
+        p.send_signal(signal.SIGSTOP)
+        echo(s)
+        self.assertEqual(self.guest("echo", "hi"), b"hi\n")
+        p.kill()
+        p.wait(timeout=5)
+        self.assertEqual(s.recv(1), b"")
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", ports[-1]), timeout=1)
+
+        # A VM has 16 places. More forwards, and VMs of older versions, use SSH.
+        streams = [forward()[1] for _ in range(17)]
+        self.assertEqual([uses_ssh(p) for p in commands[1:]], [False] * 16 + [True])
+        for s in streams:
+            echo(s)
+
+        # Whoever started them, they can be found and ended, also over SSH or while paused.
+        self.machine("forward", "dev", f"{ports[1]}:7006", code=None)  # By SSH, all places are taken.
+        lines = [f"127.0.0.1:{port} -> 7004" for port in ports[1:17]] + [f"127.0.0.1:{ports[17]} -> 7004  over SSH"]
+        listed = self.machine("forward", "dev", "--list").decode().splitlines()
+        self.assertEqual(sorted(listed), sorted(lines))
+        commands[1].send_signal(signal.SIGSTOP)
+        for i in (1, 2, 17):
+            self.machine("forward", "dev", "--stop", str(ports[i]))
+            with socket.socket() as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("127.0.0.1", ports[i]))
+            commands[i].wait(timeout=5)
+            self.machine("forward", "dev", "--stop", str(ports[i]), code=125)
+        self.assertEqual(len(self.machine("forward", "dev", "--list").splitlines()), 14)
+        for p in commands[1:]:
+            p.kill()
+            p.wait(timeout=5)
+        self.assertEqual(self.machine("forward", "dev", "--list"), b"")
+        door = Path(self.machine("config", "dev").decode().strip()).with_name("forward.sock")
+        door.rename(door.with_name("away"))
+        self.assertTrue(uses_ssh(forward()[0]))
+        door.with_name("away").rename(door)
+        p, s = forward()
+        self.assertFalse(uses_ssh(p))
+        self.machine("stop", "dev")
+        self.assertEqual(p.wait(timeout=5), 125)
+        self.assertIn(b"dev has stopped", p.stderr.read())
+
     def test_waits_for_others_to_let_go(self):
         m = self.machine
         folder = self.home / "Library/Application Support/boxcrane/machines/dev"
