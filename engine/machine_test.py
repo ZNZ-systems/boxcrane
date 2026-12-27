@@ -381,6 +381,23 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
                 self.assertTrue(s.recv(64).startswith(b"SSH-2.0-"))
         self.assertEqual(self.guest("echo", "alive"), b"alive\n")
 
+    def test_docker_build(self):
+        # A layer that writes into a folder from an earlier layer needs file
+        # capabilities and other extended attributes on the ext4 disk.
+        self.machine("start", "dev", "--memory", "2048", "--docker")
+        self.guest("sh", "-ec", "sudo tar -C /opt/boxcrane -c busybox | docker import - base; mkdir app; cat > app/Dockerfile",
+                   data=b"""FROM base
+WORKDIR /app
+COPY package.json ./
+RUN ["/busybox", "cp", "package.json", "installed"]
+COPY . .
+RUN ["/busybox", "touch", "installed"]
+CMD ["/busybox", "cat", "installed", "server.js"]
+""")
+        self.guest("sh", "-ec", "cd app; echo one > package.json; echo two > server.js; docker build -t app .")
+        self.assertEqual(self.guest("docker", "run", "--rm", "--network", "none", "app"), b"one\ntwo\n")
+        self.guest("sh", "-ec", "cp /bin/true tool; sudo setcap cap_net_raw+ep tool; getcap tool | grep cap_net_raw")
+
     @unittest.skipUnless(os.environ.get("TEST_NET"), "needs Docker Hub")
     def test_compose(self):
         self.machine("start", "dev", "--memory", "4096", "--docker")
