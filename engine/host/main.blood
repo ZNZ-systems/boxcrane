@@ -134,20 +134,23 @@ priv fn execute_vm(m: Machine, request: wire.Request) -> Outcome needs { wire.So
 }
 
 pub fn attend(m: Machine, vm: Booting, request: wire.Request, payload: str) -> Outcome needs { wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Signals } fails { Failure } {
-    let line = call(vm, m)?
+    let line = call(vm, m) catch { Failure { message, .. } => fail Failure { message, early: m.network } }
     // VZ has the file open. Even SIGKILL now leaves no throwaway disk.
     if !m.save { std.sys.Fs.remove(m.disk) ?? () }
     let text = if line.credit < 0 { payload_of(m, request, 0)? } else { payload.clone() }
     session(line, request, text) catch {
-        Failure { message } => {
+        Failure { message, .. } => {
             let fds: [u64; 1] = [watch(line.story)]
-            if Mac.poll(mut fds, 1, 0) <= 0 { fail Failure { message } }
+            if Mac.poll(mut fds, 1, 0) <= 0 {
+                if m.network && !m.ssh && no_interface_left() is .Some(advice) { std.sys.Stdio.eprintln("engine: $advice") }
+                fail Failure { message }
+            }
             let bytes = Vec.filled<u8>(2 * LAST_WORDS, 0)
             let n = gulp(line.story, mut bytes.items.slice_mut(0, bytes.len()))
             let story = printable(bytes.view_of()[0..n])
             // A workspace has a log to fill. Elsewhere this goes to a terminal.
             if m.ssh && !story.trim().is_empty() { std.sys.Stdio.eprintln("The last console output:\n${story.trim()}") }
-            fail Failure { message: verdict(story) }
+            fail Failure { message: verdict(story), early: m.network }
         },
     }
 }
@@ -289,8 +292,12 @@ pub fn main() -> u8 {
         // ignore SIGPIPE process-wide so a reset client socket cannot kill the VM.
         let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
         try { run(std.os.args())? } catch {
-            Failure { message } => {
+            Failure { message, early } => {
                 std.sys.Stdio.eprintln("engine: ${spoken(message)}")
+                if early {
+                    let _ = std.sys.ProcSys.signal(std.os.SIGTERM, std.os.SIG_IGN)
+                    linger(std.os.args()[0] == "--serve")
+                }
                 125
             },
         }

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import resource
+import re
 import signal
 import socket
 import statistics
@@ -582,6 +583,68 @@ for cid in (1, 2, 3, 0xffffffff):  # loopback, the Mac, this VM, any
         m("start", "dev")
         self.assertEqual(self.guest("cat", "work"), b"saved\n")
         m("stop", "dev")
+
+    def test_failed_start_reports_first(self):
+        # The VM of a failed start stays for two seconds, or macOS would never remove
+        # its network interface. Nobody has to wait for that.
+        folder = self.home / "Library/Application Support/boxcrane/machines/broken"
+        folder.mkdir(parents=True, mode=0o700)
+        disk = folder / "root.img"
+        disk.write_bytes(bytes(1 << 20))
+
+        def in_use():
+            fd = os.open(disk, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                return False
+            except BlockingIOError:
+                return True
+            finally:
+                os.close(fd)
+
+        # Linux cannot mount the disk. Then the start itself gives up, on a VM that
+        # is a few milliseconds old.
+        for prepare in (lambda: None, lambda: ((folder / "known_hosts").unlink(), (folder / "known_hosts").mkdir())):
+            prepare()
+            t0 = time.monotonic()
+            self.machine("start", "broken", "--cpus", "1", "--memory", "512", code=125)
+            self.assertLess(time.monotonic() - t0, 1.5)
+            self.assertIn(b"broken  stopped", self.machine("list"))
+            for _ in range(50):
+                if in_use():
+                    break
+                time.sleep(.02)
+            time.sleep(.5)
+            self.assertTrue(in_use(), "the VM ended at once")
+            time.sleep(2)
+            self.assertFalse(in_use(), "the VM never ended")
+
+    @unittest.skipUnless(os.environ.get("TEST_NET"), "can use up the network interfaces of macOS")
+    def test_no_interface_left_behind(self):
+        # macOS keeps the interface of a VM that ends while it is still being made.
+        # After about 250 of them no VM on this Mac gets a network.
+        def orphans():
+            text = subprocess.check_output(["/sbin/ifconfig", "-a"], text=True)
+            return {b.split(":")[0] for b in re.split(r"\n(?=\S)", text) if b.startswith("vmenet") and "status: inactive" in b}
+
+        m = self.machine
+        before = orphans()
+        folder = self.home / "Library/Application Support/boxcrane/machines/broken"
+        folder.mkdir(parents=True, mode=0o700)
+        (folder / "root.img").write_bytes(bytes(1 << 20))
+        for _ in range(3):
+            m("start", "broken", "--cpus", "1", "--memory", "512", code=125)
+        m("start", "dev", "--cpus", "1", "--memory", "512")
+        self.guest("sudo", "sh", "-c", PANIC, code=255)
+        for _ in range(100):
+            if b"dev  stopped" in m("list"):
+                break
+            time.sleep(.02)
+        # The host stays for two seconds. Another VM that is just ending goes away.
+        time.sleep(3)
+        after = orphans()
+        time.sleep(1)
+        self.assertEqual(after & orphans() - before, set())
 
     def test_memory_returns(self):
         m = self.machine

@@ -111,6 +111,7 @@ pub shareable extern service Mac {
     fn residency(at: u64, n: u64, @ptr mut state: [u8]) -> i32 = "mincore";
 
     fn poll(@ptr mut fds: [u64], count: u32, ms: i32) -> i32 = "poll";
+    fn interface(name: std.ffi.CStr) -> u32 = "if_nametoindex";
     fn clone_file(src: std.ffi.CStr, dst: std.ffi.CStr, flags: i32) -> i32 = "clonefile";
     fn stat(path: std.ffi.CStr, @ptr mut result: [u64]) -> i32 = "stat";
     fn lock(fd: i32, flags: i32) -> i32 = "flock";
@@ -134,7 +135,8 @@ pub shareable extern service Mac {
     fn set_limits(kind: i32, @ptr soft_hard: [u64]) -> i32 = "setrlimit";
 }
 
-pub struct Failure { pub message: str }
+/// early: macOS may still be making a network interface for the VM. See linger().
+pub struct Failure { pub message: str, pub early: bool = false }
 
 priv fn ns(text: str) -> Obj needs { Mac } {
     provide { std.mem.Arena } { Mac.string(Mac.c_string(), std.ffi.CStr.from_str(text) ?? c"") }
@@ -284,6 +286,38 @@ pub fn connect_port(vm: Obj, queue: Obj, port: u32) -> i32 needs { Mac, objc.Blo
     let fd = (number[0].to_u32() | (number[1].to_u32() << 8) | (number[2].to_u32() << 16) | (number[3].to_u32() << 24)).to_i64()
     if fd == 0xFFFF_FFFF { fail Failure { message: "the VM did not answer" } }
     fd.to_i32()
+}
+
+/// macOS makes a network interface for a VM when it starts, and one more when its
+/// Linux restarts. If the VM ends before that is done, macOS never removes the
+/// interface, and after about 250 of them no VM gets a network. So a VM that fails
+/// that early has to stay for a moment. It mostly takes 10 ms, but 464 have been
+/// seen, and more if many VMs start at once. To stop the VM first does not help.
+/// The VM lives as long as this process, so nobody else can wait. But all others
+/// go on: the reason is written, clients are cut off, and the workspace is free.
+/// Only its disk stays locked, for which the next start waits.
+pub fn linger(workspace: bool) needs { Mac } {
+    let limits: [u64; 2] = [0, 0]
+    let _ = Mac.limits(RLIMIT_NOFILE, mut limits)
+    for i in 3..std.num.min(limits[0], 10240) {
+        let fd = i.to_i32()
+        // A listener cannot be shut down, only closed. That also ends its queue,
+        // where the first login of a start waits.
+        if Mac.shutdown(fd, 2) != 0 && Mac.option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4) == 0 { let _ = Mac.close(fd) }
+        if workspace { let _ = Mac.lock(fd, LET_GO) }
+    }
+    let none: [u64; 1] = [0]
+    let _ = Mac.poll(mut none, 0, 2000)
+}
+
+/// What to do when a VM got no network because macOS has no interface left.
+pub fn no_interface_left() -> Option<str> needs { Mac } {
+    let n: u64 = 0
+    provide { std.mem.Arena } {
+        for i in 0..300 { if Mac.interface(std.ffi.CStr.from_str("vmenet$i") ?? c"") != 0 { n += 1 } }
+    }
+    if n < 240 { return .None }
+    .Some("macOS has run out of network interfaces for VMs: $n exist, and most belong to VMs that are gone. Restart the Mac, or run `sudo killall InternetSharing`, which frees them but also cuts off the network of every running VM until you stop and start that VM.")
 }
 
 /// A VM may only be touched on its own queue.
