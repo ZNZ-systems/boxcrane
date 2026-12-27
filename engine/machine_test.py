@@ -632,6 +632,76 @@ regions = [mmap.mmap(-1, mmap.PAGESIZE, private, i % 2 + 1) for i in range(10000
         limits = self.guest("docker", "run", "--rm", "tiny", "/busybox", "sh", "-c", "ulimit -Sn; ulimit -Hn")
         self.assertEqual(limits, b"1024\n524288\n")
 
+    def test_isolated_workspace(self):
+        m = self.machine
+        m("start", "dev", "--cpus", "2", "--memory", "1024", "--docker")
+        m("ws", "create", "dev", "a")
+        m("ws", "create", "dev", "b")
+        self.guest("sh", "-ec", """
+            mkdir project workspaces/.import.half
+            echo b | tee workspaces/b/f workspaces/.tmp/b/f project/f
+            cd workspaces/b && tmux new-session -d "exec sleep 1000" """)
+
+        def inside(script, *args, **kw):
+            return m("ws", "exec", "dev", "a", "--isolated", "--", "sh", "-c", script, "sh", *args, **kw)
+
+        # Only the own workspace exists, by every path.
+        self.assertEqual(inside("cd; ls -A project workspaces workspaces/.tmp"),
+                         b"project:\n\nworkspaces:\n.tmp\na\n\nworkspaces/.tmp:\na\n")
+        for path in ("$HOME/workspaces/b", "../b", "$HOME/workspaces/.tmp/b", "$HOME/project"):
+            inside(f"cat {path}/f", code=1)
+            inside(f"echo lost > {path}/f", code=2)
+        self.assertEqual(self.guest("cat", "workspaces/b/f", "workspaces/.tmp/b/f", "project/f"), b"b\n" * 3)
+        # A file that would vanish with the command cannot be written at all.
+        inside("mkdir ../new", code=1)
+        # The others' processes are neither a target nor a way to their files.
+        inside("pkill sleep", code=1)
+        inside("kill $1", self.guest("pgrep", "-x", "sleep").decode().strip(), code=1)
+        self.assertEqual(inside("cat /proc/[0-9]*/cwd/f /proc/[0-9]*/root/$HOME/workspaces/b/f", code=1), b"")
+        self.guest("pgrep", "-x", "sleep")
+
+        # The own workspace is complete and at its usual path, also for tools that look at the user.
+        self.assertEqual(inside("pwd; id -un; id -u; echo $TMPDIR; echo t > /tmp/t; cat $TMPDIR/t"),
+                         b"/home/agent/workspaces/a\nagent\n1000\n/home/agent/workspaces/.tmp/a\nt\n")
+        inside("echo new > file && git add file && git commit -qm new && git fsck --strict")
+        self.assertEqual(self.guest("stat", "-c", "%U:%G", "workspaces/a/file", "workspaces/.tmp/a/t"), b"agent:agent\n" * 2)
+        self.assertIn(b"+new\n", m("ws", "diff", "dev", "a"))
+        inside("codex sandbox -- true")
+        inside("codex sandbox -- touch denied", code=1)
+        inside("sudo -n true", code=1)  # as before
+        self.guest("sh", "-c", "sudo tar -C /opt/boxcrane -c busybox | docker import - tiny")
+        self.assertEqual(inside('d=$(mktemp -d); cp file "$d"; docker run --rm --network none -v "$PWD:/w" -v "$d:/t" tiny '
+                                "/busybox cat /w/file /t/file"), b"new\nnew\n")
+
+        # Input, output and exit codes are those of the command.
+        data = bytes(range(256)) * 1024
+        self.assertEqual(inside("cat", data=data), data)
+        self.assertEqual(inside('printf "<%s>" "$@"', "a' b", "", "$(id)", "a\nb"), b"<a' b><><$(id)><a\nb>")
+        for script, code in (("exit 42", 42), ("exit 1", 1), ("kill -TERM $$", 143), ("kill -KILL $$", 137)):
+            inside(script, code=code)
+        m("ws", "exec", "dev", "a", "--isolated", "--", "no-such-command", code=127)
+        inside("sleep 2000 &")
+        self.assertEqual(self.guest("sh", "-c", "pgrep -fx 'sleep 2000' || echo none"), b"none\n")
+
+        # Without isolation the command does not run.
+        self.guest("sudo", "sysctl", "-qw", "user.max_user_namespaces=0")
+        p = subprocess.run([BOX, "machine", "ws", "exec", "dev", "a", "--isolated", "--", "touch", "ran"],
+                           env=self.env, capture_output=True, timeout=10)
+        self.assertEqual((p.returncode, p.stdout), (125, b""), p.stderr)
+        self.assertIn(b"--isolated needs", p.stderr)
+        self.guest("test", "!", "-e", "workspaces/a/ran")
+        self.guest("sudo", "sysctl", "-qw", "user.max_user_namespaces=1000")
+
+        # Neither removing the workspace nor stopping the VM waits for such a command.
+        for name, action in (("a", ("ws", "rm", "dev", "a", "--yes")), ("b", ("stop", "dev"))):
+            p = subprocess.Popen([BOX, "machine", "ws", "exec", "dev", name, "--isolated", "--", "sh", "-c",
+                                  "trap '' TERM; echo up; while :; do sleep .1; done"], env=self.env,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            self.addCleanup(p.stdout.close)
+            self.addCleanup(p.kill)
+            self.assertEqual(p.stdout.readline(), b"up\n")
+            m(*action)  # stop fails if the disk could not be made read-only
+
     def test_ssh_rst_resilience(self):
         self.machine("start", "dev", "--memory", "2048")
         cfg = Path(self.machine("config", "dev").decode().strip()).read_text()
