@@ -11,7 +11,7 @@ blood run -- --demo    # the interface on made-up containers
 Before opening a pull request, run `blood check && blood test`. On Apple silicon macOS, also check the VM engine:
 
 ```sh
-(cd engine && blood pkg fetch && blood check engine.main && blood check guest.main && blood check wire && blood check pair)
+(cd engine && blood pkg fetch && blood check engine.main && blood check guest.main && blood check wire && blood check pair && blood check hv && blood test hv)
 (cd tools/site && blood pkg fetch && blood check && blood test && blood run)
 ```
 

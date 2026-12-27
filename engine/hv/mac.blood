@@ -1,0 +1,104 @@
+/// What we need from macOS: Hypervisor.framework, and a few system calls. No unsafe value
+/// from the guest may get here. All of it exists since macOS 15.0.
+namespace hv
+
+pub shareable extern service Mac {
+    fn default_address_bits(@ptr mut bits: [u32]) -> i32 = "hv_vm_config_get_default_ipa_size";
+    fn most_address_bits(@ptr mut bits: [u32]) -> i32 = "hv_vm_config_get_max_ipa_size";
+    fn vm_config() -> u64 = "hv_vm_config_create";
+    fn set_address_bits(config: u64, bits: u32) -> i32 = "hv_vm_config_set_ipa_size";
+    fn vm_create(config: u64) -> i32 = "hv_vm_create";
+    fn vm_destroy() -> i32 = "hv_vm_destroy";
+    fn vm_map(host: u64, guest: u64, n: u64, access: u64) -> i32 = "hv_vm_map";
+    fn most_cpus(@ptr mut n: [u32]) -> i32 = "hv_vm_get_max_vcpu_count";
+
+    fn distributor_size(@ptr mut n: [u64]) -> i32 = "hv_gic_get_distributor_size";
+    fn redistributor_alignment(@ptr mut n: [u64]) -> i32 = "hv_gic_get_redistributor_base_alignment";
+    fn redistributors_size(@ptr mut n: [u64]) -> i32 = "hv_gic_get_redistributor_region_size";
+    fn gic_config() -> u64 = "hv_gic_config_create";
+    fn set_distributor(config: u64, at: u64) -> i32 = "hv_gic_config_set_distributor_base";
+    fn set_redistributors(config: u64, at: u64) -> i32 = "hv_gic_config_set_redistributor_base";
+    fn gic_create(config: u64) -> i32 = "hv_gic_create";
+    fn set_spi(number: u32, up: bool) -> i32 = "hv_gic_set_spi";
+
+    // These belong to the thread that made the CPU, all but cpu_stop.
+    fn cpu_create(@ptr mut id: [u64], @ptr mut exit: [u64], config: u64) -> i32 = "hv_vcpu_create";
+    fn cpu_destroy(id: u64) -> i32 = "hv_vcpu_destroy";
+    fn cpu_run(id: u64) -> i32 = "hv_vcpu_run";
+    fn cpu_stop(@ptr mut ids: [u64], n: u32) -> i32 = "hv_vcpus_exit";
+    fn get(id: u64, register: u32, @ptr mut value: [u64]) -> i32 = "hv_vcpu_get_reg";
+    fn set(id: u64, register: u32, value: u64) -> i32 = "hv_vcpu_set_reg";
+    fn get_system(id: u64, register: u16, @ptr mut value: [u64]) -> i32 = "hv_vcpu_get_sys_reg";
+    fn set_system(id: u64, register: u16, value: u64) -> i32 = "hv_vcpu_set_sys_reg";
+    fn set_counter_offset(id: u64, ticks: u64) -> i32 = "hv_vcpu_set_vtimer_offset";
+    fn mask_timer(id: u64, masked: bool) -> i32 = "hv_vcpu_set_vtimer_mask";
+    fn read_exit(@ptr mut into: [u64], from: u64, n: u64) -> u64 = "memcpy";
+
+    /// Stands still while the Mac sleeps, and the other one does not.
+    fn ticks() -> u64 = "mach_absolute_time";
+    fn ticks_with_sleep() -> u64 = "mach_continuous_time";
+    fn time(into: u64) -> i64 = "time";
+    fn set_qos(class: u32, relative: i32) -> i32 = "pthread_set_qos_class_self_np";
+    fn give_way() -> i32 = "sched_yield";
+    fn random(@ptr mut into: [u8], n: u64) = "arc4random_buf";
+    fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open";
+    fn close(fd: i32) -> i32 = "close";
+    fn seek(fd: i32, to: i64, from: i32) -> i64 = "lseek";
+    fn read_at(fd: i32, @ptr mut into: [u8], n: u64, offset: i64) -> i64 = "pread";
+    fn write(fd: i32, @ptr from: [u8], n: u64) -> i64 = "write";
+    fn flush(fd: i32) -> i32 = "fsync";
+}
+
+/// Why there is no VM, or no more.
+pub struct Failed { pub why: str }
+
+priv fn ok(code: i32, what: str) fails { Failed } {
+    if code != 0 { fail refusal(code, what) }
+}
+
+@cold
+priv fn refusal(code: i32, what: str) -> Failed {
+    let number = code.to_u32().to_u64()
+    let known = match number {
+        0xFAE9_4002 => ", another VM uses it",
+        0xFAE9_4005 => ", macOS has no room for it",
+        0xFAE9_4007 => ", this program has no permission to run VMs",
+        0xFAE9_400F => ", this Mac cannot do it",
+        _ => "",
+    }
+    Failed { why: "$what failed with 0x${hex(number)}$known" }
+}
+
+/// Opens a file and says how long it is.
+priv fn open_file(path: str, writable: bool) -> (i32, u64) needs { Mac } fails { Failed } {
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail Failed { why: "the name of a file has a zero in it" } }
+        // O_RDWR or O_RDONLY, with O_CLOEXEC.
+        let fd = Mac.open(name, if writable { 0x100_0002 } else { 0x100_0000 })
+        if fd < 0 { fail Failed { why: "cannot open $path" } }
+        let n = Mac.seek(fd, 0, 2)
+        if n <= 0 {
+            let _ = Mac.close(fd)
+            fail Failed { why: "$path is empty" }
+        }
+        (fd, n.to_u64())
+    }
+}
+
+pub layer Lines.Gic: Lines needs { Mac, std.sys.Stdio } {
+    fn set(spi: u32, up: bool) {
+        // Only a mistake of ours gets here, and without a word the guest would just hang.
+        if Mac.set_spi(32 + spi, up) != 0 { std.sys.Stdio.eprintln("boxcrane-vm: no interrupt $spi") }
+    }
+}
+
+/// How long the Mac has slept since it started, in ticks.
+pub shareable service Naps { fn total() -> u64; }
+
+pub layer Naps.Mac: Naps needs { Mac } {
+    fn total() -> u64 {
+        let before = Mac.ticks()
+        let all = Mac.ticks_with_sleep()
+        all.saturating_sub(before)
+    }
+}
