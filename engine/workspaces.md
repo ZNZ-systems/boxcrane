@@ -24,7 +24,7 @@ bx start dev --cpus 8 --memory 12288 --docker
 bx shell dev
 ```
 
-Adjust the CPU and memory limits to leave room for macOS. The example uses 8 virtual CPUs and 12 GiB RAM. The defaults are 4 CPUs and 8 GiB. Docker starts only when enabled. Settings persist across starts. Use `--no-docker` at the next start to disable it.
+Adjust the CPU and memory limits to leave room for macOS. The example uses 8 virtual CPUs and 12 GiB RAM. The defaults are 4 CPUs and 8 GiB. Docker works only when enabled. Settings persist across starts. Use `--no-docker` at the next start to disable it.
 
 The first script builds the signed Blood host, the Linux guest init, a sparse 64 GiB Ubuntu 24.04 disk and Boxcrane’s 16 KB-page Apple silicon Linux 6.18.71 kernel (`engine/kernel.sh` + `engine/kernel.defconfig` + `engine/kernel.patch`). It downloads a [Kata bootstrap kernel and Alpine tools](README.md), [Ubuntu Base](https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/), Linux 6.18.71 source and Node.js with pinned hashes. Provisioning and kernel compilation run inside temporary VMs using Ubuntu packages and the npm registry. Package updates can change the resulting image. Allow a few GiB of free space for setup plus space for your projects. The template is checked with e2fsck before installation.
 
@@ -78,6 +78,10 @@ bx forward dev 8080:3000
 ```
 
 Leave the last command running and visit http://127.0.0.1:8080 for a service listening on guest port 3000. Press Ctrl-C to close the tunnel. For a container, publish its service to the guest loopback interface. Docker Engine, Compose and Buildx run in Ubuntu. No Docker Desktop or Apple container daemon is needed for this workflow.
+
+With `--docker`, the Docker socket is there from the start, but `dockerd` starts when something first connects to it. Until then Docker takes about 4 MB of the Mac's memory, afterwards about 400 MB until the workspace stops. The first command waits about 0.2 seconds longer. Containers with a restart policy and Swarm services start `dockerd` together with the workspace, and so does an `/etc/docker/daemon.json` with `hosts`, `group` or `data-root`.
+
+If `dockerd` cannot start, the workspace still opens, and Docker commands say what is wrong. The log is `/var/log/boxcrane-docker.log` in the guest. After you have fixed the cause, the next command that comes at least 3 seconds after the failure tries again. A `dockerd` that ends later is started again by the next Docker command, which stops containers that kept running without it and applies restart policies, as on any Linux host. `sudo pkill dockerd` is therefore enough to load a changed `daemon.json`, unless you add `hosts`, `group` or `data-root`: those need a restart of the workspace.
 
 ## Work on two approaches at once
 
