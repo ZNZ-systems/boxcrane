@@ -77,6 +77,24 @@ bx run dev -- docker compose up -d
 bx forward dev 8080:3000
 ```
 
+A command started with `bx exec` or `bx run` ends when its client is gone, for example after Ctrl-C or a tool's time limit. Everything it started gets SIGTERM, and SIGKILL after 5 seconds, also what runs below `sudo`. Only what is detached stays, together with all that it started itself:
+
+- what you start with `nohup`, `setsid`, `tmux` or `docker run -d`, and daemons
+- a process whose input, output and errors all go to files or `/dev/null`. Shells give a background job `/dev/null` as input, so this is enough:
+
+```sh
+bx run dev -- sh -c 'npm run dev >dev.log 2>&1 &'
+```
+
+Two cases may surprise you:
+
+- `npm run dev 2>&1 | tee dev.log >/dev/null &` ends, because its output goes to a pipe. Write to the file directly, as above.
+- `make </dev/null >make.log 2>&1` stays, even in the foreground, because all three go elsewhere. Leave out `</dev/null` if it should end with its client.
+
+If you start several background jobs on one line of Bash, give each one `</dev/null`. Bash does that only for the first.
+
+A command that ends by itself never takes anything with it. Three kinds run on without their client: commands that have to go through SSH, for example because 64 others are running ([all cases](#connect-an-editor-or-another-mac)), commands with `bx --host`, and processes of root if `agent` may no longer use `sudo` without a password.
+
 Leave the last command running and visit http://127.0.0.1:8080 for a service listening on guest port 3000. Press Ctrl-C to close the tunnel. For a container, publish its service to the guest loopback interface. Docker Engine, Compose and Buildx run in Ubuntu. No Docker Desktop or Apple container daemon is needed for this workflow.
 
 With `--docker`, the Docker socket is there from the start, but `dockerd` starts when something first connects to it. Until then Docker takes about 4 MB of the Mac's memory, afterwards about 400 MB until the workspace stops. The first command waits about 0.2 seconds longer. Containers with a restart policy and Swarm services start `dockerd` together with the workspace, and so does an `/etc/docker/daemon.json` with `hosts`, `group` or `data-root`.
@@ -147,7 +165,11 @@ ssh -F "$config" dev
 scp -F "$config" ./input.txt dev:/tmp/
 ```
 
-The path stays the same when the port and host key change after reboot. The Mac makes a new host key for each boot, hands it to the guest over the VM channel and pins its public half. Boxcrane also creates a separate client key for each workspace, and disables SSH agent forwarding. About 300 commands can run in a workspace at once: 250 share one SSH connection, the others log in by themselves, and the relay takes 64 connections.
+The path stays the same when the port and host key change after reboot. The Mac makes a new host key for each boot, hands it to the guest over the VM channel and pins its public half. Boxcrane also creates a separate client key for each workspace, and disables SSH agent forwarding.
+
+`exec` and `run` do not use SSH either. The process that owns the VM passes them on to a small server in Linux, which runs as the same user, with the same groups, limits and environment as an SSH login. SSH takes over if that server does not answer within one second (two for calls without input), for calls beyond 64 at once, in workspaces that an older version started, and if one of these files exists, because only sshd understands them: `~/.pam_environment`, `~/.ssh/rc`, `/etc/ssh/sshrc`, `/etc/nologin`. It is always one or the other: no command runs twice. Up to 250 of the further calls share one SSH connection.
+
+`start` returns once Linux runs commands. The first SSH login follows in the background. If it fails, the workspace keeps running, `boot.log` has the reason, and `ssh`, `shell`, `import` and `diff` say it at once.
 
 `forward` does not use SSH. The process that owns the VM listens on `127.0.0.1` and closes the port when the command ends. `bx forward dev --list` shows the running forwards of a workspace, `bx forward dev --stop 8080` ends one that runs in the background. All forwards of a workspace together take 96 connections at once, further ones wait. After 16 forwards, and in workspaces that an older version started, `forward` goes through SSH as before.
 
@@ -169,7 +191,7 @@ bx stop dev
 bx start dev
 ```
 
-Stopping ends all processes, including detached agents. It keeps files. It also gives the space of deleted files back to the Mac, once about 1 GiB can be reclaimed. A machine that is never stopped does not shrink. A fork shares those blocks with its source, so stop both to free them. Removing a stopped machine deletes its local disk and SSH identity. Disks are at `~/Library/Application Support/boxcrane/machines/NAME/root.img`. The sibling `boot.log` records startup errors. If Linux crashes or reboots, the workspace stops at once, open sessions end with exit code 255, and `boot.log` keeps the last console output. The next `bx` command says why. Start it again with `bx start`. The disk is writable while running. If the VM is killed, ext4 recovers its journal at the next start. Work of about the last two minutes can be lost, unless the program called fsync. Older files stay whole. Never edit a mounted image on the Mac.
+Stopping ends all processes, whoever owns them, including detached agents. Containers get the time that Docker gives them. Everything else gets SIGTERM, and SIGKILL 0.3 seconds later. That is short for a database that you run without Docker, so stop it yourself first. Stopping keeps files. It also gives the space of deleted files back to the Mac, once about 1 GiB can be reclaimed. A machine that is never stopped does not shrink. A fork shares those blocks with its source, so stop both to free them. Removing a stopped machine deletes its local disk and SSH identity. Disks are at `~/Library/Application Support/boxcrane/machines/NAME/root.img`. The sibling `boot.log` records startup errors. If Linux crashes or reboots, the workspace stops at once, open sessions end with exit code 255, and `boot.log` keeps the last console output. The next `bx` command says why. Start it again with `bx start`. The disk is writable while running. If the VM is killed, ext4 recovers its journal at the next start. Work of about the last two minutes can be lost, unless the program called fsync. Older files stay whole. Never edit a mounted image on the Mac.
 
 Each workspace keeps its MAC address, so it normally gets the same IP address at the next start. Forks and copies get their own. If macOS gives no address, for example because other VMs use all 253, the workspace starts after about 5 seconds and says so. `shell`, `exec` and `forward` work without one, and the network comes up by itself later. `/run/dhcp.log` in the guest shows the attempts.
 

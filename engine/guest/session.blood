@@ -1,0 +1,189 @@
+/// Ends the command of a `bx exec` or `bx run` whose client on the Mac is gone.
+namespace guest
+
+@derive(Copy)
+priv struct Proc { pid: i32, parent: i32, group: i32, session: i32, sudo: bool, began: i64 }
+
+priv fn number(text: str) -> i32 { (std.num.parse_i64(text) ?? 0).to_i32() }
+
+/// PID (NAME) STATE PARENT GROUP SESSION ... The name can hold anything.
+priv fn look(pid: str) -> Option<Proc> needs { std.sys.Fs } {
+    let text = std.sys.decode_utf8_lossy(std.sys.Fs.read("/proc/$pid/stat") ?? [])
+    let parts = text.split(") ")
+    let words = parts[parts.len() - 1].split(" ")
+    // Bit 4 of the flags: it is ending and has closed its files already.
+    if words.len() < 20 || words[0] == "Z" || words[0] == "X" || number(words[6]) & 4 != 0 { return .None }
+    .Some(Proc {
+        pid: number(pid), parent: number(words[1]), group: number(words[2]), session: number(words[3]),
+        sudo: text.starts_with("$pid (sudo) "), began: std.num.parse_i64(words[19]) ?? 0,
+    })
+}
+
+/// Unknown: only root can tell. Nothing is ever done to such a process.
+@derive(Copy)
+priv enum Fate { Ends, Stays, Unknown }
+
+/// What someone detached on purpose stays, with all it started: nohup, and `cmd &`
+/// whose input and output go to files or /dev/null. setsid, tmux and daemons are in
+/// other sessions. Remembers its answers, because killing a parent changes the picture.
+priv fn fate(p: Proc, every: Vec<Proc>, mut told: Map<i32, Fate>) -> Fate needs { std.sys.Fs } {
+    if told.lookup(p.pid) is .Some(answer) { return answer }
+    let answer = let_go(p, every, p.pid != p.session)
+    if !(answer is .Stays) && p.pid != p.session {
+        for q in every {
+            if q.pid != p.parent || q.session != p.session { continue }
+            let above = fate(q, every, mut told)
+            if !(above is .Ends) { answer = above }
+        }
+    }
+    told.insert(p.pid, answer)
+    answer
+}
+
+/// The signals that a process ignores. 1: SIGHUP, 2: SIGINT, 4: SIGQUIT.
+priv fn ignores(pid: i32) -> u64 needs { std.sys.Fs } {
+    for line in (std.sys.Fs.read_text("/proc/$pid/status") ?? "").split("\n") {
+        if line.starts_with("SigIgn:") { return "0123456789abcdef".find(line[line.len() - 1..line.len()]) ?? 0 }
+    }
+    0
+}
+
+/// What the process itself shows. The files do not count for the command as a whole.
+priv fn let_go(p: Proc, every: Vec<Proc>, files: bool) -> Fate needs { std.sys.Fs } {
+    let ignored = ignores(p.pid)
+    if ignored & 1 != 0 { return .Stays }
+    // sudo has its own signal handlers, and passes SIGTERM on to what it runs.
+    // After `exec sudo` it also has the older children of the shell.
+    if p.sudo {
+        let runs = p
+        for q in every {
+            if q.parent == p.pid && (runs.pid == p.pid || q.began > runs.began || q.began == runs.began && q.pid > runs.pid) { runs = q }
+        }
+        if runs.pid != p.pid && (runs.session != p.session || let_go(runs, every, files) is .Stays) { return .Stays }
+    }
+    if !files { return .Ends }
+    // In `a & b &`, bash gives only the first one /dev/null as input. But all of them ignore
+    // both signals of the keyboard, and so does what they start. A program in the foreground
+    // ignores them too while it waits in system(), but what it has started there does not.
+    let first: i32 = if ignored & 6 == 6 && !every.any({ q => q.parent == p.pid && ignores(q.pid) & 6 != 6 }) { 1 } else { 0 }
+    for fd in first..=2 {
+        let to = std.sys.Fs.read_link("/proc/${p.pid}/fd/$fd") catch {
+            std.sys.IoError { kind, .. } => if kind is .Denied { return .Unknown } else { "" },
+        }
+        if to.starts_with("pipe:") || to.starts_with("socket:") { return .Ends }
+    }
+    // A process that is just ending has no files left, but its children may.
+    if look("${p.pid}") is .None { .Ends } else { .Stays }
+}
+
+/// Not to whatever may have the number by now: the open process is looked at once more.
+priv fn send_signal(p: Proc, signal: i32) needs { Session, Pty, std.sys.Fs } {
+    let open = Session.syscall(434, p.pid.to_i64(), 0).to_i32() // pidfd_open
+    if open < 0 { return }
+    if look("${p.pid}") is .Some(q) && q.session == p.session { let _ = Session.signal_open(424, open.to_i64(), signal.to_i64(), 0, 0) }
+    let _ = Pty.close(open)
+}
+
+/// Parents first. A shell that still runs when its child ends would start the next command.
+priv fn ask(p: Proc, ending: Vec<Proc>, mut asked: Map<i32, bool>) needs { Session, Pty, std.sys.Fs } {
+    if asked.lookup(p.pid) is .Some(_) { return }
+    asked.insert(p.pid, true)
+    for q in ending { if q.pid == p.parent { ask(q, ending, mut asked) } }
+    send_signal(p, std.os.SIGTERM)
+}
+
+/// Whether nobody holds the other end of `boss` any more, after at most `ms`.
+priv fn left_alone(boss: i32, ms: i32) -> bool needs { Pty } {
+    let fds: [u64; 1] = [watch(boss, 1)]
+    Pty.poll(mut fds, 1, ms) > 0
+}
+
+/// `leader` is a child of this process that nobody has waited for yet, so Linux cannot
+/// have given its number, which is that of the session too, to anything else.
+///
+/// Below sudo there are processes that this user can neither judge nor end. Then root does
+/// all of it, see `end_as_root`: that process holds a pipe as `boss`, which closes when
+/// `leader` is no longer held. It also gets the processes that stay, from an earlier look.
+pub fn end_session(leader: i32, stay: Vec<i32>, boss: i32) needs { Session, Linux, Pty, std.sys.ProcSys, std.sys.Fs, std.sys.Clock } {
+    // Before setsid() the command has not begun, and nothing below would find it.
+    if boss < 0 && look("$leader") is .Some(p) && p.session != leader { let _ = std.sys.ProcSys.kill(leader, std.sys.SIGKILL) }
+    let told: Map<i32, Fate> = Map.new()
+    for pid in stay { told.insert(pid, .Stays) }
+    let limit = std.sys.Clock.now() + GRACE
+    let asked: Map<i32, bool> = Map.new()
+    let try_root = boss < 0
+    let wait: i32 = 10
+    while std.sys.Clock.now() < limit + GRACE {
+        let every: Vec<Proc> = []
+        for item in std.sys.Fs.list("/proc") ?? [] {
+            if item.name.byte(0) > '9' { continue }
+            if look(item.name) is .Some(p) { every.push(p) }
+        }
+        let ending: Vec<Proc> = []
+        let whole = asked.is_empty() // the leader's group ends as a whole
+        let beyond = false
+        let kept: Vec<i32> = []
+        for p in every {
+            if p.session != leader { continue }
+            let its = fate(p, every, mut told)
+            if its is .Stays { kept.push(p.pid) }
+            if its is .Ends { ending.push(p) } else if p.group == leader { whole = false }
+            if its is .Unknown || its is .Ends && std.sys.ProcSys.kill(p.pid, 0) != 0 { beyond = true }
+        }
+        if beyond && try_root {
+            try_root = false
+            if ask_root(leader, kept) { return }
+            limit = std.sys.Clock.now() + GRACE
+            continue
+        }
+        if ending.is_empty() || left_alone(boss, 0) { return }
+        if whole {
+            // Linux signals a whole group at once, so no new process can slip through. Nobody
+            // else can have this group while the leader is held.
+            for p in ending { if p.group == leader { asked.insert(p.pid, true) } }
+            let _ = std.sys.ProcSys.kill(-leader, std.os.SIGTERM)
+        }
+        for p in ending { ask(p, ending, mut asked) }
+        if std.sys.Clock.now() > limit { for p in ending { send_signal(p, std.sys.SIGKILL) } }
+        if left_alone(boss, wait) { return }
+        wait = std.num.min(wait * 2, 250)
+    }
+}
+
+/// Lets root end the session, if this user may become root without a password. False if
+/// that did not work.
+priv fn ask_root(leader: i32, stay: Vec<i32>) -> bool needs { Linux, Pty, std.sys.ProcSys } {
+    let orders = std.sys.PipePair { read: -1, write: -1 }
+    let news = std.sys.PipePair { read: -1, write: -1 }
+    if (try std.sys.ProcSys.pipe2(mut orders, std.os.O_CLOEXEC)) is .Err(_) || (try std.sys.ProcSys.pipe2(mut news, std.os.O_CLOEXEC)) is .Err(_) { return false }
+    let words: Vec<str> = ["sudo", "-n", COMMAND_SERVER, "end", "$leader"]
+    for pid in stay { words.push("$pid") }
+    let helper = Linux.fork_child()
+    if helper == 0 {
+        let _ = Linux.dup2(orders.read, 0)
+        let _ = Linux.dup2(news.write, 1)
+        let _ = try std.sys.exec_replace("/usr/bin/sudo", words, std.sys.EnvMap.empty())
+        Pty.exit(127)
+    }
+    let _ = Pty.close(orders.read)
+    let _ = Pty.close(news.write)
+    let word: [u8; 1] = [0]
+    // sudo can hang, for example while it asks a server for its rules. It must say that it is
+    // there, and later that it is done. When this process closes the pipe, it does nothing more.
+    let done = left_alone(news.read, 2000) && Linux.read(news.read, mut word, 1) == 1 &&
+        left_alone(news.read, 15000) && Linux.read(news.read, mut word, 1) == 1
+    let _ = Pty.close(orders.write)
+    let _ = Pty.close(news.read)
+    done
+}
+
+/// What `ask_root` starts: `end LEADER STAYS...`, with the two pipes as input and output.
+pub fn end_as_root(args: Vec<str>) needs { Session, Linux, Pty, std.sys.ProcSys, std.sys.Fs, std.sys.Clock } {
+    let leader = number(args[1])
+    // Everything that has no session of its own is in 0.
+    if leader < 2 || Linux.write(1, "S", 1) != 1 { return }
+    let stay: Vec<i32> = []
+    for i in 2..args.len() { stay.push(number(args[i])) }
+    end_session(leader, stay, 0)
+    let _ = Linux.write(1, "D", 1)
+}

@@ -1,0 +1,118 @@
+namespace boxcrane
+
+/// What a workspace said that answers one call with `reply`, and what it was asked.
+priv fn answered(reply: [u8], line: str) -> (Option<str>, str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+    // The path of a socket may not be longer than 103 characters.
+    let home = "/tmp/bxd-${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000_000}"
+    let folder = "$home/Library/Application Support/boxcrane/machines/dev"
+    std.sys.Fs.make_dir_all(folder)?
+    defer { std.sys.Fs.remove_tree(home) ?? () }
+    let door = std.os.unix_listen("$folder/forward.sock", 4)?
+    defer std.sys.Net.close_quiet(move door)
+    let words = reply.to_vec()
+    let got: Option<str> = .None
+    let asked = ""
+    scope {
+        let server = fork {
+            let call = std.os.unix_accept(door) catch { std.os.Errno { code } => fail std.sys.io_of(code, "accept") }
+            defer std.sys.Net.close_quiet(move call)
+            let heard = std.bytes.Bytes.new()
+            while heard.len() < 4 { if std.sys.Net.recv(call, mut heard)? == 0 { break } }
+            std.sys.Net.send(call, [words[0]])?
+            if words[0] == HERE {
+                while heard.len() < 14 + line.len() { if std.sys.Net.recv(call, mut heard)? == 0 { break } }
+                std.sys.Net.send(call, words[1..words.len()])?
+            }
+            std.sys.decode_utf8_lossy(heard.view_of().to_vec())
+        }
+        if ask_inside(home, "dev", line) is .Some(call) { got = read_inside(move call, 2_000_000_000) }
+        asked = std.tasks.Task.join(move server)?
+    }
+    (got, asked)
+}
+
+priv fn reply_of(frames: Vec<(str, str)>) -> std.bytes.Bytes {
+    let all = std.bytes.Bytes.new()
+    all.push_byte(HERE)
+    for (kind, data) in frames {
+        all.push_str(kind)
+        all.push_u32_le(data.len().to_u32())
+        all.push_str(data)
+    }
+    all
+}
+
+test "ask_inside sends the command only to a workspace that knows it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let good = reply_of([("O", "one "), ("E", "noise"), ("O", "two"), ("Q", "0")])
+        let (text, asked) = answered(good.view_of(), "exec 'true'")?
+        assert text is .Some(t) && t == "one two"
+        assert asked == "\0\0\0\0R\u{b}\0\0\0exec 'true'I\0\0\0\0"
+
+        // A version from before commands says that a port is open (0) or to use SSH (2).
+        for word in [0u8, 1, 2] {
+            let (none, heard) = answered([word], "exec 'true'")?
+            assert none.is_none()
+            assert heard == "\0\0\0\0"
+        }
+    }
+}
+
+test "answer tells a workspace that says nothing from one that says no" {
+    provide { std.sys.Host, std.os.Libc } {
+        let (reader, writer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move reader)
+        assert answer(reader, 20_000_000).is_none()
+        std.sys.Net.send(writer, [HERE]) ?? ()
+        assert answer(reader, 0) is .Some(yes) && yes
+        std.sys.Net.send(writer, [2]) ?? ()
+        assert answer(reader, 1_000_000_000) is .Some(no) && !no
+        std.sys.Net.close_quiet(move writer)
+        assert answer(reader, 1_000_000_000) is .Some(gone) && !gone
+    }
+}
+
+test "read_inside gives nothing for a failed, cut off or damaged answer" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (failed, _) = answered(reply_of([("O", "text"), ("Q", "7")]).view_of(), "x")?
+        assert failed.is_none()
+        let (cut, _) = answered(reply_of([("O", "text")]).view_of(), "x")?
+        assert cut.is_none()
+        let (damaged, _) = answered([HERE, 'O', 255, 255, 255, 255, 'x'], "x")?
+        assert damaged.is_none()
+    }
+}
+
+test "put waits for a slow reader of a pipe that does not block" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let (reader, writer) = std.sys.Unix.pair_nonblocking()?
+        defer std.sys.Net.close_quiet(move reader)
+        defer std.sys.Net.close_quiet(move writer)
+        let data = Vec.filled<u8>(3_000_000, 'x')
+        let got: u64 = 0
+        scope {
+            let job = fork { put(writer.borrow().raw_fd(), data) }
+            let part = std.bytes.Bytes.new()
+            while got < data.len() {
+                part.clear()
+                std.sys.Net.recv(reader, mut part) ?? 0
+                got += part.len()
+            }
+            assert std.tasks.Task.join(move job)? == 0
+        }
+        assert got == data.len()
+        // Any other error comes back and is not waited for.
+        assert put(-1, data) == std.os.EBADF
+    }
+}
+
+test "crash_of finds the reason of a crash in the log" {
+    assert crash_of("ready\nThe last console output:\nx\nengine: Linux crashed: Out of memory\n") == "Linux crashed: Out of memory."
+    assert crash_of("ready\n") == ""
+}
+
+test "shell_line quotes for the shell" {
+    assert shell_line("exec", ["echo", "it's", "", "$$HOME"]) == "exec 'echo' 'it'\\''s' '' '$$HOME'"
+    assert shell_line("run", ["ls"]) == "cd project && exec 'ls'"
+}

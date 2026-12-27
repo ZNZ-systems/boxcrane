@@ -18,7 +18,7 @@ import time
 import unittest
 import urllib.request
 
-from smoke import add_dead_blocks, allocated
+from smoke import add_dead_blocks, allocated, full_disk, read_slowly
 
 BOX = Path(__file__).resolve().parent / "out" / "boxcrane"
 PANIC = """echo 2 >/proc/sys/vm/panic_on_oom
@@ -38,7 +38,9 @@ socketserver.ThreadingTCPServer(("127.0.0.1", 8889), Handler).serve_forever()
 
 class Workspace(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="agent test ")
+        # In the usual place the path would be too long for the socket of a workspace. Then
+        # `boxcrane` cannot call it and leaves everything to boxcrane-vm.
+        temp = tempfile.TemporaryDirectory(prefix="agent test ", dir="/tmp")
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
         self.env = {"HOME": temp.name, "PATH": "/usr/bin:/bin", "TERM": "xterm-256color"}
@@ -476,6 +478,527 @@ socketserver.ThreadingTCPServer(("127.0.0.1", 7004), Handler).serve_forever()
                 sock.bind(("127.0.0.1", port))
             os.kill(host, 0)  # That was during the two seconds.
 
+    def exec_until_up(self, script, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE):
+        """Starts a command and returns its client once the command runs."""
+        p = subprocess.Popen([BOX, "machine", "exec", "dev", "--", "bash", "-c", "touch up; " + script],
+                             env=self.env, stdin=stdin, stdout=stdout, stderr=subprocess.DEVNULL,
+                             # nohup or a script in the background may have switched them off for us.
+                             preexec_fn=lambda: [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGINT, signal.SIGHUP)])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        if p.stdout:
+            self.addCleanup(p.stdout.close)
+        self.guest("sh", "-c", "for i in $(seq 100); do test -e up && exec rm up; sleep .05; done; exit 1", data=b"")
+        return p
+
+    def sleepers(self, want, seconds=3):
+        """Waits until exactly these `sleep N` run in Linux."""
+        for _ in range(seconds * 20):
+            found = self.guest("sh", "-c", "pgrep -ax sleep | cut -d' ' -f3 | grep '^[3-9]..$' | sort; true", data=b"").decode().split()
+            if found == want:
+                return
+            time.sleep(.05)
+        self.assertEqual(found, want)
+
+    def over_ssh(self, *words, **kw):
+        """The same command by the way that `bx exec` takes if the command server is not there."""
+        config = Path(self.machine("config", "dev").decode().strip())
+        line = "exec " + " ".join("'" + w.replace("'", "'\\''") + "'" for w in words)
+        return subprocess.run(["/usr/bin/ssh", "-F", config, "dev", line], env=self.env, capture_output=True, timeout=30, **kw)
+
+    def has_server(self):
+        """Whether the last command came through the command server. SSH names the caller's port."""
+        return self.guest("sh", "-c", 'echo "$SSH_CLIENT"') == b"127.0.0.1 0 22\n"
+
+    def test_killed_client_ends_command(self):
+        self.machine("start", "dev", "--cpus", "1", "--memory", "512")
+        tree = "sleep 301 | sleep 302 & (sleep 303; true) & timeout 304 sleep 305 & sleep 306 >log 2>&1; true"
+        far, terminal = os.openpty()
+        line, writer = os.pipe()
+        for fd in (far, terminal, line, writer):
+            self.addCleanup(os.close, fd)
+        with tempfile.TemporaryFile() as script:
+            script.write(b"input\n" * 1000)
+            null, pipe = subprocess.DEVNULL, subprocess.PIPE
+            for sig, stdin, stdout in ((signal.SIGINT, terminal, terminal), (signal.SIGTERM, null, pipe), (signal.SIGHUP, script, null),
+                                       (signal.SIGKILL, line, terminal), (signal.SIGKILL, null, pipe), (signal.SIGKILL, line, pipe),
+                                       (signal.SIGKILL, script, pipe)):
+                script.seek(0)
+                client = self.exec_until_up(tree, stdin, stdout)
+                client.send_signal(sig)
+                self.assertEqual(client.wait(timeout=5), -sig)
+                self.sleepers([])
+        # Also while the client is paused, while its output is full, and with input that nobody reads.
+        with open("/dev/zero", "rb") as zeros:
+            for script, stdin in (("yes & sleep 310", subprocess.DEVNULL), ("yes & sleep 311", zeros)):
+                client = self.exec_until_up(script, stdin)
+                client.send_signal(signal.SIGSTOP)
+                time.sleep(.3)
+                self.assertEqual(self.guest("echo", "others go on"), b"others go on\n")
+                client.kill()
+                self.sleepers([])
+        # A program in system() ignores the same signals as a background job of Bash.
+        for script in ("python3 -c 'import os; os.system(\"sleep 312; true\")'", "awk 'BEGIN { system(\"sleep 312; true\") }'"):
+            client = self.exec_until_up(script + " >log 2>&1; true")
+            self.sleepers(["312"])
+            client.kill()
+            self.sleepers([])
+        self.exec_until_up("trap '' TERM; sleep 307; sleep 308").kill()
+        self.sleepers([], seconds=9)
+
+    def test_killed_at_any_moment(self):
+        """Also when Linux has only just made the process, which is slow with one CPU."""
+        self.machine("start", "dev", "--cpus", "1", "--memory", "1024")
+
+        def call(i):
+            line, writer = os.pipe()
+            p = subprocess.Popen([BOX, "machine", "exec", "dev", "--", "sh", "-c", "echo >>begun; exec sleep 309"], env=self.env,
+                                 stdin=line if i % 2 else subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(.004 + i % 57 / 1000)
+            p.kill()
+            p.wait()
+            os.close(line)
+            os.close(writer)
+
+        with concurrent.futures.ThreadPoolExecutor(30) as pool:
+            list(pool.map(call, range(600)))
+            self.assertGreater(int(self.guest("sh", "-c", "wc -l <begun")), 20, "killed before anything began")
+            self.sleepers([])
+            # The calls of killed clients keep their places until Linux gets to them. The next ones
+            # must not take SSH for that reason. There they would run on.
+            self.guest("sudo", "sh", "-c", """setsid sh -c 'for i in $(seq 12); do
+                pkill -STOP -f ^-boxcrane-exec; sleep .3; pkill -CONT -f ^-boxcrane-exec; sleep .1; done; touch /run/thawed' >/dev/null 2>&1 </dev/null &""")
+            list(pool.map(call, range(600)))
+        for _ in range(100):
+            if self.guest("sh", "-c", "test -e /run/thawed && echo yes; true"):
+                break
+            time.sleep(.1)
+        self.sleepers([])
+
+    def test_killed_client_spares_detached(self):
+        self.machine("start", "dev", "--cpus", "1", "--memory", "512")
+        # Node forgets that a shell or nohup made it ignore signals.
+        server = "node -e 'require(`http`).createServer((_, r) => r.end(`ok`)).listen(%d, `127.0.0.1`)' >log 2>&1 &"
+        self.guest("sh", "-c", server % 8001)
+        client = self.exec_until_up(server % 8002 + """
+            nohup sleep 401 & setsid sleep 402 & tmux new-session -d 'sleep 403'; (sleep 404 >log 2>&1 &)
+            sleep 405 >log 2>&1 &
+            until curl -fs 127.0.0.1:8002 >/dev/null; do sleep .1; done; touch served
+            sleep 406""")
+        self.guest("sh", "-c", "for i in $(seq 100); do test -e served && exit; sleep .1; done; exit 1")
+        client.kill()
+        self.sleepers(["401", "402", "403", "404", "405"])
+        time.sleep(6)  # longer than SIGKILL takes
+        self.sleepers(["401", "402", "403", "404", "405"])
+        for port in (8001, 8002):
+            self.assertEqual(self.guest("curl", "-fsS", f"127.0.0.1:{port}"), b"ok")
+
+    def test_killed_client_and_root(self):
+        """The same rule for what runs below sudo, which agent can neither look at nor end."""
+        self.machine("start", "dev", "--cpus", "1", "--memory", "512")
+        detached = """sudo nohup sleep 501 >log 2>&1 & nohup sudo sleep 502 >log 2>&1 & sudo setsid sleep 503 >log 2>&1 &
+            sudo -b sleep 504 </dev/null >log 2>&1; sudo sleep 505 </dev/null >log 2>&1 & sudo -u nobody nohup sleep 506 >log 2>&1 &"""
+        kept = ["501", "502", "503", "504", "505", "506"]
+        up = lambda n: f"until [ $(pgrep -fc '^sleep 5') = {n} ]; do sleep .05; done; touch all;"
+        wait = ("sh", "-c", "for i in $(seq 100); do test -e all && exec rm all; sleep .1; done; exit 1")
+        client = self.exec_until_up(detached + f"""
+            sudo sh -c 'sleep 507; sleep 508' & sudo bash -c 'sleep 509 & wait' & sudo -u nobody sh -c 'sleep 510; true' & sleep 511 & {up(10)}
+            exec sudo timeout 512 sleep 512""")
+        self.guest(*wait)
+        client.kill()
+        self.sleepers(kept)
+        self.exec_until_up("exec sudo sh -c 'trap \"\" TERM; sleep 513; sleep 514'").kill()
+        self.sleepers(kept, seconds=9)
+        self.guest("sudo", "pkill", "-x", "sleep")
+
+        # Without root's help, a process that cannot be judged stays. The others end.
+        for what, change in (
+            ("sudo wants a password", "echo 'agent ALL=(ALL) NOPASSWD: ALL, PASSWD: /run/boxcrane/boxcrane-exec' | sudo tee /etc/sudoers.d/zz >/dev/null"),
+            ("sudo hangs", "sudo rm /etc/sudoers.d/zz; sudo cp -p /usr/bin/sudo /usr/bin/other; printf '#!/bin/sh\\nsleep 4; exec other \"$@\"' >slow; chmod +x slow; sudo mv slow /usr/bin/sudo"),
+            ("sudo is missing", "other rm /usr/bin/sudo"),
+        ):
+            with self.subTest(what):
+                self.guest("bash", "-c", change)
+                root = "other" if "other" in change else "sudo"
+                client = self.exec_until_up(f"{root} sleep 521 >log 2>&1 & {root} sh -c 'sleep 522; true' & nohup sleep 523 & sleep 524 & {up(4)} sleep 525")
+                self.guest(*wait)
+                client.kill()
+                self.sleepers(["521", "522", "523"])
+                time.sleep(6 if what == "sudo hangs" else 0)  # longer than that, and than SIGKILL takes
+                self.sleepers(["521", "522", "523"])
+                self.guest(root, "pkill", "-x", "sleep")
+        self.guest("other", "cp", "-p", "/usr/bin/other", "/usr/bin/sudo")
+
+    def test_exec_without_surprises(self):
+        """A call that ends by itself does what it did over SSH."""
+        self.machine("start", "dev", "--cpus", "1", "--memory", "512")
+        bx = f"'{BOX}' machine exec dev --"
+
+        def mac(script):
+            p = subprocess.run(["/bin/bash", "-c", script], env=self.env, capture_output=True, timeout=30)
+            return p.returncode, p.stdout, p.stderr
+
+        with self.subTest("a reader that leaves is no reason to stop, whatever the input does"):
+            for i, stdin in enumerate(("</dev/null", "<<<input", "< <(sleep 2)", "< <(sleep .2; echo late)", "< <(head -c 300000 /dev/zero)")):
+                self.assertEqual(mac(f"set -o pipefail; {bx} sh -c '(yes; true); sleep .5; touch done{i}' {stdin} | head -1")[:2], (0, b"y\n"), stdin)
+                self.guest("rm", f"done{i}")
+            with concurrent.futures.ThreadPoolExecutor(4) as pool:
+                script = f"(sleep .4; seq 9) | {bx} sh -c 'cat >/dev/null; seq 100000 2>/dev/null; sleep .1; echo >>ran' | head -1"
+                list(pool.map(mac, [script] * 16))
+            self.assertEqual(self.guest("sh", "-c", "wc -l <ran"), b"16\n")
+
+        with self.subTest("all input arrives, also when Linux gives this user only small pipes"):
+            crowd = self.exec_until_up("exec python3 -c 'import os, time; p = [os.pipe() for _ in range(1100)]; open(\"crowd\", \"w\"); time.sleep(60)'")
+            self.guest("sh", "-c", "for i in $(seq 100); do test -e crowd && exit; sleep .1; done; exit 1")
+            for size in (0, 5, 40000, 65536, 65537, 9000000):
+                data = os.urandom(size)
+                with tempfile.TemporaryFile() as f:
+                    f.write(b"skipped" + data)
+                    f.seek(7)
+                    out = subprocess.run([BOX, "machine", "exec", "dev", "--", "cat"], env=self.env, stdin=f, capture_output=True, timeout=20)
+                self.assertEqual((out.returncode, len(out.stdout), out.stdout == data), (0, size, True))
+                self.assertEqual(self.guest("cat", data=data), data)
+            crowd.kill()
+
+        with self.subTest("a program may write a lot before it reads the first answer"):
+            p = subprocess.Popen([BOX, "machine", "exec", "dev", "--", "cat"], env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.addCleanup(p.kill)
+            data = os.urandom(3000000)
+            writer = threading.Thread(target=lambda: (p.stdin.write(data), p.stdin.close()))
+            writer.start()
+            writer.join(timeout=10)
+            self.assertFalse(writer.is_alive(), "blocked")
+            self.assertEqual(p.stdout.read(), data)
+            p.stdout.close()
+
+        with self.subTest("input is a pipe, never a socket: BusyBox cat would hold back what comes next"):
+            ours, theirs = socket.socketpair()
+            far, terminal = os.openpty()
+            for fd in (ours, theirs):
+                self.addCleanup(fd.close)
+            for fd in (far, terminal):
+                self.addCleanup(os.close, fd)
+            for stdin in (subprocess.DEVNULL, subprocess.PIPE, ours, terminal):
+                p = subprocess.run([BOX, "machine", "exec", "dev", "--", "readlink", "/proc/self/fd/0"], env=self.env, stdin=stdin,
+                                   stdout=subprocess.PIPE, timeout=10)
+                self.assertEqual(p.stdout[:6], b"pipe:[")
+            data = os.urandom(3000000)
+            self.assertEqual(self.guest("sudo", "/opt/boxcrane/busybox", "cat", data=data), data)
+
+        with self.subTest("a command that leaves its input unread still has its exit code"):
+            for _ in range(10):
+                self.guest("sh", "-c", "head -c 5 >/dev/null; exit 3", data=bytes(5000000), code=3)
+
+        with self.subTest("Bash finds the program, and no other one of the same name later in PATH"):
+            self.guest("bash", "-ec", """mkdir one two; cp .bashrc saved
+                printf '#!/none\\n' >one/tool; cp /bin/true one/busy
+                for f in tool busy plain; do printf '#!/bin/sh\\necho wrong\\n' >two/$f; done; echo 'echo $0 $#; exit 3' >one/plain; chmod +x one/* two/*
+                (echo 'export PATH=~/one:~/two:$PATH RC=x$RC'; cat saved) >.bashrc""")
+            self.guest("tool", code=127)
+            self.guest("sh", "-c", "exec 9>>one/busy; setsid sleep 3 >/dev/null 2>&1 </dev/null &")
+            self.guest("busy", code=126)
+            self.assertEqual(self.guest("plain", "a b", code=3), b"/home/agent/one/plain 1\n")
+            self.guest("no-such-command", code=127)
+            self.guest("/etc/passwd", code=126)
+
+        with self.subTest("the same login as with SSH"):
+            look = """import os, resource
+for k, v in sorted(os.environ.items()): print(k, v if not k.startswith("SSH_") else len(v.split()))
+print(os.getresuid(), os.getresgid(), os.getgroups(), os.getcwd(), os.umask(0), os.nice(0), os.getsid(0) == os.getpid())
+for n in sorted(dir(resource)):
+    if n.startswith("RLIMIT_"): print(n, resource.getrlimit(getattr(resource, n)))
+for line in open("/proc/self/status"):
+    if line.startswith(("Sig", "Cap", "NoNew", "Secc")): print(line.strip())
+for n in sorted(os.listdir("/proc/self/fd")): print(n, os.readlink("/proc/self/fd/" + n).split(":")[0] if int(n) < 3 else "")
+for n in ("oom_score_adj", "cgroup"): print(open("/proc/self/" + n).read())
+try: os.wait()
+except ChildProcessError: print("no child")"""
+            ours, theirs = self.guest("python3", "-c", look, data=b""), self.over_ssh("python3", "-c", look, input=b"")
+            self.assertIn(b"RC x\n", ours)
+            self.assertEqual(ours.decode(), theirs.stdout.decode())
+            for words in (("sh", "-c", "kill -9 $$"), ("sh", "-c", "sleep .2 & echo hi; exit 4"), ("printf", "%s|", "é", "", "it's", "$HOME")):
+                p = self.over_ssh(*words, stdin=subprocess.DEVNULL)
+                self.assertEqual(self.guest(*words, code=p.returncode), p.stdout, words)
+
+    def test_all_output_arrives(self):
+        """Or the call fails and says why. Output must never be cut without a word."""
+        self.machine("start", "dev", "--cpus", "2", "--memory", "512")
+        lines = b"".join(b"%d\n" % i for i in range(1, 200001))
+        bx = f"'{BOX}' machine exec dev --"
+        open_input, writer = os.pipe()  # boxcrane passes calls with input on to boxcrane-vm and does the others itself
+        for fd in (open_input, writer):
+            self.addCleanup(os.close, fd)
+        for stdin, stream in ((stdin, stream) for stdin in (subprocess.DEVNULL, open_input) for stream in ("stdout", "stderr")):
+            to = " >&2" if stream == "stderr" else ""
+            with self.subTest("a full pipe that does not block", stdin=stdin, stream=stream):
+                code, data = read_slowly([BOX, "machine", "exec", "dev", "--", "sh", "-c", "seq 1 200000" + to], stream, stdin=stdin, env=self.env)
+                self.assertEqual((code, len(data), data == lines), (0, len(lines), True))
+            with self.subTest("a full disk", stdin=stdin, stream=stream), full_disk() as disk, open(disk + "/out", "wb") as f, tempfile.TemporaryFile() as rest:
+                out = {"stdout": rest, "stderr": rest, stream: f}
+                p = subprocess.run([BOX, "machine", "exec", "dev", "--", "sh", "-c", f"head -c 5000000 /dev/zero{to} && echo finished >state"], stdin=stdin, env=self.env, timeout=20, **out)
+                self.assertEqual(p.returncode, 125)
+                self.assertEqual(self.guest("sh", "-c", "cat state; >state"), b"finished\n")
+                if stream == "stdout":
+                    rest.seek(0)
+                    self.assertEqual(rest.read(), b"boxcrane: cannot write the output: No space left on device\n")
+
+        # An output that the caller has closed is like /dev/null. Nothing else may get its number.
+        for closed in ("2>&-", ">&-", ">&- 2>&-", "<&- >&- 2>&-"):
+            for stdin in ("</dev/null", "< <(sleep .1)"):
+                with self.subTest("closed", closed=closed, stdin=stdin):
+                    script = f"{bx} sh -c 'echo out; echo err >&2; echo finished >state; exit 3' {stdin} {closed}"
+                    p = subprocess.run(["/bin/bash", "-c", script], env=self.env, capture_output=True, timeout=20)
+                    said = b"" if ">&-" in closed.replace("2>&-", "") else b"out\n", b"" if "2>&-" in closed else b"err\n"
+                    self.assertEqual((p.returncode, p.stdout, p.stderr), (3, *said))
+                    self.assertEqual(self.guest("sh", "-c", "cat state; >state"), b"finished\n")
+
+        def lines_of(script):
+            p = subprocess.run(["/bin/bash", "-c", script], env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, timeout=60)
+            return p.stdout.count(b"\n")
+
+        with self.subTest("many calls that share one pipe, which ssh makes non-blocking"):
+            self.assertEqual(lines_of(f"for i in $(seq 90); do {bx} seq 10000 & done | (sleep .5; cat)"), 900000)
+            self.assertEqual(lines_of(f"('{BOX}' machine ssh dev <<<'sleep 2' & sleep .7; {bx} seq 200000; wait) | (sleep 1.2; cat)"), 200000)
+        with self.subTest("a terminal that does not block"):
+            far, terminal = os.openpty()
+            fcntl.fcntl(terminal, fcntl.F_SETFL, os.O_NONBLOCK)
+            with subprocess.Popen([BOX, "machine", "exec", "dev", "--", "seq", "40000"], env=self.env, stdin=subprocess.DEVNULL, stdout=terminal) as p:
+                os.close(terminal)
+                time.sleep(.3)
+                data = b""
+                with contextlib.suppress(OSError):  # a terminal may end with one
+                    while part := os.read(far, 4096):
+                        data += part
+            os.close(far)
+            self.assertEqual((p.returncode, data.count(b"\n")), (0, 40000))
+
+    def test_exec_without_command_server(self):
+        """Without its help commands take SSH, and none runs twice or gets lost."""
+        self.machine("start", "dev", "--cpus", "1", "--memory", "512")
+        self.assertTrue(self.has_server())
+        server = "$(pgrep -u agent -of '^-boxcrane-exec')"
+
+        # A new login after a change, as with SSH. sshd alone knows what to do with these files.
+        self.guest("sudo", "sh", "-c", "echo NEW=yes >>/etc/environment; groupadd fans; usermod -aG fans agent")
+        self.assertIn(b"fans", self.guest("sh", "-c", "id -Gn; test $NEW = yes"))
+        self.assertTrue(self.has_server())
+        for file in ("$HOME/.pam_environment", "$HOME/.ssh/rc", "/etc/ssh/sshrc"):
+            with self.subTest("left to sshd", file=file):
+                self.guest("sh", "-c", f"mkdir -p .ssh; echo | sudo tee {file}")
+                self.assertFalse(self.has_server())
+                self.guest("sh", "-c", f"sudo rm {file}")
+                self.assertTrue(self.has_server())
+
+        def once(what):
+            self.guest("sh", "-c", ": >runs")
+            began = time.monotonic()
+            with concurrent.futures.ThreadPoolExecutor(5) as pool:
+                list(pool.map(lambda i: self.guest("sh", "-c", f"echo {i} >>runs"), range(20)))
+            self.assertLess(time.monotonic() - began, 20, what)
+            self.assertEqual(sorted(map(int, self.guest("cat", "runs").split())), list(range(20)), what)
+
+        def back():
+            for _ in range(100):
+                if self.has_server():
+                    return
+                time.sleep(.05)
+            self.fail("the command server does not come back")
+
+        self.guest("sh", "-c", f"kill -STOP {server}")
+        once("server frozen")
+        self.assertFalse(self.has_server())
+        self.guest("sh", "-c", f"kill -CONT {server}")
+        back()
+        for _ in range(5):
+            self.guest("sh", "-c", f"kill -KILL {server}")
+            once("server killed")
+            back()
+        self.guest("sudo", "pkill", "-KILL", "-f", "^boxcrane-commands")
+        self.guest("sh", "-c", f"kill -KILL {server}")
+        once("nobody starts it again")
+        self.assertFalse(self.has_server())
+        self.machine("stop", "dev")
+
+    def test_start_without_ssh(self):
+        """A broken SSH login does not keep a workspace from starting, but it is not kept secret."""
+        m = self.machine
+        m("start", "dev", "--cpus", "1", "--memory", "512")
+        folder = Path(m("config", "dev").decode().strip()).parent
+        self.guest("sudo", "sh", "-c", "cp /etc/pam.d/sshd /root/kept; echo 'account required pam_deny.so' >/etc/pam.d/sshd")
+        m("stop", "dev")
+        m("start", "dev")
+        self.assertEqual(self.guest("echo", "hi"), b"hi\n")
+        for _ in range(100):
+            if (folder / "ssh-failed").exists():
+                break
+            time.sleep(.1)
+        self.assertIn("boxcrane: SSH does not work: ", (folder / "boot.log").read_text())
+        p = subprocess.run([BOX, "machine", "ssh", "dev"], env=self.env, capture_output=True, stdin=subprocess.DEVNULL, timeout=20)
+        self.assertEqual(p.returncode, 125)
+        self.assertIn(b"SSH does not work in dev, only exec and run do.", p.stderr)
+        m("fork", "dev", "copy")
+        self.guest("sudo", "cp", "/root/kept", "/etc/pam.d/sshd")
+        p = subprocess.run([BOX, "machine", "ssh", "dev"], env=self.env, capture_output=True, input=b"echo works", timeout=20)
+        self.assertEqual((p.returncode, p.stdout[-6:]), (0, b"works\n"), p.stderr)
+        self.assertFalse((folder / "ssh-failed").exists())
+        self.guest("sudo", "sh", "-c", "echo 'account required pam_deny.so' >/etc/pam.d/sshd")
+        m("stop", "dev")
+
+    def test_stop_ends_everything(self):
+        """Whoever owns it. Whatever goes on writing keeps the disk busy, and the stop would be unclean."""
+        m = self.machine
+        m("start", "dev", "--cpus", "2", "--memory", "512")
+        self.guest("sudo", "bash", "-c", """cd /root
+            setsid bash -c 'trap "" TERM HUP; while :; do echo x >>stubborn; sleep .05; done' >out 2>&1 </dev/null &
+            setsid bash -c 'exec 5>>polite; trap "echo bye >&5; exit" TERM; while :; do sleep .05; done' >out2 2>&1 </dev/null &
+            install -o nobody -m 600 /dev/null other; sudo -u nobody setsid sleep 700 >>other 2>&1 </dev/null &
+            setsid sleep 701 >>paused 2>&1 </dev/null & sleep .3; kill -STOP $(pgrep -xf 'sleep 701')""")
+        # Its main thread has ended (Linux calls it a zombie), and one that is never the same process for long.
+        half_dead = """import ctypes, threading, time
+f = open("half_dead", "a")
+def work():
+    while True: f.write("x"); f.flush(); time.sleep(.01)
+threading.Thread(target=work).start(); time.sleep(.1); ctypes.CDLL(None).syscall(93, 0)"""
+        restless = """import os, time
+f = open("restless", "a")
+while True:
+    if os.fork(): os._exit(0)
+    os.setsid(); f.write("x"); f.flush(); time.sleep(.002)"""
+        for sudo, script in ((), half_dead), (("sudo",), half_dead), ((), restless):
+            self.guest(*sudo, "sh", "-c", 'mkdir -p "$0"; cd "$0"; nohup python3 -c "$1" >/dev/null 2>&1 </dev/null &', "/var/tmp/" + "".join(sudo), script)
+        self.guest("sudo", "sh", "-c", "umask 077; dd if=/dev/zero of=/swap bs=1M count=16 status=none && mkswap /swap >/dev/null && swapon /swap && sleep .3")
+        port = int(re.search(r"Port (\d+)", Path(m("config", "dev").decode().strip()).read_text())[1])
+        with contextlib.ExitStack() as silent:
+            for _ in range(40):
+                silent.enter_context(socket.create_connection(("127.0.0.1", port), timeout=5))
+            self.guest("sh", "-c", "for i in $(seq 100); do test $(pgrep -fc 'sshd.*accepted') -ge 40 && exit; sleep .05; done; exit 1")
+            began = time.monotonic()
+            m("stop", "dev")  # fails if it is unclean
+            self.assertLess(time.monotonic() - began, 3)
+        m("start", "dev")
+        self.assertEqual(self.guest("sudo", "cat", "/root/polite"), b"bye\n")
+
+    def test_stop_near_end_of_start(self):
+        """The start then cannot log in. It must not take that for a broken workspace and kill it."""
+        m = self.machine
+        m("start", "dev", "--cpus", "2", "--memory", "512")
+        folder = Path(m("config", "dev").decode().strip()).parent
+        # Keeps the server for commands away, and Linux from ending at once.
+        self.guest("sudo", "bash", "-c", """cd /usr/bin; cp -p su su.real
+            printf '#!/bin/sh\\ntrap "" TERM; sleep 1.5; exec /usr/bin/su.real "$@"\\n' >su.new; chmod 755 su.new; mv su.new su""")
+        m("stop", "dev")
+        with subprocess.Popen([BOX, "machine", "start", "dev"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as start:
+            for _ in range(2000):
+                if any(b"\nready\n" in log.read_bytes() for log in folder.glob("start-*.log")):
+                    break
+                time.sleep(.005)
+            m("stop", "dev")
+            self.assertEqual(start.wait(timeout=30), 125)
+            self.assertEqual(start.stderr.read(), b"engine: dev was stopped while it started\n")
+        self.assertEqual((folder / "stopped").read_text(), "clean")
+        m("start", "dev")
+        self.assertEqual(self.guest("echo", "hi"), b"hi\n")
+
+    def test_first_ssh_is_quiet(self):
+        """`bx start` leaves the login to the background. Nobody who comes at the same time may notice."""
+        repo = self.home / "repo"
+        subprocess.run(["git", "init", "-q", repo], check=True)
+        subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x", "--allow-empty"], check=True)
+        config = self.home / "Library/Application Support/boxcrane/machines/dev/ssh_config"
+
+        def ssh(_):
+            p = subprocess.run(["/usr/bin/ssh", "-F", config, "dev", "echo hi"], env=self.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+            return p.returncode, p.stdout, p.stderr
+
+        def bx(*args):
+            p = subprocess.run([BOX, "machine", *args], env=self.env, input=b"echo hi\n", capture_output=True, timeout=30)
+            return p.returncode, p.stdout[-3:], p.stderr.replace(b"Pseudo-terminal will not be allocated because stdin is not a terminal.\r\n", b"")
+
+        with concurrent.futures.ThreadPoolExecutor(10) as pool:
+            for pause in (0, 0, .05, 1):
+                for calls in (lambda: [ssh(0)], lambda: list(pool.map(ssh, range(10))), lambda: list(pool.map(lambda i: ssh(i) if i % 2 else bx("ssh", "dev"), range(6)))):
+                    self.machine("start", "dev", "--cpus", "2", "--memory", "512")
+                    time.sleep(pause)
+                    self.assertEqual({*calls()}, {(0, b"hi\n", b"")})
+                    self.machine("stop", "dev")
+        for args in (("import", "dev", repo), ("diff", "dev")):
+            self.machine("start", "dev")
+            self.assertEqual(bx(*args)[::2], (0, b""))
+            # From here on ssh may renew the connection by itself.
+            for _ in range(60):
+                if "controlmaster auto" in subprocess.check_output(["/usr/bin/ssh", "-G", "-F", config, "dev"], text=True, stdin=subprocess.DEVNULL):
+                    break
+                time.sleep(.05)
+            else:
+                self.fail("no shared connection")
+            self.machine("stop", "dev")
+
+    def test_start_after_guest_panic(self):
+        """The process of the crashed VM stays for two seconds. It must not complain in the next start."""
+        for _ in range(2):
+            self.machine("start", "dev", "--cpus", "2", "--memory", "512")
+            self.guest("sudo", "sh", "-c", PANIC, code=255)
+            for _ in range(100):
+                if b"stopped" in self.machine("list"):
+                    break
+                time.sleep(.02)
+            self.machine("start", "dev")
+            time.sleep(2.5)
+            config = Path(self.machine("config", "dev").decode().strip())
+            self.assertNotIn("SSH does not work", config.with_name("boot.log").read_text())
+            self.assertFalse(config.with_name("ssh-failed").exists())
+            self.machine("stop", "dev")
+
+    def test_status_waits_once_for_the_silent(self):
+        """However many workspaces take a call and then say nothing."""
+        root = self.home / "Library/Application Support/boxcrane/machines"
+        doors = []
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        for name in ("a1", "a2", "a3", "a4"):
+            (root / name).mkdir(parents=True, mode=0o700)
+            (root / name / "root.img").touch()
+            lock = os.open(root / name, os.O_RDONLY)
+            self.addCleanup(os.close, lock)
+            fcntl.flock(lock, fcntl.LOCK_EX)  # so it looks as if it runs
+            os.chdir(root / name)  # the whole path is too long for a socket
+            door = socket.socket(socket.AF_UNIX)
+            self.addCleanup(door.close)
+            door.bind("forward.sock")
+            door.listen(8)
+            doors.append(door)
+        self.addCleanup(lambda: [(root / name / "root.img").unlink() for name in ("a1", "a2", "a3", "a4")])  # for shutdown()
+        began = time.monotonic()
+        p = subprocess.run([BOX, "status", "--json"], env=self.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        self.assertEqual((p.returncode, len(json.loads(p.stdout)["containers"])), (0, 4), p.stderr)
+        self.assertLess(time.monotonic() - began, 3)
+
+    def test_guest_cannot_use_forwarder(self):
+        """The forwarder in Linux runs as root and serves only the Mac. With Boxcrane's kernel no
+        program of the VM can reach it anyway. A kernel with CONFIG_VSOCKETS_LOOPBACK tests the check."""
+        self.machine("start", "dev", "--cpus", "1", "--memory", "512")
+        call = """import socket
+for cid in (1, 2, 3, 0xffffffff):  # loopback, the Mac, this VM, any
+    for port in (1024, 1025, 1026):
+        s = socket.socket(socket.AF_VSOCK)
+        s.settimeout(3)
+        try:
+            s.connect((cid, port))
+            s.sendall(b"\\5")  # asks for the command server
+            print(cid, port, s.recv(99) or "hung up")
+        except OSError as e:
+            print(cid, port, e.strerror)
+s = socket.socket(socket.AF_UNIX)
+try: s.connect("/run/boxcrane/commands"); print("in")
+except OSError as e: print(e.strerror)"""
+        for user in ("agent", "nobody", "root"):
+            lines = self.guest("sudo", "-u", user, "python3", "-c", call).decode().splitlines()
+            self.assertEqual(lines.pop(), "in" if user == "root" else "Permission denied")
+            self.assertEqual(len(lines), 12, lines)
+            for line in lines:
+                self.assertRegex(line, "hung up|refused|reset|Broken pipe|No such device|unreachable", lines)
+        self.assertEqual(self.guest("echo", "hi"), b"hi\n")
+
     def test_waits_for_others_to_let_go(self):
         m = self.machine
         folder = self.home / "Library/Application Support/boxcrane/machines/dev"
@@ -706,16 +1229,23 @@ socketserver.ThreadingTCPServer(("127.0.0.1", 7004), Handler).serve_forever()
         m = self.machine
         m("start", "dev", "--cpus", "1", "--memory", "512")
         self.guest("sh", "-c", "echo saved > work; sync")
-        waiting = subprocess.Popen([BOX, "machine", "exec", "dev", "--", "sleep", "60"], env=self.env,
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(waiting.kill)
+        # With an open input it is another program on the Mac that waits.
+        waiting, typing = (subprocess.Popen([BOX, "machine", "exec", "dev", "--", "sleep", "60"], env=self.env,
+                                            stdin=stdin, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                           for stdin in (subprocess.DEVNULL, subprocess.PIPE))
+        for p in (waiting, typing):
+            self.addCleanup(p.kill)
+            self.addCleanup(p.stderr.close)
+        self.addCleanup(typing.stdin.close)
         # Output on the console, even our own announcement, is not a crash.
         self.guest("sudo", "sh", "-c", "echo 'boxcrane: boot' >/dev/hvc0; head -c 300000 /dev/zero | tr '\\0' R >/dev/hvc0")
         time.sleep(.3)
         self.assertIsNone(waiting.poll())
         t0 = time.monotonic()
         self.guest("sudo", "sh", "-c", PANIC, code=255)
-        self.assertEqual(waiting.wait(timeout=5), 255)
+        for p in (waiting, typing):
+            self.assertEqual(p.wait(timeout=5), 255)
+            self.assertIn(b"dev has stopped. Linux crashed: Out of memory", p.stderr.read())
         self.assertLess(time.monotonic() - t0, 5)
         for _ in range(50):
             if b"stopped" in m("list"):
@@ -874,7 +1404,7 @@ socketserver.ThreadingTCPServer(("127.0.0.1", 7004), Handler).serve_forever()
         config = Path(self.machine("config", "dev").decode().strip())
 
         def end_ssh():
-            subprocess.run(["/usr/bin/ssh", "-F", config, "-O", "exit", "dev"], env=self.env, check=True, capture_output=True)
+            subprocess.run(["/usr/bin/ssh", "-F", config, "-O", "exit", "dev"], env=self.env, capture_output=True)
 
         for files in (4096, 256):
             end_ssh()

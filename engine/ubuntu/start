@@ -57,6 +57,11 @@ Subsystem sftp internal-sftp
 CONFIG
 /usr/sbin/sshd -D -e -f /run/boxcrane/sshd_config </dev/null >/dev/null 2>/var/log/boxcrane-ssh.log &
 sshd=$!
+# Runs the commands of `bx exec`, see engine/guest/commands.blood. It logs agent in, so it
+# starts here, with the same limits as sshd.
+(exec -a boxcrane-commands /proc/1/exe commands) </dev/null >/dev/null 2>/run/boxcrane/commands.log &
+commands=$!
+disown "$commands" # or Bash reports its end in the log
 # SSH and forwarded ports use the VM socket, so a workspace is of use without an
 # address. Wait as long as three requests take, then leave the search to the
 # background. All of it is here because the scripts on older disks never change.
@@ -127,10 +132,14 @@ if [[ $3 == docker ]]; then
   set -e
 fi
 wait "$network" || true
-for i in {1..250}; do
-  [[ -e /run/boxcrane/sshd.pid ]] && break
-  sleep .01
+# Both make these once they are there. Bash has no sleep of its own, but it can wait for
+# a pipe on which nobody ever writes.
+exec {never}<> <(:)
+for i in {1..2500}; do
+  [[ -e /run/boxcrane/sshd.pid && ( -S /run/boxcrane/commands || ! -d /proc/$commands ) ]] && break
+  read -r -t .001 -u "$never" || true
 done
+exec {never}>&-
 if ! kill -0 "$sshd"; then tail /var/log/boxcrane-ssh.log >&2; exit 1; fi
 # Linux keeps every file it has read. The Mac can have that memory once the workspace
 # has been idle for five minutes, except for the eighth of its RAM used last.
@@ -149,9 +158,10 @@ trim_cache() {
   done
 }
 trim_cache </dev/null >/dev/null 2>&1 &
-echo $$ > /run/boxcrane/init.pid
 stop_requested=0
-trap 'stop_requested=1' USR1 TERM INT
+# Without the kill, a signal just before the `wait` below would be lost until sshd ends.
+trap 'stop_requested=1; kill "$sshd" 2>/dev/null || true' USR1 TERM INT
+echo $$ > /run/boxcrane/init.pid
 echo ready
 while [[ $stop_requested -eq 0 && ! -e /run/boxcrane/stop ]]; do
   wait "$sshd" && break || true
@@ -327,11 +337,53 @@ stop_docker() {
 if [[ $3 == docker || -e /run/docker.pid ]]; then
   (set +eu; stop_docker) &>/dev/null || true
 fi
-# Give processes time to finish writing before the disk is remounted.
-if pkill -TERM -u agent 2>/dev/null; then
-  for _ in $(seq 1 30); do
-    pgrep -u agent >/dev/null || break
+# From here on, nobody may log agent in again.
+kill -KILL "$commands" 2>/dev/null || true
+# Everything else has to end too, whoever owns it, or the disk cannot be made read-only: what
+# runs below sudo, servers of other users, SSH logins that are not complete. All of it is
+# below tini, which adopts every process whose parent has ended. The other children of the
+# first process are its own, and it still needs them.
+others() {
+  local file pid line up i
+  local -a part
+  local -A parent=()
+  found=()
+  for file in /proc/[1-9]*/stat; do
+    pid=${file//[!0-9]/} line=
+    # PID (NAME) STATE PARENT ... The name can hold anything.
+    { read -r -d '' line <"$file"; } 2>/dev/null || true
+    part=(${line##*) })
+    # State, parent, and later the number of threads. If only the main thread of a process
+    # has ended, it is a zombie (Z) too, but it still runs.
+    [[ -n $line && ( ${part[0]} != Z || ${part[17]} -gt 1 ) ]] || continue
+    parent[$pid]=${part[1]}
+  done
+  for pid in "${!parent[@]}"; do
+    [[ $pid != "$$" && $pid != "$PPID" ]] || continue
+    up=$pid
+    for ((i = 0; i < 1000; i++)); do
+      up=${parent[$up]:-0}
+      [[ $up != "$PPID" && $up != 0 ]] || break
+    done
+    [[ $up != "$PPID" ]] || found+=("$pid")
+  done
+  ((${#found[@]}))
+}
+# Give them time to finish writing.
+if others; then
+  kill -TERM "${found[@]}" 2>/dev/null || true
+  for _ in {1..30}; do
+    others || break
     sleep .01
   done
-  pkill -KILL -u agent 2>/dev/null || true
 fi
+for _ in {1..100}; do
+  # All that agent has, in one step: a program that starts itself again and again can get
+  # away between a look and a kill.
+  setpriv --reuid=agent --regid=agent --clear-groups /usr/bin/kill -KILL -1 2>/dev/null || true
+  others || break
+  kill -KILL "${found[@]}" 2>/dev/null || true
+  sleep .01
+done
+# Linux keeps a swap file open for writing. The first line of the list is its head.
+if { read -r _ && read -r _; } </proc/swaps; then swapoff -a || true; fi
