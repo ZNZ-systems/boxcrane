@@ -1,5 +1,6 @@
 """Real Apple silicon integration tests. All VM state is under a temporary HOME."""
 import concurrent.futures
+import ctypes
 import fcntl
 import hashlib
 import os
@@ -44,6 +45,19 @@ def add_dead_blocks(disk, size):
         for offset in range(start, start + size, 1 << 20):
             os.pwrite(fd, bytes(1 << 20), offset)
         os.fsync(fd)
+
+
+def send_buffers(pid):
+    """The sizes that macOS gives the send buffers of a process's Unix stream sockets."""
+    lib, fds, info = ctypes.CDLL(None), (ctypes.c_int32 * 2048)(), ctypes.create_string_buffer(792)
+    n = lib.proc_pidinfo(pid, 1, ctypes.c_uint64(0), fds, ctypes.sizeof(fds)) // 8  # PROC_PIDLISTFDS
+    sizes = []
+    for fd, kind in zip(fds[0:2 * n:2], fds[1:2 * n:2]):
+        if kind == 2 and lib.proc_pidfdinfo(pid, fd, 3, info, 792) == 792:  # a socket, PROC_PIDFDSOCKETINFO
+            type_, _, family = struct.unpack_from("3i", info, 176)
+            if (type_, family) == (socket.SOCK_STREAM, socket.AF_UNIX):
+                sizes.append(struct.unpack_from("I", info, 236)[0])
+    return sizes
 
 
 class Linux(unittest.TestCase):
@@ -276,6 +290,31 @@ class Linux(unittest.TestCase):
         p.wait(timeout=5)
         with self.assertRaises(ConnectionRefusedError):
             socket.create_connection(("127.0.0.1", port), timeout=1)
+
+    def pipes(self, box):
+        """The send buffers of a VM's connections, after proof that it works."""
+        p = subprocess.Popen([box, "vm", "-i", "--", "sh", "-c", "echo ready; cat"], env=self.env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(p.kill)
+        self.assertTrue(select.select([p.stdout], [], [], 10)[0])
+        self.assertEqual(p.stdout.readline(), b"ready\n")
+        sizes = send_buffers(p.pid)
+        data = bytes(range(256)) * 8192
+        self.assertEqual(p.communicate(data, timeout=20), (data, b""))
+        self.assertEqual(p.returncode, 0)
+        return sizes
+
+    def test_wide_pipe(self):
+        # Without libboxcrane.dylib VMs work and nobody is told, so only this notices.
+        ours = 524288  # The host's own buffer for output, see buffered() in main.blood.
+        self.assertEqual(set(self.pipes(BOX)) - {ours}, {262144}, "libboxcrane.dylib is not in effect")
+        alone = self.home / "alone"
+        alone.mkdir()
+        for file in ("boxcrane", "boxcrane-vm", "kernel", "ramdisk", "alpine.img"):
+            subprocess.run(["/bin/cp", "-c", BOX.with_name(file), alone], check=True)
+        self.assertEqual(set(self.pipes(alone / "boxcrane")) - {ours}, {8192})
+        (alone / "libboxcrane.dylib").write_bytes(b"not a library\n" * 5000)
+        self.assertEqual(set(self.pipes(alone / "boxcrane")) - {ours}, {8192})
 
     def test_publish_small_writes(self):
         # A server that writes each reply in two pieces must be as fast as one that writes it
