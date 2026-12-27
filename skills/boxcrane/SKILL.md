@@ -9,7 +9,8 @@ Keep the agent and its login on the Mac. Run project tools, edits, builds and te
 
 ## Choose a workspace
 
-- On the Mac, run `bx list --json`. If needed use `$HOME/.local/bin/bx` (or `boxcrane machine` if built directly). If missing, follow the [workspace setup](https://github.com/pzep1/boxcrane/blob/main/engine/workspaces.md) when setup is requested.
+- On the Mac, run `bx list --json` (or `bx init` on first use to fetch the prebuilt Ubuntu image, configure `Host bx-*` SSH aliases, and install skills). If needed use `$HOME/.local/bin/bx` (or `boxcrane machine`). Target a remote Mac mini with `bx --host NAME ...` when configured via `bx remote`.
+- For parallel agents that should share one VM's RAM, page cache, pnpm/cargo store, and Docker daemon, prefer `bx ws import VM WS .`, `bx ws fork VM SRC DST`, `bx ws exec VM WS [--isolated] -- CMD`, and `bx ws diff VM WS` (0 MB extra VM RAM). Use full `bx fork` + `bx start` when kernel/disk isolation is required.
 - For a named workspace, start it only if stopped. Inspect `bx run NAME -- git status --short --branch` and the project before editing. Preserve existing changes. An import is a snapshot, so the Mac and guest can diverge.
 - For a new task, check `git status --short` and `git rev-parse HEAD` in the source repo. Import takes committed HEAD only, including tracked secrets. It omits local edits, history, remotes, submodule contents and export-ignored files. Git LFS may leave pointers. If the task needs missing files, resolve that before proceeding. Never auto-commit or stash the user's work.
 - Pick an unused name (1–48 lowercase letters, digits or hyphens, no leading hyphen). Replace `task-1` below throughout. Run on the Mac from the source repository. Add `--docker` to start if required.

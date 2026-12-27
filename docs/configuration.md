@@ -31,7 +31,7 @@ Press `o` in the app to create and open the config file. Changes apply as soon a
 
 ## Your own commands
 
-Each entry in `customCommands` runs `container` with the given `args`. Find them with `ctrl+p`, or press `;`.
+Each entry in `customCommands` runs through boxcrane's native VM engine with the given `args`. Find them with `ctrl+p`, or press `;`.
 
 - `{container}`, `{image}`, `{volume}`, `{network}`, `{machine}` and `{registry}` stand for the selected one. `{resource}` is whatever is selected.
 - `"attach": true` hands the terminal over, which interactive commands need.

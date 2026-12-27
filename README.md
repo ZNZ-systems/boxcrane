@@ -2,22 +2,28 @@
 
 # boxcrane
 
-**Linux workspaces and container tools for Apple silicon Macs, written 100% in [Blood](https://github.com/anomalyco/blood).**
+**Native Linux workspaces and VMs for Apple silicon Macs, written 100% in [Blood](https://github.com/anomalyco/blood).**
 
-[Website](https://pzep1.github.io/boxcrane/) · [Set up Ubuntu](engine/workspaces.md) · [Agent skills](engine/workspaces.md#install-agent-skills) · [Benchmarks](benchmarks/git-pnpm/README.md) · [Install](#install)
+Zero external container CLI · Zero Docker Desktop · Zero background daemons
+
+[Website](https://pzep1.github.io/boxcrane/) · [Quick start](#install) · [Workspaces guide](engine/workspaces.md) · [Benchmarks](benchmarks/git-pnpm/README.md) · [Agent guide](docs/agent-guide.md)
+
+[![CI](https://github.com/pzep1/boxcrane/actions/workflows/ci.yml/badge.svg)](https://github.com/pzep1/boxcrane/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/pzep1/boxcrane?color=3fb950)](https://github.com/pzep1/boxcrane/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 </div>
 
-## Git clean + pnpm install ran 6.4× faster on the same Mac
+## Git clean + pnpm install ran 6.5× faster on the same Mac
 
-Cleaning and reinstalling dependencies across 35 framework projects took **45.21 seconds on macOS** and **7.10 seconds in Boxcrane** (6.95 s without Docker). Even booting a stopped VM from scratch with an empty Linux page cache (`bx start` + `bx exec` + clean + install) finished in **10.17 seconds** (**4.45×** faster than warm macOS).
+Cleaning and reinstalling dependencies across 35 framework projects took **45.21 seconds on macOS** and **6.95 seconds in Boxcrane** (7.10 s with `--docker`). Even booting a stopped VM from scratch with an empty Linux page cache (`bx start` + `bx exec` + clean + install) finished in **10.17 seconds** (**4.45×** faster than warm macOS).
 
 [![Median time across seven runs. Boxcrane on M6 took 7.10 seconds, Ubuntu on Ryzen AI Max+ 395 took 11.10 seconds and macOS on M6 took 45.21 seconds. Lower is better.](benchmarks/git-pnpm/cycle.svg)](benchmarks/git-pnpm/README.md)
 
-Most of the savings came from deleting files. `git clean` took **25.15 s on macOS** and **1.14 s in Boxcrane** (**22.1× faster**). Against Apple’s `container` 1.8.0 on the same Mac (12 vCPU, 12 GiB, Ubuntu 24.04), Boxcrane ran **1.45× faster** (6.95 s vs 10.09 s warm), used **2.3× less idle RAM** (279 MB vs 641 MB), **880 MB less peak RAM** (3.93 GB vs 4.81 GB), and burned **half the host CPU** across 7 runs (129.6 vs 262.7 CPU-seconds).
+Most of the savings came from deleting files: `git clean` took **25.15 s on macOS** and **1.09–1.14 s in Boxcrane** (**22.1× faster**). Against Apple’s `container` 1.8.0 on the same Mac (12 vCPU, 12 GiB, Ubuntu 24.04), Boxcrane ran **1.45× faster** (6.95 s vs 10.09 s warm), used **2.3× less idle RAM** (279 MB vs 641 MB), **880 MB less peak RAM** (3.93 GB vs 4.81 GB), and burned **half the host CPU** across 7 runs (129.6 vs 262.7 CPU-seconds).
 
 <details>
-<summary>See the timings, cold-boot numbers, Apple container comparison and reproduction script</summary>
+<summary>Full timings, cold-boot numbers, Apple container 1.8.0 comparison, and reproduction script</summary>
 
 | System | Git clean | Warm pnpm install | Full cycle | Cold-boot 1st cycle | Idle RAM / CPU | Peak RAM | 7-run host CPU |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -29,74 +35,47 @@ Most of the savings came from deleting files. `git clean` took **25.15 s on macO
 
 Warm timings are medians of seven runs of [NullVoxPopuli’s benchmark](https://github.com/NullVoxPopuli/disk-perf-git-and-pnpm/tree/076ac40da88dbdc37b3a5a8901934b5e7f67b223) (12 vCPUs, 12 GiB RAM; with 8 vCPUs Boxcrane took **7.22 s**). Cold-boot 1st cycle is the median of three full stop → start → clean → install runs with an empty Linux page cache. Apple `container` RAM includes its 5 always-on background daemons (36 MB); Boxcrane runs 0 daemons when stopped.
 
-[All 21 runs (CSV)](benchmarks/git-pnpm/results.csv) · [Hardware, method, Apple container comparison and reproduction script](benchmarks/git-pnpm/README.md)
+[All 21 runs (CSV)](benchmarks/git-pnpm/results.csv) · [Hardware, method, and reproduction script](benchmarks/git-pnpm/README.md)
 
 </details>
 
-## Run your project in Linux
-
-Keep your editor on the Mac and give each agent an Ubuntu workspace. Fork a running workspace to try another approach, then review the changes as a Git patch.
-
-Run the [setup guide](engine/workspaces.md) once to build the signed Blood VM host, 16 KB Linux kernel, and 64 GiB sparse Ubuntu disk and install `bx` (`boxcrane machine`):
-
-```sh
-# From a Git checkout on the Mac, after starting dev in the setup guide
-bx import dev .       # Copy the committed snapshot into Linux
-bx agent dev          # Start Codex, then detach with Ctrl-B, D
-bx diff dev           # Review the patch on the Mac
-```
-
-### Use Claude Code or Codex on your Mac
-
-Run `engine/install-skills.sh` from this repository to [install the Boxcrane skill](engine/workspaces.md#install-agent-skills) for both clients. Open a new session in your project and start with `/boxcrane` in Claude Code or `$boxcrane` in Codex.
-
-> Run this repo’s tests in a fresh Ubuntu workspace. Fix the failure there and show me the patch. Leave my Mac checkout untouched.
-
-Boxcrane boots Linux directly through Apple’s Virtualization framework with a Blood host (`boxcrane-vm`) and Blood Linux PID 1 (`ramdisk`), with zero background daemons when stopped. You can also [open a disposable Alpine shell](engine/README.md) with `boxcrane vm`.
-
-## Written in Blood
-
-Everything in this repository — the CLI, live TUI, the Yard, Compose runner, MCP server, Virtualization host (`boxcrane-vm`), Linux PID 1 (`ramdisk`), and static site builder — is written in [Blood](https://github.com/anomalyco/blood).
-
-On an Apple M6: **3.5 MB** CLI binary (`734 KB` signed VM host, `523 KB` Linux PID 1 ramdisk), **1.6 ms** CLI startup, **3.0 MB** MCP server RSS (`0.79 ms` for 60 JSON-RPC calls), **6.8 MB** live TUI RSS (`7.2 MB` in the Yard), and **0** background daemons when stopped.
-
 ## Install
 
-The same Blood binary runs `machine` (Ubuntu workspaces), `vm` (Alpine VMs), and the terminal app for Apple's [`container`](https://github.com/apple/container) — live containers, [Docker Compose](#run-your-compose-files), `events`, and [throwaway agent sandboxes](#give-your-agent-a-computer).
+Requires an Apple silicon Mac (macOS). No Apple `container` CLI, Docker Desktop, or always-on daemon required.
 
-[![CI](https://github.com/pzep1/boxcrane/actions/workflows/ci.yml/badge.svg)](https://github.com/pzep1/boxcrane/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/pzep1/boxcrane?color=3fb950)](https://github.com/pzep1/boxcrane/releases)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-
-Build from `main` on Apple silicon with [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23):
-
-```sh
-git clone https://github.com/pzep1/boxcrane.git && cd boxcrane
-blood pkg fetch && blood build --release -o boxcrane
-```
-
-For Ubuntu workspaces (`bx`), follow [engine/workspaces.md](engine/workspaces.md) (`engine/agents.sh && engine/install-agents.sh`).
-
-Or install a tagged release via Homebrew:
+### Homebrew (recommended)
 
 ```sh
 brew install pzep1/tap/boxcrane
+bx init
+bx start dev --docker
 ```
 
-Without Homebrew:
+`bx init` downloads and SHA-256 verifies the prebuilt 16 KB-page Linux 6.18.71 kernel and Ubuntu 24.04 ARM64 base image, configures `~/.ssh/config.d/boxcrane` (`Host bx-*`), and installs skills for **Claude Code** (`/boxcrane`) and **Codex** (`$boxcrane`).
+
+### Without Homebrew
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/pzep1/boxcrane/main/install.sh | sh
+bx init && bx start dev --docker
 ```
 
-**To look around first, run `boxcrane --demo`** (or `blood run -- --demo` from source). It uses made-up containers, so you can press anything.
+### From source
 
-The container dashboard, Compose, and `sandbox` commands use Apple's `container`, which Homebrew installs alongside boxcrane (`container system start` once, then `boxcrane`). `boxcrane vm` and `boxcrane machine` (`bx`) do not need Apple's `container` or Docker Desktop.
+Build on Apple silicon with [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23):
+
+```sh
+git clone https://github.com/pzep1/boxcrane.git && cd boxcrane
+brew install lld e2fsprogs
+engine/agents.sh && engine/install-agents.sh && engine/install-skills.sh
+```
+
+To preview the live dashboard without booting a VM, run **`boxcrane --demo`**.
 
 <details>
-<summary>Coming from lazycontainer?</summary>
+<summary>Upgrading from lazycontainer?</summary>
 
-boxcrane is the new name, since version 0.7.0. Homebrew needs to be told once:
+boxcrane is the new name since v0.7.0:
 
 ```sh
 brew update
@@ -105,82 +84,82 @@ brew migrate lazycontainer
 brew upgrade boxcrane
 ```
 
-Your settings, theme and Compose containers carry over. If an agent uses the MCP server, add it again under the new name.
-
 </details>
 
-## See everything
+## Persistent Ubuntu workspaces (`bx`)
 
-<img src="docs/media/overview.png" alt="Containers with live load on the left, the selected one on the right" width="100%">
+Keep your editor and model logins on the Mac; run installs, builds, Docker Engine, and tests on a Linux ext4 disk.
 
-Containers, services, images, volumes, networks and machines are on the left with live load. The selected one is on the right: how to reach it, what it runs, its logs, stats, processes and environment.
+```sh
+bx import dev .            # Copy committed HEAD into ~/project
+bx run dev -- npm test     # Run commands inside Ubuntu (7 ms multiplexed SSH)
+bx shell dev               # Persistent tmux shell
+bx agent dev               # Start or reattach Codex inside Linux
+bx diff dev                # Export a Git patch against the snapshot
+bx fork dev alternate      # Instant APFS copy-on-write VM clone
+bx forward dev 8080:3000   # Tunnel localhost:8080 -> guest :3000
+```
 
-| Key | |
-| --- | --- |
-| `ctrl+p` | find any action, container or theme by a few letters |
-| `l` `e` | logs, shell |
-| `s` `x` `ctrl+r` | start, stop, restart |
-| `R` `a` `b` | run an image, pull, build |
-| `ctrl+f` | search logs and output |
-| `y` | the Yard |
-| `?` | every key |
+### Shared-VM multi-agent workspaces (`bx ws`)
 
-Values that look like secrets stay hidden until you press `v`, so screenshots are safe to share.
+Run multiple coding agents in parallel sharing one kernel, one Linux page cache, one pnpm/cargo store, and one Docker daemon—at **0 MB extra VM RAM**:
 
-<img src="docs/media/yard.gif" alt="The Yard: every container is a stack of chips in its own colour" width="100%">
+```sh
+bx ws import dev agent-a .
+bx ws fork dev agent-a agent-b
+bx ws exec dev agent-a -- npm test
+bx ws exec dev agent-b --isolated -- make   # private user+mount ns & /tmp
+bx ws diff dev agent-b | git apply --check
+```
 
-**The Yard** is your fleet as a container port. Each container is a stack in its own colour. A chip is a fixed amount of memory, white chips are CPU at work, and the chips passing underneath are network traffic.
+### Always-on Mac mini / Studio (`bx remote`)
 
-## Give your agent a computer
+Drive a remote Apple silicon Mac over SSH or Tailscale from your MacBook:
 
-Every Apple container is its own lightweight VM. That makes your Mac a good place to let an agent run things you would rather not run on the Mac itself.
+```sh
+bx remote add mini user@mac-mini.ts.net
+bx remote default mini
+bx start dev --cpus 12 --memory 16384 --docker
+bx import dev . && bx run dev -- npm test
+```
 
-<img src="docs/media/sandbox.png" alt="A sandbox with the agent that made it, its purpose, and every command it ran" width="100%">
+### Claude Code & Codex skills
 
-Add it to Claude Code, or any agent that speaks MCP:
+`bx init` installs `/boxcrane` (Claude Code) and `$boxcrane` (Codex) automatically. Open a session in any Mac Git checkout:
+
+> `/boxcrane` Run this repo’s tests in a fresh Ubuntu workspace, fix the failure in Linux, and show me the patch. Leave my Mac checkout untouched.
+
+You can also boot disposable Alpine VMs in ~180 ms with `boxcrane vm` (see [engine/README.md](engine/README.md)).
+
+## Written 100% in Blood
+
+Everything in this repository — the CLI, native VM backend, Virtualization.framework host (`boxcrane-vm`), arm64 Linux PID 1 (`ramdisk`), wire/vsock relay, live TUI, the Yard, Compose runner, MCP server, and static site builder — is written in [Blood](https://github.com/anomalyco/blood).
+
+On an Apple M6:
+- **4.3 MB** CLI (`798 KB` signed VM host, `402 KB` Linux PID 1 ramdisk) and **0** background daemons when stopped.
+- **11.8 ms** `boxcrane ps --json` (zero external binaries), **7.1 ms** `bx exec`, **827 MB/s** vsock port-forward relay, and **0.29 ms** stderr wake.
+- **Automatic APFS TRIM** on VM exit (100% of deleted guest disk blocks reclaimed to macOS) and **396 ms** guest panic/reboot detection.
+- **3.4 MB** MCP server RSS at **855k JSON-RPC pings/sec**, with **0.11 ms** non-blocking quick-lane responses while slow probes run.
+- **18–25 µs** TUI & Yard frame times across 200 workspaces / 20K log lines.
+
+## Live TUI, the Yard & MCP
+
+<img src="docs/media/overview.png" alt="Workspaces with live load on the left, the selected one on the right" width="100%">
+
+Live Linux `/proc` CPU, memory, network, disk, and process telemetry on the left; logs, shells, stats, and details on the right. Press `ctrl+p` to search everything, `y` for the Yard, `?` for every key. Values that look like secrets stay masked until you press `v`.
+
+<img src="docs/media/yard.gif" alt="The Yard: every workspace is a stack of chips in its own colour" width="100%">
+
+### MCP server & throwaway sandboxes
 
 ```sh
 claude mcp add boxcrane -- boxcrane mcp
 ```
 
-`boxcrane mcp --sandbox-only` keeps the agent to sandboxes, and `--read-only` lets it look but not change anything.
-
-Or use it from a shell:
-
-```sh
-# a new VM, one command, gone
-boxcrane sandbox run -- uname -a
-boxcrane sandbox run --mount . --image python:3.13-slim -- python test.py
-
-# or one that stays for several commands
-boxcrane sandbox create --mount . --purpose "fix flaky test"
-boxcrane sandbox exec NAME -- 'make && make test'
-boxcrane sandbox snapshot NAME    # start others from this point
-```
-
-- **Quick.** A new VM, one command and cleaning up take about 0.7 seconds on an M6 once the image is there.
-- **Tidy.** Sandboxes delete themselves when their time is up.
-- **Careful.** Sandbox commands refuse to touch containers you made, and refuse to mount your home folder.
-- **Visible.** You see which agent made a sandbox, why, and every command it ran.
-
-`--offline` cuts off all networking. Without it, code in a sandbox can reach the internet and services on your Mac.
-
-There is more for agents: `wait` for a port, a URL or a log line instead of sleeping, `diagnose` a failing container, and JSON from every command. See [the agent guide](docs/agent-guide.md).
-
-## Run your Compose files
-
-```sh
-cd my-project && boxcrane up
-```
-
-Services find each other by name, dependencies are waited for until healthy, and running it again changes only what changed. No `sudo`, no extra tools. See [what is supported](docs/compose.md).
-
-## Make it yours
-
-Nine themes, your own commands, and a few settings. Pick a theme with `ctrl+p`, and see [configuration](docs/configuration.md) for the rest.
+`boxcrane mcp --sandbox-only` restricts tools to throwaway sandboxes; `--read-only` restricts to inspection. Or use sandboxes directly from the shell (`boxcrane sandbox run -- uname -a`, `boxcrane diagnose NAME --json`, `boxcrane wait NAME --port 5432`). See [docs/agent-guide.md](docs/agent-guide.md), [docs/compose.md](docs/compose.md), and [docs/configuration.md](docs/configuration.md).
 
 ## Contributing
 
-boxcrane is written 100% in [Blood](https://github.com/anomalyco/blood). Issues and pull requests are welcome. `blood run -- --demo` is all you need to start, and [CONTRIBUTING.md](CONTRIBUTING.md) has the rest.
+boxcrane is written 100% in [Blood](https://github.com/anomalyco/blood). `blood run -- --demo` works without booting any VM; see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-The Yard was inspired by [terminal-activity](https://github.com/govijr/terminal-activity), and the app by [lazydocker](https://github.com/jesseduffield/lazydocker). Licensed under the [MIT License](LICENSE).
+The Yard was inspired by [terminal-activity](https://github.com/govijr/terminal-activity), and the TUI by [lazydocker](https://github.com/jesseduffield/lazydocker). Licensed under the [MIT License](LICENSE).

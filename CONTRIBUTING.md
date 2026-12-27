@@ -1,6 +1,6 @@
 # Contributing
 
-boxcrane is written 100% in [Blood](https://github.com/anomalyco/blood). You need the compiler version pinned in `package.blood` (`0.0.23`). You do not need Apple's `container` for most work:
+boxcrane is written 100% in [Blood](https://github.com/anomalyco/blood). You need the compiler version pinned in `package.blood` (`0.0.23`). No external container CLI or Docker Desktop is required:
 
 ```sh
 blood pkg fetch
@@ -21,7 +21,7 @@ Keep each pull request to one thing, and add a test when behaviour changes.
 
 | Folder | What is in it |
 | --- | --- |
-| `src/` | CLI, MCP server, Compose runner, Apple container operations, live TUI, the Yard, and `--demo` |
+| `src/` | CLI, native VM backend (`native_cli.blood`), `bx init`/`ws`/`remote`, MCP server, Compose runner, live TUI, the Yard, and `--demo` |
 | `engine/` | Apple silicon Virtualization host (`host/`), arm64 Linux PID 1 guest (`guest/`), wire protocol (`wire/`), 16 KB kernel config, and Ubuntu workspace scripts |
 | `tools/site/` | Blood static site generator that renders the guides in `docs/` and checks links |
 | `skills/` | Claude Code and Codex skills for working inside Boxcrane workspaces |
