@@ -31,7 +31,7 @@ bundle)
     support: ($repo + "/issues"),
     icon: "icon.png",
     license: "MIT",
-    keywords: ["sandbox", "containers", "apple-container", "macos", "linux-vm", "compose"],
+    keywords: ["sandbox", "macos", "linux-vm", "apple-silicon", "boxcrane"],
     tools_generated: true,
     compatibility: { platforms: ["darwin"] },
     server: {

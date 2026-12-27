@@ -6,14 +6,13 @@ version="${1:-}" sha256="${2:-}"
 [[ "$sha256" =~ ^[a-f0-9]{64}$ ]] || { echo "formula: '$sha256' is not a sha256" >&2; exit 1; }
 cat <<RUBY
 class Boxcrane < Formula
-  desc "Linux VMs and terminal app for Apple containers on Apple silicon"
+  desc "Native Linux VMs and workspaces on Apple silicon, written in Blood"
   homepage "https://pzep1.github.io/boxcrane"
   url "https://github.com/pzep1/boxcrane/releases/download/v${version}/boxcrane-darwin-arm64.tar.gz"
   sha256 "${sha256}"
   license "MIT"
 
   depends_on arch: :arm64
-  depends_on "container"
   depends_on :macos
 
   def install
@@ -23,10 +22,11 @@ class Boxcrane < Formula
 
   def caveats
     <<~EOS
-      Start Apple's container services once before using the container dashboard:
-        container system start
+      Start a persistent Linux workspace on Apple silicon:
+        boxcrane machine start dev
+        boxcrane machine shell dev
 
-      To look around without them:
+      To preview the dashboard without booting a VM:
         boxcrane --demo
     EOS
   end
