@@ -1,0 +1,269 @@
+/// The threads of the CPUs: into the guest, out again for all that the framework does not
+/// do itself, and back. It keeps the interrupt controller, the timers and waiting for them.
+/// A booting Linux only comes out for its devices, five calls to the firmware, and the two
+/// registers that lock its debugger.
+namespace hv
+
+priv struct Post { m: Shared<Machine>, cpu: u64 }
+
+priv fn leave(move p: Post) needs { Mac } {
+    let Post { m, cpu } = move p
+    Shared.release_with(move m) { move m => dismantle(move m) }
+}
+
+/// The framework ties a CPU to the thread that made it.
+priv struct Core { id: u64, exit: u64, n: u64 }
+
+/// Names of registers for the framework. 0 to 30 are X0 to X30.
+const PC: u32 = 31
+const CPSR: u32 = 34
+const MPIDR: u16 = 0xC005
+const PFR0: u16 = 0xC020
+const PFR1: u16 = 0xC021
+const SCTLR: u16 = 0xC080
+const SPSR: u16 = 0xC200
+const ELR: u16 = 0xC201
+const ESR: u16 = 0xC290
+const FAR: u16 = 0xC300
+const VBAR: u16 = 0xC600
+
+priv fn serve(move p: Post) needs { Mac, Memory, Lines, std.sys.Stdio } {
+    // As for VMs of Apple's framework: macOS must not take a background program for a slow one.
+    let _ = Mac.set_qos(0x21, 0)
+    let n = p.cpu
+    Shared.with(p.m) { m =>
+        try {
+            // Count it either way, or the first CPU waits for ever.
+            let c = make_core(m, n) catch { Failed { why } => {
+                m.missing.count_down()
+                fail Failed { why }
+            } }
+            m.missing.count_down()
+            if n == 0 {
+                m.missing.wait()
+                mark(m.trace, "vcpus_ready")
+            }
+            while (try m.cpus[n].entries.recv()) is .Ok(entry) {
+                c.enter(entry)?
+                c.run(m)?
+            }
+        } catch { Failed { why } => stop(m, .Failed("CPU $n: $why")) }
+        dismiss(m, n)
+    }
+    leave(move p)
+}
+
+priv fn make_core(m: Machine, n: u64) -> Core needs { Mac } fails { Failed } {
+    let id: [u64; 1] = [0]
+    let exit: [u64; 1] = [0]
+    ok(Mac.cpu_create(mut id, mut exit, 0), "hv_vcpu_create")?
+    m.reach.with { mut r => r.ids[n] = id[0] }
+    let c = Core { id: id[0], exit: exit[0], n }
+    // The interrupt controller finds a CPU by this. Bit 31 is always set.
+    c.set_system(MPIDR, 1 << 31 | affinity(n))?
+    // Linux looks here whether it may use the registers of the interrupt controller, and
+    // whether there is SME, whose state would have to be handled here.
+    let features = c.get_system(PFR0)?
+    if ((features >> 24) & 15) == 0 { c.set_system(PFR0, features | 1 << 24)? }
+    let more = c.get_system(PFR1)?
+    if ((more >> 24) & 15) != 0 { c.set_system(PFR1, more & ~(15 << 24))? }
+    c
+}
+
+/// Under the lock, so that nobody stops a CPU that is gone.
+priv fn dismiss(m: Machine, n: u64) needs { Mac } {
+    m.reach.with { mut r =>
+        if r.ids[n] != NONE { let _ = Mac.cpu_destroy(r.ids[n]) }
+        r.ids[n] = NONE
+    }
+}
+
+priv fn Core.get(c: Core, register: u32) -> u64 needs { Mac } fails { Failed } {
+    let v: [u64; 1] = [0]
+    ok(Mac.get(c.id, register, mut v), "hv_vcpu_get_reg")?
+    v[0]
+}
+
+priv fn Core.set(c: Core, register: u32, value: u64) needs { Mac } fails { Failed } { ok(Mac.set(c.id, register, value), "hv_vcpu_set_reg")? }
+
+priv fn Core.get_system(c: Core, register: u16) -> u64 needs { Mac } fails { Failed } {
+    let v: [u64; 1] = [0]
+    ok(Mac.get_system(c.id, register, mut v), "hv_vcpu_get_sys_reg")?
+    v[0]
+}
+
+priv fn Core.set_system(c: Core, register: u16, value: u64) needs { Mac } fails { Failed } { ok(Mac.set_system(c.id, register, value), "hv_vcpu_set_sys_reg")? }
+
+/// Linux begins with all interrupts masked, and without the MMU (1) and the data cache (4).
+priv fn Core.enter(c: Core, e: Entry) needs { Mac } fails { Failed } {
+    c.set(0, e.x0)?
+    for i in 1..4 { c.set(i.to_u32(), 0)? }
+    c.set(PC, e.pc)?
+    c.set(CPSR, 0x3C5)?
+    c.set_system(SCTLR, c.get_system(SCTLR)? & ~5)?
+}
+
+/// Until the CPU is switched off or the VM ends.
+priv fn Core.run(c: Core, m: Machine) needs { Mac, Memory, Lines, std.sys.Stdio } fails { Failed } {
+    let round = NONE
+    let quiet = c.n == 0
+    if quiet { mark(m.trace, "kernel_entry") }
+    while !is_set(m.over) {
+        // Says that it goes in before it looks, and Machine.jump() does it the other way
+        // round. So one of the two always sees the other.
+        put(m.cpus[c.n].inside, true)
+        let now = m.round.load(std.sync.Ordering.SeqCst)
+        if now != round {
+            put(m.cpus[c.n].inside, false)
+            round = now
+            ok(Mac.set_counter_offset(c.id, m.reach.with { mut r => r.offset }), "hv_vcpu_set_vtimer_offset")?
+            continue
+        }
+        let result = Mac.cpu_run(c.id)
+        put(m.cpus[c.n].inside, false)
+        ok(result, "hv_vcpu_run")?
+        // Reason, syndrome, virtual and physical address.
+        let exit: [u64; 4] = [0; 4]
+        let _ = Mac.read_exit(mut exit, c.exit, 32)
+        match exit[0] & 0xFFFF_FFFF {
+            // Somebody wants us out, see kick().
+            0 => {},
+            1 => {
+                if quiet {
+                    mark(m.trace, "kernel_exit")
+                    quiet = false
+                }
+                if c.answer(m, exit[1], exit[3])? { return }
+            },
+            // The interrupt controller raises the timer itself, so this should never come.
+            2 => ok(Mac.mask_timer(c.id, false), "hv_vcpu_set_vtimer_mask")?,
+            _ => fail Failed { why: "it stopped for the unknown reason ${exit[0]}. ${c.state()}" },
+        }
+    }
+}
+
+/// What the guest tried and could not do itself: [Arm ARM] ESR_EL2. True if the CPU is off now.
+priv fn Core.answer(c: Core, m: Machine, syndrome: u64, at: u64) -> bool needs { Mac, Memory, Lines, std.sys.Stdio } fails { Failed } {
+    match (syndrome >> 26) & 63 {
+        // HVC, which has already moved on, and SMC, which has not.
+        0x16 => return c.firmware(m)?,
+        0x17 => {
+            c.step()?
+            return c.firmware(m)?
+        },
+        0x24 => {
+            // Only plain loads and stores say which register, how wide and which way.
+            if ((syndrome >> 24) & 1) == 0 || ((syndrome >> 21) & 1) != 0 { fail Failed { why: "Linux used the address 0x${hex(at)} in a way that we do not know, 0x${hex(syndrome)}. ${c.state()}" } }
+            let n: u64 = 1 << ((syndrome >> 22) & 3)
+            let register = ((syndrome >> 16) & 31).to_u32()
+            let mask = std.u64.MAX >> (64 - 8 * n)
+            if ((syndrome >> 6) & 1) != 0 {
+                // 31 is the register that is always 0.
+                let value = if register == 31 { 0 } else { c.get(register)? & mask }
+                let _ = c.reach(m, at, n, true, value)?
+            } else {
+                let value = c.reach(m, at, n, false, 0)?
+                if register != 31 { c.set(register, value & mask)? }
+            }
+            c.step()?
+        },
+        0x18 => {
+            if ((syndrome >> 20) & 3) != 2 { return c.refuse()? }
+            // Registers for debugging, above all the lock of the debugger: 0, and not to be changed.
+            let register = ((syndrome >> 5) & 31).to_u32()
+            if (syndrome & 1) != 0 && register != 31 { c.set(register, 0)? }
+            c.step()?
+        },
+        // WFI and WFE, for which the framework waits itself. They may always return at once.
+        0x01 => {
+            let _ = Mac.give_way()
+            c.step()?
+        },
+        class => fail Failed { why: "Linux caused an exception of class 0x${hex(class)}, 0x${hex(syndrome)}, at the address 0x${hex(at)}. ${c.state()}" },
+    }
+    false
+}
+
+priv fn Core.reach(c: Core, m: Machine, at: u64, n: u64, write: bool, value: u64) -> u64 needs { Mac, Memory, Lines, std.sys.Stdio } fails { Failed } {
+    try { access(m, at, n, write, value)? } catch { Failed { why } => fail Failed { why: "$why. ${c.state()}" } }
+}
+
+priv fn Core.step(c: Core) needs { Mac } fails { Failed } { c.set(PC, c.get(PC)? + 4)? }
+
+/// The register does not exist here, so the guest gets the exception that a real CPU would
+/// raise: [Arm ARM] AArch64.TakeException. For a program it ends in SIGILL.
+priv fn Core.refuse(c: Core) -> bool needs { Mac } fails { Failed } {
+    let before = c.get(CPSR)?
+    c.set_system(ELR, c.get(PC)?)?
+    c.set_system(SPSR, before)?
+    c.set_system(ESR, 0x0200_0000)?
+    // From the kernel with the wrong and with the right stack, from a program, from a 32-bit one.
+    let entry: u64 = if (before & 16) != 0 { 0x600 } else { match before & 15 { 5 => 0x200, 4 => 0, _ => 0x400 } }
+    c.set(PC, c.get_system(VBAR)?.wrapping_add(entry))?
+    // PAN (bit 22) comes on unless SCTLR.SPAN says no. DIT (bit 24) stays as it is.
+    let pan: u64 = if (c.get_system(SCTLR)? & (1 << 23)) == 0 { 1 << 22 } else { before & (1 << 22) }
+    c.set(CPSR, 0x3C5 | pan | (before & (1 << 24)))?
+    false
+}
+
+/// Calls to the firmware, which switch CPUs and the machine: [Arm DEN 0022] PSCI.
+priv fn Core.firmware(c: Core, m: Machine) -> bool needs { Mac } fails { Failed } {
+    let call = c.get(0)? & 0xFFFF_FFFF
+    // Bit 30 is set in calls with 64-bit arguments.
+    let mask: u64 = if (call & 0x4000_0000) != 0 { std.u64.MAX } else { 0xFFFF_FFFF }
+    let answer: i64 = -1
+    match call {
+        // Version 0.2.
+        0x8400_0000 => answer = 2,
+        0x8400_0002 => {
+            put(m.cpus[c.n].on, false)
+            return true
+        },
+        0x8400_0003 | 0xC400_0003 => answer = switch_on(m, c.get(1)? & mask, Entry { pc: c.get(2)? & mask, x0: c.get(3)? & mask }),
+        // Is that CPU on (0) or off (1)?
+        0x8400_0004 | 0xC400_0004 => answer = match find(m, c.get(1)? & mask) {
+            .Some(i) => if is_set(m.cpus[i].on) { 0 } else { 1 },
+            .None => -2,
+        },
+        // There is no other system in the way of moving things from one CPU to another.
+        0x8400_0006 => answer = 2,
+        0x8400_0008 => {
+            stop(m, .PowerOff)
+            return true
+        },
+        0x8400_0009 => {
+            stop(m, .Reset)
+            return true
+        },
+        _ => {},
+    }
+    c.set(0, answer.to_u64())?
+    false
+}
+
+/// Which CPU Linux means.
+priv fn find(m: Machine, target: u64) -> Option<u64> {
+    let i = ((target >> 8) & 0xFF) * 16 + (target & 0xFF)
+    if i < m.cpus.len() && affinity(i) == target { .Some(i) } else { .None }
+}
+
+/// Only one can switch a CPU on that is off.
+priv fn claim(on: Atomic<bool>) -> bool { on.compare_exchange(false, true, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst).1 }
+
+priv fn switch_on(m: Machine, target: u64, e: Entry) -> i64 {
+    let .Some(i) = find(m, target) else { return -2 }
+    // Outside of RAM: invalid address. So Linux learns of it, and not we.
+    if (try m.ram.host(e.pc, 4)) is .Err(_) { return -9 }
+    if !claim(m.cpus[i].on) { return -4 }
+    // There is always room for one, as a CPU takes it before it can go off again.
+    let _ = m.cpus[i].entries.try_send(e)
+    0
+}
+
+/// Where the CPU is, for whoever has to find out what went wrong.
+priv fn Core.state(c: Core) -> str needs { Mac } {
+    let out = "At"
+    for (name, register) in [("pc", PC), ("lr", 30u32), ("cpsr", CPSR)] { out.push(" $name=${hex(c.get(register) ?? 0)}") }
+    for (name, register) in [("esr", ESR), ("elr", ELR), ("far", FAR), ("sctlr", SCTLR)] { out.push(" $name=${hex(c.get_system(register) ?? 0)}") }
+    out
+}

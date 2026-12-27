@@ -1,0 +1,336 @@
+/// One VM, from the files to its end. See cpu.blood for what happens while it runs.
+///
+/// A process can have one VM at a time. Nothing here starts or stops anything outside this
+/// process, so when the process ends, however that is, the VM is gone.
+namespace hv
+
+pub struct Setup {
+    /// An arm64 Image that is not compressed. The guest gets its own copy of every page that
+    /// it writes to, so the files never change and take no time to read.
+    pub kernel: str
+    pub ramdisk: str
+    /// For Linux. Its console is ttyAMA0.
+    pub args: str
+    pub cpus: u64 = 4
+    /// In bytes, whole MiB.
+    pub memory: u64 = 1_073_741_824
+    /// vda, vdb and so on.
+    pub disks: Vec<Disk> = []
+    /// All that Linux prints goes to this descriptor. If that is a full pipe, Linux waits.
+    pub console: i32
+    /// If not -1, a line with a name and the time in ticks goes here at every step of a start.
+    pub trace: i32 = -1
+}
+
+@derive(Eq)
+pub enum Ending {
+    PowerOff
+    /// Linux restarted itself, which it also does after a panic (with panic=-1).
+    Reset
+    /// The VM could not start, or the guest did what we do not support.
+    Failed { why: str }
+}
+
+/// Where a CPU begins, and what it finds in its first register.
+@derive(Copy)
+priv struct Entry { pc: u64, x0: u64 }
+
+priv struct Cpu {
+    on: Atomic<bool>
+    /// In the guest, or about to be.
+    inside: Atomic<bool>
+    entries: std.sync.Channel<Entry>
+}
+
+pub struct Device {
+    virtio: Shared<Virtio>
+    model: Model
+}
+
+/// Every kind of device has one line here and one in Machine.tell().
+pub enum Model { Disk { disk: Disk } }
+
+/// What anyone needs to reach the CPUs from outside.
+priv struct Reach {
+    /// The counter of the guest is that of the Mac less this.
+    offset: u64
+    /// What the framework calls each CPU, or NONE while it does not exist.
+    ids: Vec<u64>
+}
+
+const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv struct Machine {
+    ram: Ram
+    cpus: Vec<Cpu>
+    devices: Vec<Device>
+    console: i32
+    trace: i32
+    reach: Mutex<Reach>
+    /// Goes up whenever the offset changes.
+    round: Atomic<u64>
+    /// Counts the CPUs that do not exist yet. None may run before all do.
+    missing: std.sync.Latch
+    ending: Mutex<Option<Ending>>
+    over: Atomic<bool>
+    ended: std.sync.WaitFlag
+}
+
+const MIB: u64 = 1_048_576
+/// How often to look whether the Mac has slept.
+const LOOK: u64 = 5_000_000_000
+
+/// Runs a VM until it ends, and answers why. When this returns, no CPU of it runs any more
+/// and nothing writes to its disks.
+pub fn run(s: Setup) -> Ending needs { Mac, Memory, Lines, Naps, std.sys.Threads, std.sys.Stdio } {
+    let m = Shared.new(prepare(s) catch { Failed { why } => return .Failed(why) })
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    for i in 0..s.cpus {
+        match move std.sys.Thread.spawn(Post { m: m.share(), cpu: i }, { move p => serve(move p) }) {
+            .Ok(t) => threads.push_linear(move t),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                Shared.with(arg.m) { m =>
+                    stop(m, .Failed("no thread for a CPU"))
+                    m.missing.count_down()
+                }
+                leave(move arg)
+            },
+        }
+    }
+    Shared.with(m) { m => m.watch_naps() }
+    Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+    let _ = Mac.vm_destroy()
+    let ending = Shared.with(m) { m => m.ending.with { mut e => e.clone() } }
+    Shared.release_with(move m) { move m => dismantle(move m) }
+    ending ?? .Failed("the VM ended without a reason")
+}
+
+priv fn prepare(s: Setup) -> Machine needs { Mac, Memory, std.sys.Stdio } fails { Failed } {
+    let most: [u32; 1] = [0]
+    ok(Mac.most_cpus(mut most), "hv_vm_get_max_vcpu_count")?
+    if s.cpus < 1 || s.cpus > most[0] { fail Failed { why: "a VM can have 1 to ${most[0]} CPUs, not ${s.cpus}" } }
+    if s.memory < 64 * MIB || s.memory > 1 << 40 || s.memory % MIB != 0 { fail Failed { why: "a VM cannot have ${s.memory} bytes of RAM" } }
+    make_vm(s.memory)?
+    mark(s.trace, "vm_created")
+    let (distributor, redistributors, redistributors_size) = make_gic()?
+    mark(s.trace, "gic_created")
+
+    let .Some(ram) = Ram.reserve(RAM, s.memory) else { fail Failed { why: "no room for ${s.memory / MIB} MiB of RAM" } }
+    let files = place_files(ram, s) catch {
+        Broken { .. } => fail Failed { why: "${s.memory / MIB} MiB of RAM are too few for the kernel and the ramdisk" },
+        _ => ?,
+    }
+    mark(s.trace, "files_loaded")
+    // One call for each mapping of ours. READ, WRITE and EXECUTE.
+    for i in 1..files.cuts.len() {
+        let from = files.cuts[i - 1]
+        let host = ram.host(from, files.cuts[i] - from) catch { Broken { why } => fail Failed { why } }
+        if files.cuts[i] > from { ok(Mac.vm_map(host, from, files.cuts[i] - from, 7), "hv_vm_map")? }
+    }
+    mark(s.trace, "ram_mapped")
+
+    let seed = Vec.filled<u8>(72, 0)
+    Mac.random(mut seed.items.slice_mut(0, 72), 72)
+    let tree = Board {
+        cpus: s.cpus, memory: s.memory, distributor, redistributors, redistributors_size, devices: s.disks.len(),
+        args: s.args.clone(), ramdisk: files.ramdisk, ramdisk_size: files.ramdisk_size, seed,
+    }.tree()
+    if tree.len() > TREE_ROOM { fail Failed { why: "the arguments for Linux are too long" } }
+    ram.write(files.tree, tree.view_of()) catch { Broken { why } => fail Failed { why } }
+
+    let cpus: Vec<Cpu> = Vec.new_linear<Cpu>()
+    for i in 0..s.cpus { cpus.push_linear(Cpu { on: Atomic.new(i == 0), inside: Atomic.new(false), entries: std.sync.Channel.new(1) }) }
+    let _ = cpus[0].entries.send(Entry { pc: files.kernel, x0: files.tree })
+    let devices: Vec<Device> = Vec.new_linear<Device>()
+    for d in s.disks { devices.push_linear(Device { virtio: Shared.new(Virtio.new(ram, d.kind(), FIRST_VIRTIO_SPI + devices.len().to_u32())), model: .Disk(d) }) }
+    Machine {
+        ram, cpus, devices, console: s.console, trace: s.trace,
+        reach: Mutex.new(Reach { offset: Mac.ticks(), ids: Vec.filled(s.cpus, NONE) }), round: Atomic.new(0), missing: std.sync.Latch.new(s.cpus),
+        ending: Mutex.new(Option<Ending>.None), over: Atomic.new(false), ended: std.sync.WaitFlag.new(),
+    }
+}
+
+priv fn dismantle(move m: Machine) needs { Mac } {
+    let Machine { ram, cpus, devices, console, trace, reach, round, missing, ending, over, ended } = move m
+    Vec.drain_with(move cpus) { move c =>
+        let Cpu { on, inside, entries } = move c
+        std.sync.Channel.release(move entries)
+    }
+    Vec.drain_with(move devices) { move d =>
+        let Device { virtio, model } = move d
+        Shared.release_with(move virtio) { move v => v.drop() }
+        match model { .Disk(disk) => disk.close() }
+    }
+    let _ = Mutex.into_inner(move reach)
+    let _ = Mutex.into_inner(move ending)
+    std.sync.WaitFlag.close(move ended)
+}
+
+/// The framework gives a VM 64 GiB of addresses, unless we ask for more.
+priv fn make_vm(memory: u64) needs { Mac } fails { Failed } {
+    let bits: [u32; 1] = [0]
+    ok(Mac.default_address_bits(mut bits), "hv_vm_config_get_default_ipa_size")?
+    if RAM + memory <= 1 << bits[0] { return ok(Mac.vm_create(0), "hv_vm_create")? }
+    ok(Mac.most_address_bits(mut bits), "hv_vm_config_get_max_ipa_size")?
+    if RAM + memory > 1 << bits[0] { fail Failed { why: "this Mac cannot give a VM ${memory / MIB} MiB of RAM" } }
+    let config = Mac.vm_config()
+    ok(Mac.set_address_bits(config, bits[0]), "hv_vm_config_set_ipa_size")?
+    ok(Mac.vm_create(config), "hv_vm_create")?
+}
+
+/// The interrupt controller has to exist before the first CPU. Answers its sizes, and where
+/// the parts of the CPUs are.
+priv fn make_gic() -> (u64, u64, u64) needs { Mac } fails { Failed } {
+    let distributor: [u64; 1] = [0]
+    let step: [u64; 1] = [0]
+    let size: [u64; 1] = [0]
+    ok(Mac.distributor_size(mut distributor), "hv_gic_get_distributor_size")?
+    ok(Mac.redistributor_alignment(mut step), "hv_gic_get_redistributor_base_alignment")?
+    ok(Mac.redistributors_size(mut size), "hv_gic_get_redistributor_region_size")?
+    let at = round_up(GIC + distributor[0], step[0])
+    if at + size[0] > UART { fail Failed { why: "the interrupt controller of this macOS needs ${size[0]} bytes, more than we left for it" } }
+    let config = Mac.gic_config()
+    ok(Mac.set_distributor(config, GIC), "hv_gic_config_set_distributor_base")?
+    ok(Mac.set_redistributors(config, at), "hv_gic_config_set_redistributor_base")?
+    ok(Mac.gic_create(config), "hv_gic_create")?
+    (distributor[0], at, size[0])
+}
+
+priv struct Files {
+    kernel: u64
+    tree: u64
+    ramdisk: u64
+    ramdisk_size: u64
+    /// Where one mapping ends and the next begins, from the start of RAM to its end.
+    cuts: Vec<u64>
+}
+
+/// Linux wants the device tree in 2 MiB of its own.
+const TREE_ROOM: u64 = 2 * MIB
+
+/// Kernel, device tree and ramdisk, from the start of RAM: [Linux] Documentation/arch/arm64/booting.rst.
+priv fn place_files(ram: Ram, s: Setup) -> Files needs { Mac, Memory } fails { Failed, Broken } {
+    let (kernel, kernel_size) = open_file(s.kernel, false)?
+    defer { let _ = Mac.close(kernel) }
+    let (ramdisk, ramdisk_size) = open_file(s.ramdisk, false)?
+    defer { let _ = Mac.close(ramdisk) }
+    let head: [u8; 64] = [0; 64]
+    let _ = Mac.read_at(kernel, mut head, 64, 0)
+    let offset = long(head, 8)
+    let room = long(head, 16)
+    // "ARM\x64", little endian, and room that Linux says it needs, for its zeroed data too.
+    if head[56..60] != b"ARM\x64" || (head[24] & 1) != 0 || room == 0 { fail Failed { why: "${s.kernel} is not an arm64 kernel" } }
+    if offset % PAGE != 0 || offset > ram.size || room > ram.size { fail Broken { why: "the kernel" } }
+    let tree = round_up(RAM + offset + room, 2 * MIB)
+    let at = tree + TREE_ROOM
+    if kernel_size > room || !ram.place(RAM + offset, kernel, kernel_size)? { fail Failed { why: "cannot map ${s.kernel}" } }
+    if !ram.place(at, ramdisk, ramdisk_size)? { fail Failed { why: "cannot map ${s.ramdisk}" } }
+    let _ = ram.host(at, round_up(ramdisk_size, PAGE))?
+    let cuts: Vec<u64> = [RAM, RAM + offset, RAM + offset + round_up(kernel_size, PAGE), at, at + round_up(ramdisk_size, PAGE), RAM + ram.size]
+    Files { kernel: RAM + offset, tree, ramdisk: at, ramdisk_size, cuts }
+}
+
+priv fn long(b: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..8 { n |= b[at + i].to_u64() << (8 * i) }
+    n
+}
+
+priv fn round_up(n: u64, step: u64) -> u64 { (n + step - 1) / step * step }
+
+priv fn mark(trace: i32, name: str) needs { Mac } {
+    if trace < 0 { return }
+    let line = "$name ${Mac.ticks()}\n"
+    let _ = Mac.write(trace, line, line.len())
+}
+
+/// The first reason counts. Every CPU leaves the guest, and run() returns.
+priv fn stop(m: Machine, ending: Ending) needs { Mac } {
+    let first = m.ending.with { mut e =>
+        let first = e is .None
+        if first { e = .Some(ending.clone()) }
+        first
+    }
+    if !first { return }
+    put(m.over, true)
+    for i in 0..m.cpus.len() { std.sync.Channel.close(m.cpus[i].entries) }
+    m.reach.with { mut r => kick(r) }
+    m.ended.notify_all()
+}
+
+/// Gets every CPU out of the guest. One that is just on its way in turns back at once.
+priv fn kick(r: Reach) needs { Mac } {
+    for id in r.ids {
+        if id == NONE { continue }
+        let one: [u64; 1] = [id]
+        let _ = Mac.cpu_stop(mut one, 1)
+    }
+}
+
+/// While the Mac sleeps its counter stands still, and so does Linux, whose clock would be
+/// late for ever after. So its counter jumps ahead by that time, as in a VM on a Linux host.
+/// Programs in the guest then see that the time has passed: what waited for longer is late.
+priv fn Machine.watch_naps(m: Machine) needs { Mac, Naps } {
+    let known = Naps.total()
+    while !m.ended.wait_timeout(LOOK) {
+        let now = Naps.total()
+        // Two clocks cannot be read at the same moment, so ignore less than 10 ms.
+        if now > known + 240_000 {
+            m.jump(now - known)
+            known = now
+        }
+    }
+}
+
+/// All CPUs must have the same counter, or time would run backwards for a program that moves
+/// from one to another. So none is in the guest while this changes it.
+priv fn Machine.jump(m: Machine, ticks: u64) needs { Mac } {
+    m.reach.with { mut r =>
+        let _ = m.round.fetch_add(1, std.sync.Ordering.SeqCst)
+        kick(r)
+        wait_outside(m)
+        r.offset = r.offset.wrapping_sub(ticks)
+    }
+}
+
+priv fn is_set(flag: Atomic<bool>) -> bool { flag.load(std.sync.Ordering.SeqCst) }
+priv fn put(flag: Atomic<bool>, value: bool) { flag.store(value, std.sync.Ordering.SeqCst) }
+
+priv fn wait_outside(m: Machine) needs { Mac } {
+    for i in 0..m.cpus.len() { while is_set(m.cpus[i].inside) { let _ = Mac.give_way() } }
+}
+
+/// An access to an address that is not RAM. Answers what the guest reads.
+priv fn access(m: Machine, at: u64, n: u64, write: bool, value: u64) -> u64 needs { Mac, Memory, Lines, std.sys.Stdio } fails { Failed } {
+    if at >= VIRTIO && at < VIRTIO + VIRTIO_STEP * m.devices.len() {
+        let i = (at - VIRTIO) / VIRTIO_STEP
+        return Shared.with(m.devices[i].virtio) { v =>
+            if !write { return v.read((at - VIRTIO) % VIRTIO_STEP, n) }
+            m.tell(i, v, v.write((at - VIRTIO) % VIRTIO_STEP, n, value))
+            0
+        }
+    }
+    if at >= UART && at < UART + 0x1000 { return m.uart(at - UART, write, value) }
+    // The clock counts seconds since 1970, and is always that of the Mac. Linux may not set it.
+    if at >= RTC && at < RTC + 0x1000 { return if at == RTC && !write { Mac.time(0).to_u64() & 0xFFFF_FFFF } else { 0 } }
+    fail Failed { why: "Linux ${if write { "wrote to" } else { "read from" }} the address 0x${hex(at)}, where there is nothing" }
+}
+
+priv fn Machine.tell(m: Machine, i: u64, v: Virtio, e: Event) needs { Mac, Memory, Lines, std.sys.Stdio } {
+    let .Ring(queue) = e else { return }
+    match m.devices[i].model {
+        .Disk(disk) => disk.ring(v, queue),
+    }
+}
+
+/// A PL011 that only sends. It says that it is empty and never busy, so Linux writes all it
+/// has at once and never waits for an interrupt, which is why there is none.
+priv fn Machine.uart(m: Machine, at: u64, write: bool, value: u64) -> u64 needs { Mac } {
+    if write {
+        if at == 0 { let _ = Mac.write(m.console, [value.to_u8()], 1) }
+        return 0
+    }
+    // Nothing to send (128), nothing received (16).
+    if at == 0x18 { 0x90 } else { 0 }
+}

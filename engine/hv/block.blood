@@ -1,0 +1,98 @@
+/// A disk: [virtio 1.2] 5.2. Simple and correct. The CPU that rings does the work itself,
+/// so no thread has to wake up, but that CPU waits for the Mac's disk.
+namespace hv
+
+const SEGMENTS: u64 = 0x4
+const FLUSH: u64 = 0x200
+
+/// Requests.
+const READ: u32 = 0
+const WRITE: u32 = 1
+const SYNC: u32 = 4
+const NAME: u32 = 8
+
+const DONE: u8 = 0
+const FAILED: u8 = 1
+const UNKNOWN: u8 = 2
+
+@derive(Copy)
+pub struct Disk {
+    priv fd: i32
+    priv bytes: u64
+    /// What the guest has flushed must survive the end of this process, and of macOS.
+    priv keep: bool
+}
+
+pub fn Disk.open(path: str, keep: bool) -> Disk needs { Mac } fails { Failed } {
+    let (fd, bytes) = open_file(path, true)?
+    Disk { fd, bytes: bytes / 512 * 512, keep }
+}
+
+pub fn Disk.close(d: Disk) needs { Mac } { let _ = Mac.close(d.fd) }
+
+/// A disk that nobody keeps offers no flush, so Linux never waits for one.
+pub fn Disk.kind(d: Disk) -> Kind {
+    let config = std.bytes.Bytes.new()
+    config.push_u64_le(d.bytes / 512)
+    config.push_u32_le(0)
+    // Pieces per request, or Linux sends every page in one of its own.
+    config.push_u32_le(126)
+    Kind { id: 2, features: if d.keep { SEGMENTS | FLUSH } else { SEGMENTS }, config: std.bytes.Bytes.into_vec(move config), queues: [256] }
+}
+
+/// Does all that is waiting in a queue.
+pub fn Disk.ring(d: Disk, v: Virtio, queue: u64) needs { Mac, Memory, Lines, std.sys.Stdio } {
+    let r = Request {}
+    try {
+        v.queue(queue).with { mut q =>
+            loop {
+                while q.next(mut r)? {
+                    let written = d.answer(mut r)?
+                    q.hand_back(r, written)?
+                }
+                if q.publish()? { v.raise(QUEUES) }
+                if !q.rest()? { break }
+            }
+        }
+    } catch { Broken { why } => v.complain("queue $queue: $why") }
+}
+
+/// Answers how many bytes were written into the guest. Requests may be cut into pieces
+/// anywhere: only their order counts.
+priv fn Disk.answer(d: Disk, mut r: Request) -> u64 needs { Mac, Memory } fails { Broken } {
+    let head: [u8; 16] = [0; 16]
+    let .Some(verdict) = last_byte(mut r.room) else { fail Broken { why: "a disk request without room for an answer" } }
+    if take(mut r.sent, mut head) != 16 { fail Broken { why: "a disk request without a head" } }
+    let word: u32 = 0
+    let sector: u64 = 0
+    for i in 0..4 { word |= head[i].to_u32() << (8 * i).to_u32() }
+    for i in 0..8 { sector |= head[8 + i].to_u64() << (8 * i) }
+    let filled: u64 = 0
+    let status = match word {
+        READ => {
+            let s = d.move_data(r.room, sector, true)
+            if s == DONE { filled = length(r.room) }
+            s
+        },
+        WRITE => d.move_data(r.sent, sector, false),
+        SYNC => if !d.keep || Mac.flush(d.fd) == 0 { DONE } else { FAILED },
+        NAME => {
+            filled = fill(r.room, "boxcrane\x00")
+            DONE
+        },
+        _ => UNKNOWN,
+    }
+    let _ = fill([verdict], [status])
+    filled + 1
+}
+
+/// All or nothing: a part would leave the guest with old data that looks new.
+priv fn Disk.move_data(d: Disk, pieces: Vec<Piece>, sector: u64, to_guest: bool) -> u8 needs { Memory } {
+    let n = length(pieces)
+    if n % 512 != 0 || sector > d.bytes / 512 || n > d.bytes - sector * 512 { return FAILED }
+    if n == 0 { return DONE }
+    let at = (sector * 512).to_i64()
+    let count = pieces.len().to_i32()
+    let moved = if to_guest { Memory.file_to_guest(d.fd, pieces, count, at) ?? -1 } else { Memory.guest_to_file(d.fd, pieces, count, at) ?? -1 }
+    if moved == n.to_i64() { DONE } else { FAILED }
+}
