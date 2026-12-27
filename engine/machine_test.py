@@ -223,6 +223,39 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
         m("start", "dev")
         self.assertEqual(self.guest("echo", "recovered"), b"recovered\n")
 
+    def test_guest_panic(self):
+        # macOS restarts a guest that panicked and tells nobody. Everyone must notice.
+        m = self.machine
+        m("start", "dev", "--cpus", "1", "--memory", "512")
+        self.guest("sh", "-c", "echo saved > work; sync")
+        waiting = subprocess.Popen([BOX, "machine", "exec", "dev", "--", "sleep", "60"], env=self.env,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(waiting.kill)
+        # Output on the console, even our own announcement, is not a crash.
+        self.guest("sudo", "sh", "-c", "echo 'boxcrane: boot' >/dev/hvc0; head -c 300000 /dev/zero | tr '\\0' R >/dev/hvc0")
+        time.sleep(.3)
+        self.assertIsNone(waiting.poll())
+        t0 = time.monotonic()
+        self.guest("sudo", "sh", "-c", """echo 2 >/proc/sys/vm/panic_on_oom
+            cd /sys/fs/cgroup; echo +memory >cgroup.subtree_control; mkdir small
+            echo 4M >small/memory.max; echo $$ >small/cgroup.procs; tail /dev/zero""", code=255)
+        self.assertEqual(waiting.wait(timeout=5), 255)
+        self.assertLess(time.monotonic() - t0, 5)
+        for _ in range(50):
+            if b"stopped" in m("list"):
+                break
+            time.sleep(.02)
+        self.assertIn(b"dev  stopped", m("list"))
+        for action in (["stop", "dev"], ["exec", "dev", "--", "true"]):
+            p = subprocess.run([BOX, "machine", *action], env=self.env, capture_output=True, timeout=10)
+            self.assertEqual(p.returncode, 125)
+            self.assertIn(b"dev is stopped. Linux crashed: Out of memory", p.stderr)
+        log = (self.home / "Library/Application Support/boxcrane/machines/dev/boot.log").read_text()
+        self.assertIn("Kernel panic - not syncing: Out of memory", log)
+        m("start", "dev")
+        self.assertEqual(self.guest("cat", "work"), b"saved\n")
+        m("stop", "dev")
+
     def test_constrained_machine(self):
         m = self.machine
         m("start", "tiny", "--cpus", "1", "--memory", "512")
