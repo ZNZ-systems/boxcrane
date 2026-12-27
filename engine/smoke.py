@@ -128,6 +128,28 @@ class Linux(unittest.TestCase):
         self.assertEqual(p.stdout, b"/workspace\nMac")
         self.assertEqual((project / "message").read_text(), "Mac")
 
+    def test_saved_files_survive_dead_host(self):
+        # Most programs save by rename, or by rewriting in place, without fsync.
+        p = self.start("--name", "lab", "--", "sh", "-c", """
+            cd /root
+            for i in $(seq 50); do echo old >moved$i; echo old >rewritten$i; done
+            sync
+            for i in $(seq 50); do echo new >temp; mv temp moved$i; echo new >rewritten$i; done
+            sleep 0.2
+            # Any other program's fsync commits the renames and the truncations.
+            dd if=/dev/zero of=other bs=1 count=1 conv=fsync 2>/dev/null
+            echo ready; sleep 60""", stdout=subprocess.PIPE)
+        self.assertTrue(select.select([p.stdout], [], [], 10)[0])
+        self.assertEqual(p.stdout.readline(), b"ready\n")
+        p.kill()
+        p.wait(timeout=5)
+        # Boot the disk as the dead host left it, which is what a machine does.
+        lab = self.home / "Library/Application Support/boxcrane/vms/lab"
+        (lab / ".session").rename(lab / "root.img")
+        for kind in ("moved", "rewritten"):
+            kept = self.vm("--name", "lab", "--", "sh", "-c", f"grep -lx new /root/{kind}* | wc -l")
+            self.assertEqual(int(kept.stdout), 50, f"{kind} files that kept their content")
+
     def test_terminal(self):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
