@@ -1,11 +1,11 @@
 /// Shared-VM multi-agent workspaces (`bx ws`). Multiple agents share one
 /// running Linux VM (one kernel, one page cache, one pnpm/cargo/uv store, and
-/// one Docker daemon) while keeping each workspace's files, Git snapshot,
-/// TMPDIR, optional `/tmp` mount namespace, and tmux session isolated.
+/// one Docker daemon). Each workspace has its own folder, Git snapshot, TMPDIR
+/// and tmux session. Only `exec --isolated` hides the others.
 namespace boxcrane
 
 pub fn ws_help() -> str {
-    "Usage: bx ws COMMAND\n\n  list VM [--json]                      list workspaces inside a running VM\n  create VM WS                          create an empty workspace in ~/workspaces/WS\n  import VM WS DIR                      copy Git HEAD into ~/workspaces/WS\n  fork VM SRC DST                       instant in-VM clone (0 extra VM RAM)\n  exec VM WS [--isolated] -- CMD...     run a command in ~/workspaces/WS\n  run VM WS [--isolated] -- CMD...      alias for exec\n  shell VM WS                           open or reattach tmux session ws-WS\n  agent VM WS                           start or reattach Codex in tmux session ws-WS\n  diff VM WS                            export a Git patch against boxcrane-base\n  rm VM WS --yes                        delete a workspace and its temp directory\n\nShared caches (~/.local/share/pnpm, ~/.cargo, ~/.cache, Docker) stay shared\nacross workspaces in the same VM. Use --isolated for a private /tmp and\nworkspace mount namespace (hides sibling workspaces via unshare).\n"
+    "Usage: bx ws COMMAND\n\n  list VM [--json]                      list workspaces inside a running VM\n  create VM WS                          create an empty workspace in ~/workspaces/WS\n  import VM WS DIR                      copy Git HEAD into ~/workspaces/WS\n  fork VM SRC DST                       instant in-VM clone (0 extra VM RAM)\n  exec VM WS [--isolated] -- CMD...     run a command in ~/workspaces/WS\n  run VM WS [--isolated] -- CMD...      alias for exec\n  shell VM WS                           open or reattach tmux session ws-WS\n  agent VM WS                           start or reattach Codex in tmux session ws-WS\n  diff VM WS                            export a Git patch against boxcrane-base\n  rm VM WS --yes                        delete a workspace and its temp directory\n\nShared caches (~/.local/share/pnpm, ~/.cargo, ~/.cache, Docker) stay shared\nacross workspaces in the same VM.\n\n--isolated hides the other workspaces, ~/project and all other processes from\nCMD and gives it its own /tmp. What CMD leaves in the background ends with it,\nand sudo does not work inside. The rest of the home folder, network ports and\nDocker stay shared: this prevents accidents and is not a security boundary.\n"
 }
 
 pub fn valid_ws_name(name: str) -> bool {
@@ -202,6 +202,11 @@ rm -rf -- "$$dst" "$$tmp"
 echo "Removed workspace $$ws."
 """
 
+/// With --isolated the command sees no other checkout and no other process, and everything
+/// it does see keeps its path. This prevents accidents between agents. It is no security
+/// boundary: they are one user, and Docker can reach every file.
+/// Only root can mount, so there are two user namespaces. In the first the user counts as
+/// root and mounts. In the second the command is the normal user again.
 const WS_EXEC_SCRIPT: str = """
 set -eu
 ws="$$1"
@@ -218,22 +223,39 @@ export TMPDIR="$$tmp"
 export BOXCRANE_WORKSPACE="$$ws"
 cd "$$dst"
 if [ "$$isolated" = "1" ]; then
-  exec unshare --user --map-root-user --mount --propagation private -- /bin/sh -c '
+  spaces='unshare --user --map-root-user --mount --propagation private --pid --fork --kill-child --mount-proc'
+  code=0
+  $$spaces -- /bin/sh -c '
     set -eu
-    ws="$$1"; dst="$$2"; tmp="$$3"; root="$$4"; shift 4
+    ws="$$1"; dst="$$2"; tmp="$$3"; root="$$4"; user="$$5"; group="$$6"; shift 6
+    failed() { echo "boxcrane: could not isolate workspace $$ws. The command did not run." >&2; exit 125; }
+    trap failed EXIT
     mount --bind "$$tmp" /tmp
-    export TMPDIR=/tmp
     stage=$$(mktemp -d /tmp/.bx-ws-stage.XXXXXX)
     mkdir -p "$$stage/$$ws"
     mount --bind "$$dst" "$$stage/$$ws"
+    # ~/project is a checkout like the others.
+    if [ -d "$$HOME/project" ]; then mount -t tmpfs -o ro,mode=555 tmpfs "$$HOME/project"; fi
     mount -t tmpfs -o size=16m tmpfs "$$root"
-    mkdir -p "$$root/$$ws"
+    mkdir -p "$$root/$$ws" "$$root/.tmp/$$ws"
     mount --bind "$$stage/$$ws" "$$root/$$ws"
+    # Docker and the sandbox of Codex need TMPDIR at its real path.
+    mount --bind /tmp "$$root/.tmp/$$ws"
+    # A file written next to the workspace would be gone after the command.
+    mount -o remount,bind,ro "$$root"
     umount "$$stage/$$ws"
     rm -rf "$$stage"
     cd "$$root/$$ws"
-    exec "$$@"
-  ' _ "$$ws" "$$dst" "$$tmp" "$$HOME/workspaces" "$$@"
+    exec tini -- unshare --user --map-user="$$user" --map-group="$$group" -- "$$@"
+  ' _ "$$ws" "$$dst" "$$tmp" "$$HOME/workspaces" "$$(id -u)" "$$(id -g)" "$$@" || code=$$?
+  # The command can end with these codes too, so ask whether unshare works at all.
+  case "$$code" in 1|127)
+    $$spaces true </dev/null 2>/dev/null || {
+      echo "boxcrane: --isolated needs unshare and a kernel that allows user, mount and PID namespaces. The command did not run." >&2
+      exit 125
+    } ;;
+  esac
+  exit "$$code"
 fi
 exec "$$@"
 """
