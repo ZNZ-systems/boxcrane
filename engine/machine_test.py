@@ -586,6 +586,72 @@ CMD ["/busybox", "cat", "installed", "server.js"]
         self.assertEqual(self.guest("docker", "run", "--rm", "--network", "none", "app"), b"one\ntwo\n")
         self.guest("sh", "-ec", "cp /bin/true tool; sudo setcap cap_net_raw+ep tool; getcap tool | grep cap_net_raw")
 
+    def test_docker_starts_when_used(self):
+        m = self.machine
+        running = "pgrep -xc dockerd || true"
+
+        def restart():
+            m("stop", "dev")  # fails if the disk could not be made read-only
+            time.sleep(.5)  # the Mac may hold the disk a moment longer
+            m("start", "dev")
+
+        m("start", "dev", "--memory", "1536", "--docker")
+        self.assertEqual(self.guest("stat", "-c", "%F %U %G %a", "/run/docker.sock"), b"socket root docker 660\n")
+        self.assertEqual(self.guest("sh", "-c", running), b"0\n")
+        # Many first clients at once, straight to the socket and as impatient as Go.
+        self.assertEqual(self.guest("python3", "-c", """
+import socket
+clients = [socket.socket(socket.AF_UNIX) for _ in range(200)]
+for c in clients:
+    c.setblocking(False)
+    c.connect("/run/docker.sock")
+    c.send(b"GET /_ping HTTP/1.0\\r\\n\\r\\n")
+for c in clients:
+    c.settimeout(30)
+print({c.recv(12) for c in clients})
+"""), b"{b'HTTP/1.0 200'}\n")
+
+        # Only containers that restart by themselves bring dockerd up with the VM.
+        self.guest("sh", "-ec", """
+            mkdir -p image/usr && cd image && ln -s usr/bin bin && ln -s usr/lib lib && tar -c . | docker import - guest
+            docker run -d --init --network none -v /usr:/usr:ro --name web guest sleep 1000""")
+        restart()
+        self.assertEqual(self.guest("sh", "-c", running), b"0\n")
+        self.guest("docker", "update", "--restart", "on-failure", "web")
+        self.guest("docker", "start", "web")
+        restart()
+        self.assertEqual(self.guest("pgrep", "-fxc", "sleep 1000"), b"1\n")
+
+        # The next client starts a dockerd that was killed.
+        time.sleep(3)
+        self.guest("sudo", "pkill", "-KILL", "-x", "dockerd")
+        self.assertEqual(self.guest("docker", "ps", "-a", "--format", "{{.Names}}"), b"web\n")
+        self.guest("docker", "rm", "-f", "web")
+
+        # A dockerd that cannot start says why, and the workspace works without it.
+        self.guest("sudo", "sh", "-c", "mkdir -p /etc/docker; echo '{ bad' >/etc/docker/daemon.json")
+        restart()
+        for command in (["ps"], ["build", "image"]):
+            p = subprocess.run([BOX, "machine", "exec", "dev", "--", "docker", *command], env=self.env,
+                               capture_output=True, timeout=5)
+            self.assertEqual(p.returncode, 1)
+            self.assertRegex(p.stderr, b"Docker did not start: .*daemon.json: invalid character.*boxcrane-docker.log")
+        self.guest("sudo", "rm", "/etc/docker/daemon.json")
+        time.sleep(3.1)
+        self.assertEqual(self.guest("docker", "ps", "-q"), b"")
+
+        # Stopped in the middle of a start.
+        m("stop", "dev")
+        time.sleep(.5)
+        for wait in (0, .05, .1):
+            m("start", "dev")
+            client = subprocess.Popen([BOX, "machine", "exec", "dev", "--", "docker", "ps"], env=self.env,
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(wait)
+            m("stop", "dev")
+            client.wait(timeout=10)
+            time.sleep(.5)
+
     @unittest.skipUnless(os.environ.get("TEST_NET"), "needs Docker Hub")
     def test_compose(self):
         self.machine("start", "dev", "--memory", "4096", "--docker")

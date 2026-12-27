@@ -1,0 +1,148 @@
+/// Holds Docker's socket and starts dockerd once somebody connects, as systemd
+/// does. An unused dockerd costs about 400 MB of the Mac's memory.
+///
+/// engine/ubuntu/start runs this program again for it:
+///
+///     now|later /usr/bin/dockerd -H fd://    holds the socket
+///     ask                                    waits until dockerd answers
+///
+/// It stays the parent of dockerd and keeps the socket open. If dockerd ends, the
+/// next client starts it again. If it cannot start, clients are told why.
+namespace guest
+
+const DOCKER_SOCKET: str = "/run/docker.sock"
+const DOCKER_LOG: str = "/var/log/boxcrane-docker.log"
+const UNIX: i32 = 1
+const DATAGRAM: i32 = 2
+const CLOEXEC: i32 = 0x80000
+
+/// After a failed start, clients get the reason for this long before one of them
+/// causes the next try. A program that keeps asking cannot keep the CPU busy.
+const PAUSE: u64 = 3_000_000_000
+
+pub extern service Daemon {
+    fn umask(mode: u32) -> u32 = "umask";
+}
+
+@derive(std.Json)
+struct Refusal { message: str }
+
+/// struct sockaddr_un: family and path. A name that starts with 0 is no file.
+priv fn unix_address(path: str) -> std.bytes.Bytes {
+    let address = std.bytes.Bytes.new()
+    address.push_u16_le(UNIX.to_u16())
+    address.push_str(path)
+    address
+}
+
+priv fn bind_unix(kind: i32, path: str) -> i32 needs { Linux } fails { Broken } {
+    let fd = Linux.socket(UNIX, kind | CLOEXEC, 0)
+    must(fd, "opening a socket")?
+    let address = unix_address(path)
+    must(Linux.bind(fd, address.view_of(), address.len().to_u32()), "binding $path")?
+    fd
+}
+
+priv fn readable(fd: i32, ms: i32) -> bool needs { Pty } {
+    let fds: [u64; 1] = [fd.to_u64() | (1 << 32)]
+    Pty.poll(mut fds, 1, ms) > 0
+}
+
+/// Whether dockerd answers within 30 seconds. While it starts, the question waits.
+/// `docker info` would also start three plugins, which costs 190 MB of memory.
+pub fn ask_docker() -> bool needs { Linux, Pty, wire.Sockets } {
+    let fd = Linux.socket(UNIX, STREAM | CLOEXEC, 0)
+    let address = unix_address(DOCKER_SOCKET)
+    if Linux.connect(fd, address.view_of(), address.len().to_u32()) != 0 { return false }
+    let question = "GET /_ping HTTP/1.0\r\n\r\n"
+    let _ = try wire.Sockets.send(fd, std.bytes.of_str(question), question.len(), std.os.MSG_NOSIGNAL)
+    let answer = Vec.filled<u8>(12, 0)
+    // HTTP/1.0 200
+    readable(fd, 30_000) && Linux.read(fd, mut answer.items.slice_mut(0, 12), 12) == 12 && answer[9] == '2'
+}
+
+pub fn hold_docker(args: Vec<str>) needs { Linux, Pty, Daemon, wire.Sockets, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Broken } {
+    // Its name in ps, and not one that `pkill docker` finds.
+    let .Ok(comm) = try std.sys.Fs.open("/proc/self/comm", .WriteOnly) else { fail Broken { what: "opening /proc" } }
+    std.sys.Fs.write_all(comm, std.bytes.of_str("boxcrane-socket")) ?? ()
+    std.sys.Fs.close_quiet(move comm)
+    let notices = bind_unix(DATAGRAM, "\0boxcrane-docker")?
+    // The start script hands the file to the group docker.
+    let usual = Daemon.umask(0o117)
+    let listener = bind_unix(STREAM, DOCKER_SOCKET)?
+    let _ = Daemon.umask(usual)
+    // Clients wait in here while dockerd starts. Go fails at once if it is full.
+    must(Linux.listen(listener, 4096), "listening")?
+    let wanted = args[0] == "now"
+    let command = args.slice(1, args.len())
+    let buffer = Vec.filled<u8>(4096, 0)
+    while wanted || readable(listener, -1) {
+        wanted = false
+        let began = std.sys.Clock.now()
+        let child = Linux.fork_child()
+        if child < 0 { std.sys.Clock.sleep(std.time.seconds(1)); continue }
+        if child == 0 { become_docker(listener, command) }
+        let status: [i32; 1] = [0]
+        must(Pty.wait(child, mut status, 0), "waiting for dockerd")?
+        // dockerd says READY=1 when it begins to answer, and STOPPING=1 at its end.
+        let ready = false
+        while readable(notices, 0) {
+            if Linux.read(notices, mut buffer.items.slice_mut(0, 4096), 4096) > 0 && buffer[0] == 'R' { ready = true }
+        }
+        let now = std.sys.Clock.now()
+        if ready && (status[0] == 0 || now - began > PAUSE) { continue }
+        let answer = std.json.encode(Refusal { message: "Docker did not start: ${reason(status[0])}. See $DOCKER_LOG" })
+        let end = now + PAUSE
+        while now < end {
+            if readable(listener, ((end - now) / 1_000_000).to_i32() + 1) { refuse(listener, answer, mut buffer) }
+            now = std.sys.Clock.now()
+        }
+    }
+}
+
+/// The child: hands over the socket as systemd would, sd_listen_fds(3).
+priv fn become_docker(listener: i32, command: Vec<str>) needs { Linux, Pty, wire.Sockets, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let _ = Linux.dup2(listener, 3)
+    let _ = try wire.Sockets.fcntl(3, 2, 0) // F_SETFD: stays open even if it was 3 before
+    let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_DFL)
+    let env = std.sys.Env.snapshot()
+    for (key, value) in [("LISTEN_FDS", "1"), ("LISTEN_PID", "${std.sys.Process.pid()}"), ("NOTIFY_SOCKET", "@boxcrane-docker")] {
+        env = std.sys.EnvMap.set(move env, key, value) ?? std.sys.EnvMap.empty()
+    }
+    let _ = try std.sys.exec_replace(command[0], command, env)
+    std.sys.Stdio.eprintln("cannot run dockerd")
+    Pty.exit(127)
+}
+
+/// dockerd's last line says what was wrong, unless somebody killed it.
+priv fn reason(status: i32) -> str needs { std.sys.Fs } {
+    let signal = status & 127
+    if signal == 9 { return "dockerd was killed, maybe for lack of memory" }
+    if signal != 0 { return "dockerd was ended by signal $signal" }
+    let tail = std.bytes.Bytes.new()
+    let .Ok(log) = try std.sys.Fs.open(DOCKER_LOG, .Read) else { return "no log" }
+    let size = try { std.sys.Fs.stat_fd(log)?.len } catch { std.sys.IoError { .. } => 0 }
+    let _ = try std.sys.Fs.read_at(log, size - std.num.min(size, 2048), 2048, mut tail)
+    std.sys.Fs.close_quiet(move log)
+    let lines = std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move tail)).trim().split("\n")
+    lines[lines.len() - 1].trim().clone()
+}
+
+/// Answers one waiting client as dockerd reports an error, so that every Docker
+/// client shows it. After a 500 to its first question, HEAD /_ping, `docker build`
+/// would not ask for the text.
+priv fn refuse(listener: i32, answer: str, mut buffer: Vec<u8>) needs { Linux, Pty, wire.Sockets } {
+    let client = Linux.accept(listener, .None, .None, CLOEXEC)
+    if client < 0 { return }
+    defer { let _ = Pty.close(client) }
+    let got = if readable(client, 200) { Linux.read(client, mut buffer.items.slice_mut(0, 4096), 4096) } else { 0 }
+    let body = if got >= 4 && buffer[0] == 'H' { "" } else { answer } // HEAD
+    let reply = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: ${answer.len()}\r\nConnection: close\r\n\r\n$body"
+    let _ = try wire.Sockets.send(client, std.bytes.of_str(reply), reply.len(), std.os.MSG_NOSIGNAL)
+    let _ = wire.Sockets.shutdown(client, 1)
+    // Closing with unread input would reset the connection before the client reads
+    // the answer. A client that keeps sending gets 4 MB.
+    for _ in 0..1000 {
+        if !readable(client, 200) || Linux.read(client, mut buffer.items.slice_mut(0, 4096), 4096) <= 0 { break }
+    }
+}
