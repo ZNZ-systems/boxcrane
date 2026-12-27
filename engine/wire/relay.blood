@@ -1,6 +1,11 @@
 namespace wire
 
 pub const FORWARD: u32 = 1025
+/// Streams at once through the published or SSH port. Up to 16 more connections wait idle.
+/// Count every new user of VM sockets against this: Apple's VM process may have 256
+/// descriptors, one for each connection, and when it runs out it ends and takes the VM
+/// along. These 80, 112 for forward.blood and the VM's own files make about 210. Apple
+/// closes a connection a moment after we do, so the measured peak is 224. Keep the rest free.
 pub const WORKERS: u64 = 64
 
 /// How much a stream may have on its way. The Mac names one of these in the byte
@@ -8,6 +13,10 @@ pub const WORKERS: u64 = 64
 /// such a guest hangs up when it hears anything else.
 pub const PLAIN: u8 = 1
 pub const WIDE: u8 = 2
+/// A WIDE stream to the guest port in the next two bytes (little-endian).
+pub const PORT: u8 = 3
+/// No stream, only the question whether the guest knows PORT.
+pub const HELLO: u8 = 4
 /// The guest answers with the same byte, or with this if nothing listens on its port.
 /// Then the VM socket can carry the next stream.
 pub const REFUSED: u8 = 255
@@ -71,10 +80,12 @@ priv struct State {
 //   0x0000_0001..0x0004_0000 DATA(len) + payload bytes, at most a chunk
 //   0x8000_0000 | n        CREDIT(n) bytes delivered to TCP
 //   0xC000_0000 | n        EOF_ACK + final n credits after TCP SHUT_WR
-pub fn start(peer: i32, size: u8 = PLAIN) -> bool needs { Sockets } {
+pub fn start(peer: i32, size: u8 = PLAIN, port: u16 = 0) -> bool needs { Sockets } {
+    let bytes: [u8; 3] = [size, (port & 255).to_u8(), (port >> 8).to_u8()]
+    let count: u64 = if port > 0 { 3 } else { 1 }
     loop {
-        match try Sockets.send(peer, [size], 1, std.os.MSG_NOSIGNAL) {
-            .Ok(n) => return n == 1,
+        match try Sockets.send(peer, bytes, count, std.os.MSG_NOSIGNAL) {
+            .Ok(n) => return n == count.to_i64(),
             .Err(e) => if e.code != std.os.EINTR { return false },
         }
     }
@@ -341,7 +352,8 @@ priv fn watch(fd: i32, read: bool, write: bool) -> u64 {
 /// Owns tcp. Uses a sliding credit window of the size named at the start over
 /// non-blocking sockets with in-band EOF framing so the VM socket can be reused
 /// cleanly across connections once both EOFs and all credits have drained.
-pub fn relay(tcp: i32, peer: i32, size: u8 = PLAIN) -> bool needs { Sockets } {
+/// Ends early once `stop` is readable or closed.
+pub fn relay(tcp: i32, peer: i32, size: u8 = PLAIN, stop: i32 = -1) -> bool needs { Sockets } {
     let peer_flags = Sockets.fcntl(peer, std.os.F_GETFL, 0) catch {
         std.os.Errno { .. } => { let _ = Sockets.close(tcp); return false }
     }
@@ -358,7 +370,7 @@ pub fn relay(tcp: i32, peer: i32, size: u8 = PLAIN) -> bool needs { Sockets } {
     }
     if (try Sockets.fcntl(tcp, std.os.F_SETFL, tcp_flags | std.os.O_NONBLOCK)) is .Err(_) { return false }
 
-    let window = if size == WIDE { WIDE_WINDOW } else { PLAIN_WINDOW }
+    let window = if size == PLAIN { PLAIN_WINDOW } else { WIDE_WINDOW }
     let chunk = window / 4
     let rx = std.bytes.Bytes.with_capacity(chunk + 4)
     rx.resize(chunk + 4, 0)
@@ -369,11 +381,11 @@ pub fn relay(tcp: i32, peer: i32, size: u8 = PLAIN) -> bool needs { Sockets } {
         let want_tcp_w = st.down.len > 0
         let want_peer_r = !st.down_eof_recv || !st.up_eof_acked
         let want_peer_w = peer_out_len(st.peer_out) > 0
-        let fds: [u64; 2] = [watch(tcp, want_tcp_r, want_tcp_w), watch(peer, want_peer_r, want_peer_w)]
+        let fds: [u64; 3] = [watch(tcp, want_tcp_r, want_tcp_w), watch(peer, want_peer_r, want_peer_w), watch(stop, stop >= 0, false)]
         let polled = if std.os.target() is .Linux {
-            try Sockets.poll_linux(mut fds, 2, -1)
+            try Sockets.poll_linux(mut fds, 3, -1)
         } else {
-            try Sockets.poll_mac(mut fds, 2, -1)
+            try Sockets.poll_mac(mut fds, 3, -1)
         }
         match polled {
             .Ok(ready) => if ready <= 0 { continue },
@@ -381,7 +393,7 @@ pub fn relay(tcp: i32, peer: i32, size: u8 = PLAIN) -> bool needs { Sockets } {
         }
         let x = fds[0] >> 48
         let y = fds[1] >> 48
-        if ((x | y) & 0x28) != 0 { return false }
+        if ((x | y) & 0x28) != 0 || (stop >= 0 && fds[2] >> 48 != 0) { return false }
 
         if st.down.len > 0 && (x & 20) != 0 {
             if !down_flush(mut st.down, tcp, mut st.down_credits) { return false }
