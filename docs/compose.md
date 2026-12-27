@@ -1,6 +1,6 @@
-# Run Docker Compose files with Apple container
+# Run Docker Compose files with boxcrane
 
-`container` has no Compose support of its own. boxcrane adds it.
+Use Docker Engine + Compose directly inside an Ubuntu workspace (`bx start dev --docker && bx run dev -- docker compose up -d`), or drive Compose projects with `boxcrane up`:
 
 `boxcrane up` starts the project in the current folder or the nearest folder above it. The same project appears under Services in the app.
 
