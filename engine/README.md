@@ -57,7 +57,7 @@ macOS has 253 addresses for the VMs of all apps and lends each for an hour. So `
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-(cd engine && blood pkg fetch && blood check engine.main && blood check guest.main && blood check wire && blood check pair)
+(cd engine && blood pkg fetch && blood check engine.main && blood check guest.main && blood check wire && blood check pair && blood check hv && blood test hv)
 engine/setup.sh
 python3 engine/smoke.py
 TEST_NET=1 python3 engine/smoke.py
@@ -66,6 +66,12 @@ TEST_NET=1 python3 engine/smoke.py
 The tests use a temporary home and an empty executable search path. The opt-in test downloads a package and uses it after rebooting offline. For a quick rebuild of just the signed host and guest ramdisk, run `engine/build.sh`. The low-level host also accepts `engine/out/boxcrane-vm KERNEL RAMDISK DISK -- COMMAND` to test a disposable clone of a custom arm64 ext4 root.
 
 On an M6 running macOS 27.2 with Boxcrane's 16 KB-page Linux 6.18.71 kernel (`engine/kernel.sh`), the median elapsed time of 20 `engine/out/boxcrane vm -- uname -m` runs was **104 ms**. With the same kernel before `engine/kernel.patch` it was 185 ms. Each run started a new offline VM using an already prepared local disk and included process startup and shutdown. This is a single-machine measurement.
+
+## Our own VM program
+
+`hv/` runs Linux with Apple's Hypervisor.framework instead of Virtualization.framework, which starts it much sooner. It is not used by any command yet. `hv.boot` is a program for tests that boots the same kernel, ramdisk and disk and prints how long each step took. Sign it with the entitlement `com.apple.security.hypervisor`.
+
+**This moves work into our process.** Apple emulates the devices of a VM in a sandboxed process of its own. Here they run in the process that started the VM, with the rights of your user. So everything that Linux says to a device counts as hostile: `ram.blood` is the only file that touches the memory of the guest, and it refuses every address that is not part of it.
 
 ## Scope
 
