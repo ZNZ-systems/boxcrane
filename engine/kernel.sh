@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the Apple-silicon-tuned 16 KB-page Linux 6.18.71 kernel inside a
 # temporary Boxcrane Ubuntu VM. Uses pinned upstream source + engine/kernel.defconfig
-# + engine/kernel.patch, which lets the host see the memory that Linux reports as free.
+# + engine/kernel.patch. Among others, it lets the host see the memory that Linux reports
+# as free, and lets Linux receive from the host in larger pieces.
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")"

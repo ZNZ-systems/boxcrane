@@ -146,3 +146,97 @@ second, it is suspended, and the kill goes ahead.
  		RCU_INIT_POINTER(pr_dev_info, NULL);
  		synchronize_rcu();
  
+
+vsock: receive up to 64 KiB per buffer instead of 4 KiB
+
+The host puts each packet into one receive buffer. With 4 KiB buffers a stream from
+the Mac arrives in packets of 4 KiB, each with its own work on both sides. Offer 64
+buffers of 64 KiB, 4 MiB in all. The window of a socket counts only payload, so
+small packets move into small buffers: otherwise many unread ones would hold 64 KiB
+each. If there is no memory for a large buffer, a single page takes its place.
+
+--- a/net/vmw_vsock/virtio_transport.c
++++ b/net/vmw_vsock/virtio_transport.c
+@@ -305,9 +305,49 @@ out_rcu:
+ 	return ret;
+ }
+ 
++#define RX_BUFFERS	64
++#define RX_BUFFER	SKB_WITH_OVERHEAD(1024 * 64)
++#define RX_COPY		(1024 * 4)
++
++/*
++ * A large buffer takes a whole packet of 64 KiB. Without memory for one, take a
++ * single page, so that the queue does not run dry.
++ */
++static struct sk_buff *virtio_vsock_rx_alloc(void)
++{
++	struct sk_buff *skb;
++
++	skb = virtio_vsock_alloc_linear_skb(RX_BUFFER,
++					    GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
++	if (!skb)
++		skb = virtio_vsock_alloc_linear_skb(SKB_WITH_OVERHEAD(PAGE_SIZE), GFP_KERNEL);
++	return skb;
++}
++
++/*
++ * The credit of a socket counts only payload. Move a small packet into a buffer
++ * of its size, or many unread ones would hold 64 KiB each.
++ */
++static struct sk_buff *virtio_vsock_rx_shrink(struct sk_buff *skb, u32 payload_len)
++{
++	struct sk_buff *small;
++
++	if (payload_len > RX_COPY)
++		return skb;
++
++	small = virtio_vsock_alloc_linear_skb(VIRTIO_VSOCK_SKB_HEADROOM + payload_len,
++					      GFP_KERNEL);
++	if (!small)
++		return skb;
++
++	memcpy(virtio_vsock_hdr(small), virtio_vsock_hdr(skb),
++	       sizeof(struct virtio_vsock_hdr) + payload_len);
++	consume_skb(skb);
++	return small;
++}
++
+ static void virtio_vsock_rx_fill(struct virtio_vsock *vsock)
+ {
+-	int total_len = VIRTIO_VSOCK_DEFAULT_RX_BUF_SIZE;
+ 	struct scatterlist pkt, *p;
+ 	struct virtqueue *vq;
+ 	struct sk_buff *skb;
+@@ -316,12 +356,12 @@ static void virtio_vsock_rx_fill(struct virtio_vsock *vsock)
+ 	vq = vsock->vqs[VSOCK_VQ_RX];
+ 
+ 	do {
+-		skb = virtio_vsock_alloc_linear_skb(total_len, GFP_KERNEL);
++		skb = virtio_vsock_rx_alloc();
+ 		if (!skb)
+ 			break;
+ 
+ 		memset(skb->head, 0, VIRTIO_VSOCK_SKB_HEADROOM);
+-		sg_init_one(&pkt, virtio_vsock_hdr(skb), total_len);
++		sg_init_one(&pkt, virtio_vsock_hdr(skb), virtio_vsock_skb_len(skb));
+ 		p = &pkt;
+ 		ret = virtqueue_add_sgs(vq, &p, 0, 1, skb, GFP_KERNEL);
+ 		if (ret < 0) {
+@@ -330,7 +370,7 @@ static void virtio_vsock_rx_fill(struct virtio_vsock *vsock)
+ 		}
+ 
+ 		vsock->rx_buf_nr++;
+-	} while (vq->num_free);
++	} while (vq->num_free && vsock->rx_buf_nr < RX_BUFFERS);
+ 	if (vsock->rx_buf_nr > vsock->rx_buf_max_nr)
+ 		vsock->rx_buf_max_nr = vsock->rx_buf_nr;
+ 	virtqueue_kick(vq);
+@@ -657,6 +697,7 @@ static void virtio_transport_rx_work(struct work_struct *work)
+ 				continue;
+ 			}
+ 
++			skb = virtio_vsock_rx_shrink(skb, payload_len);
+ 			if (payload_len)
+ 				virtio_vsock_skb_put(skb, payload_len);
+ 
