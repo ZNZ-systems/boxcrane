@@ -24,7 +24,7 @@ current_hash=""
 if [[ -z "$current_hash" ]] || [[ "$current_hash" != "$kernel_hash" && ( -z "$custom_hash" || "$current_hash" != "$custom_hash" ) ]]; then
   fetch kata.tar.zst https://github.com/kata-containers/kata-containers/releases/download/4.3.1/kata-static-4.3.1-arm64.tar.zst 2c5bf7cde334ad5307d482f45cceda496f91c9b6b96f5278c47f4f4eac1bbae6
   tar -xOf "$out/cache/kata.tar.zst" ./opt/kata/share/kata-containers/vmlinux-6.18.56-208 > "$stage/kernel"
-  [[ "$(shasum -a 256 < "$stage/kernel" | cut -d' ' -f1)" == "$kernel_hash" ]]
+  [[ "$(shasum -a 256 < "$stage/kernel" | cut -d' ' -f1)" == "$kernel_hash" ]] || { echo 'The kernel has a wrong checksum.' >&2; exit 1; }
   mv "$stage/kernel" "$out/kernel"
 fi
 fetch alpine.tar.gz https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.1-aarch64.tar.gz ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964

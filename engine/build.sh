@@ -48,5 +48,5 @@ mv -f "$stage/libboxcrane.dylib" "$out/"
 (cd host && blood build engine.main --release --lto thin -o "$out/boxcrane-vm")
 codesign --sign - --force --entitlements host/engine.entitlements "$out/boxcrane-vm"
 codesign --verify "$out/boxcrane-vm"
-[[ "$(DYLD_PRINT_LIBRARIES=1 "$out/boxcrane-vm" 2>&1)" == */libboxcrane.dylib* ]] || { echo "build: boxcrane-vm does not load libboxcrane.dylib" >&2; exit 1; }
+[[ "$(DYLD_PRINT_INTERPOSING=1 "$out/boxcrane-vm" 2>&1)" == *"libboxcrane.dylib has interposed '_socketpair'"* ]] || { echo "build: libboxcrane.dylib does not replace socketpair in boxcrane-vm" >&2; exit 1; }
 cp ubuntu/start "$out/ubuntu-start"

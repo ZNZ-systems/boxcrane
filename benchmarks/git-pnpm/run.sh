@@ -44,7 +44,7 @@ download "https://nodejs.org/dist/v22.11.0/node-v22.11.0-$node" "$node" "$sha"
 tar xf "$node" --strip-components=1 -C tools
 curl -fsSL --retry 3 --proto '=https' https://registry.npmjs.org/pnpm/-/pnpm-10.2.1.tgz -o pnpm.tgz
 integrity=OYA1x71pbQugsQpojtVYKFMp0n6plIBKUrrZFn2OOnK8uZP5aZWF08old5rGSUnvQidXpsMRAsEquTLly+XMkg==
-[[ "$(openssl dgst -sha512 -binary pnpm.tgz | openssl base64 -A)" == "$integrity" ]]
+[[ "$(openssl dgst -sha512 -binary pnpm.tgz | openssl base64 -A)" == "$integrity" ]] || exit 1
 mkdir tools/pnpm
 tar xzf pnpm.tgz --strip-components=1 -C tools/pnpm
 ln -s ../pnpm/bin/pnpm.cjs tools/bin/pnpm
@@ -72,7 +72,7 @@ tar xf git.tar.xz
 export PATH="$root/tools/bin:$PATH"
 hash -r
 cd suite
-[[ "$(git rev-parse --show-toplevel)" == "$root/suite" && "$(git rev-parse HEAD)" == "$rev" ]]
+[[ "$(git rev-parse --show-toplevel)" == "$root/suite" && "$(git rev-parse HEAD)" == "$rev" ]] || exit 1
 uname -sm
 node -v
 pnpm -v
@@ -83,5 +83,5 @@ pnpm install >../warm.log 2>&1 || { tail -20 ../warm.log >&2; exit 1; }
 # Keep the copy outside the worktree because the benchmark runs git clean.
 sed 's/^TIMEFORMAT=%1R$/TIMEFORMAT=%6R/' bench.sh > ../precise.sh
 bash ../precise.sh 7
-[[ -z "$(git status --porcelain)" ]]
+[[ -z "$(git status --porcelain)" ]] || exit 1
 BENCHMARK
