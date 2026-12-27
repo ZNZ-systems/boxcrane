@@ -28,7 +28,9 @@ pub fn listen_early(port: u16) -> i32 needs { Mac, std.sys.Stdio } fails { Failu
     listener
 }
 
-pub fn publish(vm: Obj, queue: Obj, listener: i32) needs { Mac, objc.BlockRuntime, std.sys.Stdio, wire.Sockets } fails { Failure } {
+/// `size` is PLAIN or WIDE. SSH never fills a WIDE window. It would only make the relay
+/// pass on smaller pieces, which cost a quarter more CPU time for uploads.
+pub fn publish(vm: Obj, queue: Obj, listener: i32, size: u8) needs { Mac, objc.BlockRuntime, std.sys.Stdio, wire.Sockets } fails { Failure } {
     let slots: [i32; 2] = [0, 0]
     let idle: [i32; 2] = [0, 0]
     let pool_cap: [i32; 2] = [0, 0]
@@ -54,7 +56,7 @@ pub fn publish(vm: Obj, queue: Obj, listener: i32) needs { Mac, objc.BlockRuntim
     let idle_w = idle[1]
     let cap_r = pool_cap[0]
     let cap_w = pool_cap[1]
-    let work = Mac.once() { accept_clients(vm, queue, listener, qos, slots_r, slots_w, idle_r, idle_w, cap_r, cap_w) }
+    let work = Mac.once() { accept_clients(vm, queue, listener, qos, size, slots_r, slots_w, idle_r, idle_w, cap_r, cap_w) }
     Mac.submit(acceptor, work)
     objc.once_block_release(move work)
 }
@@ -108,7 +110,7 @@ priv fn open_peer(vm: Obj, queue: Obj) -> i32 needs { Mac, objc.BlockRuntime, st
 }
 
 priv fn accept_clients(
-    vm: Obj, queue: Obj, listener: i32, qos: Obj,
+    vm: Obj, queue: Obj, listener: i32, qos: Obj, size: u8,
     slots_r: i32, slots_w: i32, idle_r: i32, idle_w: i32, cap_r: i32, cap_w: i32,
 ) needs { Mac, objc.BlockRuntime, std.sys.Stdio, wire.Sockets } {
     loop {
@@ -127,7 +129,7 @@ priv fn accept_clients(
         }
         let cached = pop_peer(idle_r, cap_w)
         let worker = Mac.queue(c"boxcrane.forward", .Some(qos))
-        let work = Mac.once() { serve_client(vm, queue, client, cached, idle_w, cap_r, cap_w, slots_w) }
+        let work = Mac.once() { serve_client(vm, queue, client, cached, size, idle_w, cap_r, cap_w, slots_w) }
         Mac.submit(worker, work)
         objc.once_block_release(move work)
         Mac.release(worker)
@@ -135,7 +137,7 @@ priv fn accept_clients(
 }
 
 priv fn serve_client(
-    vm: Obj, queue: Obj, client: i32, initial_peer: i32,
+    vm: Obj, queue: Obj, client: i32, initial_peer: i32, wanted: u8,
     idle_w: i32, cap_r: i32, cap_w: i32, slots_w: i32,
 ) needs { Mac, objc.BlockRuntime, std.sys.Stdio, wire.Sockets } {
     defer {
@@ -148,6 +150,10 @@ priv fn serve_client(
         return
     }
     let _ = Mac.option(client, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, [1], 4)
+    // macOS can lose the reset of a client that is gone, which then keeps its worker for
+    // ever. SO_KEEPALIVE and TCP_KEEPALIVE: ask after 30 s of silence.
+    let _ = Mac.option(client, std.os.SOL_SOCKET, 8, [1], 4)
+    let _ = Mac.option(client, std.os.IPPROTO_TCP, 16, [30], 4)
 
     let peer = initial_peer
     let from_pool = peer >= 0
@@ -155,20 +161,31 @@ priv fn serve_client(
         peer = open_peer(vm, queue)
         if peer < 0 { let _ = Mac.close(client); return }
     }
-    let ok = wire.start(peer) && wire.started(peer)
-    if !ok && from_pool {
+    let size = wanted
+    let said = greet(peer, size)
+    if said == 0 && from_pool {
         let _ = Mac.close(peer)
         peer = open_peer(vm, queue)
-        if peer >= 0 { ok = wire.start(peer) && wire.started(peer) }
+        said = greet(peer, size)
     }
-    if !ok {
+    if said == 0 && peer >= 0 && size == wire.WIDE {
+        // The guest's program is older than WIDE.
+        let _ = Mac.close(peer)
+        peer = open_peer(vm, queue)
+        size = wire.PLAIN
+        said = greet(peer, size)
+    }
+    if said != size {
         let _ = Mac.close(client)
-        if peer >= 0 { let _ = Mac.close(peer) }
+        if said == wire.REFUSED { return_peer(peer, idle_w, cap_r, cap_w) } else if peer >= 0 { let _ = Mac.close(peer) }
         return
     }
-    if wire.relay(client, peer) {
+    if wire.relay(client, peer, size) {
         return_peer(peer, idle_w, cap_r, cap_w)
     } else {
         let _ = Mac.close(peer)
     }
 }
+
+/// The guest's answer: `size`, REFUSED, or 0 if it hung up.
+priv fn greet(peer: i32, size: u8) -> u8 needs { wire.Sockets } { if peer >= 0 && wire.start(peer, size) { wire.started(peer) } else { 0 } }
