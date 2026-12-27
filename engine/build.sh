@@ -31,10 +31,10 @@ if [[ ! -f musl/.alpine-3.25 ]]; then
 fi
 
 blood pkg fetch >/dev/null
-(cd guest && BLOOD_MUSL_SYSROOT="$PWD/../musl" blood build guest.main --target aarch64-unknown-linux-musl -o "$stage/init")
+(cd guest && BLOOD_MUSL_SYSROOT="$PWD/../musl" blood build guest.main --target aarch64-unknown-linux-musl --opt z --lto full -o "$stage/init")
 (cd "$stage" && echo init | cpio -o -H newc 2>/dev/null) > "$out/ramdisk"
 
-(cd host && blood build engine.main -o "$out/boxcrane-vm")
+(cd host && blood build engine.main --release --lto thin -o "$out/boxcrane-vm")
 codesign --sign - --force --entitlements host/engine.entitlements "$out/boxcrane-vm"
 codesign --verify "$out/boxcrane-vm"
 cp ubuntu/start "$out/ubuntu-start"
