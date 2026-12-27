@@ -1,0 +1,118 @@
+name: Release
+
+# Native Depot CI release workflow on Apple silicon (`depot-macos-15`).
+# Sync `HOMEBREW_TAP_DEPLOY_KEY` to Depot (`depot ci migrate secrets-and-vars`),
+# then remove `.github/workflows/release.yml`. Publishing the GitHub release
+# automatically triggers `.github/workflows/mcp.yml` for GitHub OIDC MCP
+# registry publication.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: An existing tag, such as v0.8.0
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: depot-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: depot-macos-15
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+
+      - name: Check the tag
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Tag '$TAG' is not vMAJOR.MINOR.PATCH." >&2
+            exit 1
+          fi
+          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+
+      - name: Check access to the tap
+        env:
+          DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+        run: |
+          [[ -n "$DEPLOY_KEY" ]] || { echo "HOMEBREW_TAP_DEPLOY_KEY is not set." >&2; exit 1; }
+          key="$RUNNER_TEMP/tap_deploy_key"
+          install -m 600 /dev/null "$key"
+          printf '%s\n' "$DEPLOY_KEY" > "$key"
+          echo "GIT_SSH_COMMAND=ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" >> "$GITHUB_ENV"
+          GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+            git ls-remote git@github.com:pzep1/homebrew-tap.git >/dev/null
+
+      - name: Install pinned Blood compiler and Linux linker
+        run: |
+          version="$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood)"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$version/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$version"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          brew install lld
+
+      - name: Check and test
+        run: |
+          blood pkg fetch
+          blood check
+          blood test
+          (cd engine && blood pkg fetch && blood check engine.main && blood check guest.main && blood check wire)
+
+      - name: Build
+        run: .github/build.sh "$VERSION" dist
+
+      - name: Check the archive
+        run: |
+          mkdir try && tar -xzf dist/boxcrane-darwin-arm64.tar.gz -C try
+          file try/boxcrane | tee /dev/stderr | grep -q 'Mach-O 64-bit.*arm64'
+          file try/boxcrane-vm | tee /dev/stderr | grep -q 'Mach-O 64-bit.*arm64'
+          codesign --verify try/boxcrane-vm
+          [[ -x try/bx && -f try/skills/boxcrane/SKILL.md ]]
+          [[ "$(try/boxcrane --version)" == "boxcrane $VERSION" ]]
+          try/boxcrane --help >/dev/null
+          try/boxcrane guide >/dev/null
+          try/boxcrane machine --help >/dev/null
+          try/bx --help >/dev/null
+
+      - name: Publish the release
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes dist/*
+            exit 0
+          fi
+          if ! gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx boxcrane-darwin-arm64.tar.gz; then
+            gh release upload "$TAG" dist/*
+          fi
+
+      - name: Update the Homebrew tap
+        run: |
+          latest="$(gh release view --json tagName --jq .tagName)"
+          if [[ "$latest" != "$TAG" ]]; then
+            echo "$latest is newer, so the tap stays on it."
+            exit 0
+          fi
+          gh release download "$TAG" --pattern 'boxcrane-darwin-arm64.tar.gz' --dir published
+          sha256="$(shasum -a 256 published/boxcrane-darwin-arm64.tar.gz | cut -d' ' -f1)"
+          git clone --depth 1 git@github.com:pzep1/homebrew-tap.git tap
+          .github/formula.sh "$VERSION" "$sha256" > tap/Formula/boxcrane.rb
+          cd tap
+          git add Formula/boxcrane.rb
+          if git diff --cached --quiet; then
+            echo "The tap is up to date."
+            exit 0
+          fi
+          git config user.name "depot-ci[bot]"
+          git config user.email "bot@depot.dev"
+          git commit -m "boxcrane $VERSION"
+          git push origin HEAD

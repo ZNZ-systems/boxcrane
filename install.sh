@@ -1,6 +1,6 @@
 #!/bin/sh
-# Installs the latest boxcrane release to ~/.local/bin, or to
-# $BOXCRANE_INSTALL_DIR.
+# Installs the latest boxcrane release (boxcrane, bx, boxcrane-vm, ramdisk,
+# ubuntu-start, and bundled agent skills) to ~/.local/bin, or $BOXCRANE_INSTALL_DIR.
 set -eu
 
 repo="pzep1/boxcrane"
@@ -23,16 +23,24 @@ curl -fsSL "$base/$archive.sha256" -o "$tmp/$archive.sha256" || fail "the checks
 
 mkdir -p "$tmp/out" "$runtime" "$dir"
 tar -xzf "$tmp/$archive" -C "$tmp/out"
-for file in boxcrane boxcrane-vm ramdisk ubuntu-start; do
+for file in boxcrane bx boxcrane-vm ramdisk ubuntu-start; do
   if [ -e "$tmp/out/$file" ]; then
     mv -f "$tmp/out/$file" "$runtime/$file"
   fi
 done
+if [ -d "$tmp/out/skills" ]; then
+  rm -rf "$runtime/skills"
+  mv "$tmp/out/skills" "$runtime/skills"
+fi
 ln -sf "$runtime/boxcrane" "$dir/boxcrane"
+if [ -x "$runtime/bx" ]; then
+  ln -sf "$runtime/bx" "$dir/bx"
+fi
 echo "Installed $("$dir/boxcrane" --version) to $dir"
 
 case ":$PATH:" in
   *":$dir:"*) ;;
-  *) echo "Add $dir to your PATH to run it by name." ;;
+  *) echo "Add $dir to your PATH to run boxcrane and bx by name." ;;
 esac
-command -v container >/dev/null 2>&1 || echo "Apple's container is not installed yet: brew install container. Until then, try: boxcrane --demo"
+command -v zstd >/dev/null 2>&1 || echo "Note: install zstd (brew install zstd) before running bx init."
+echo "Next: bx init && bx start dev  (or preview the dashboard with: boxcrane --demo)"
