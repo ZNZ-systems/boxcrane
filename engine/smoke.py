@@ -478,6 +478,27 @@ class Linux(unittest.TestCase):
                     rest.seek(0)
                     self.assertIn(b"engine: cannot write the output: No space left on device", rest.read())
 
+    def test_disk_is_saved_whatever_happens_to_output(self):
+        """The work of a command must not be lost because nobody can read what it says."""
+        n = 0
+        for program in (f"'{BOX}' vm", f"'{BOX}-vm' --vm"):
+            for closed in ("", "2>&-", ">&-", ">&- 2>&-", "<&- >&- 2>&-"):
+                with self.subTest(program=program, closed=closed):
+                    n += 1
+                    script = f"sh -c 'echo {n} >/root/n; echo out; echo err >&2; exit 3' {closed}"
+                    for name in ("--name lab", ""):
+                        p = subprocess.run(["/bin/bash", "-c", f"{program} {name} -- {script}"], stdin=subprocess.DEVNULL, capture_output=True, env=self.env, timeout=20)
+                        self.assertEqual((p.returncode, p.stdout, p.stderr), (3, b"" if ">&-" in closed.replace("2>&-", "") else b"out\n", b"" if "2>&-" in closed else b"err\n"))
+                    self.assertEqual(self.vm("--name", "lab", "--", "cat", "/root/n").stdout, b"%d\n" % n)
+        for stream, to in (("stdout", ""), ("stderr", " >&2")):
+            with self.subTest("a full disk", stream=stream), full_disk() as disk, open(disk + "/out", "wb") as f, tempfile.TemporaryFile() as rest:
+                out = {"stdout": rest, "stderr": rest, stream: f}
+                script = f"echo {stream} >/root/n; head -c 5000000 /dev/zero{to}; echo end >>/root/n; exit 3"
+                p = subprocess.run([BOX, "vm", "--name", "lab", "--", "sh", "-c", script], stdin=subprocess.DEVNULL, env=self.env, timeout=20, **out)
+                self.assertEqual(p.returncode, 125)
+                self.assertEqual(self.vm("--name", "lab", "--", "cat", "/root/n").stdout, b"%s\nend\n" % stream.encode())
+        self.vm("rm", "lab", "--yes")
+
     def test_publish_resilience(self):
         with socket.socket() as reserved:
             reserved.bind(("127.0.0.1", 0))
