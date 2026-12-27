@@ -1,0 +1,465 @@
+/// Always-on Mac mini / remote `bx` host support. Lets a MacBook drive remote
+/// Apple silicon workspaces over SSH or Tailscale using the same `bx` commands.
+namespace boxcrane
+
+@derive(std.Json)
+pub struct RemoteHost {
+    pub name: str
+    pub target: str
+    pub bx: str = ""
+    pub port: u64 = 0
+    pub identity: str = ""
+}
+
+@derive(std.Json)
+pub struct RemoteStore {
+    pub default: str = ""
+    pub hosts: Vec<RemoteHost> = []
+}
+
+pub fn remote_help() -> str {
+    "Usage: bx remote COMMAND\n\n  add NAME TARGET [--bx PATH] [--port N] [--identity FILE]   register a Mac mini or remote bx host\n  list [--json]                                               list configured remote hosts\n  rm NAME                                                     remove a remote host\n  default [NAME | --local]                                    show or set the default host\n\nUse `bx --host NAME ...` or `BX_HOST=NAME` to target a remote host for one command,\nor `bx --host local ...` to override a configured default remote.\n"
+}
+
+pub fn valid_remote_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 48 || name == "local" || name.byte(0) == '-' { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false }
+    }
+    true
+}
+
+pub fn valid_remote_target(target: str) -> bool {
+    if target.is_empty() || target.len() > 253 || target.byte(0) == '-' { return false }
+    for i in 0..target.len() {
+        let c = target.byte(i)
+        if c <= 32 || c >= 127 { return false }
+        if c == ';' || c == '&' || c == '|' || c == '$' || c == '`' || c == '\'' || c == '"' || c == '\\' || c == '(' || c == ')' || c == '<' || c == '>' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn valid_remote_path(path: str) -> bool {
+    if path.is_empty() { return false }
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == 0 || c == '\n' || c == '\r' { return false }
+    }
+    true
+}
+
+pub fn sh_quote(text: str) -> str {
+    "'${text.replace("'", "'\\''")}'"
+}
+
+pub fn remotes_path(home: str) -> str needs { std.sys.Fs } {
+    "${settings_folder(home)}/remotes.json"
+}
+
+pub fn load_remote_store(path: str) -> RemoteStore needs { std.sys.Fs } fails { Failure } {
+    if !(std.sys.Fs.exists(path) ?? false) { return RemoteStore {} }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => fail failed("cannot read $path"),
+        std.Malformed { .. } => fail failed("$path is not valid UTF-8"),
+    }
+    if text.trim().is_empty() { return RemoteStore {} }
+    std.json.decode<RemoteStore>(text) catch {
+        std.json.Bad { .. } => fail failed("cannot parse $path")
+    }
+}
+
+pub fn save_remote_store(path: str, store: RemoteStore) needs { std.sys.Fs } fails { Failure } {
+    let dir = std.path.parent(path) ?? ""
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { .. } => fail failed("cannot create $dir")
+        }
+    }
+    let compact = std.json.encode(store)
+    let out = std.bytes.Bytes.with_capacity(compact.len() * 2 + 64)
+    if (try std.json.format_pretty_into(compact, std.json.PrettyOptions {}, mut out)).is_err() {
+        out.clear()
+        out.push_str(compact)
+    }
+    out.push_byte('\n')
+    let next = "$path.new"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(next), .Truncate, 0o600) catch {
+        std.sys.IoError { .. } => fail failed("cannot write $next")
+    }
+    let wrote = try std.sys.Fs.write_all(fd, out.view_of())
+    std.sys.Fs.close_quiet(move fd)
+    if wrote is .Err(_) {
+        std.sys.Fs.remove(next) ?? ()
+        fail failed("cannot write $next")
+    }
+    std.sys.Fs.rename(next, path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.remove(next) ?? ()
+            fail failed("cannot save $path")
+        },
+    }
+}
+
+pub fn RemoteStore.find(store: RemoteStore, name: str) -> Option<RemoteHost> {
+    for h in store.hosts {
+        if h.name == name { return .Some(h.clone()) }
+    }
+    .None
+}
+
+pub fn RemoteStore.upsert(mut store: RemoteStore, host: RemoteHost) {
+    for i in 0..store.hosts.len() {
+        if store.hosts[i].name == host.name {
+            store.hosts[i] = host.clone()
+            return
+        }
+    }
+    store.hosts.push(host.clone())
+    store.hosts.sort_by { a, b => a.name.cmp(b.name) }
+}
+
+pub fn RemoteStore.remove(mut store: RemoteStore, name: str) -> bool {
+    let kept: Vec<RemoteHost> = []
+    let found = false
+    for h in store.hosts {
+        if h.name == name { found = true } else { kept.push(h.clone()) }
+    }
+    if found {
+        store.hosts = move kept
+        if store.default == name { store.default = "" }
+    }
+    found
+}
+
+/// Parses leading `--host NAME` / `--host=NAME` before the subcommand.
+/// Never strips `--host` appearing after a subcommand or `--`.
+pub fn split_host_flag(args: Vec<str>) -> (Option<str>, Vec<str>) fails { Failure } {
+    if args.is_empty() { return (.None, args.clone()) }
+    if args[0] == "--host" {
+        if args.len() < 2 || args[1].is_empty() { fail invalid("--host requires a remote name or \"local\"") }
+        return (.Some(args[1].clone()), args.slice(2, args.len()))
+    }
+    if args[0].starts_with("--host=") {
+        let val = args[0][7..args[0].len()].clone()
+        if val.is_empty() { fail invalid("--host requires a remote name or \"local\"") }
+        return (.Some(val), args.slice(1, args.len()))
+    }
+    (.None, args.clone())
+}
+
+/// Resolves which remote host (if any) should execute `cmd_args`.
+/// Precedence: explicit `--host` > `BX_HOST` env > persisted `store.default` > local.
+pub fn resolve_remote(explicit: Option<str>, env_host: str, store: RemoteStore, cmd_args: Vec<str>) -> Option<RemoteHost> fails { Failure } {
+    if cmd_args.is_empty() || cmd_args[0] == "remote" || cmd_args[0] == "-h" || cmd_args[0] == "--help" {
+        return .None
+    }
+    let chosen = if explicit is .Some(name) {
+        name.clone()
+    } else if !env_host.is_empty() {
+        env_host.clone()
+    } else {
+        store.default.clone()
+    }
+    if chosen.is_empty() || chosen == "local" { return .None }
+    if store.find(chosen) is .Some(host) { return .Some(host) }
+    if chosen.contains("@") && valid_remote_target(chosen) {
+        return .Some(RemoteHost { name: chosen.clone(), target: chosen })
+    }
+    fail invalid("unknown remote host \"$chosen\"", "Add it with: bx remote add $chosen user@host")
+}
+
+/// Handles `bx remote ...` subcommands against `store_path`.
+pub fn run_remote_cmd(args: Vec<str>, store_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    if args.is_empty() || args.len() == 1 && (args[0] == "-h" || args[0] == "--help") {
+        say(remote_help())?
+        return 0
+    }
+    let store = load_remote_store(store_path)?
+    match args[0] {
+        "list" => {
+            let json = args.len() == 2 && args[1] == "--json"
+            if args.len() > 2 || (args.len() == 2 && !json) {
+                fail invalid("usage: bx remote list [--json]")
+            }
+            if json {
+                say_json(store)?
+                return 0
+            }
+            if store.hosts.is_empty() {
+                say("No remote hosts configured. Add one with: bx remote add mini user@host\n")?
+                return 0
+            }
+            for h in store.hosts {
+                let mark = if h.name == store.default { "  (default)" } else { "" }
+                let extra = if h.port > 0 { "  port=${h.port}" } else { "" }
+                say("${h.name}  ${h.target}$extra$mark\n")?
+            }
+            0
+        },
+        "add" => {
+            if args.len() < 3 { fail invalid("usage: bx remote add NAME TARGET [--bx PATH] [--port N] [--identity FILE]") }
+            let name = args[1].clone()
+            let target = args[2].clone()
+            if !valid_remote_name(name) {
+                fail invalid("remote name must be 1–48 lowercase letters, numbers or hyphens (not \"local\")")
+            }
+            if !valid_remote_target(target) {
+                fail invalid("invalid SSH target \"$target\"")
+            }
+            let bx = ""
+            let port: u64 = 0
+            let identity = ""
+            let i: u64 = 3
+            while i < args.len() {
+                let flag = args[i].clone()
+                i += 1
+                if i >= args.len() { fail invalid("$flag requires a value") }
+                let val = args[i].clone()
+                i += 1
+                match flag {
+                    "--bx" => {
+                        if !valid_remote_path(val) { fail invalid("invalid --bx path") }
+                        bx = val
+                    },
+                    "--port" => {
+                        let p = std.num.parse_u64(val) ?? 0
+                        if p == 0 || p > 65535 { fail invalid("--port must be 1–65535") }
+                        port = p
+                    },
+                    "--identity" => {
+                        if !valid_remote_path(val) { fail invalid("invalid --identity path") }
+                        identity = val
+                    },
+                    _ => fail invalid("unknown option $flag", "See: bx remote --help"),
+                }
+            }
+            store.upsert(RemoteHost { name: name.clone(), target: target.clone(), bx, port, identity })
+            save_remote_store(store_path, store)?
+            say("Saved remote $name ($target).\n")?
+            0
+        },
+        "rm" => {
+            if args.len() != 2 { fail invalid("usage: bx remote rm NAME") }
+            if !store.remove(args[1]) { fail Failure { code: "not_found", message: "no remote named \"${args[1]}\"" } }
+            save_remote_store(store_path, store)?
+            say("Removed remote ${args[1]}.\n")?
+            0
+        },
+        "default" => {
+            if args.len() == 1 {
+                say("${if store.default.is_empty() { "local" } else { store.default.clone() }}\n")?
+                return 0
+            }
+            if args.len() != 2 { fail invalid("usage: bx remote default [NAME | --local]") }
+            if args[1] == "--local" || args[1] == "local" {
+                store.default = ""
+                save_remote_store(store_path, store)?
+                say("Default host set to local.\n")?
+                return 0
+            }
+            if store.find(args[1]).is_none() {
+                fail Failure { code: "not_found", message: "no remote named \"${args[1]}\"", hint: "Add it first with: bx remote add ${args[1]} user@host" }
+            }
+            store.default = args[1].clone()
+            save_remote_store(store_path, store)?
+            say("Default host set to ${args[1]}.\n")?
+            0
+        },
+        _ => fail invalid("unknown remote command \"${args[0]}\"", "See: bx remote --help"),
+    }
+}
+
+priv fn remote_control_dir() -> str needs { std.sys.Fs } fails { Failure } {
+    let uid = std.os.current_euid() ?? 0
+    let path = "/tmp/bx-remote-$uid"
+    std.sys.Fs.create_dir_mode(path, 448) ?? ()
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => fail failed("cannot open SSH control directory $path")
+    }
+    let info = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail failed("cannot inspect SSH control directory $path")
+        },
+    }
+    if info.kind != .Dir {
+        std.sys.Fs.close_quiet(move fd)
+        fail failed("$path is not a directory")
+    }
+    if (info.mode.to_u32() & 511) != 448 {
+        let mode_res = try std.sys.set_file_mode(fd, 448)
+        if mode_res is .Err(_) {
+            std.sys.Fs.close_quiet(move fd)
+            fail failed("cannot secure SSH control directory $path")
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    path
+}
+
+/// Shell preamble that locates `bx` (or `boxcrane machine`) on the remote host
+/// and defines `run_bx "$@"`.
+pub fn remote_bx_preamble(host: RemoteHost) -> str {
+    if !host.bx.is_empty() {
+        let q = sh_quote(host.bx)
+        return "export PATH=\"/opt/homebrew/bin:/usr/local/bin:$$HOME/.local/bin:$$PATH\"; BX=$q; run_bx() { case \"$$BX\" in */boxcrane) exec \"$$BX\" machine \"$$@\" ;; *) exec \"$$BX\" \"$$@\" ;; esac; }"
+    }
+    "export PATH=\"/opt/homebrew/bin:/usr/local/bin:$$HOME/.local/bin:$$PATH\"; BX=\"$$HOME/.local/bin/bx\"; [ -x \"$$BX\" ] || BX=\"$$(command -v bx || command -v boxcrane || true)\"; [ -n \"$$BX\" ] || { echo 'boxcrane: bx not found on remote host' >&2; exit 127; }; run_bx() { case \"$$BX\" in */boxcrane) exec \"$$BX\" machine \"$$@\" ;; *) exec \"$$BX\" \"$$@\" ;; esac; }"
+}
+
+priv fn remote_bx_call(host: RemoteHost) -> str {
+    if !host.bx.is_empty() {
+        let q = sh_quote(host.bx)
+        return "export PATH=\"/opt/homebrew/bin:/usr/local/bin:$$HOME/.local/bin:$$PATH\"; BX=$q; call_bx() { case \"$$BX\" in */boxcrane) \"$$BX\" machine \"$$@\" ;; *) \"$$BX\" \"$$@\" ;; esac; }"
+    }
+    "export PATH=\"/opt/homebrew/bin:/usr/local/bin:$$HOME/.local/bin:$$PATH\"; BX=\"$$HOME/.local/bin/bx\"; [ -x \"$$BX\" ] || BX=\"$$(command -v bx || command -v boxcrane || true)\"; [ -n \"$$BX\" ] || { echo 'boxcrane: bx not found on remote host' >&2; exit 127; }; call_bx() { case \"$$BX\" in */boxcrane) \"$$BX\" machine \"$$@\" ;; *) \"$$BX\" \"$$@\" ;; esac; }"
+}
+
+pub fn ssh_base_args(host: RemoteHost, ctl_dir: str, multiplex: bool, tty: bool) -> Vec<str> {
+    let out: Vec<str> = ["/usr/bin/ssh"]
+    if multiplex && !ctl_dir.is_empty() {
+        out.append_move(["-o", "ControlMaster=auto", "-o", "ControlPath=$ctl_dir/%C", "-o", "ControlPersist=60s"])
+    } else {
+        out.append_move(["-o", "ControlMaster=no", "-o", "ControlPath=none"])
+    }
+    out.append_move(["-o", "ServerAliveInterval=20", "-o", "ConnectTimeout=10"])
+    if host.port > 0 {
+        out.push("-p")
+        out.push("${host.port}")
+    }
+    if !host.identity.is_empty() {
+        out.append_move(["-i", host.identity.clone(), "-o", "IdentitiesOnly=yes"])
+    }
+    if tty { out.push("-tt") }
+    out
+}
+
+priv fn needs_tty(args: Vec<str>) -> bool {
+    if args.is_empty() { return false }
+    args[0] == "shell" || args[0] == "agent" || args[0] == "ssh"
+        || (args[0] == "ws" && args.len() > 1 && (args[1] == "shell" || args[1] == "agent"))
+}
+
+priv fn parse_forward_spec(spec: str) -> (u64, u64) fails { Failure } {
+    let parts = spec.split(":")
+    if parts.len() == 2 {
+        let local = std.num.parse_u64(parts[0]) ?? 0
+        let remote = std.num.parse_u64(parts[1]) ?? 0
+        if local > 0 && local <= 65535 && remote > 0 && remote <= 65535 {
+            return (local, remote)
+        }
+    }
+    fail invalid("use bx forward NAME HOST_PORT:GUEST_PORT")
+}
+
+priv fn valid_vm_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 48 || name.byte(0) == '-' { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') { return false }
+    }
+    true
+}
+
+const REMOTE_IMPORT_SCRIPT: str = """
+set -eu
+if test -e project || test -L project; then
+  echo 'A project already exists. Choose a fresh machine.' >&2
+  exit 1
+fi
+stage=$$(mktemp -d .import.XXXXXXXX)
+trap 'rm -rf -- "$$stage"' EXIT
+tar -xzf - --no-same-owner -C "$$stage"
+(
+  cd "$$stage"
+  git init -q -b main
+  git config user.email agent@localhost
+  git config user.name 'Boxcrane Agent'
+  git add -f --all
+  git commit --allow-empty -qm 'Imported snapshot'
+  git tag boxcrane-base
+)
+mv -Tn -- "$$stage" project
+test ! -d "$$stage"
+echo 'Imported HEAD into ~/project'
+"""
+
+const REMOTE_IMPORT_PIPE: str = """
+set -eo pipefail
+dir="$$1"
+shift
+/usr/bin/git -C "$$dir" archive --format=tar.gz -1 HEAD | "$$@"
+"""
+
+const REMOTE_FORWARD_SCRIPT: str = """
+set -euo pipefail
+local_port="$$1"
+remote_cmd="$$2"
+target="$$3"
+shift 3
+fifo=$$(mktemp -d /tmp/bx-rfwd.XXXXXXXX)
+pipe="$$fifo/out"
+mkfifo "$$pipe"
+bg_pid=""
+cleanup() {
+  if [ -n "$$bg_pid" ]; then kill "$$bg_pid" 2>/dev/null || true; wait "$$bg_pid" 2>/dev/null || true; fi
+  rm -rf "$$fifo"
+}
+trap cleanup EXIT INT TERM
+/usr/bin/ssh "$$@" "$$target" "$$remote_cmd" >"$$pipe" &
+bg_pid=$$!
+if ! IFS=' ' read -r tag sock <"$$pipe" || [ "$$tag" != "SOCK" ] || [ -z "$$sock" ]; then
+  wait "$$bg_pid" || true
+  echo 'boxcrane: could not establish remote port forward' >&2
+  exit 1
+fi
+/usr/bin/ssh "$$@" -N -o ExitOnForwardFailure=yes -L "127.0.0.1:$$local_port:$$sock" "$$target"
+"""
+
+/// Builds the full local argv to execute `args` on `host`.
+pub fn build_remote_argv(host: RemoteHost, args: Vec<str>, ctl_dir: str) -> Vec<str> fails { Failure } {
+    if args.is_empty() { fail invalid("missing remote command") }
+    let action = args[0].clone()
+    if action == "import" && args.len() == 3 {
+        let vm = args[1].clone()
+        let dir = args[2].clone()
+        if !valid_vm_name(vm) { fail invalid("supply a lowercase machine name") }
+        let remote_cmd = "${remote_bx_preamble(host)}; run_bx exec ${sh_quote(vm)} -- /bin/sh -c ${sh_quote(REMOTE_IMPORT_SCRIPT)}"
+        let out: Vec<str> = ["/bin/bash", "-c", REMOTE_IMPORT_PIPE.clone(), "boxcrane", dir]
+        out.append_move(ssh_base_args(host, ctl_dir, true, false))
+        out.push(host.target.clone())
+        out.push(move remote_cmd)
+        return out
+    }
+    if action == "forward" && args.len() == 3 {
+        let vm = args[1].clone()
+        if !valid_vm_name(vm) { fail invalid("supply a lowercase machine name") }
+        let (local_port, guest_port) = parse_forward_spec(args[2])?
+        let qvm = sh_quote(vm)
+        let remote_cmd = "${remote_bx_call(host)}; sock=$$(mktemp -u /tmp/bx-fwd-XXXXXX.sock); pid=''; cleanup() { [ -n \"$$pid\" ] && kill \"$$pid\" 2>/dev/null || true; rm -f \"$$sock\"; }; trap cleanup EXIT INT TERM; cfg=$$(call_bx config $qvm); /usr/bin/ssh -F \"$$cfg\" -o ControlMaster=no -o ControlPath=none -o ExitOnForwardFailure=yes -N -L \"$$sock:127.0.0.1:$guest_port\" $qvm & pid=$$!; for _ in $$(seq 1 150); do [ -S \"$$sock\" ] && break; kill -0 \"$$pid\" 2>/dev/null || exit 1; sleep 0.02; done; [ -S \"$$sock\" ] || exit 1; printf 'SOCK %s\\n' \"$$sock\"; wait \"$$pid\""
+        let out: Vec<str> = ["/bin/bash", "-c", REMOTE_FORWARD_SCRIPT.clone(), "boxcrane", "$local_port", move remote_cmd, host.target.clone()]
+        let ssh_opts = ssh_base_args(host, "", false, false)
+        for i in 1..ssh_opts.len() { out.push(ssh_opts[i].clone()) }
+        return out
+    }
+    let tty = needs_tty(args)
+    let quoted: Vec<str> = []
+    for a in args { quoted.push(sh_quote(a)) }
+    let remote_cmd = "${remote_bx_preamble(host)}; run_bx ${std.text.join(quoted, " ")}"
+    let out = ssh_base_args(host, ctl_dir, true, tty)
+    out.push(host.target.clone())
+    out.push(move remote_cmd)
+    out
+}
+
+pub fn exec_remote(host: RemoteHost, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.ProcSys } fails { Failure } {
+    let ctl = remote_control_dir()?
+    let argv = build_remote_argv(host, args, ctl)?
+    let program = argv[0].clone()
+    let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_DFL)
+    let _ = try std.sys.exec_replace(program, argv, std.sys.Env.snapshot())
+    fail failed("cannot start $program to reach remote host ${host.name}")
+}
