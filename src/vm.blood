@@ -45,6 +45,64 @@ pub fn machine_help() -> str {
     "Usage: boxcrane machine [--host NAME|local] COMMAND\n\n  init [OPTIONS]      download Ubuntu base image, set up ~/.ssh/config.d/boxcrane & skills\n  start NAME [--cpus N] [--memory MiB] [--docker|--no-docker]   boot Ubuntu in the background\n  list [--json]       show workspaces on this Mac\n  ps [--json]         show workspaces in container table format (instant)\n  status [--json]     show live CPU, memory, and disk usage across workspaces\n  import NAME DIR     copy Git HEAD into ~/project, without history\n  run NAME -- CMD     run a command in ~/project\n  shell NAME          open or reattach a persistent tmux shell\n  agent NAME          start or reattach Codex in ~/project (tmux)\n  diff NAME           export a Git patch against the imported snapshot\n  forward NAME H:G    tunnel localhost port H to Linux port G\n  ssh NAME            open a Linux shell\n  exec NAME -- CMD    run a command and return its exit code\n  config NAME         print the OpenSSH config path for ssh -F and scp -F\n  ssh-config          refresh ~/.ssh/config.d/boxcrane (Host bx-*)\n  fork FROM TO        clone the disk, including any saved credentials\n  stop NAME           shut down, keeping the disk\n  rm NAME --yes       delete a stopped machine\n  ws COMMAND          manage isolated multi-agent workspaces inside one VM\n  remote COMMAND      manage remote Mac mini / always-on bx hosts\n\nSettings persist. Default: 4 CPUs, 8192 MiB, 64 GiB sparse disk, NAT.\n"
 }
 
+/// The arguments of `bx ps` or `bx status` when they are about this Mac. boxcrane answers
+/// those itself. `.None` for everything else, also for help and for another Mac.
+pub fn local_fleet_args(args: Vec<str>, env_host: str, store_path: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let .Ok(split) = try split_host_flag(args) else { return .None }
+    let (host, rest) = split
+    if rest.is_empty() || rest[0] != "ps" && rest[0] != "status" || rest.contains("-h") || rest.contains("--help") { return .None }
+    let .Ok(store) = try load_remote_store(store_path) else { return .None }
+    if (try resolve_remote(host, env_host, store, rest)) is .Ok(found) && found.is_none() { .Some(rest) } else { .None }
+}
+
+/// The failure as someone reads it who typed `boxcrane machine`. Messages name `bx`.
+pub fn long_form(f: Failure) -> Failure {
+    let out = f.clone()
+    for before in [": ", "use "] {
+        out.message = out.message.replace("${before}bx ", "${before}boxcrane machine ")
+        out.hint = out.hint.replace("${before}bx ", "${before}boxcrane machine ")
+    }
+    out
+}
+
+/// How many letters to add, drop, change or swap with the next to get from `a` to `b`.
+priv fn edits(a: str, b: str) -> u64 {
+    let width = b.len() + 1
+    let cost = Vec.filled<u64>((a.len() + 1) * width, 0)
+    for i in 0..(a.len() + 1) {
+        for j in 0..width {
+            if i == 0 || j == 0 { cost[i * width + j] = i + j; continue }
+            let differs: u64 = if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 }
+            let least = cost[(i - 1) * width + j - 1] + differs
+            if cost[(i - 1) * width + j] + 1 < least { least = cost[(i - 1) * width + j] + 1 }
+            if cost[i * width + j - 1] + 1 < least { least = cost[i * width + j - 1] + 1 }
+            if i > 1 && j > 1 && a.byte(i - 1) == b.byte(j - 2) && a.byte(i - 2) == b.byte(j - 1) && cost[(i - 2) * width + j - 2] + 1 < least {
+                least = cost[(i - 2) * width + j - 2] + 1
+            }
+            cost[i * width + j] = least
+        }
+    }
+    cost[a.len() * width + b.len()]
+}
+
+/// The command that someone probably meant, or "".
+priv fn closest(typed: str, known: Vec<str>) -> str {
+    match typed {
+        "ls" => return "list",
+        "remove" | "delete" => return "rm",
+        "clone" => return "fork",
+        _ => (),
+    }
+    if typed.len() > 20 { return "" }
+    let best = ""
+    let least = typed.len() / 3 + 1
+    for word in known {
+        let n = edits(typed, word)
+        if n < least { least = n; best = word.clone() }
+    }
+    best
+}
+
 pub fn machine_command_help(cmd: str, bx_mode: bool) -> Option<str> {
     let p = if bx_mode { "bx" } else { "boxcrane machine" }
     match cmd {
@@ -63,6 +121,10 @@ pub fn machine_command_help(cmd: str, bx_mode: bool) -> Option<str> {
         "fork" => .Some("Usage: $p fork FROM TO\n\nClone workspace FROM into a new workspace TO via APFS copy-on-write.\n"),
         "stop" => .Some("Usage: $p stop NAME\n\nCleanly shut down workspace NAME while keeping its disk.\n"),
         "rm" => .Some("Usage: $p rm NAME --yes\n\nDelete stopped workspace NAME and its disk.\n"),
+        "ps" => .Some("Usage: $p ps [--json]\n\nShow the workspaces as a table, with image, address and ports.\n"),
+        "status" => .Some("Usage: $p status [--json]\n\nShow the CPU, memory and disk that the workspaces use now.\n"),
+        "ws" => .Some(ws_help().replace("bx ws", "$p ws")),
+        "remote" => .Some(remote_help().replace("bx remote", "$p remote").replace("`bx --host", "`$p --host")),
         _ => .None,
     }
 }
@@ -83,25 +145,25 @@ pub fn validate_machine_args(cmd_args: Vec<str>, bx_mode: bool) -> Option<str> f
         }
         return .Some(if bx_mode { machine_help().replace("boxcrane machine", "bx") } else { machine_help() })
     }
-    if first == "--version" || first == "-v" || first == "-V" {
+    if first == "version" || first == "--version" || first == "-v" || first == "-V" {
         return .Some("boxcrane $VERSION\n")
     }
+    // Add new commands here, or they are refused as unknown.
     let known: Vec<str> = [
         "init", "start", "list", "import", "run", "shell", "agent", "diff",
         "forward", "ssh", "exec", "config", "ssh-config", "fork", "stop", "rm",
         "ws", "remote", "ps", "status",
     ]
     if !known.contains(first) {
-        fail invalid("unknown command \"$first\"", "See: $prog --help")
+        let meant = closest(first, known)
+        fail invalid("unknown command \"$first\"", if meant.is_empty() { "See: $prog --help" } else { "Did you mean: $prog $meant" })
     }
-    // `init`, `ws`, and `remote` handle their own subcommand help.
-    if first == "init" || first == "ws" || first == "remote" {
-        return .None
-    }
-    // Per-command `--help` / `-h` (for exec/run, only before `--`).
+    // `init` handles its own help.
+    if first == "init" { return .None }
+    // Per-command `--help` / `-h`. After `--` it belongs to the guest command.
     for j in 1..cmd_args.len() {
         let a = cmd_args[j].clone()
-        if (first == "exec" || first == "run") && a == "--" { break }
+        if a == "--" { break }
         if a == "-h" || a == "--help" {
             if machine_command_help(first, bx_mode) is .Some(h) { return .Some(h) }
         }
@@ -114,6 +176,15 @@ pub fn validate_machine_args(cmd_args: Vec<str>, bx_mode: bool) -> Option<str> f
         if cmd_args.len() < 4 || sep < 2 || sep + 1 >= cmd_args.len() {
             fail invalid("usage: $prog $first NAME -- COMMAND")
         }
+    }
+    let needed: u64 = match first {
+        "list" | "ps" | "status" | "ssh-config" | "ws" | "remote" => 0,
+        "import" | "fork" | "forward" => 2,
+        _ => 1,
+    }
+    if cmd_args.len() <= needed || first == "list" && cmd_args.len() > 1 && (cmd_args.len() > 2 || cmd_args[1] != "--json") {
+        let help = machine_command_help(first, bx_mode) ?? ""
+        fail invalid(help.split("\n")[0].replace("Usage:", "usage:"))
     }
     .None
 }

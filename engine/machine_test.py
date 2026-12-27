@@ -100,6 +100,25 @@ class Workspace(unittest.TestCase):
         m("rm", "dev", "--yes")
         self.assertEqual(m("list"), b"")
 
+    def test_messages(self):
+        folder = self.home / "Library/Application Support/boxcrane/machines/dev"
+        folder.mkdir(parents=True, mode=0o700)
+        (folder / "root.img").write_bytes(b"not started here")
+
+        def says(code, message, *args):
+            for name, env in (("bx", {**self.env, "BOXCRANE_BX": "1"}), ("boxcrane machine", self.env)):
+                p = subprocess.run([BOX, "machine", *args], capture_output=True, env=env, timeout=10)
+                self.assertEqual((p.returncode, p.stderr.decode()), (code, message.replace("BX", name) + "\n"))
+
+        says(125, "engine: dev is stopped. Run BX start dev", "exec", "dev", "--", "true")
+        says(125, "engine: use BX rm dev --yes to delete dev and its disk", "rm", "dev")
+        says(125, "engine: no machine named nope", "stop", "nope")
+        says(125, 'engine: "Dev" is not a machine name. Use 1–48 lowercase letters, numbers or hyphens', "stop", "Dev")
+        says(125, "engine: use BX fork FROM TO, with a new lowercase name for TO", "fork", "dev", "Copy")
+        says(2, 'boxcrane: unknown command "strat"\nDid you mean: BX start', "strat", "dev")
+        says(2, "boxcrane: usage: BX stop NAME", "stop")
+        says(2, 'boxcrane: unknown ws command "bogus"\nSee: BX ws --help', "ws", "bogus")
+
     def test_network_address(self):
         m = self.machine
         small = ("--cpus", "1", "--memory", "512")
@@ -176,16 +195,30 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        with subprocess.Popen([BOX, "machine", "forward", "dev", f"{port}:{guest_port}"], env=self.env) as p:
+        with subprocess.Popen([BOX, "machine", "forward", "dev", f"{port}:{guest_port}"], env=self.env,
+                              stderr=subprocess.PIPE) as p:
+            silent = threading.Timer(10, p.kill)
+            silent.start()
             try:
+                self.assertEqual(p.stderr.readline().decode(),
+                                 f"Forwarding 127.0.0.1:{port} to port {guest_port} in dev. Press Ctrl-C to stop.\n")
+                silent.cancel()
+                socket.create_connection(("127.0.0.1", port), timeout=5).close()  # it is really open
                 yield port
             finally:
+                silent.cancel()
                 p.terminate()
                 p.wait(timeout=5)
 
     def test_forward(self):
         self.machine("start", "dev", "--memory", "2048")
         self.machine("forward", "dev", "8000:65536", code=125)
+        # A port in use is no success, so there must be no such line.
+        with socket.create_server(("127.0.0.1", 0)) as taken:
+            p = subprocess.run([BOX, "machine", "forward", "dev", f"{taken.getsockname()[1]}:8888"],
+                               env=self.env, capture_output=True, timeout=10)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertNotIn(b"Forwarding", p.stderr)
         self.guest("tmux", "new", "-d", "echo hello > index.html && python3 -m http.server 8888 --bind 127.0.0.1")
         with self.forward(8888) as port:
             for _ in range(50):
