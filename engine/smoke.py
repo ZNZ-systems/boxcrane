@@ -1,5 +1,6 @@
 """Real Apple silicon integration tests. All VM state is under a temporary HOME."""
 import concurrent.futures
+import contextlib
 import ctypes
 import fcntl
 import hashlib
@@ -58,6 +59,37 @@ def tcp_options(pid):
             if (type_, family) == (socket.SOCK_STREAM, socket.AF_INET):
                 found[struct.unpack_from("!H", info, 264)[0]] = struct.unpack_from("H", info, 188)[0]
     return found
+
+
+def read_slowly(command, stream, **kw):
+    """Runs a command whose stdout or stderr is a non-blocking pipe, as ssh and Node leave it
+    behind for all who share it. Reads slowly at first and returns the exit code and all data."""
+    reader, writer = os.pipe()
+    fcntl.fcntl(writer, fcntl.F_SETFL, os.O_NONBLOCK)
+    out = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, stream: writer}
+    with subprocess.Popen(command, **out, **kw) as p, open(reader, "rb", buffering=0) as pipe:
+        os.close(writer)
+        time.sleep(.3)
+        data = b""
+        while part := pipe.read(4096):
+            data += part
+            if len(data) < 300000:
+                time.sleep(.001)
+        return p.wait(timeout=10), data
+
+
+@contextlib.contextmanager
+def full_disk():
+    """A folder on a disk of its own with room for less than 2 MB."""
+    with tempfile.TemporaryDirectory() as folder:
+        image, disk = folder + "/image.dmg", folder + "/disk"
+        os.mkdir(disk)
+        subprocess.run(["/usr/bin/hdiutil", "create", "-quiet", "-size", "2m", "-fs", "HFS+", "-volname", "full", image], check=True)
+        subprocess.run(["/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", disk, image], check=True)
+        try:
+            yield disk
+        finally:
+            subprocess.run(["/usr/bin/hdiutil", "detach", "-quiet", "-force", disk], check=True)
 
 
 def send_buffers(pid):
@@ -430,6 +462,21 @@ class Linux(unittest.TestCase):
         self.assertEqual(p3.wait(timeout=5), 141)
         self.assertEqual(self.vm("--name", "pipecheck", "--", "cat", "/root/n").stdout, b"safe\n")
         self.vm("rm", "pipecheck", "--yes")
+
+    def test_all_output_arrives(self):
+        """Or the command fails and says why. Output must never be cut without a word."""
+        lines = b"".join(b"%d\n" % i for i in range(1, 200001))
+        for stream, to in (("stdout", ""), ("stderr", " >&2")):
+            with self.subTest("a full pipe that does not block", stream=stream):
+                code, data = read_slowly([BOX, "vm", "--", "sh", "-c", "seq 1 200000" + to], stream, stdin=subprocess.DEVNULL, env=self.env)
+                self.assertEqual((code, len(data), data == lines), (0, len(lines), True))
+            with self.subTest("a full disk", stream=stream), full_disk() as disk, open(disk + "/out", "wb") as f, tempfile.TemporaryFile() as rest:
+                out = {"stdout": rest, "stderr": rest, stream: f}
+                p = subprocess.run([BOX, "vm", "--", "sh", "-c", "head -c 5000000 /dev/zero" + to], stdin=subprocess.DEVNULL, env=self.env, timeout=20, **out)
+                self.assertEqual(p.returncode, 125)
+                if stream == "stdout":
+                    rest.seek(0)
+                    self.assertIn(b"engine: cannot write the output: No space left on device", rest.read())
 
     def test_publish_resilience(self):
         with socket.socket() as reserved:
