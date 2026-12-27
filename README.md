@@ -2,9 +2,9 @@
 
 # boxcrane
 
-**Linux development environments for Apple silicon Macs.**
+**Linux workspaces and container tools for Apple silicon Macs, written 100% in [Blood](https://github.com/anomalyco/blood).**
 
-[Website](https://pzep1.github.io/boxcrane/) · [Set up Ubuntu](engine/workspaces.md) · [Agent skills](engine/workspaces.md#install-agent-skills) · [Reproduce the benchmark](benchmarks/git-pnpm/README.md) · [Container dashboard](#install)
+[Website](https://pzep1.github.io/boxcrane/) · [Set up Ubuntu](engine/workspaces.md) · [Agent skills](engine/workspaces.md#install-agent-skills) · [Benchmarks](benchmarks/git-pnpm/README.md) · [Install](#install)
 
 </div>
 
@@ -37,7 +37,7 @@ Warm timings are medians of seven runs of [NullVoxPopuli’s benchmark](https://
 
 Keep your editor on the Mac and give each agent an Ubuntu workspace. Fork a running workspace to try another approach, then review the changes as a Git patch.
 
-**[Build the workspace preview from source](engine/workspaces.md)** to get the `bx` commands below. The Homebrew release below ships the container dashboard.
+Run the [setup guide](engine/workspaces.md) once to build the signed Blood VM host, 16 KB Linux kernel, and 64 GiB sparse Ubuntu disk and install `bx` (`boxcrane machine`):
 
 ```sh
 # From a Git checkout on the Mac, after starting dev in the setup guide
@@ -52,15 +52,41 @@ Run `engine/install-skills.sh` from this repository to [install the Boxcrane ski
 
 > Run this repo’s tests in a fresh Ubuntu workspace. Fix the failure there and show me the patch. Leave my Mac checkout untouched.
 
-Boxcrane boots Linux through Apple’s Virtualization framework. You can also [open a disposable Alpine shell](engine/README.md).
+Boxcrane boots Linux directly through Apple’s Virtualization framework with a Blood host (`boxcrane-vm`) and Blood Linux PID 1 (`ramdisk`), with zero background daemons when stopped. You can also [open a disposable Alpine shell](engine/README.md) with `boxcrane vm`.
+
+## 100% Blood
+
+Everything in this repository — the CLI, live TUI, the Yard, Compose runner, MCP server, Virtualization host, Linux PID 1 init, and static site generator — is written in [Blood](https://github.com/anomalyco/blood).
+
+Measured head-to-head on an M6 against the previous Go `0.7.0` release:
+
+| Metric | Go 0.7.0 | Blood 0.8.0 | Change |
+| --- | ---: | ---: | ---: |
+| Binary size | 9.46 MB | **3.51 MB** | **2.7× smaller** |
+| CLI cold start (`--version` / `--help`, 25-run median) | 3.25 ms | **1.63–1.65 ms** | **2.0× faster** |
+| MCP server RSS (idle → after 60 calls) | 12.61 → 15.02 MB | **2.97 → 3.27 MB** | **4.2–4.6× less RAM** |
+| MCP 60 JSON-RPC calls (`ping` + `tools/list`) | 2.25 ms | **0.79 ms** | **2.8× faster** |
+| Live TUI `--demo` RSS (120×36 PTY) | 15.47 MB | **6.75 MB** | **2.3× less RAM** |
+| The Yard `yard --demo` RSS (12 fps) | 20.11 MB | **7.22 MB** | **2.8× less RAM** |
 
 ## Install
 
-The released terminal app for Apple's [`container`](https://github.com/apple/container) shows live containers, runs [Docker Compose files](#run-your-compose-files) and gives [coding agents](#give-your-agent-a-computer) throwaway sandboxes.
+The same Blood binary runs `machine` (Ubuntu workspaces), `vm` (Alpine VMs), and the terminal app for Apple's [`container`](https://github.com/apple/container) — live containers, [Docker Compose](#run-your-compose-files), `events`, and [throwaway agent sandboxes](#give-your-agent-a-computer).
 
 [![CI](https://github.com/pzep1/boxcrane/actions/workflows/ci.yml/badge.svg)](https://github.com/pzep1/boxcrane/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/pzep1/boxcrane?color=3fb950)](https://github.com/pzep1/boxcrane/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+Build from `main` on Apple silicon with [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23):
+
+```sh
+git clone https://github.com/pzep1/boxcrane.git && cd boxcrane
+blood pkg fetch && blood build --release -o boxcrane
+```
+
+For Ubuntu workspaces (`bx`), follow [engine/workspaces.md](engine/workspaces.md) (`engine/agents.sh && engine/install-agents.sh`).
+
+Or install the latest tagged release via Homebrew (`v0.7.0` is the prior Go release; `v0.8.0` switches Homebrew and GitHub Releases to the Blood binary + signed `boxcrane-vm`):
 
 ```sh
 brew install pzep1/tap/boxcrane
@@ -74,7 +100,7 @@ curl -fsSL https://raw.githubusercontent.com/pzep1/boxcrane/main/install.sh | sh
 
 **To look around first, run `boxcrane --demo`** (or `blood run -- --demo` from source). It uses made-up containers, so you can press anything.
 
-For real containers you need an Apple silicon Mac and Apple's `container`, which Homebrew installs along with boxcrane. Start its services once with `container system start`, then run `boxcrane`.
+The container dashboard, Compose, and `sandbox` commands use Apple's `container`, which Homebrew installs alongside boxcrane (`container system start` once, then `boxcrane`). `boxcrane vm` and `boxcrane machine` (`bx`) do not need Apple's `container` or Docker Desktop.
 
 <details>
 <summary>Coming from lazycontainer?</summary>

@@ -9,7 +9,7 @@ Keep the agent and its login on the Mac. Run project tools, edits, builds and te
 
 ## Choose a workspace
 
-- On the Mac, run `bx list --json`. If needed use `$HOME/.local/bin/bx`. If missing, follow the [workspace setup](https://github.com/pzep1/boxcrane/blob/main/engine/workspaces.md) when setup is requested. The Homebrew dashboard has a different CLI.
+- On the Mac, run `bx list --json`. If needed use `$HOME/.local/bin/bx` (or `boxcrane machine` if built directly). If missing, follow the [workspace setup](https://github.com/pzep1/boxcrane/blob/main/engine/workspaces.md) when setup is requested.
 - For a named workspace, start it only if stopped. Inspect `bx run NAME -- git status --short --branch` and the project before editing. Preserve existing changes. An import is a snapshot, so the Mac and guest can diverge.
 - For a new task, check `git status --short` and `git rev-parse HEAD` in the source repo. Import takes committed HEAD only, including tracked secrets. It omits local edits, history, remotes, submodule contents and export-ignored files. Git LFS may leave pointers. If the task needs missing files, resolve that before proceeding. Never auto-commit or stash the user's work.
 - Pick an unused name (1–48 lowercase letters, digits or hyphens, no leading hyphen). Replace `task-1` below throughout. Run on the Mac from the source repository. Add `--docker` to start if required.
