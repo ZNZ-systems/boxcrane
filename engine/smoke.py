@@ -47,6 +47,19 @@ def add_dead_blocks(disk, size):
         os.fsync(fd)
 
 
+def tcp_options(pid):
+    """The SO_ options of a process's TCP sockets, by the port of the client."""
+    lib, fds, info = ctypes.CDLL(None), (ctypes.c_int32 * 2048)(), ctypes.create_string_buffer(792)
+    n = lib.proc_pidinfo(pid, 1, ctypes.c_uint64(0), fds, ctypes.sizeof(fds)) // 8  # PROC_PIDLISTFDS
+    found = {}
+    for fd, kind in zip(fds[0:2 * n:2], fds[1:2 * n:2]):
+        if kind == 2 and lib.proc_pidfdinfo(pid, fd, 3, info, 792) == 792:  # a socket, PROC_PIDFDSOCKETINFO
+            type_, _, family = struct.unpack_from("3i", info, 176)
+            if (type_, family) == (socket.SOCK_STREAM, socket.AF_INET):
+                found[struct.unpack_from("!H", info, 264)[0]] = struct.unpack_from("H", info, 188)[0]
+    return found
+
+
 def send_buffers(pid):
     """The sizes that macOS gives the send buffers of a process's Unix stream sockets."""
     lib, fds, info = ctypes.CDLL(None), (ctypes.c_int32 * 2048)(), ctypes.create_string_buffer(792)
@@ -315,6 +328,20 @@ class Linux(unittest.TestCase):
         self.assertEqual(set(self.pipes(alone / "boxcrane")) - {ours}, {8192})
         (alone / "libboxcrane.dylib").write_bytes(b"not a library\n" * 5000)
         self.assertEqual(set(self.pipes(alone / "boxcrane")) - {ours}, {8192})
+
+    def test_publish_asks_silent_clients(self):
+        # macOS can lose the reset of a client. Without keepalive it holds a worker for ever.
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            port = reserved.getsockname()[1]
+        p = self.start("--publish", f"{port}:8000", "--", "sh", "-c",
+                       "nc -lk -p 8000 -e cat & until grep -q ':1F40 ' /proc/net/tcp*; do sleep .02; done; echo ready; wait",
+                       stdout=subprocess.PIPE)
+        self.assertEqual(p.stdout.readline(), b"ready\n")
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+            s.sendall(b"x")
+            self.assertEqual(s.recv(1), b"x")
+            self.assertTrue(tcp_options(p.pid)[s.getsockname()[1]] & socket.SO_KEEPALIVE)
 
     def test_publish_small_writes(self):
         # A server that writes each reply in two pieces must be as fast as one that writes it
