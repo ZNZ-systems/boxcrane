@@ -118,7 +118,9 @@ test "a snapshot never replaces an image" {
 
 @target(os: "macos")
 test "the home folder is protected whatever it is called" {
-    provide { std.sys.Host, Account.Live("/tmp") } {
+    let acct = Shared.new_mutex<AccountCache>(AccountCache {})
+    defer Shared.release_mutex(move acct)
+    provide { std.sys.Host, Account.Live("/tmp", acct.share()) } {
         for path in ["/", "/Users", "/tmp", "/private"] { assert protected(path) }
         assert protected(Account.home())
         assert !protected("/usr/bin")
@@ -155,4 +157,59 @@ test "endless output stays small and keeps both ends" {
 test "one line" {
     assert one_line("  a \n\t b  ", 10) == "a b"
     assert one_line("äbcdef", 3) == "äbc"
+}
+
+test "overdue sandboxes are pruned in one batched delete" {
+    let items: Vec<FakeContainer> = [web()]
+    for name in ["ovd-1", "ovd-2", "ovd-3", "ovd-4", "ovd-5"] {
+        let late = FakeContainer { name: name.clone() }
+        late.labels.insert(LABEL_SANDBOX.clone(), "true")
+        late.labels.insert(LABEL_EXPIRES.clone(), "1969-12-31T23:00:00Z")
+        items.push(move late)
+    }
+    let w = world(World { containers: items })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        assert [c.name.clone() for c in list()?] == ["web"]
+    }
+    w.with_mutex { mut x =>
+        assert x.called("delete") == 1
+        assert x.called("delete --force ovd-1 ovd-2 ovd-3 ovd-4 ovd-5") == 1
+    }
+}
+
+test "delete_sandboxes and delete_named_sandboxes batch into one delete call" {
+    let w = world(World { containers: [web()] })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        for name in ["s1", "s2", "s3", "s4"] { create_sandbox(SandboxRequest { name: name.clone() }, "me")? }
+        create_sandbox(SandboxRequest { name: "other" }, "you")?
+    }
+    w.with_mutex { mut x => x.calls.clear() }
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        // Refuses mixed non-sandbox before issuing any delete.
+        assert (try delete_named_sandboxes(["s1", "web"])) is .Err(f) && f.code == "not_a_sandbox"
+        assert (try delete_named_sandboxes(["s1", "missing"])) is .Err(f) && f.code == "not_found"
+    }
+    w.with_mutex { mut x => assert x.called("delete") == 0 }
+    w.with_mutex { mut x => x.calls.clear() }
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        // Explicit multi-name delete deduplicates and batches into 1 list + 1 delete.
+        delete_named_sandboxes(["s1", "s2", "s1"])?
+        assert [c.name.clone() for c in sandboxes()?] == ["other", "s3", "s4"]
+    }
+    w.with_mutex { mut x =>
+        assert x.called("delete") == 1
+        assert x.called("delete --force s1 s2") == 1
+        x.calls.clear()
+    }
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        // delete_sandboxes batches all matching sandboxes into 1 list + 1 delete.
+        assert delete_sandboxes("me")? == ["s3", "s4"]
+        assert [c.name.clone() for c in sandboxes()?] == ["other"]
+    }
+    w.with_mutex { mut x =>
+        assert x.called("delete") == 1
+        assert x.called("delete --force s3 s4") == 1
+    }
 }
