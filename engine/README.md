@@ -34,7 +34,8 @@ bcvm=./engine/out/boxcrane
 - Each invocation boots a new VM. A name saves filesystem changes, including package installs, across boots. RAM, processes, `/tmp`, shares and networking settings last one boot.
 - Each boot works on an APFS clone. The guest flushes and remounts the root disk read-only before the host atomically replaces the saved image. **A nonzero guest exit still saves changes.** Killing the host before that point keeps the previous disk. A stale working copy is discarded on the next boot of that name.
 - Before that, the guest gives blocks of deleted files back to the Mac, so the sparse image can shrink.
-- The host locks the named directory for the session. Cloning refuses to overwrite another disk. Saved disks live in `~/Library/Application Support/boxcrane/vms/NAME/root.img`.
+- If Linux crashes or reboots, the VM ends at once with exit code 125 and one line that says why. A named disk then keeps its previous contents. A power-off from inside Linux ends the VM too.
+- The host locks the named directory for the session. A boot waits for clones in progress. Cloning refuses to overwrite another disk. Saved disks live in `~/Library/Application Support/boxcrane/vms/NAME/root.img`.
 - A shell gets a Linux PTY and the initial terminal dimensions. Ctrl-C interrupts the foreground Linux job. With an explicit command, stdout, stderr and exit status pass through separately. Use `-i` for binary stdin.
 
 ## Run a project locally
@@ -49,6 +50,8 @@ After installing Python in the example above, run this from a project directory 
 Open <http://127.0.0.1:8080> on the Mac. The guest sees the folder read-only at `/workspace`. Only share files you want the guest and the server to read. Boxcrane refuses your whole home directory and its parents. No Mac folder is shared by default.
 
 `--publish` binds IPv4 loopback on the Mac and connects to guest loopback through a virtio socket. It works offline. One TCP mapping, eight simultaneous clients and a two-minute idle timeout are supported. A separate `--net` switch enables NAT and DHCP for that boot. Treat a networked guest as having access to your network.
+
+macOS has 253 addresses for the VMs of all apps and lends each for an hour. So `--net` runs one after another share one MAC address and with that one IP address, and parallel runs use the lowest free `.net-N` slot in `~/Library/Application Support/boxcrane/vms`.
 
 ## Check the engine
 

@@ -1,0 +1,80 @@
+namespace boxcrane
+
+test "parse_sha256sums parses standard and binary-mode manifests and ignores bad rows" {
+    let k_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let u_hash = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
+    let text = "# comment\n$k_hash  kernel\n$u_hash *./ubuntu.img.zst\nshort  ignored\nzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  badhex\n"
+    let m = parse_sha256sums(text)
+    assert m.lookup("kernel") == .Some(k_hash)
+    assert m.lookup("ubuntu.img.zst") == .Some(u_hash.lower())
+    assert m.lookup("ignored").is_none()
+    assert m.lookup("badhex").is_none()
+}
+
+test "ensure_ssh_include_text prepends Include above Host * and stays idempotent" {
+    let (s1, c1) = ensure_ssh_include_text("")
+    assert c1 && s1 == "Include config.d/boxcrane\n"
+
+    let existing = "Host *\n  AddKeysToAgent yes\n"
+    let (s2, c2) = ensure_ssh_include_text(existing)
+    assert c2 && s2.starts_with("Include config.d/boxcrane\n\nHost *\n")
+
+    let (s3, c3) = ensure_ssh_include_text(s2)
+    assert !c3 && s3 == s2
+
+    let (s4, c4) = ensure_ssh_include_text("Include config.d/*\nHost foo\n")
+    assert !c4
+}
+
+test "sync_ssh_config generates Host bx-* entries with 0600 permissions and preserves user config" {
+    provide { std.sys.Host } {
+        let home = "/tmp/boxcrane-init-ssh-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all("$home/.ssh")?
+        std.sys.Fs.make_dir_all("$home/Library/Application Support/boxcrane/machines/dev")?
+        std.sys.Fs.make_dir_all("$home/Library/Application Support/boxcrane/machines/agent2")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+
+        std.sys.write_text("$home/.ssh/config", "Host *\n  ServerAliveInterval 60\n")?
+        std.sys.write_text("$home/Library/Application Support/boxcrane/machines/dev/ssh_config", "Host dev\n  HostName 127.0.0.1\n  Port 55123\n  User agent\n")?
+        std.sys.write_text("$home/Library/Application Support/boxcrane/machines/agent2/ssh_config", "Host agent2\n  HostName 127.0.0.1\n  Port 55124\n  User agent\n")?
+
+        let target = sync_ssh_config(home)?
+        assert target == "$home/.ssh/config.d/boxcrane"
+        let box_cfg = std.sys.Fs.read_text(target)?
+        assert box_cfg.contains("Host bx-dev\n  HostName 127.0.0.1\n  Port 55123")
+        assert box_cfg.contains("Host bx-agent2\n  HostName 127.0.0.1\n  Port 55124")
+        assert (std.sys.Fs.stat(target)?.mode.to_u32() & 511) == 0o600
+
+        let main_cfg = std.sys.Fs.read_text("$home/.ssh/config")?
+        assert main_cfg.starts_with("Include config.d/boxcrane\n\nHost *\n")
+        assert (std.sys.Fs.stat("$home/.ssh/config")?.mode.to_u32() & 511) == 0o600
+
+        // Running again is idempotent
+        let _ = sync_ssh_config(home)?
+        assert std.sys.Fs.read_text("$home/.ssh/config")? == main_cfg
+    }
+}
+
+test "install_agent_skills installs Claude Code and Codex skills and refuses to clobber custom files" {
+    provide { std.sys.Host } {
+        let home = "/tmp/boxcrane-init-skills-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        let bin_dir = "$home/libexec"
+        std.sys.Fs.make_dir_all("$bin_dir/skills/boxcrane")?
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+
+        std.sys.write_text("$bin_dir/skills/boxcrane/SKILL.md", "# Custom test skill\n")?
+        let dirs = install_agent_skills(home, bin_dir, false)?
+        assert dirs.len() == 2
+        assert std.sys.Fs.read_text("$home/.claude/skills/boxcrane/SKILL.md")? == "# Custom test skill\n"
+        assert std.sys.Fs.read_text("$home/.agents/skills/boxcrane/SKILL.md")? == "# Custom test skill\n"
+
+        // Re-running with identical content succeeds
+        let _ = install_agent_skills(home, bin_dir, false)?
+
+        // Modifying one file blocks without --force, succeeds with --force
+        std.sys.write_text("$home/.claude/skills/boxcrane/SKILL.md", "# User edited\n")?
+        assert (try install_agent_skills(home, bin_dir, false)).is_err()
+        let _ = install_agent_skills(home, bin_dir, true)?
+        assert std.sys.Fs.read_text("$home/.claude/skills/boxcrane/SKILL.md")? == "# Custom test skill\n"
+    }
+}

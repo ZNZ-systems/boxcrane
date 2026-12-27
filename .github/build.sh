@@ -31,6 +31,17 @@ engine/build.sh
 cp engine/out/boxcrane-vm engine/out/ramdisk engine/out/ubuntu-start "$stage/"
 codesign --verify "$stage/boxcrane-vm"
 
+cat >"$stage/bx" <<'SCRIPT'
+#!/bin/sh
+export BOXCRANE_BX=1
+dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
+exec "$dir/boxcrane" machine "$@"
+SCRIPT
+chmod 755 "$stage/bx"
+
+mkdir -p "$stage/skills/boxcrane"
+cp skills/boxcrane/SKILL.md "$stage/skills/boxcrane/SKILL.md"
+
 cp LICENSE README.md "$stage/"
-tar -czf "$out/$name" -C "$stage" boxcrane boxcrane-vm ramdisk ubuntu-start LICENSE README.md
+tar -czf "$out/$name" -C "$stage" boxcrane bx boxcrane-vm ramdisk ubuntu-start skills LICENSE README.md
 (cd "$out" && shasum -a 256 "$name" > "$name.sha256")

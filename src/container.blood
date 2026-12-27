@@ -1,5 +1,5 @@
-/// Reaching Apple's `container` command line. Everything boxcrane knows and does
-/// goes through the service `Cli`, so a test can answer in its place.
+/// Reaching Boxcrane's native Blood VM engine. Everything boxcrane knows and
+/// does goes through the service `Cli`, so tests and demo mode can answer in its place.
 namespace boxcrane
 
 /// A failure a program can act on: a stable code, what happened, what to do.
@@ -34,7 +34,12 @@ pub fn Failure.exit(f: Failure) -> u8 {
 
 /// Whether whoever is waiting for the answer has given up: Ctrl-C, or an agent
 /// that cancelled its call.
-pub shareable service Halt default Halt.Never { fn asked() -> bool; }
+pub shareable service Halt default Halt.Never {
+    fn asked() -> bool;
+    /// Whether even clean-up has to end now, because whoever stops this process will
+    /// not wait any longer.
+    fn over() -> bool { false }
+}
 
 pub layer Halt.Never: Halt { fn asked() -> bool { false } }
 
@@ -54,6 +59,8 @@ pub struct Slip {
 pub struct Desk {
     pub last: u64 = 0
     pub slips: Vec<Slip> = []
+    /// When clean-up has to end too, on the monotonic clock.
+    pub over_at: u64 = std.u64.MAX
 }
 
 pub fn Desk.open(mut d: Desk, move slip: Slip) -> u64 {
@@ -68,8 +75,12 @@ pub fn Desk.halted(d: Desk, seq: u64) -> bool {
     true
 }
 
-pub layer Halt.On(move desk: Shared<Mutex<Desk>>, seq: u64): Halt {
+pub layer Halt.On(move desk: Shared<Mutex<Desk>>, seq: u64): Halt needs { std.sys.Clock } {
     fn asked() -> bool { desk.with_mutex { mut d => d.halted(seq) } }
+    fn over() -> bool {
+        let at = desk.with_mutex { mut d => d.over_at }
+        at != std.u64.MAX && std.sys.Clock.now() >= at
+    }
 }
 
 /// What a command reads.
@@ -89,7 +100,7 @@ pub struct Call {
     pub keep: u64 = 64_000_000
     /// 0 means as long as it takes.
     pub timeout_ms: u64 = 0
-    /// Clean-up. It runs to its end even when nobody waits any more.
+    /// Clean-up. It runs on when nobody waits any more, until `Halt.over`.
     pub finish: bool = false
 }
 
@@ -104,7 +115,7 @@ pub struct Ran {
     pub halted: bool = false
 }
 
-pub shareable service Cli default Cli.Live {
+pub shareable service Cli {
     /// Runs it, looking at `halted` now and then.
     fn start(call: Call, halted: () -> bool) -> Ran fails { Failure };
     /// Runs it and hands over whole lines of both streams as they come. Answers the
@@ -114,7 +125,7 @@ pub shareable service Cli default Cli.Live {
 
 /// Runs one command for as long as somebody waits for it.
 pub fn Cli.run(call: Call) -> Ran needs { Cli, Halt } fails { Failure } {
-    Cli.start(call, { => Halt.asked() })?
+    Cli.start(call, { => if call.finish { Halt.over() } else { Halt.asked() } })?
 }
 
 /// Output of which only the start and the end are kept, however much there is.
@@ -241,7 +252,7 @@ priv enum Ended { Itself, TimedOut, Halted }
 
 /// Follows a child until it ends, its time is up, or nobody waits any more.
 priv fn follow(mut child: std.sys.IoChild, call: Call, mut out: Clip, mut err: Clip, halted: () -> bool) -> Ended needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let limit = if call.timeout_ms == 0 { std.u64.MAX } else { std.sys.Clock.now() + call.timeout_ms * 1_000_000 }
+    let limit = if call.timeout_ms == 0 { std.u64.MAX } else { std.sys.Clock.now().saturating_add(call.timeout_ms.saturating_mul(1_000_000)) }
     let in_bytes: [u8] = match call.input { .Text { text } => text, _ => b"" }
     let in_open = call.input is .Text(_)
     let in_pos: u64 = 0
@@ -253,12 +264,12 @@ priv fn follow(mut child: std.sys.IoChild, call: Call, mut out: Clip, mut err: C
     let out_open = !call.pass
     let err_open = !call.pass
     loop {
-        if !call.finish && halted() { return .Halted }
+        if halted() { return .Halted }
         let now = std.sys.Clock.now()
         if now >= limit { return .TimedOut }
         if in_open {
             while in_pos < in_bytes.len {
-                if !call.finish && halted() { return .Halted }
+                if halted() { return .Halted }
                 if std.sys.Clock.now() >= limit { return .TimedOut }
                 let wrote: Option<u64> = try {
                     .Some(child.write_some(in_bytes[in_pos..in_bytes.len])?)
@@ -315,8 +326,10 @@ priv fn exit_code(exit: std.sys.Exit) -> i64 {
     }
 }
 
-priv fn launch(call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let command = std.sys.command("container")
+/// Runs an arbitrary executable (`boxcrane-vm` or `/usr/bin/ssh`), bounded by
+/// timeout and cancellation.
+pub fn run_program(program: str, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
     command.args = call.args.clone()
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
         stdin: match call.input { .Nothing => .Null, .Text { .. } => .Pipe, .Ours => .Inherit },
@@ -397,8 +410,8 @@ pub fn Cutter.finish(mut l: Cutter) {
     }
 }
 
-priv fn pour(args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64 needs { std.sys.Process } fails { std.sys.IoError } {
-    let command = std.sys.command("container")
+pub fn stream_program(program: str, args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
     command.args = args.clone()
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true })?
     let chunk = std.bytes.Bytes.new()
@@ -431,23 +444,17 @@ priv fn pour(args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64
     exit_code(child.wait()?)
 }
 
-priv fn unusable(kind: std.sys.IoKind) -> Failure {
-    if kind is .NotFound {
-        Failure { code: "cli_missing", message: "Apple's container CLI is not installed", hint: "Install it with: brew install container" }
-    } else { failed("the container CLI could not be run") }
-}
-
-pub layer Cli.Live: Cli needs { std.sys.Process, std.sys.Clock } {
+pub layer Cli.Live(home: str): Cli needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     fn start(call: Call, halted: () -> bool) -> Ran fails { Failure } {
-        launch(call, halted) catch { std.sys.IoError { kind, .. } => fail unusable(kind) }
+        native_cli_start(home, call, halted)?
     }
     fn stream(args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64 fails { Failure } {
-        pour(args, lines, halted) catch { std.sys.IoError { kind, .. } => fail unusable(kind) }
+        native_cli_stream(home, args, lines, halted)?
     }
 }
 
-/// Turns the CLI's own complaint into a failure with a stable code. It nests
-/// causes inside causes; the first line names the problem.
+/// Turns an engine error into a failure with a stable code. It nests causes
+/// inside causes; the first line names the problem.
 pub fn complaint(text: str) -> Failure {
     let bytes: [u8] = text
     let found = std.bytes.find(bytes, 0, bytes.len, b"Error: ")
@@ -458,13 +465,13 @@ pub fn complaint(text: str) -> Failure {
     }
     let line_end = std.bytes.find_byte(bytes, start, bytes.len, '\n')
     let first = text[start..line_end].trim()
-    let message = if first.is_empty() { "the container CLI failed" } else { first.clone() }
+    let message = if first.is_empty() { "the VM engine command failed" } else { first.clone() }
     let lower = message.lower()
-    if lower.contains("container system start") || lower.contains("xpc connection error") || lower.contains("apiserver is not running") {
+    if lower.contains("xpc connection error") || lower.contains("apiserver is not running") {
         return Failure {
             code: "services_stopped",
-            message: "The container services are not running",
-            hint: "Start them with: container system start",
+            message: "The VM runtime is not running",
+            hint: "Start a workspace with: bx start dev",
         }
     }
     if lower.contains("not found") || lower.contains("no such") { return Failure { code: "not_found", message } }
@@ -475,13 +482,22 @@ pub fn complaint(text: str) -> Failure {
 pub fn ask(call: Call) -> Ran needs { Cli, Halt } fails { Failure } {
     let ran = Cli.run(call)?
     if ran.halted { fail Failure { code: "failed", message: "cancelled" } }
-    if ran.timed_out { fail Failure { code: "timeout", message: "timed out" } }
+    if ran.timed_out {
+        fail Failure {
+            code: "timeout", message: "container ${call.args[0]} did not finish within ${duration(call.timeout_ms)}",
+            hint: "If everything is this slow, look at: container system status",
+        }
+    }
     if ran.code != 0 { fail complaint(ran.err) }
     ran
 }
 
 /// For questions that Apple's CLI answers at once.
 pub const QUICK_MS: u64 = 30_000
+/// For work on what is already here: a big file, or a program that is slow to stop.
+pub const WORK_MS: u64 = 600_000
+/// For what may download or save a whole image.
+pub const IMAGE_MS: u64 = 1_800_000
 
 /// Asks the CLI something it answers in JSON.
 pub fn ask_json<T: std.Json>(move args: Vec<str>) -> T needs { Cli, Halt } fails { Failure } {

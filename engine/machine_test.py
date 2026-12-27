@@ -1,4 +1,6 @@
 """Run after agents.sh on Apple silicon. No access to the user's VM store."""
+import concurrent.futures
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -7,6 +9,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import urllib.request
@@ -78,6 +81,42 @@ class Workspace(unittest.TestCase):
         m("rm", "dev", "--yes")
         self.assertEqual(m("list"), b"")
 
+    def test_network_address(self):
+        m = self.machine
+        small = ("--cpus", "1", "--memory", "512")
+
+        def address(name):
+            show = "cat /sys/class/net/eth0/address; ip -4 -o addr show eth0 | awk '{print $4}'"
+            return self.guest("sh", "-c", show, name=name).decode().split()
+
+        # Every new MAC takes one of macOS's 253 addresses for an hour.
+        m("start", "dev", *small)
+        first = address("dev")
+        self.assertEqual(len(first), 2, "no network address, see /var/db/dhcpd_leases")
+        self.assertEqual(int(first[0][:2], 16) & 3, 2, "want a locally administered unicast MAC")
+        m("fork", "dev", "copy")
+        m("start", "copy", *small)
+        for mine, other in zip(first, address("copy")):
+            self.assertNotEqual(mine, other)
+
+        # Requests of this size cannot leave, as if macOS did not answer. The
+        # script is on the disk, so this also covers disks with an old one.
+        self.guest("sudo", "sed", "-i", r"s#^exec#ip link set eth0 mtu 100\nexec#", "/opt/boxcrane/network")
+        m("stop", "dev")
+        m("stop", "copy")
+        p = subprocess.run([BOX, "machine", "start", "dev"], capture_output=True, env=self.env, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout, b"dev is ready.\n")
+        self.assertEqual(p.stderr.count(b"\n"), 1, p.stderr)
+        self.assertIn(b"no network address", p.stderr)
+        self.assertEqual(address("dev"), first[:1])
+        self.guest("sudo", "ip", "link", "set", "eth0", "mtu", "1500")
+        for _ in range(150):
+            if len(address("dev")) == 2:
+                break
+            time.sleep(.1)
+        self.assertEqual(address("dev"), first)
+
     def test_agent_roundtrip(self):
         m = self.machine
         m("start", "dev", "--memory", "3072")
@@ -137,6 +176,49 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
         with self.assertRaises(OSError):
             with socket.create_connection(("127.0.0.1", port), timeout=1):
                 pass
+
+    def test_waits_for_others_to_let_go(self):
+        m = self.machine
+        folder = self.home / "Library/Application Support/boxcrane/machines/dev"
+        folder.mkdir(parents=True, mode=0o700)
+        subprocess.run(["/bin/cp", "-c", BOX.with_name("ubuntu.img"), folder / "root.img"], check=True)
+
+        def held(path, how, seconds, *args, **kw):
+            """Runs a command while this process keeps a lock for a while."""
+            fd = os.open(path, os.O_RDONLY)
+            fcntl.flock(fd, how | fcntl.LOCK_NB)
+            timer = threading.Timer(seconds, os.close, [fd])
+            timer.start()
+            started = time.monotonic()
+            try:
+                m(*args, **kw)
+                return time.monotonic() - started
+            finally:
+                timer.join()
+
+        def forks(names):
+            with concurrent.futures.ThreadPoolExecutor(10) as pool:
+                list(pool.map(lambda name: m("fork", "dev", name), names))
+
+        # Several copies of a stopped disk may be made at once, but never while
+        # someone owns it. Removing it waits for the copies.
+        forks([f"stopped-{i}" for i in range(10)])
+        self.assertLess(held(folder, fcntl.LOCK_EX, 2, "start", "dev", code=125), 1)
+        copy = folder.with_name("stopped-0")
+        self.assertGreater(held(copy, fcntl.LOCK_SH, .5, "rm", "stopped-0", "--yes"), .4)
+        self.assertFalse((copy / "root.img").exists())
+
+        # Apple's VM process keeps the disk locked for a moment after a stop.
+        self.assertGreater(held(folder / "root.img", fcntl.LOCK_EX, .5, "start", "dev",
+                                "--cpus", "1", "--memory", "512"), .4)
+        self.assertEqual(self.guest("echo", "up"), b"up\n")
+
+        # A machine that is shutting down has no SSH server, but is not stopped yet.
+        with concurrent.futures.ThreadPoolExecutor(1) as pool:
+            stop = pool.submit(m, "stop", "dev")
+            for i in range(5):
+                forks([f"stopping-{i}-{j}" for j in range(3)])
+            stop.result()
 
     def test_large_repo_import_and_diff(self):
         m = self.machine
@@ -222,6 +304,39 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
         self.guest("true", code=125)
         m("start", "dev")
         self.assertEqual(self.guest("echo", "recovered"), b"recovered\n")
+
+    def test_guest_panic(self):
+        # macOS restarts a guest that panicked and tells nobody. Everyone must notice.
+        m = self.machine
+        m("start", "dev", "--cpus", "1", "--memory", "512")
+        self.guest("sh", "-c", "echo saved > work; sync")
+        waiting = subprocess.Popen([BOX, "machine", "exec", "dev", "--", "sleep", "60"], env=self.env,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(waiting.kill)
+        # Output on the console, even our own announcement, is not a crash.
+        self.guest("sudo", "sh", "-c", "echo 'boxcrane: boot' >/dev/hvc0; head -c 300000 /dev/zero | tr '\\0' R >/dev/hvc0")
+        time.sleep(.3)
+        self.assertIsNone(waiting.poll())
+        t0 = time.monotonic()
+        self.guest("sudo", "sh", "-c", """echo 2 >/proc/sys/vm/panic_on_oom
+            cd /sys/fs/cgroup; echo +memory >cgroup.subtree_control; mkdir small
+            echo 4M >small/memory.max; echo $$ >small/cgroup.procs; tail /dev/zero""", code=255)
+        self.assertEqual(waiting.wait(timeout=5), 255)
+        self.assertLess(time.monotonic() - t0, 5)
+        for _ in range(50):
+            if b"stopped" in m("list"):
+                break
+            time.sleep(.02)
+        self.assertIn(b"dev  stopped", m("list"))
+        for action in (["stop", "dev"], ["exec", "dev", "--", "true"]):
+            p = subprocess.run([BOX, "machine", *action], env=self.env, capture_output=True, timeout=10)
+            self.assertEqual(p.returncode, 125)
+            self.assertIn(b"dev is stopped. Linux crashed: Out of memory", p.stderr)
+        log = (self.home / "Library/Application Support/boxcrane/machines/dev/boot.log").read_text()
+        self.assertIn("Kernel panic - not syncing: Out of memory", log)
+        m("start", "dev")
+        self.assertEqual(self.guest("cat", "work"), b"saved\n")
+        m("stop", "dev")
 
     def test_constrained_machine(self):
         m = self.machine

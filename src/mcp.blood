@@ -6,10 +6,22 @@ namespace boxcrane
 /// only that version sends several messages as one.
 const VERSIONS: [str; 3] = ["2025-11-25", "2025-06-18", "2024-11-05"]
 
-const INSTRUCTIONS: str = "Tools for Apple containers on this Mac. Each container is its own lightweight Linux VM.\n\nUse a sandbox to run code you do not want on the Mac: sandbox_run for one command, or sandbox_create followed by sandbox_exec for several. Mount the project folder to work on real files. Sandboxes delete themselves when they expire; delete them earlier with sandbox_delete when you are done.\n\nAfter starting something, call container_wait instead of sleeping. When a container misbehaves, call container_diagnose first.\n\nA command that exits non-zero is a normal result: read exitCode, stdout and stderr. Errors carry a code and usually a hint.\n\nThe person at this Mac can see every sandbox and the commands you ran by opening boxcrane."
+const INSTRUCTIONS: str = "Tools for Boxcrane native Linux VMs and workspaces on Apple silicon (direct Virtualization.framework, zero external container CLI).\n\nUse a sandbox to run code away from the Mac: sandbox_run for one command, or sandbox_create followed by sandbox_exec for several. Sandboxes delete themselves when they expire; delete them earlier with sandbox_delete when you are done.\n\nAfter starting something, call container_wait instead of sleeping. When a workspace misbehaves, call container_diagnose first.\n\nA command that exits non-zero is a normal result: read exitCode, stdout and stderr. Errors carry a code and usually a hint.\n\nThe person at this Mac can see every workspace and sandbox by opening boxcrane."
 
-/// Maximum number of concurrent MCP tool-call worker tasks.
-const MAX_MCP_WORKERS: u64 = 8
+/// Calls run in two lanes, so that slow ones never hold up quick questions. Whatever
+/// changes something is in the long one, where calls start in the order they came.
+const QUICK: u64 = 0
+const LONG: u64 = 1
+/// How many calls of each lane run at once. A Mac allows a process 256 open files by
+/// default. With 32 long calls the worst mix measured still works with 200; with 64,
+/// calls fail for want of files.
+const LANES: [u64; 2] = [8, 32]
+
+/// How long clean-up may take after a stop signal. MCP clients kill a server that is
+/// still there after 2 seconds, and then nobody would end its child processes.
+const CLEAN_UP_NS: u64 = 1_500_000_000
+/// How long after that a call may take to notice.
+const GIVE_UP_NS: u64 = 300_000_000
 
 pub struct Offer {
     pub version: str
@@ -178,15 +190,23 @@ priv struct McpJob {
     owner: str
 }
 
-/// Bounded FIFO job queue shared between the reader loop and at most
-/// `MAX_MCP_WORKERS` concurrent worker tasks.
-priv struct McpQueue {
+/// Calls that wait for their turn, and how many workers take from them.
+priv struct Lane {
     pending: std.VecDeque<McpJob>
     active: u64 = 0
+}
+
+/// Bounded job queues shared between the reader loop and the worker tasks.
+priv struct McpQueue {
+    lanes: Vec<Lane>
     next_worker: u64 = 0
     finished: Vec<u64> = []
     closed: bool = false
+    /// The reader waits for the last worker.
+    ended: bool = false
 }
+
+priv fn McpQueue.busy(q: McpQueue) -> bool { q.lanes[QUICK].active + q.lanes[LONG].active > 0 }
 
 /// O(1) swap-remove of a completed or skipped slip from `Desk.slips`.
 priv fn remove_slip(mut d: Desk, seq: u64) {
@@ -239,23 +259,20 @@ priv fn answer_job(desk: Shared<Mutex<Desk>>, move job: McpJob)
     }
 }
 
-/// Drains queued tool calls until the queue is empty or closed, then exits
-/// so idle periods hold zero blocked worker tasks.
-priv fn run_worker(move queue: Shared<Mutex<McpQueue>>, move desk: Shared<Mutex<Desk>>, wid: u64)
-    needs { Cli, Wire, std.sys.Clock, std.sys.Random, std.sys.Fs, Account, Journal, Reach, std.tasks.Tasks } {
+/// Drains the queued tool calls of one lane until it is empty or closed, then
+/// exits so idle periods hold zero blocked worker tasks.
+priv fn run_worker(move queue: Shared<Mutex<McpQueue>>, move desk: Shared<Mutex<Desk>>, lane: u64, wid: u64)
+    needs { Lines, Cli, Wire, std.sys.Clock, std.sys.Random, std.sys.Fs, Account, Journal, Reach, std.tasks.Tasks } {
+    let last = false
     loop {
         let next: Option<McpJob> = queue.with_mutex { mut q =>
-            if q.closed {
-                q.active -= 1
+            let job: Option<McpJob> = if q.closed { .None } else { q.lanes[lane].pending.pop_front() }
+            if job.is_none() {
+                q.lanes[lane].active -= 1
                 q.finished.push(wid)
-                .None
-            } else if q.pending.pop_front() is .Some(job) {
-                .Some(move job)
-            } else {
-                q.active -= 1
-                q.finished.push(wid)
-                .None
+                last = q.ended && !q.busy()
             }
+            job
         }
         let .Some(job) = next else { break }
         let skipped = desk.with_mutex { mut d =>
@@ -269,6 +286,7 @@ priv fn run_worker(move queue: Shared<Mutex<McpQueue>>, move desk: Shared<Mutex<
         if skipped { continue }
         answer_job(desk, move job)
     }
+    if last { Lines.wake() }
     Shared.release_mutex(move queue)
     Shared.release_mutex(move desk)
 }
@@ -281,20 +299,29 @@ pub enum LineEvent { Line(str), Eof, Stop }
 
 /// Where lines come from. Waits without polling, and ends when there is no more
 /// input or somebody asked the process to stop.
-pub service Lines { fn next() -> LineEvent; }
+pub shareable service Lines {
+    fn next() -> LineEvent;
+    /// After the end of the input: waits until `wake` is called or somebody asks the
+    /// process to stop, and says whether it was the latter.
+    fn stop_asked() -> bool;
+    fn wake();
+}
 
-/// Answers messages until the input ends. Tool calls run on a bounded worker
-/// pool so long commands do not block quick questions and bursts cannot spawn
+/// Ends the process, whatever its tasks are doing.
+pub shareable service Quit { fn now(); }
+
+/// Answers messages until the input ends. Tool calls run on bounded worker
+/// pools so long commands do not block quick questions and bursts cannot spawn
 /// unbounded OS threads.
 pub fn serve(offer: Offer)
-    needs { Lines, Cli, Wire, std.sys.Clock, std.sys.Random, std.sys.Fs, Account, Journal, Reach, std.tasks.Tasks } {
+    needs { Lines, Quit, Cli, Wire, std.sys.Clock, std.sys.Random, std.sys.Fs, Account, Journal, Reach, std.tasks.Tasks } {
     let offered = offer.tools()
     let listed = describe(offered)
-    let allowed: Set<str> = Set.new()
-    for t in offered { let _ = allowed.insert(t.name.clone()) }
+    let lane_of: Map<str, u64> = Map.new()
+    for t in offered { lane_of.insert(t.name.clone(), if t.quick { QUICK } else { LONG }) }
     let owner = offer.owner.clone()
     let desk = Shared.new_mutex<Desk>(Desk {})
-    let queue = Shared.new_mutex<McpQueue>(McpQueue { pending: std.VecDeque.new<McpJob>() })
+    let queue = Shared.new_mutex<McpQueue>(McpQueue { lanes: [Lane { pending: std.VecDeque.new<McpJob>() }, Lane { pending: std.VecDeque.new<McpJob>() }] })
     scope {
         let workers: Vec<Worker> = Vec.new_linear<Worker>()
         let stopped = false
@@ -330,16 +357,16 @@ pub fn serve(offer: Offer)
                 "tools/call" => {
                     let name = move message.call_name
                     let arguments = move message.call_arguments
-                    if !allowed.contains(name) {
+                    let .Some(lane) = lane_of.lookup(name) else {
                         refuse(message.id, -32602, "unknown tool \"$name\"")
                         continue
                     }
                     let seq = desk.with_mutex { mut d => d.open(Slip { seq: 0, id: message.id.clone() }) }
                     let job = McpJob { seq, id: move message.id, name: move name, arguments: move arguments, owner: owner.clone() }
                     let spawn_id: Option<u64> = queue.with_mutex { mut q =>
-                        q.pending.push_back(move job)
-                        if q.active < MAX_MCP_WORKERS {
-                            q.active += 1
+                        q.lanes[lane].pending.push_back(move job)
+                        if q.lanes[lane].active < LANES[lane] {
+                            q.lanes[lane].active += 1
                             q.next_worker += 1
                             .Some(q.next_worker)
                         } else {
@@ -348,7 +375,7 @@ pub fn serve(offer: Offer)
                     }
                     if spawn_id is .Some(wid) {
                         reap(queue, mut workers)
-                        let task = fork { run_worker(queue.share(), desk.share(), wid) }
+                        let task = fork { run_worker(queue.share(), desk.share(), lane, wid) }
                         workers.push_linear(Worker { id: wid, task: move task })
                     }
                 },
@@ -356,13 +383,26 @@ pub fn serve(offer: Offer)
             }
         }
         // On a shutdown signal, drop queued work and halt in-flight workers.
-        // On a clean EOF (such as piped one-shot requests), drain accepted work.
+        // On a clean EOF (such as piped one-shot requests), drain accepted work,
+        // unless a signal comes meanwhile.
+        queue.with_mutex { mut q => q.ended = true }
+        while !stopped && queue.with_mutex({ mut q => q.busy() }) { stopped = Lines.stop_asked() }
         if stopped {
+            let over_at = std.sys.Clock.now() + CLEAN_UP_NS
             queue.with_mutex { mut q =>
                 q.closed = true
-                q.pending.clear()
+                for lane in mut q.lanes { lane.pending.clear() }
             }
-            desk.with_mutex { mut d => for s in mut d.slips { s.halted = true } }
+            desk.with_mutex { mut d =>
+                d.over_at = over_at
+                for s in mut d.slips { s.halted = true }
+            }
+            // A call can be stuck where no flag reaches it, such as writing to a client
+            // that no longer reads. By then no child process is left.
+            while queue.with_mutex({ mut q => q.busy() }) && std.sys.Clock.now() < over_at + GIVE_UP_NS {
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            if queue.with_mutex({ mut q => q.busy() }) { Quit.now() }
         }
         workers.drain_with { move w => finish(move w) }
     }

@@ -1,0 +1,191 @@
+/// One slow or hung call must not hold up the others, or the end of the server.
+namespace boxcrane
+
+/// A client that does more than send lines. `@calls WHAT N` waits until the CLI was
+/// asked for something that often, `@answers N` for answers, `@free` lets stuck
+/// commands go on, `@eof` ends the input, and `@stop` is a stop signal.
+priv struct Play {
+    left: Vec<str> = []
+    woken: bool = false
+    quit: bool = false
+}
+
+layer Lines.Played(move play: Shared<Mutex<Play>>, move sent: Shared<Mutex<Vec<str>>>, move world: Shared<Mutex<World>>): Lines {
+    fn next() -> LineEvent {
+        loop {
+            let line = play.with_mutex { mut p => (try p.left.remove(0)).ok() } ?? "@eof"
+            if !line.starts_with("@") { break .Line(line) }
+            if line == "@eof" { break .Eof }
+            if line == "@stop" { break .Stop }
+            if line == "@free" { world.with_mutex { mut w => w.stuck.clear() } }
+            let words = line.split(" ")
+            let many = std.num.parse_u64(words[words.len() - 1]) ?? 0
+            for _ in 0..5000u64 {
+                let enough = if words[0] == "@calls" { world.with_mutex { mut w => w.called(line[7..line.len() - words[words.len() - 1].len() - 1]) >= many } }
+                    else { sent.with_mutex { mut s => s.len() >= many } }
+                if enough { break }
+                nap()
+            }
+        }
+    }
+    fn stop_asked() -> bool {
+        if play.with_mutex({ mut p => !p.left.is_empty() && p.left[0] == "@stop" }) { return true }
+        while !play.with_mutex({ mut p => p.woken }) { nap() }
+        false
+    }
+    fn wake() { play.with_mutex { mut p => p.woken = true } }
+}
+layer Quit.Played(move play: Shared<Mutex<Play>>): Quit { fn now() { play.with_mutex { mut p => p.quit = true } } }
+
+/// Nothing ends this but the end of the process.
+layer Reach.Stuck(move play: Shared<Mutex<Play>>): Reach {
+    fn dials(address: str, port: u16) -> bool {
+        while !play.with_mutex({ mut p => p.quit }) { nap() }
+        false
+    }
+    fn get(address: str, port: u16, path: str) -> Option<str> { .None }
+}
+
+/// `Quiet` with a clock that really runs.
+bundle Real = { std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.MemFs, Account.Fake, Journal.Off, std.tasks.PoolTasks }
+
+priv struct Played { sent: Vec<str>, quit: bool, took_ms: u64 }
+
+priv fn play(w: Shared<Mutex<World>>, lines: Vec<str>) -> Played needs { std.sys.Clock, std.sys.Random, std.sys.Fs, Account, Journal, std.tasks.Tasks } {
+    let sent = Shared.new_mutex<Vec<str>>([])
+    let script = Shared.new_mutex<Play>(Play { left: lines.clone() })
+    let started = std.sys.Clock.now()
+    provide { Reach.Stuck(script.share()), Cli.Fake(w.share()), Wire.Fake(sent.share()), Lines.Played(script.share(), sent.share(), w.share()), Quit.Played(script.share()) } {
+        serve(Offer { version: "1" })
+    }
+    let took_ms = (std.sys.Clock.now() - started) / 1_000_000
+    let out = Played { sent: sent.with_mutex { mut s => s.clone() }, quit: script.with_mutex { mut p => p.quit }, took_ms }
+    Shared.release_mutex(move sent)
+    Shared.release_mutex(move script)
+    out
+}
+
+priv fn box_world(stuck: Vec<str>) -> World {
+    let made = FakeContainer { name: "box" }
+    made.labels.insert(LABEL_SANDBOX.clone(), "true")
+    made.labels.insert(LABEL_EXPIRES.clone(), "2200-01-01T00:00:00Z")
+    World { containers: [made], stuck: stuck.clone() }
+}
+
+priv fn ask_tool(id: u64, name: str, arguments: str) -> str { "{\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$arguments}}" }
+priv fn cancel(id: u64) -> str { "{\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id}}" }
+priv const EXEC: str = "{\"sandbox\":\"box\",\"script\":\"x\"}"
+
+priv fn execs(from: u64, to: u64) -> Vec<str> { [ask_tool(i, "sandbox_exec", EXEC) for i in from..to] }
+
+test "only questions that are answered soon are quick" {
+    assert [t.name.clone() for t in tools() if t.quick] == ["fleet_status", "container_logs", "container_diagnose", "sandbox_list"]
+    for t in tools() { assert t.read_only || !t.quick }
+}
+
+test "a quick question does not wait for long calls, and those stay bounded" {
+    let w = world(box_world(["exec"]))
+    defer Shared.release_mutex(move w)
+    let lines = execs(1, 51)
+    lines.append_move(["@calls exec 32", ask_tool(100, "sandbox_list", "{}"), "@answers 1", "@stop"])
+    let got = provide { Real } { play(w, lines) }
+    assert got.sent.len() == 1 && got.sent[0].contains("\"id\":100,") && !got.quit
+    w.with_mutex { mut x => assert x.called("exec --env") == 32 }
+}
+
+test "answers keep their ids when later calls finish first" {
+    let w = world(box_world(["exec"]))
+    defer Shared.release_mutex(move w)
+    let got = provide { Real } { play(w, [ask_tool(1, "sandbox_exec", EXEC), "@calls exec 1", ask_tool(2, "sandbox_list", "{}"), "@answers 1", "@free"]) }
+    assert got.sent.len() == 2
+    assert got.sent[0].contains("\"id\":2,") && got.sent[0].contains("sandboxes")
+    assert got.sent[1].contains("\"id\":1,") && got.sent[1].contains("exitCode")
+}
+
+test "the end of the input lets accepted calls of both lanes finish" {
+    let w = world(box_world([]))
+    defer Shared.release_mutex(move w)
+    let lines = execs(1, 101)
+    for i in 101..151u64 { lines.push(ask_tool(i, "sandbox_list", "{}")) }
+    let got = provide { Real } { play(w, lines) }
+    assert got.sent.len() == 150
+    for i in 1..151u64 { assert got.sent.any { l => l.contains("\"id\":$i,") } }
+}
+
+test "a stop signal ends the server after the end of the input too" {
+    let w = world(box_world(["exec"]))
+    defer Shared.release_mutex(move w)
+    let lines = execs(1, 41)
+    lines.append_move(["@calls exec 32", "@eof", "@stop"])
+    let got = provide { Real } { play(w, lines) }
+    assert got.sent.is_empty() && !got.quit && got.took_ms < 1500
+    w.with_mutex { mut x => assert x.called("exec --env") == 32 }
+}
+
+test "cancelling reaches running and queued calls in both lanes" {
+    // `list` keeps the quick ones waiting, `exec` the long ones.
+    for (tool, arguments, verb, most) in [("sandbox_exec", EXEC, "exec --env", 32u64), ("container_logs", "{\"name\":\"box\"}", "list", 8u64)] {
+        let w = world(box_world([verb.split(" ")[0].clone()]))
+        defer Shared.release_mutex(move w)
+        let lines = [ask_tool(i, tool, arguments) for i in 1..most + 2]
+        // The last one is queued. The first one makes room, and the one after that takes it.
+        lines.append_move(["@calls $verb $most", cancel(most + 1), cancel(1), ask_tool(99, tool, arguments), "@calls $verb ${most + 1}", "@stop"])
+        let got = provide { Real } { play(w, lines) }
+        assert got.sent.is_empty() && !got.quit
+        w.with_mutex { mut x => assert x.called(verb) == most + 1 }
+    }
+}
+
+test "clean-up that hangs does not keep the server" {
+    let w = world(box_world(["run", "delete"]))
+    defer Shared.release_mutex(move w)
+    let got = provide { Real } { play(w, [ask_tool(1, "sandbox_create", "{}"), "@calls run 1", "@stop"]) }
+    assert got.sent.is_empty() && !got.quit && got.took_ms >= 1400 && got.took_ms < 2000
+    w.with_mutex { mut x => assert x.called("delete") == 1 }
+}
+
+test "a call that no flag can reach does not keep the server" {
+    let w = world(box_world([]))
+    defer Shared.release_mutex(move w)
+    let got = provide { Real } { play(w, [ask_tool(1, "container_wait", "{\"name\":\"box\",\"port\":80}"), "@calls list 1", "@stop"]) }
+    assert got.quit && got.took_ms < 2000
+}
+
+test "whatever can hang has a time limit" {
+    let w = world(box_world([]))
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        create_sandbox(SandboxRequest { name: "new" }, "")?
+        write_file("box", "/a", .Text("x"))?
+        assert read_file("box", "/a", std.u64.MAX)?.truncated == false
+        snapshot_sandbox("box", "saved")?
+        control("box", "restart")?
+        w.with_mutex { mut x => assert x.unlimited.is_empty() }
+        // How long a pipe takes is up to whoever writes to it.
+        write_file("box", "/a", .Ours)?
+        w.with_mutex { mut x => assert x.unlimited == ["exec"] }
+    }
+}
+
+test "running out of time is a clear failure, and leaves nothing" {
+    let w = world(World { slow_run: true, slow_exec: true, containers: box_world([]).containers })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        assert (try create_sandbox(SandboxRequest {}, "")) is .Err(f) && f.code == "timeout" && f.message == "container run did not finish within 30m0s" && f.hint.contains("container image pull debian:stable-slim")
+        assert (try write_file("box", "/a", .Text("x"))) is .Err(f) && f.code == "timeout" && f.message == "container exec did not finish within 10m0s"
+    }
+    w.with_mutex { mut x => assert x.containers.len() == 1 }
+}
+
+test "made up numbers do not end the server" {
+    let w = world(box_world([]))
+    defer Shared.release_mutex(move w)
+    let huge = "18446744073709551615"
+    let got = provide { Real } { play(w, [
+        ask_tool(1, "sandbox_exec", "{\"sandbox\":\"box\",\"script\":\"x\",\"timeoutSeconds\":$huge}"), ask_tool(2, "container_wait", "{\"name\":\"box\",\"timeoutSeconds\":$huge}"),
+        ask_tool(3, "sandbox_run", "{\"script\":\"x\",\"timeoutSeconds\":$huge}"), ask_tool(4, "sandbox_create", "{\"ttlMinutes\":$huge}"),
+        ask_tool(5, "sandbox_read_file", "{\"sandbox\":\"box\",\"path\":\"/a\",\"maxBytes\":$huge}"),
+    ]) }
+    assert got.sent.len() == 5
+    assert got.sent.any { l => l.contains("\"id\":4,") && l.contains("the lifetime must be between") }
+}

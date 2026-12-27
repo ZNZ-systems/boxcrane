@@ -1,0 +1,88 @@
+/// Notices that Linux crashed or rebooted. Virtualization.framework then boots
+/// it again and tells nobody: no delegate call, no change of state, and the old
+/// sockets stay open for ever. (After a power-off it does close them.)
+namespace engine
+
+/// How much of the console to keep for the boot log.
+const LAST_WORDS: u64 = 4096
+
+/// The only reader of the console once the VM runs. Without one, a guest that
+/// prints more than the pipe holds stops for ever with a CPU at 100 %. So this
+/// never waits for the guest without reading on. It sleeps in poll() while Linux
+/// is silent.
+priv fn lookout(vm: Obj, queue: Obj, console: i32, fd: i32, tell: i32) needs { Mac, wire.Sockets, objc.BlockRuntime, std.sys.Stdio } {
+    let answer: [i32; 2] = [0, 0]
+    if Mac.pipe(mut answer) != 0 { return }
+    let chunk = Vec.filled<u8>(4096, 0)
+    let heard = ""
+    let story = ""
+    let asking = false
+    let again = false
+    loop {
+        // A restart can swallow a question. Then nobody answers, so repeat it.
+        let fds: [u64; 2] = [watch(console), watch(answer[0])]
+        let ready = Mac.poll(mut fds, 2, if again { 1000 } else { -1 })
+        if ready < 0 { continue }
+        if fds[1] >> 48 != 0 {
+            let number: [u8; 4] = [0, 0, 0, 0]
+            // connect_on_queue sends four times 255 when nobody listens.
+            if gulp(answer[0], mut number) == 4 && number[3] != 255 { break }
+            asking = false
+        }
+        if fds[0] >> 48 != 0 {
+            let n = gulp(console, mut chunk.items.slice_mut(0, 4096))
+            if n == 0 { return }
+            if heard.len() > LAST_WORDS { heard = "${heard[heard.len() - LAST_WORDS..heard.len()]}" }
+            heard.push(printable(chunk.view_of()[0..n]))
+            // Anyone may print these words, so ask. Only a new first process answers.
+            if (try std.text.rfind(heard, wire.BORN)) is .Ok(at) {
+                story = "${heard[0..at]}"
+                heard = "${heard[at + wire.BORN.len()..heard.len()]}"
+                again = true
+            }
+        }
+        if again && (!asking || ready == 0) {
+            ask(vm, queue, answer[1])
+            asking = true
+            again = false
+        }
+    }
+    // Never empty, or the other side could not tell that it is there.
+    story.push("\n")
+    let _ = Mac.write(tell, story, story.len())
+    let _ = Mac.shutdown(fd, 2)
+}
+
+/// Is a first process waiting for its command? The one we started stopped
+/// listening when we called, so one that answers is new. No time limit can turn
+/// a busy Mac, or one that slept, into a wrong answer.
+priv fn ask(vm: Obj, queue: Obj, answer: i32) needs { Mac, objc.BlockRuntime, std.sys.Stdio } {
+    let call = Mac.once() { connect_on_queue(vm, answer, PORT) }
+    Mac.submit(queue, call)
+    objc.once_block_release(move call)
+}
+
+/// Reads what there is. 0 means the end.
+priv fn gulp(fd: i32, mut into: [u8]) -> u64 needs { wire.Sockets } {
+    loop {
+        match try wire.Sockets.read(fd, mut into, into.len()) {
+            .Ok(n) => return if n > 0 { n.to_u64() } else { 0 },
+            .Err(e) => if e.code != std.os.EINTR { return 0 },
+        }
+    }
+}
+
+/// Console output comes from the guest and goes to a terminal or a log.
+priv fn printable(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes { if b == '\n' || b >= ' ' && b < 127 { out.push_byte(b) } }
+    out.to_str() ?? ""
+}
+
+/// One line about a restart, from what Linux printed before it.
+priv fn verdict(story: str) -> str {
+    let mark = "Kernel panic - not syncing: "
+    let at = std.text.rfind(story, mark) catch { NotFound => return "Linux restarted, which ends this VM" }
+    let rest = "${story[at + mark.len()..story.len()]}"
+    "Linux crashed: ${rest.split("\n")[0].trim()}"
+}

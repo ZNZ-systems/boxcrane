@@ -1,0 +1,139 @@
+namespace boxcrane
+
+test "remote host validation rejects bad names, reserved local, and option injection" {
+    assert valid_remote_name("mini")
+    assert valid_remote_name("mac-studio-01")
+    assert !valid_remote_name("")
+    assert !valid_remote_name("local")
+    assert !valid_remote_name("-mini")
+    assert !valid_remote_name("Mini")
+    assert !valid_remote_name("a/b")
+    assert !valid_remote_name("a b")
+
+    assert valid_remote_target("mini")
+    assert valid_remote_target("panos@mac-mini.tail1234.ts.net")
+    assert valid_remote_target("user@100.64.0.1")
+    assert !valid_remote_target("")
+    assert !valid_remote_target("-oProxyCommand=evil")
+    assert !valid_remote_target("user@host;id")
+    assert !valid_remote_target("user@host $(id)")
+    assert !valid_remote_target("user@host\nfoo")
+}
+
+test "remote store CRUD, persistence, default tracking, and JSON output" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/boxcrane-remote-test-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let path = "$dir/remotes.json"
+
+        // Empty store loads cleanly
+        let s0 = load_remote_store(path)?
+        assert s0.default.is_empty() && s0.hosts.is_empty()
+
+        // Upsert sorts by name and persists with 0600 permissions
+        s0.upsert(RemoteHost { name: "studio", target: "panos@studio.ts.net", port: 2222 })
+        s0.upsert(RemoteHost { name: "mini", target: "panos@mini.ts.net", bx: "/opt/homebrew/bin/bx", identity: "/tmp/id_ed25519" })
+        s0.default = "mini"
+        save_remote_store(path, s0)?
+        let info = std.sys.Fs.stat(path)?
+        assert (info.mode.to_u32() & 511) == 0o600
+
+        let s1 = load_remote_store(path)?
+        assert s1.default == "mini"
+        assert s1.hosts.len() == 2
+        assert s1.hosts[0].name == "mini" && s1.hosts[0].bx == "/opt/homebrew/bin/bx"
+        assert s1.hosts[1].name == "studio" && s1.hosts[1].port == 2222
+
+        // Removing the default clears default
+        assert s1.remove("mini")
+        assert s1.default.is_empty()
+        assert s1.hosts.len() == 1
+        assert !s1.remove("missing")
+    }
+}
+
+test "split_host_flag and resolve_remote honor precedence without touching guest flags" {
+    let (h1, r1) = split_host_flag(["--host", "mini", "exec", "dev", "--", "curl", "--host", "foo"])?
+    assert h1 == .Some("mini")
+    assert r1 == ["exec", "dev", "--", "curl", "--host", "foo"]
+
+    let (h2, r2) = split_host_flag(["--host=studio", "list", "--json"])?
+    assert h2 == .Some("studio")
+    assert r2 == ["list", "--json"]
+
+    let (h3, r3) = split_host_flag(["exec", "dev", "--", "cmd", "--host", "x"])?
+    assert h3.is_none()
+    assert r3 == ["exec", "dev", "--", "cmd", "--host", "x"]
+
+    assert (try split_host_flag(["--host"])).is_err()
+    assert (try split_host_flag(["--host="])).is_err()
+
+    let store = RemoteStore {
+        default: "mini",
+        hosts: [
+            RemoteHost { name: "mini", target: "panos@mini" },
+            RemoteHost { name: "studio", target: "panos@studio" },
+        ],
+    }
+    // Explicit --host local overrides BX_HOST and default
+    assert resolve_remote(.Some("local"), "studio", store, ["list"])?.is_none()
+    // Explicit --host beats BX_HOST and default
+    assert resolve_remote(.Some("studio"), "mini", store, ["list"])? is .Some(h) && h.name == "studio"
+    // BX_HOST beats default
+    assert resolve_remote(.None, "studio", store, ["list"])? is .Some(h) && h.name == "studio"
+    // BX_HOST=local beats default
+    assert resolve_remote(.None, "local", store, ["list"])?.is_none()
+    // Default applies when neither flag nor env is set
+    assert resolve_remote(.None, "", store, ["list"])? is .Some(h) && h.name == "mini"
+    // `remote` and `--help` always stay local
+    assert resolve_remote(.Some("mini"), "mini", store, ["remote", "list"])?.is_none()
+    assert resolve_remote(.None, "mini", store, ["--help"])?.is_none()
+    // Ad-hoc user@host works without pre-registering
+    assert resolve_remote(.Some("p@10.0.0.5"), "", store, ["list"])? is .Some(h) && h.target == "p@10.0.0.5"
+    // Unknown alias fails clearly
+    assert (try resolve_remote(.Some("nope"), "", store, ["list"])).is_err()
+}
+
+test "build_remote_argv quotes special args and wires TTY, import, and forward cleanly" {
+    let host = RemoteHost {
+        name: "mini",
+        target: "panos@mini.ts.net",
+        bx: "/opt/homebrew/bin/bx",
+        port: 2200,
+        identity: "/Users/p/.ssh/id_mini",
+    }
+
+    // Standard exec preserves single quotes and spaces
+    let exec_argv = build_remote_argv(host, ["exec", "dev", "--", "sh", "-c", "echo 'hi there'"], "/tmp/ctl")?
+    assert exec_argv[0] == "/usr/bin/ssh"
+    assert !exec_argv.contains("-tt")
+    assert exec_argv.contains("-p") && exec_argv.contains("2200")
+    assert exec_argv.contains("-i") && exec_argv.contains("/Users/p/.ssh/id_mini")
+    let cmd = exec_argv[exec_argv.len() - 1]
+    assert cmd.contains("'/opt/homebrew/bin/bx'")
+    assert cmd.contains("run_bx 'exec' 'dev' '--' 'sh' '-c' 'echo '\\''hi there'\\'''")
+
+    // Interactive commands request -tt
+    let shell_argv = build_remote_argv(host, ["shell", "dev"], "/tmp/ctl")?
+    assert shell_argv.contains("-tt")
+    let ws_shell = build_remote_argv(host, ["ws", "shell", "dev", "agent1"], "/tmp/ctl")?
+    assert ws_shell.contains("-tt")
+
+    // Import streams local git archive over SSH
+    let imp_argv = build_remote_argv(host, ["import", "dev", "/tmp/my repo"], "/tmp/ctl")?
+    assert imp_argv[0] == "/bin/bash"
+    assert imp_argv[4] == "/tmp/my repo"
+    assert imp_argv[5] == "/usr/bin/ssh"
+    assert imp_argv[imp_argv.len() - 1].contains("run_bx exec 'dev' -- /bin/sh -c")
+
+    // Forward validates ports and chains Unix socket tunnel without ControlMaster
+    let fwd_argv = build_remote_argv(host, ["forward", "dev", "8080:3000"], "/tmp/ctl")?
+    assert fwd_argv[0] == "/bin/bash"
+    assert fwd_argv[4] == "8080"
+    assert fwd_argv[5].contains("127.0.0.1:3000") && fwd_argv[5].contains("call_bx config 'dev'")
+    assert fwd_argv[6] == "panos@mini.ts.net"
+    assert fwd_argv.contains("ControlMaster=no")
+    assert (try build_remote_argv(host, ["forward", "dev", "bad"], "/tmp/ctl")).is_err()
+    assert (try build_remote_argv(host, ["forward", "dev", "0:3000"], "/tmp/ctl")).is_err()
+}

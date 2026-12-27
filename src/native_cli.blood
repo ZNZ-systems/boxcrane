@@ -1,0 +1,621 @@
+/// Native Blood VM backend for the `Cli` service. Drives Boxcrane's own
+/// `boxcrane-vm` engine (Apple Virtualization.framework) directly with zero
+/// dependency on Apple's `container` CLI.
+namespace boxcrane
+
+@derive(std.Json)
+priv struct NativeVmSettings {
+    cpus: u64 = 4
+    memory: u64 = 8192
+    docker: bool = false
+}
+
+@derive(std.Json)
+priv struct NativeMachineEntry {
+    name: str
+    state: str
+    settings: NativeVmSettings = NativeVmSettings {}
+}
+
+priv fn native_sh_quote(text: str) -> str {
+    "'${text.replace("'", "'\\''")}'"
+}
+
+/// Locates Boxcrane's signed `boxcrane-vm` executable without invoking any
+/// third-party container binary.
+pub fn find_vm_engine(self_path: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    let self_dir = std.path.parent(self_path) ?? ""
+    let candidates: Vec<str> = []
+    if !self_dir.is_empty() { candidates.push("$self_dir/boxcrane-vm") }
+    if !home.is_empty() {
+        candidates.push("$home/.local/share/boxcrane/agents/boxcrane-vm")
+        candidates.push("$home/Library/Application Support/boxcrane/runtime/boxcrane-vm")
+    }
+    for p in candidates {
+        if std.sys.Fs.exists(p) ?? false { return .Some(p.clone()) }
+    }
+    .None
+}
+
+priv fn require_vm_engine(home: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let self_path = std.sys.Process.self_path() ?? ""
+    let .Some(bin) = find_vm_engine(self_path, home) else {
+        fail Failure {
+            code: "cli_missing",
+            message: "Boxcrane's VM engine (boxcrane-vm) is not installed",
+            hint: "Build it with engine/build.sh or install via: brew install pzep1/tap/boxcrane",
+        }
+    }
+    bin
+}
+
+priv fn machines_root(home: str) -> str {
+    "$home/Library/Application Support/boxcrane/machines"
+}
+
+priv fn vms_root(home: str) -> str {
+    "$home/Library/Application Support/boxcrane/vms"
+}
+
+/// Parses `Port N` out of a machine's generated `ssh_config`.
+pub fn parse_ssh_port(cfg: str) -> i64 {
+    for raw in cfg.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("Port ") {
+            let p = std.num.parse_u64(line[5..line.len()].trim()) ?? 0
+            if p > 0 && p <= 65535 { return p.to_i64() }
+        }
+    }
+    0
+}
+
+/// Parses memory flags like `"2G"`, `"512M"`, `"2048MiB"`, `"4096"` into MiB.
+pub fn parse_memory_mib(raw: str) -> u64 {
+    let s = raw.trim().lower()
+    if s.is_empty() { return 0 }
+    if s.ends_with("gib") || s.ends_with("gb") || s.ends_with("g") {
+        let end = if s.ends_with("gib") { s.len() - 3 } else if s.ends_with("gb") { s.len() - 2 } else { s.len() - 1 }
+        return (std.num.parse_u64(s[0..end].trim()) ?? 0) * 1024
+    }
+    if s.ends_with("mib") || s.ends_with("mb") || s.ends_with("m") {
+        let end = if s.ends_with("mib") { s.len() - 3 } else if s.ends_with("mb") { s.len() - 2 } else { s.len() - 1 }
+        return std.num.parse_u64(s[0..end].trim()) ?? 0
+    }
+    std.num.parse_u64(s) ?? 0
+}
+
+priv fn read_sandbox_labels(dir: str) -> Map<str, str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$dir/sandbox.json") ?? ""
+    if text.trim().is_empty() { return Map.new() }
+    std.json.decode<Map<str, str>>(text) ?? Map.new()
+}
+
+priv fn write_sandbox_labels(dir: str, labels: Map<str, str>) needs { std.sys.Fs } {
+    if labels.is_empty() { return }
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let _ = try std.sys.write_text("$dir/sandbox.json", std.json.encode(labels))
+}
+
+priv fn load_native_entries(vm_bin: str, halted: () -> bool) -> Vec<NativeMachineEntry> needs { std.sys.Process, std.sys.Clock } {
+    let r = try run_program(vm_bin, Call { args: ["--machine", "list", "--json"], timeout_ms: 10_000 }, halted)
+    let .Ok(ran) = r else { return [] }
+    if ran.code != 0 || ran.out.trim().is_empty() { return [] }
+    std.json.decode<Vec<NativeMachineEntry>>(ran.out) ?? []
+}
+
+priv fn load_native_containers(vm_bin: str, home: str, halted: () -> bool) -> Vec<RawContainer> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let entries = load_native_entries(vm_bin, halted)
+    let mroot = machines_root(home)
+    let out: Vec<RawContainer> = Vec.with_capacity(entries.len())
+    for e in entries {
+        let dir = "$mroot/${e.name}"
+        let running = e.state == "running"
+        let labels = read_sandbox_labels(dir)
+        let ports: Vec<RawPort> = []
+        let nets: Vec<RawAddress> = []
+        if running {
+            let port = parse_ssh_port(std.sys.Fs.read_text("$dir/ssh_config") ?? "")
+            if port > 0 {
+                ports.push(RawPort { container_port: 22, host_port: port, proto: "tcp" })
+            }
+            nets.push(RawAddress { network: "vz-nat", gateway: "127.0.0.1", ipv4: "127.0.0.1" })
+        }
+        let image_ref = if e.settings.docker { "boxcrane/ubuntu:24.04+docker" } else { "boxcrane/ubuntu:24.04" }
+        out.push(RawContainer {
+            id: e.name.clone(),
+            configuration: RawConfiguration {
+                id: e.name.clone(),
+                init_process: RawProcess { executable: "/usr/bin/tini", arguments: ["--", "/opt/boxcrane/start"], working_directory: "/home/agent" },
+                platform: RawMachine { os: "linux", architecture: "arm64", variant: "v8" },
+                image: RawImage { reference: image_ref },
+                labels: move labels,
+                published_ports: move ports,
+                resources: RawResources {
+                    cpus: e.settings.cpus.to_i64(),
+                    memory_in_bytes: (e.settings.memory * 1_048_576).to_i64(),
+                },
+            },
+            status: RawStatus { state: e.state.clone(), networks: move nets },
+        })
+    }
+    // Also include saved named Alpine VMs from `boxcrane vm --name ...`
+    let vm_r = try run_program(vm_bin, Call { args: ["--vm", "list"], timeout_ms: 5_000 }, halted)
+    if vm_r is .Ok(vran) && vran.code == 0 {
+        for raw in vran.out.split("\n") {
+            let vname = raw.trim()
+            if vname.is_empty() { continue }
+            if out.any({ c => c.id == vname }) { continue }
+            out.push(RawContainer {
+                id: vname.clone(),
+                configuration: RawConfiguration {
+                    id: vname.clone(),
+                    init_process: RawProcess { executable: "/bin/sh" },
+                    platform: RawMachine { os: "linux", architecture: "arm64", variant: "v8" },
+                    image: RawImage { reference: "boxcrane/alpine" },
+                    resources: RawResources { cpus: 4, memory_in_bytes: 1_073_741_824 },
+                },
+                status: RawStatus { state: "stopped" },
+            })
+        }
+    }
+    out
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct NativeUsage {
+    pub id: str = ""
+    pub cpu_usage_usec: i64 = 0
+    pub cpu_utilization: f64 = 0.0
+    pub memory_usage_bytes: i64 = 0
+    pub network_rx_bytes: i64 = 0
+    pub network_tx_bytes: i64 = 0
+    pub block_read_bytes: i64 = 0
+    pub block_write_bytes: i64 = 0
+    pub num_processes: i64 = 0
+}
+
+const GUEST_PROC_STATS: str = """
+awk '/^cpu /{u=$$2+$$3+$$4+$$6+$$7+$$8; printf "%.0f ", u*10000}' /proc/stat
+awk '/^MemTotal:/{t=$$2} /^MemAvailable:/{a=$$2} END{m=t-a; if(m<0)m=0; printf "%.0f ", m*1024}' /proc/meminfo
+awk 'NR>2 && $$1!~/^lo:/{rx+=$$2; tx+=$$10} END{printf "%.0f %.0f ", rx+0, tx+0}' /proc/net/dev
+awk '$$3=="vda"{r+=$$6*512; w+=$$10*512} END{printf "%.0f %.0f ", r+0, w+0}' /proc/diskstats
+ls -d /proc/[0-9]* 2>/dev/null | wc -l
+"""
+
+/// Parses the 7 whitespace-separated integers emitted by `GUEST_PROC_STATS`.
+/// Emits integer byte/usec counts so both `RawLoad` (i64) and `RawUsage` (f64) decode cleanly.
+pub fn parse_guest_stats_line(id: str, line: str) -> Option<NativeUsage> {
+    let nums: Vec<u64> = []
+    for tok in line.trim().split(" ") {
+        let t = tok.trim()
+        if t.is_empty() { continue }
+        let parsed: Option<u64> = try std.num.parse_u64(t)
+        if parsed is .Some(v) { nums.push(v) }
+    }
+    if nums.len() < 7 { return .None }
+    .Some(NativeUsage {
+        id: id.clone(),
+        cpu_usage_usec: nums[0].to_i64(),
+        memory_usage_bytes: nums[1].to_i64(),
+        network_rx_bytes: nums[2].to_i64(),
+        network_tx_bytes: nums[3].to_i64(),
+        block_read_bytes: nums[4].to_i64(),
+        block_write_bytes: nums[5].to_i64(),
+        num_processes: nums[6].to_i64(),
+    })
+}
+
+priv fn collect_native_stats(vm_bin: str, filter_name: str, halted: () -> bool) -> Vec<NativeUsage> needs { std.sys.Process, std.sys.Clock } {
+    let entries = load_native_entries(vm_bin, halted)
+    let out: Vec<NativeUsage> = []
+    for e in entries {
+        if halted() { break }
+        if e.state != "running" { continue }
+        if !filter_name.is_empty() && e.name != filter_name { continue }
+        let r = try run_program(vm_bin, Call {
+            args: ["--machine", "exec", e.name.clone(), "--", "/bin/sh", "-c", GUEST_PROC_STATS.clone()],
+            timeout_ms: 3_000,
+        }, halted)
+        if r is .Ok(ran) && ran.code == 0 {
+            if parse_guest_stats_line(e.name, ran.out.replace("\n", " ")) is .Some(u) {
+                out.push(move u)
+            }
+        }
+    }
+    out
+}
+
+priv fn sum_disk_images(root: str) -> i64 needs { std.sys.Fs } {
+    let total: i64 = 0
+    if (try std.sys.Fs.list(root)) is .Ok(entries) {
+        for e in entries {
+            if e.kind != .Dir { continue }
+            if (try std.sys.Fs.stat("$root/${e.name}/root.img")) is .Ok(st) {
+                total += st.len.to_i64()
+            }
+        }
+    }
+    total
+}
+
+priv fn list_native_images(vm_dir: str) -> Vec<RawImageItem> needs { std.sys.Fs } {
+    let out: Vec<RawImageItem> = []
+    for (file, name) in [("ubuntu.img", "boxcrane/ubuntu:24.04"), ("alpine.img", "boxcrane/alpine:latest"), ("kernel", "boxcrane/linux-16k:6.18.71"), ("ramdisk", "boxcrane/initrd:blood")] {
+        if (try std.sys.Fs.stat("$vm_dir/$file")) is .Ok(st) {
+            let sz = st.len.to_i64()
+            out.push(RawImageItem {
+                id: file.clone(),
+                configuration: RawImageHead {
+                    name: name.clone(),
+                    descriptor: RawDescriptor { digest: "local:$file", size: sz },
+                },
+                variants: [RawVariant {
+                    digest: "local:$file",
+                    size: sz,
+                    platform: RawPlatform { os: "linux", architecture: "arm64", variant: "v8" },
+                }],
+            })
+        }
+    }
+    out
+}
+
+priv fn tail_lines_text(text: str, n: u64) -> str {
+    if n == 0 || text.is_empty() { return text.clone() }
+    let lines = text.split("\n")
+    if lines.len() <= n { return text.clone() }
+    let start = lines.len() - n
+    let kept: Vec<str> = []
+    for i in start..lines.len() { kept.push(lines[i].clone()) }
+    std.text.join(kept, "\n")
+}
+
+priv fn handle_native_exec(vm_bin: str, home: str, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let args = call.args
+    let i: u64 = 1
+    let workdir = ""
+    let envs: Vec<str> = []
+    let tty = false
+    while i < args.len() && args[i].starts_with("-") {
+        let a = args[i].clone()
+        i += 1
+        if a == "-t" || a == "--tty" || a == "-it" || a == "-ti" { tty = true; continue }
+        if a == "-i" || a == "--interactive" { continue }
+        if (a == "-w" || a == "--workdir") && i < args.len() { workdir = args[i].clone(); i += 1; continue }
+        if (a == "-e" || a == "--env") && i < args.len() { envs.push(args[i].clone()); i += 1; continue }
+        if a == "--" { break }
+    }
+    if i >= args.len() { return Ran { code: 1, err: "Error: exec requires a workspace name" } }
+    let name = args[i].clone()
+    i += 1
+    if i >= args.len() { return Ran { code: 1, err: "Error: exec requires a command" } }
+    let cmd_args = args.slice(i, args.len())
+
+    // Build wrapper when workdir or extra env vars are requested.
+    let final_guest = cmd_args.clone()
+    if !workdir.is_empty() || !envs.is_empty() {
+        let script = ""
+        for kv in envs {
+            if (try kv.find("=")) is .Ok(eq) && eq > 0 {
+                let k = kv[0..eq].clone()
+                let v = kv[eq + 1..kv.len()].clone()
+                script.push("export $k=${native_sh_quote(v)}; ")
+            }
+        }
+        if !workdir.is_empty() {
+            script.push("cd ${native_sh_quote(workdir)} || exit 1; ")
+        }
+        script.push("exec")
+        for a in cmd_args { script.push(" ${native_sh_quote(a)}") }
+        final_guest = ["/bin/sh", "-c", move script]
+    }
+
+    if call.pass && tty {
+        let cfg = "${machines_root(home)}/$name/ssh_config"
+        let line = "exec"
+        for a in final_guest { line.push(" ${native_sh_quote(a)}") }
+        let ssh_call = Call {
+            args: ["-F", cfg, "-tt", name, move line],
+            input: call.input.clone(), pass: true, keep: call.keep, timeout_ms: call.timeout_ms, finish: call.finish,
+        }
+        return run_program("/usr/bin/ssh", ssh_call, halted) catch {
+            std.sys.IoError { .. } => fail failed("cannot launch /usr/bin/ssh")
+        }
+    }
+
+    let vm_args: Vec<str> = ["--machine", "exec", name, "--"]
+    vm_args.append_move(move final_guest)
+    let sub = Call {
+        args: move vm_args, input: call.input.clone(), pass: call.pass, keep: call.keep, timeout_ms: call.timeout_ms, finish: call.finish,
+    }
+    run_program(vm_bin, sub, halted) catch {
+        std.sys.IoError { .. } => fail failed("cannot run $vm_bin")
+    }
+}
+
+priv fn handle_native_run(vm_bin: str, home: str, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let args = call.args
+    let i: u64 = 1
+    let name = ""
+    let cpus: u64 = 0
+    let mem_mib: u64 = 0
+    let detach = false
+    let rm_after = false
+    let labels: Map<str, str> = Map.new()
+    let pos: Vec<str> = []
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" {
+            for j in i..args.len() { pos.push(args[j].clone()) }
+            break
+        }
+        if a == "-d" || a == "--detach" { detach = true; continue }
+        if a == "--rm" { rm_after = true; continue }
+        if a == "-i" || a == "-t" || a == "--interactive" || a == "--tty" || a == "-it" || a == "-ti" || a == "--rosetta" { continue }
+        if a == "--name" && i < args.len() { name = args[i].clone(); i += 1; continue }
+        if (a == "-c" || a == "--cpus") && i < args.len() { cpus = std.num.parse_u64(args[i]) ?? 0; i += 1; continue }
+        if (a == "-m" || a == "--memory") && i < args.len() { mem_mib = parse_memory_mib(args[i]); i += 1; continue }
+        if (a == "-l" || a == "--label") && i < args.len() {
+            let kv = args[i].clone()
+            i += 1
+            if (try kv.find("=")) is .Ok(eq) && eq > 0 {
+                labels.insert(kv[0..eq].clone(), kv[eq + 1..kv.len()].clone())
+            }
+            continue
+        }
+        if (a == "-e" || a == "--env" || a == "-v" || a == "--volume" || a == "--mount" || a == "-p" || a == "--publish" || a == "-w" || a == "--workdir" || a == "--network") && i < args.len() {
+            i += 1
+            continue
+        }
+        pos.push(a)
+    }
+    if name.is_empty() { name = "vm-${std.sys.Clock.now() % 1_000_000}" }
+    let start_args: Vec<str> = ["--machine", "start", name.clone()]
+    if cpus > 0 { start_args.append_move(["--cpus", "$cpus"]) }
+    if mem_mib >= 512 { start_args.append_move(["--memory", "$mem_mib"]) }
+    let start_res = run_program(vm_bin, Call { args: move start_args, timeout_ms: 60_000 }, halted) catch {
+        std.sys.IoError { .. } => fail failed("cannot start $vm_bin")
+    }
+    if start_res.code != 0 { return start_res }
+    write_sandbox_labels("${machines_root(home)}/$name", labels)
+    if detach || pos.len() <= 1 {
+        return Ran { code: 0, out: "$name\n" }
+    }
+    let exec_args: Vec<str> = ["--machine", "exec", name.clone(), "--"]
+    for j in 1..pos.len() { exec_args.push(pos[j].clone()) }
+    let res = run_program(vm_bin, Call {
+        args: move exec_args, input: call.input.clone(), pass: call.pass, keep: call.keep, timeout_ms: call.timeout_ms, finish: call.finish,
+    }, halted) catch {
+        std.sys.IoError { .. } => fail failed("cannot run command in $name")
+    }
+    if rm_after {
+        let _ = try run_program(vm_bin, Call { args: ["--machine", "stop", name.clone()], timeout_ms: 15_000 }, { => false })
+        let _ = try run_program(vm_bin, Call { args: ["--machine", "rm", name.clone(), "--yes"], timeout_ms: 10_000 }, { => false })
+    }
+    res
+}
+
+priv fn handle_native_logs(vm_bin: str, home: str, args: Vec<str>, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let boot = false
+    let tail_n: u64 = 200
+    let name = ""
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--boot" { boot = true; continue }
+        if a == "--follow" || a == "-f" { continue }
+        if (a == "-n" || a == "--tail") && i < args.len() {
+            tail_n = std.num.parse_u64(args[i]) ?? 200
+            i += 1
+            continue
+        }
+        if a == "--last" && i < args.len() { i += 1; continue }
+        if !a.starts_with("-") { name = a }
+    }
+    if name.is_empty() { return Ran { code: 1, err: "Error: logs requires a workspace name" } }
+    let boot_path = "${machines_root(home)}/$name/boot.log"
+    if boot {
+        if !(std.sys.Fs.exists(boot_path) ?? false) { return Ran { code: 1, err: "Error: no boot log for $name" } }
+        let text = std.sys.Fs.read_text(boot_path) ?? ""
+        return Ran { code: 0, out: tail_lines_text(text, tail_n) }
+    }
+    let r = try run_program(vm_bin, Call {
+        args: ["--machine", "exec", name.clone(), "--", "/bin/sh", "-c", "tail -n $tail_n /var/log/boxcrane-ssh.log 2>/dev/null || dmesg | tail -n $tail_n"],
+        timeout_ms: 10_000,
+    }, halted)
+    if r is .Ok(ran) && ran.code == 0 { return ran }
+    if std.sys.Fs.exists(boot_path) ?? false {
+        let text = std.sys.Fs.read_text(boot_path) ?? ""
+        return Ran { code: 0, out: tail_lines_text(text, tail_n) }
+    }
+    Ran { code: 1, err: "Error: container $name not found" }
+}
+
+/// Dispatches a `Cli.start` request directly against Boxcrane's native Blood VM engine.
+pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failure } {
+    if call.args.is_empty() { return Ran { code: 1, err: "Error: empty command" } }
+    let vm_bin = require_vm_engine(home)?
+    let vm_dir = std.path.parent(vm_bin) ?? ""
+    let args = call.args
+    let sub = args[0].clone()
+    match sub {
+        "system" => {
+            let act = if args.len() > 1 { args[1].clone() } else { "" }
+            match act {
+                "status" => Ran { code: 0, out: "{\"status\":\"running\",\"apiServerVersion\":${std.json.encode(VERSION)},\"paths\":{\"appRoot\":${std.json.encode(machines_root(home))},\"installRoot\":${std.json.encode(vm_dir)}}}" },
+                "version" => Ran { code: 0, out: "[{\"appName\":\"boxcrane\",\"version\":${std.json.encode(VERSION)}},{\"appName\":\"boxcrane-vm\",\"version\":${std.json.encode(VERSION)}}]" },
+                "df" => {
+                    let c_bytes = sum_disk_images(machines_root(home)) + sum_disk_images(vms_root(home))
+                    let imgs = list_native_images(vm_dir)
+                    let i_bytes: i64 = 0
+                    for img in imgs { i_bytes += img.configuration.descriptor.size }
+                    Ran { code: 0, out: "{\"containers\":{\"sizeInBytes\":$c_bytes,\"reclaimable\":0},\"images\":{\"sizeInBytes\":$i_bytes,\"reclaimable\":0},\"volumes\":{\"sizeInBytes\":0,\"reclaimable\":0}}" }
+                },
+                "property" => Ran { code: 0, out: "{\"boxcrane.engine\":\"Virtualization.framework\",\"boxcrane.cpus\":\"4\",\"boxcrane.memory\":\"8192MiB\"}" },
+                "start" | "stop" => Ran { code: 0 },
+                "logs" => Ran { code: 0, out: "" },
+                _ => Ran { code: 0, out: "[]" },
+            }
+        },
+        "list" => Ran { code: 0, out: std.json.encode(load_native_containers(vm_bin, home, halted)) },
+        "stats" => {
+            let filter_name = ""
+            let j: u64 = 1
+            while j < args.len() {
+                if args[j] == "--format" { j += 2; continue }
+                if args[j].starts_with("-") { j += 1; continue }
+                filter_name = args[j].clone()
+                j += 1
+            }
+            Ran { code: 0, out: std.json.encode(collect_native_stats(vm_bin, filter_name, halted)) }
+        },
+        "inspect" => {
+            let target = args[args.len() - 1].clone()
+            let all = load_native_containers(vm_bin, home, halted)
+            for c in all {
+                if c.id == target { return Ran { code: 0, out: std.json.encode_pretty(c) } }
+            }
+            Ran { code: 1, err: "Error: container $target not found" }
+        },
+        "start" => {
+            let target = args[args.len() - 1].clone()
+            run_program(vm_bin, Call { args: ["--machine", "start", target], timeout_ms: call.timeout_ms }, halted) catch {
+                std.sys.IoError { .. } => fail failed("cannot start $vm_bin")
+            }
+        },
+        "stop" | "kill" => {
+            if args.contains("--all") {
+                for e in load_native_entries(vm_bin, halted) {
+                    if e.state == "running" {
+                        let _ = try run_program(vm_bin, Call { args: ["--machine", "stop", e.name.clone()], timeout_ms: 30_000 }, halted)
+                    }
+                }
+                return Ran { code: 0 }
+            }
+            let target = args[args.len() - 1].clone()
+            run_program(vm_bin, Call { args: ["--machine", "stop", target], timeout_ms: call.timeout_ms }, halted) catch {
+                std.sys.IoError { .. } => fail failed("cannot stop via $vm_bin")
+            }
+        },
+        "delete" => {
+            let force = args.contains("--force") || args.contains("-f")
+            let targets: Vec<str> = []
+            for j in 1..args.len() {
+                if !args[j].starts_with("-") { targets.push(args[j].clone()) }
+            }
+            if targets.is_empty() { return Ran { code: 1, err: "Error: delete requires a workspace name" } }
+            let mroot = machines_root(home)
+            let vroot = vms_root(home)
+            for t in targets {
+                if std.sys.Fs.exists("$mroot/$t/root.img") ?? false {
+                    if force {
+                        let _ = try run_program(vm_bin, Call { args: ["--machine", "stop", t.clone()], timeout_ms: 15_000 }, halted)
+                    }
+                    let r = run_program(vm_bin, Call { args: ["--machine", "rm", t.clone(), "--yes"], timeout_ms: 15_000 }, halted) catch {
+                        std.sys.IoError { .. } => fail failed("cannot remove $t")
+                    }
+                    if r.code != 0 { return r }
+                    std.sys.Fs.remove("$mroot/$t/sandbox.json") ?? ()
+                } else if std.sys.Fs.exists("$vroot/$t/root.img") ?? false {
+                    let r = run_program(vm_bin, Call { args: ["--vm", "rm", t.clone(), "--yes"], timeout_ms: 15_000 }, halted) catch {
+                        std.sys.IoError { .. } => fail failed("cannot remove VM $t")
+                    }
+                    if r.code != 0 { return r }
+                } else {
+                    return Ran { code: 1, err: "Error: container $t not found" }
+                }
+            }
+            Ran { code: 0 }
+        },
+        "prune" => {
+            let mroot = machines_root(home)
+            for e in load_native_entries(vm_bin, halted) {
+                if e.state != "running" && (std.sys.Fs.exists("$mroot/${e.name}/sandbox.json") ?? false) {
+                    let _ = try run_program(vm_bin, Call { args: ["--machine", "rm", e.name.clone(), "--yes"], timeout_ms: 15_000 }, halted)
+                    std.sys.Fs.remove("$mroot/${e.name}/sandbox.json") ?? ()
+                }
+            }
+            Ran { code: 0 }
+        },
+        "exec" => handle_native_exec(vm_bin, home, call, halted)?,
+        "run" | "create" => handle_native_run(vm_bin, home, call, halted)?,
+        "logs" => handle_native_logs(vm_bin, home, args, halted)?,
+        "machine" => {
+            if args.len() > 1 && args[1] == "list" {
+                let raw_entries = load_native_entries(vm_bin, halted)
+                let rows: Vec<str> = []
+                for e in raw_entries {
+                    rows.push("{\"name\":${std.json.encode(e.name)},\"state\":${std.json.encode(e.state)},\"cpus\":${e.settings.cpus},\"memory\":${e.settings.memory}}")
+                }
+                return Ran { code: 0, out: "[${std.text.join(rows, ",")}]" }
+            }
+            let vm_args: Vec<str> = ["--machine"]
+            for j in 1..args.len() { vm_args.push(args[j].clone()) }
+            run_program(vm_bin, Call { args: move vm_args, input: call.input.clone(), pass: call.pass, keep: call.keep, timeout_ms: call.timeout_ms, finish: call.finish }, halted) catch {
+                std.sys.IoError { .. } => fail failed("cannot launch $vm_bin")
+            }
+        },
+        "image" => {
+            if args.len() > 1 && args[1] == "list" { return Ran { code: 0, out: std.json.encode(list_native_images(vm_dir)) } }
+            if args.len() > 1 && args[1] == "inspect" {
+                let target = args[args.len() - 1].clone()
+                for img in list_native_images(vm_dir) {
+                    if img.configuration.name == target || img.id == target || short_image(img.configuration.name) == target {
+                        return Ran { code: 0, out: std.json.encode_pretty(img) }
+                    }
+                }
+                return Ran { code: 1, err: "Error: image $target not found" }
+            }
+            Ran { code: 1, err: "Error: image ${if args.len() > 1 { args[1].clone() } else { "" }} is not used in Boxcrane's native VM engine — run docker inside a workspace (`bx start dev --docker`)" }
+        },
+        "network" => {
+            if args.len() > 1 && args[1] == "list" {
+                return Ran { code: 0, out: "[{\"id\":\"vz-nat\",\"configuration\":{\"name\":\"vz-nat\",\"mode\":\"nat\",\"plugin\":\"Virtualization.framework\"}}]" }
+            }
+            if args.len() > 1 && args[1] == "inspect" {
+                return Ran { code: 0, out: "{\n  \"id\": \"vz-nat\",\n  \"configuration\": {\"name\": \"vz-nat\", \"mode\": \"nat\", \"plugin\": \"Virtualization.framework\"}\n}" }
+            }
+            Ran { code: 0 }
+        },
+        "volume" | "registry" => {
+            if args.len() > 1 && args[1] == "list" { return Ran { code: 0, out: "[]" } }
+            Ran { code: 0 }
+        },
+        "builder" => Ran { code: 0, out: "null" },
+        _ => Ran { code: 1, err: "Error: unsupported native VM command \"$sub\"" },
+    }
+}
+
+/// Dispatches a `Cli.stream` request directly against Boxcrane's native Blood VM engine.
+pub fn native_cli_stream(home: str, args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64 needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failure } {
+    if !args.is_empty() && args[0] == "logs" && args.contains("--follow") && !args.contains("--boot") {
+        let vm_bin = require_vm_engine(home)?
+        let tail_n: u64 = 200
+        let name = ""
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i].clone()
+            i += 1
+            if (a == "-n" || a == "--tail") && i < args.len() {
+                tail_n = std.num.parse_u64(args[i]) ?? 200
+                i += 1
+                continue
+            }
+            if a == "--last" && i < args.len() { i += 1; continue }
+            if !a.starts_with("-") { name = a }
+        }
+        if !name.is_empty() {
+            let stream_args: Vec<str> = ["--machine", "exec", name, "--", "/bin/sh", "-c", "tail -n $tail_n -F /var/log/boxcrane-ssh.log 2>/dev/null"]
+            return stream_program(vm_bin, stream_args, lines, halted) catch {
+                std.sys.IoError { .. } => fail failed("cannot stream logs from $vm_bin")
+            }
+        }
+    }
+    let ran = native_cli_start(home, Call { args: args.clone() }, halted)?
+    let combined = "${ran.out}${ran.err}"
+    if !combined.is_empty() { lines(combined.lines()) }
+    ran.code
+}

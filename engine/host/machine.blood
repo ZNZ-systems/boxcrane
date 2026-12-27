@@ -6,7 +6,7 @@ priv fn active(dir: str) -> bool needs { Mac } {
     provide { std.mem.Arena } {
         let fd = Mac.open(std.ffi.CStr.from_str(dir) ?? c"", 0)
         if fd < 0 { return false }
-        let held = Mac.lock(fd, 5) != 0 // LOCK_SH | LOCK_NB
+        let held = Mac.lock(fd, READ) != 0
         let _ = Mac.close(fd)
         held
     }
@@ -39,7 +39,7 @@ priv fn settings(dir: str) -> Resources needs { std.sys.Fs } fails { Failure } {
 }
 
 priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>) -> u8
-    needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Signals, wire.Sockets, objc.BlockRuntime } fails { Failure } {
+    needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, wire.Sockets, objc.BlockRuntime } fails { Failure } {
     let name = args[2].clone()
     reserve(dir, true)?
     let limits = settings(dir)?
@@ -62,6 +62,7 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>) -> u8
         if !saved_disk("$folder/ubuntu.img")? { fail Failure { message: "run engine/agents.sh once to prepare Ubuntu" } }
         clone_disk("$folder/ubuntu.img", disk)?
     }
+    await_disk(disk)?
     let key = "$dir/identity"
     if !saved_disk(key)? { checked("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-C", "boxcrane", "-f", key.clone()])? }
     let public = std.sys.Fs.read_text("$key.pub") ?? ""
@@ -71,7 +72,7 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>) -> u8
     // journal after an unexpected host exit.
     let m = Machine {
         kernel: "$folder/kernel", ramdisk: "$folder/ramdisk", disk, ssh: true,
-        network: true, save: true, cpus, memory: memory * 1048576,
+        network: true, mac: mac_of(dir), save: true, cpus, memory: memory * 1048576,
     }
     let request = wire.Request {
         args: ["/usr/bin/tini", "-s", "--", "/bin/bash", "-c", script, "boxcrane", name, public.trim().clone(), if docker { "docker" } else { "off" }],
@@ -115,6 +116,14 @@ priv fn close_control(config: str, name: str) needs { std.sys.Process } {
     let cmd = std.sys.command("/usr/bin/ssh")
     cmd.args = ["-F", config.clone(), "-O", "exit", name.clone()]
     let _ = try std.sys.Process.run_status(cmd)
+}
+
+/// Why a workspace that nobody stopped has ended, if its host still could say so.
+priv fn last_words(dir: str) -> str needs { std.sys.Fs } {
+    for line in (std.sys.Fs.read_text("$dir/boot.log") ?? "").split("\n") {
+        if line.starts_with("engine: Linux ") { return "${line[8..line.len()]}. " }
+    }
+    ""
 }
 
 /// Read only the port allocated by the Mac and the guest's public host key
@@ -176,7 +185,25 @@ priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys
     std.sys.Fs.rename("$dir/pending", "$dir/settings.json") catch {
         std.sys.IoError { .. } => fail Failure { message: "$name started, but could not save resource settings" }
     }
+    for line in (std.sys.Fs.read_text("$dir/boot.log") ?? "").split("\n") {
+        if line.starts_with("boxcrane: ") { std.sys.Stdio.eprintln(line) }
+    }
     std.sys.Stdio.write_out("$name is ready.\n") ?? ()
+}
+
+/// Makes a disk fit to copy: a stopped one stays stopped, a running one writes out
+/// what it holds. Between the two, while a machine starts or stops, neither works.
+/// So ask again for as long as a normal stop takes.
+priv fn settle(dir: str, name: str) needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+    let end = std.sys.Clock.now() + 15_000_000_000
+    loop {
+        if (try reserve(dir, false, READ)) is .Ok(_) { return }
+        let synced = try checked("/usr/bin/ssh", ["-F", "$dir/ssh_config", name.clone(), "sync"])
+        if synced is .Err(err) {
+            if std.sys.Clock.now() > end { fail err.clone() }
+            std.sys.Clock.sleep(std.time.millis(20))
+        } else { return }
+    }
 }
 
 pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>) -> u8
@@ -230,11 +257,12 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>) -> u8
         let dest = "$root/${args[3]}"
         reserve(dest, true)?
         if saved_disk("$dest/root.img")? { fail Failure { message: "destination already exists" } }
-        if live { checked("/usr/bin/ssh", ["-F", config.clone(), name.clone(), "sync"])? } else { reserve(dir, false)? }
+        settle(dir, name)?
+        if !saved_disk("$dir/root.img")? { fail Failure { message: "no machine named $name" } }
         clone_disk("$dir/root.img", "$dest/root.img")?
         return 0
     }
-    if !live { fail Failure { message: "$name is stopped. Run boxcrane machine start $name" } }
+    if !live { fail Failure { message: "$name is stopped. ${last_words(dir)}Run boxcrane machine start $name" } }
     if args[1] != "config" && args[1] != "stop" { return ssh_exec(dir, name, args)? }
     if args[1] == "config" && args.len() == 3 { std.sys.Stdio.write_out("$config\n") ?? (); return 0 }
     if args[1] != "stop" || args.len() != 3 { fail Failure { message: "see boxcrane machine --help" } }
