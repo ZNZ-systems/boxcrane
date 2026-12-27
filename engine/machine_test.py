@@ -264,6 +264,47 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
         one, three = (statistics.median(took[n]) * 1000 for n in (1, 3))
         self.assertLess(three, one + 20, f"one write {one:.1f} ms, three writes {three:.1f} ms")
 
+    def test_ready_means_ready(self):
+        # A start does many things at the same time. It may only return once all are done.
+        m = self.machine
+        m("start", "dev", "--cpus", "5", "--memory", "2048")
+        self.assertEqual(self.guest("nproc"), b"5\n")
+        folder = Path(m("config", "dev").decode().strip()).parent
+        host_key = (folder / "known_hosts").read_text()
+
+        # From the next start on, sshd takes a second and the network two.
+        self.guest("sudo", "bash", "-es", data=b"""
+            mv /usr/sbin/sshd /usr/sbin/sshd.real
+            printf '#!/bin/sh\nsleep 1\nexec /usr/sbin/sshd.real "$@"\n' >/usr/sbin/sshd
+            printf '#!/bin/sh\n/opt/boxcrane/busybox ip link set lo up\nsleep 2\ntest ! -e /run/boxcrane/sshd.pid || touch /run/joined\n' >/opt/boxcrane/network
+            chmod 755 /usr/sbin/sshd /opt/boxcrane/network
+        """)
+        m("stop", "dev")
+        m("start", "dev", "--docker")
+        # The start waited for the network, and sshd did not.
+        self.guest("test", "-e", "/run/joined")
+        # dockerd counts the CPUs only once, when it starts.
+        self.assertEqual(self.guest("docker", "info", "--format", "{{.NCPU}}"), b"5\n")
+
+        # Each boot has its own host key, and only root in Linux can read it.
+        self.assertNotEqual((folder / "known_hosts").read_text(), host_key)
+        self.guest("sh", "-c", "cat /proc/*/cmdline /proc/*/environ /run/boxcrane/* 2>/dev/null | grep -aq 'OPENSSH PRIVAT[E]'", code=1)
+        for file in folder.iterdir():
+            if file.name not in ("identity", "root.img"):
+                self.assertNotIn(b"PRIVATE", file.read_bytes(), file)
+        m("stop", "dev")
+
+        # The same settings are not written again.
+        settings = (folder / "settings.json").stat()
+        m("start", "dev")
+        self.assertEqual((folder / "settings.json").stat().st_ino, settings.st_ino)
+
+        # A start that reports an error leaves no VM behind.
+        self.guest("sudo", "sed", "-i", "s#^\\(agent:.*:\\).*#\\1/bin/missing#", "/etc/passwd")
+        self.shutdown()
+        m("start", "dev", code=125)
+        self.assertIn(b"dev  stopped", m("list"))
+
     def test_waits_for_others_to_let_go(self):
         m = self.machine
         folder = self.home / "Library/Application Support/boxcrane/machines/dev"

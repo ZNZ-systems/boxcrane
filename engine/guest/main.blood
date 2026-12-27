@@ -79,28 +79,35 @@ priv fn settle() needs { Linux, std.sys.Fs, std.sys.Process } fails { Broken } {
     must(Linux.mount(c"tmp", c"/tmp", c"tmpfs", 0, .Some(c"nr_inodes=0")), "mounting /tmp")?
     std.sys.Fs.make_dir_all("/dev/shm") ?? ()
     must(Linux.mount(c"shm", c"/dev/shm", c"tmpfs", 6, .Some(c"nr_inodes=0")), "mounting shared memory")?
-    must(Linux.mount(c"run", c"/run", c"tmpfs", 6, .Some(c"nr_inodes=0")), "mounting /run")?
+    must(Linux.mount(c"run", c"/run", c"tmpfs", 6, .Some(c"nr_inodes=0,mode=755")), "mounting /run")?
     must(Linux.mount(c"cgroup2", c"/sys/fs/cgroup", c"cgroup2", 0, .None), "mounting cgroup v2")?
     std.sys.Fs.make_dir_all("/dev/pts") ?? ()
     let _ = Linux.mount(c"pts", c"/dev/pts", c"devpts", 0, .None)
+    // devtmpfs comes without these.
+    for (name, target) in [("fd", "fd"), ("stdin", "fd/0"), ("stdout", "fd/1"), ("stderr", "fd/2")] {
+        std.sys.Fs.symlink("/proc/self/$target", "/dev/$name") ?? ()
+    }
 }
 
-priv fn setup(program: str, args: Vec<str>, seconds: u64 = 0) needs { std.sys.Process } fails { Broken } {
+priv fn setup(program: str, args: Vec<str>) needs { std.sys.Process } fails { Broken } {
     let cmd = std.sys.command(program)
     cmd.args = args.clone()
-    cmd.timeout_ns = seconds * 1_000_000_000
     cmd.env = .Some(["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"])
     let ok = try { std.sys.Process.run_status(cmd)?.status is .Code { code: 0 } } catch { std.sys.IoError { .. } => false }
     if !ok { fail Broken { what: "running $program" } }
 }
 
-/// SSH and forwarded ports use the VM socket, so a workspace is of use without an
-/// address. Wait as long as three requests take, then leave the search to the
-/// background. All of it is here because the scripts on older disks never change.
-priv fn join_network(fd: i32) needs { Linux, std.sys.Process } fails { Broken } {
-    if (try setup("/opt/boxcrane/network", [], 5)) is .Ok(_) { return }
-    setup("/bin/sh", ["-c", "b=/opt/boxcrane/busybox; $$b ip link set lo up; $$b ip link set eth0 up; $$b udhcpc -f -i eth0 -s /opt/boxcrane/lease -t 3 -T 2 -A 5 </dev/null >>/run/dhcp.log 2>&1 &"])?
-    send(fd, "E", "boxcrane: macOS gave no network address. Shell, exec and forward work. The network comes up by itself once an address is free.\n")?
+/// The kernel starts with one CPU because it boots faster that way. No program may
+/// see that, so this comes before the command.
+priv fn wake_cpus() needs { Linux, Pty, std.sys.Fs } {
+    provide { std.mem.Arena } {
+        for i in 1..1024 {
+            let fd = Linux.open(std.ffi.CStr.from_str("/sys/devices/system/cpu/cpu$i/online") ?? c"", 1)
+            if fd < 0 { return }
+            let _ = Linux.write(fd, "1", 1)
+            let _ = Pty.close(fd)
+        }
+    }
 }
 
 /// Waits for the Mac and answers the socket it is on.
@@ -175,7 +182,7 @@ pub fn print(fd: i32, mut c: Credit, kind: str, data: [u8]) needs { Linux } fail
 /// the descriptor -1, so a mask of 0 is for no answer at all, not even POLLHUP.
 pub fn watch(fd: i32, mask: u64) -> u64 { if mask != 0 && fd >= 0 { fd.to_u64() | (mask << 32) } else { 0xFFFF_FFFF } }
 
-priv fn serve(fd: i32, calls: i32) needs { wire.Sockets, std.sys.Fs, Linux, std.sys.ProcSys, Pty, std.sys.Process, std.sys.Clock } fails { Broken } {
+priv fn serve(fd: i32, calls: i32, clients: i32) needs { wire.Sockets, std.sys.Fs, Linux, std.sys.ProcSys, Pty, std.sys.Process, std.sys.Clock } fails { Broken } {
     let head = read_exactly(fd, 5)?
     let len = head[1].to_u64() | (head[2].to_u64() << 8) | (head[3].to_u64() << 16) | (head[4].to_u64() << 24)
     if head[0] != 'R' || len > 1_048_576 { fail Broken { what: "invalid request frame" } }
@@ -197,13 +204,18 @@ priv fn serve(fd: i32, calls: i32) needs { wire.Sockets, std.sys.Fs, Linux, std.
         must(Linux.chdir(c"/workspace"), "entering /workspace")?
     }
     let ubuntu = std.sys.Fs.exists("/opt/boxcrane/network") ?? false
-    if ubuntu && request.network {
-        // Provisioning a new disk publishes nothing and cannot do without.
-        if request.publish > 0 { join_network(fd)? } else { setup("/opt/boxcrane/network", [])? }
-    } else if request.network || request.publish > 0 {
+    // A workspace asks for its address in ubuntu/start, while its SSH server starts.
+    // Provisioning a new disk publishes nothing and cannot do without one.
+    if ubuntu {
+        if request.network && request.publish == 0 { setup("/opt/boxcrane/network", [])? }
+    } else if request.network {
         setup("/sbin/ip", ["link", "set", "lo", "up"])?
     }
-    if request.publish > 0 { publish(request.publish, fd, credit.fd)? }
+    // A workspace does this while its SSH server starts.
+    if !(ubuntu && request.publish > 0) { wake_cpus() }
+    if request.publish > 0 {
+        publish(clients, request.publish, fd, credit.fd, if ubuntu { "/run/boxcrane/sshd.pid" } else { "" })?
+    } else { let _ = Pty.close(clients) }
     if request.network && !ubuntu {
         setup("/sbin/ip", ["link", "set", "eth0", "up"])?
         setup("/sbin/udhcpc", ["-n", "-q", "-t", "4", "-T", "2", "-i", "eth0"])?
@@ -367,10 +379,12 @@ pub fn main() -> u8 {
             // Say so before touching the disk. The Mac ends a VM that boots twice.
             let listener = listen_on(PORT)?
             let calls = listen_on(wire.CREDIT)?
+            // The Mac may forward a client as soon as it has reached us.
+            let clients = listen_on(wire.FORWARD)?
             std.sys.Stdio.write_out("${wire.BORN}\n") ?? ()
             settle()?
             let fd = meet(listener)?
-            try { serve(fd, calls)? } catch {
+            try { serve(fd, calls, clients)? } catch {
                 Broken { what } => {
                     send(fd, "E", "boxcrane guest: $what failed\n")?
                     send(fd, "F", "")?

@@ -147,7 +147,7 @@ ssh -F "$config" dev
 scp -F "$config" ./input.txt dev:/tmp/
 ```
 
-The path stays the same when the port and host key change after reboot. Boxcrane pins the guest's public host key from the VM channel, creates a separate client key for each workspace, and disables SSH agent forwarding. About 300 commands can run in a workspace at once: 250 share one SSH connection, the others log in by themselves, and the relay takes 64 connections.
+The path stays the same when the port and host key change after reboot. The Mac makes a new host key for each boot, hands it to the guest over the VM channel and pins its public half. Boxcrane also creates a separate client key for each workspace, and disables SSH agent forwarding. About 300 commands can run in a workspace at once: 250 share one SSH connection, the others log in by themselves, and the relay takes 64 connections.
 
 If this Mac is already reachable by SSH under an alias such as `studio`, run these from another Mac. They reuse that connection without publishing the guest's SSH server.
 

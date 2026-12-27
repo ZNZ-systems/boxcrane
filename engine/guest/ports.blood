@@ -2,11 +2,11 @@ namespace guest
 
 /// Only the Mac can initiate these connections. A single acceptor child forks
 /// one worker per VM socket on demand, and each worker reuses its VM socket
-/// across sequential guest loopback connections.
-pub fn publish(port: u16, control: i32, credit: i32) needs { Linux, Pty, std.sys.ProcSys, wire.Sockets } fails { Broken } {
-    let listener = listen_on(wire.FORWARD)?
+/// across sequential guest loopback connections. The Mac may call before the server
+/// listens. If `sign` names a file, calls wait until the server has made it.
+pub fn publish(listener: i32, port: u16, control: i32, credit: i32, sign: str) needs { Linux, Pty, std.sys.Fs, std.sys.ProcSys, wire.Sockets } fails { Broken } {
     defer { let _ = Pty.close(listener) }
-    ack_at_once()
+    open_loopback()
     let addr: [u8; 16] = [2, 0, (port >> 8).to_u8(), (port & 255).to_u8(), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
     let child = Linux.fork_child()
     must(child, "starting port forwarder")?
@@ -15,6 +15,8 @@ pub fn publish(port: u16, control: i32, credit: i32) needs { Linux, Pty, std.sys
     let _ = Pty.close(credit)
     let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
     let _ = std.sys.ProcSys.signal(std.os.SIGCHLD, std.os.SIG_IGN)
+    let none: [u64; 1] = [0]
+    while !sign.is_empty() && !(std.sys.Fs.exists(sign) ?? false) { let _ = Pty.poll(mut none, 0, 1) }
     loop {
         let peer = Linux.accept_try(listener, .None, .None, 0x80000) catch {
             std.os.Errno { code } => {
@@ -33,13 +35,19 @@ pub fn publish(port: u16, control: i32, credit: i32) needs { Linux, Pty, std.sys
     Pty.exit(0)
 }
 
+/// Brings up 127.0.0.1, where the forwarded server is going to listen, and makes it fast.
+///
 /// Linux holds an ACK back for about 40 ms when it expects to send data soon.
 /// A server without TCP_NODELAY, and sshd behind `machine forward`, wait for that
 /// ACK before the next small write, so each reply in pieces took 50 ms. Both hops
 /// run over 127.0.0.1. The price is one more ACK per message for all programs there.
 /// This is `ip route change table local local 127.0.0.1 dev lo src 127.0.0.1 quickack 1`,
-/// which busybox cannot do. Errors are ignored: only speed depends on it.
-priv fn ack_at_once() needs { Linux, Pty } {
+/// which busybox cannot do. Errors are ignored: only speed depends on that route.
+priv fn open_loopback() needs { Linux, Pty } {
+    let up: [u8; 32] = [
+        32, 0, 0, 0, 16, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, // RTM_NEWLINK, REQUEST
+        0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, // lo is always 1, IFF_UP
+    ]
     let change: [u8; 64] = [
         64, 0, 0, 0, 24, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, // RTM_NEWROUTE, REQUEST | REPLACE
         2, 32, 0, 0, 255, 2, 254, 2, 0, 0, 0, 0, // IPv4 /32, table local, scope host, type local
@@ -49,6 +57,7 @@ priv fn ack_at_once() needs { Linux, Pty } {
         12, 0, 8, 0, 8, 0, 15, 0, 1, 0, 0, 0, // RTA_METRICS: RTAX_QUICKACK 1
     ]
     let netlink = Linux.socket(16, 3 | 0x80000, 0)
+    let _ = Linux.write(netlink, up, 32)
     let _ = Linux.write(netlink, change, 64)
     let _ = Pty.close(netlink)
 }
