@@ -78,6 +78,42 @@ class Workspace(unittest.TestCase):
         m("rm", "dev", "--yes")
         self.assertEqual(m("list"), b"")
 
+    def test_network_address(self):
+        m = self.machine
+        small = ("--cpus", "1", "--memory", "512")
+
+        def address(name):
+            show = "cat /sys/class/net/eth0/address; ip -4 -o addr show eth0 | awk '{print $4}'"
+            return self.guest("sh", "-c", show, name=name).decode().split()
+
+        # Every new MAC takes one of macOS's 253 addresses for an hour.
+        m("start", "dev", *small)
+        first = address("dev")
+        self.assertEqual(len(first), 2, "no network address, see /var/db/dhcpd_leases")
+        self.assertEqual(int(first[0][:2], 16) & 3, 2, "want a locally administered unicast MAC")
+        m("fork", "dev", "copy")
+        m("start", "copy", *small)
+        for mine, other in zip(first, address("copy")):
+            self.assertNotEqual(mine, other)
+
+        # Requests of this size cannot leave, as if macOS did not answer. The
+        # script is on the disk, so this also covers disks with an old one.
+        self.guest("sudo", "sed", "-i", r"s#^exec#ip link set eth0 mtu 100\nexec#", "/opt/boxcrane/network")
+        m("stop", "dev")
+        m("stop", "copy")
+        p = subprocess.run([BOX, "machine", "start", "dev"], capture_output=True, env=self.env, timeout=30)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout, b"dev is ready.\n")
+        self.assertEqual(p.stderr.count(b"\n"), 1, p.stderr)
+        self.assertIn(b"no network address", p.stderr)
+        self.assertEqual(address("dev"), first[:1])
+        self.guest("sudo", "ip", "link", "set", "eth0", "mtu", "1500")
+        for _ in range(150):
+            if len(address("dev")) == 2:
+                break
+            time.sleep(.1)
+        self.assertEqual(address("dev"), first)
+
     def test_agent_roundtrip(self):
         m = self.machine
         m("start", "dev", "--memory", "3072")

@@ -371,6 +371,22 @@ class Linux(unittest.TestCase):
         self.assertEqual(slow_err, [])
         self.assertEqual(bytes(slow_got), slow_payload)
 
+    def test_network_address(self):
+        # Every new MAC takes one of macOS's 253 addresses for an hour.
+        show = ("--net", "--memory", "256", "--", "cat", "/sys/class/net/eth0/address")
+        first = self.vm(*show).stdout
+        self.assertEqual(int(first[:2], 16) & 3, 2, "want a locally administered unicast MAC")
+        self.assertEqual(self.vm("--name", "lab", *show).stdout, first)
+        held = self.start("--net", "--memory", "256", "--", "sh", "-c",
+                          "cat /sys/class/net/eth0/address; sleep 60", stdout=subprocess.PIPE)
+        self.assertTrue(select.select([held.stdout], [], [], 10)[0])
+        self.assertEqual(held.stdout.readline(), first)
+        second = self.vm(*show).stdout
+        self.assertNotEqual(second, first)
+        held.kill()
+        held.wait(timeout=5)
+        self.assertEqual(self.vm(*show).stdout, first)
+
     @unittest.skipUnless(os.environ.get("TEST_NET"), "set TEST_NET=1 to contact Alpine")
     def test_packages(self):
         self.vm("--name", "dev", "--net", "--", "apk", "add", "--no-cache", "jq")
