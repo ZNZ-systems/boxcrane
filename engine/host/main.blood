@@ -1,16 +1,21 @@
 namespace engine
 
+priv fn write_all(fd: i32, data: [u8]) -> bool needs { Mac } {
+    let at: u64 = 0
+    while at < data.len() {
+        let sent = Mac.write(fd, data[at..data.len()], data.len() - at)
+        if sent <= 0 { return false }
+        at += sent.to_u64()
+    }
+    true
+}
+
 priv fn send(fd: i32, kind: str, data: str) needs { Mac } fails { Failure } {
     let frame = std.bytes.Bytes.new()
     frame.push_str(kind)
     frame.push_u32_le(data.len().to_u32())
     frame.push_str(data)
-    let at: u64 = 0
-    while at < frame.len() {
-        let sent = Mac.write(fd, frame.view_of()[at..frame.len()], frame.len() - at)
-        if sent <= 0 { fail Failure { message: "the VM hung up" } }
-        at += sent.to_u64()
-    }
+    if !write_all(fd, frame.view_of()) { fail Failure { message: "the VM hung up" } }
 }
 
 priv fn read_exactly(fd: i32, n: u64) -> Vec<u8> needs { Mac } fails { Failure } {
@@ -32,14 +37,35 @@ priv fn feed(fd: i32) needs { Mac } {
     loop {
         let n = Mac.read(0, mut buffer, 16384)
         if n <= 0 { break }
-        let at: u64 = 0
-        while at < n.to_u64() {
-            let sent = Mac.write(fd, buffer[at..n.to_u64()], n.to_u64() - at)
-            if sent <= 0 { return }
-            at += sent.to_u64()
-        }
+        if !write_all(fd, buffer[0..n.to_u64()]) { return }
     }
     let _ = Mac.shutdown(fd, 1)
+}
+
+/// Apple's VM process serves no socket of a VM while one of them is full, and it
+/// is full after 8 KB. So never let the guest's output wait there: this empties it
+/// into a buffer that holds all that the guest may send without new credit.
+priv fn buffered(fd: i32) -> i32 needs { Mac, objc.BlockRuntime } fails { Failure } {
+    let ends: [i32; 2] = [0, 0]
+    if Mac.socketpair(1, 1, 0, mut ends) != 0 { fail Failure { message: "no buffer for the output" } }
+    let into = ends[1]
+    // Twice the window: a few short messages of the guest itself need no credit.
+    let size = (2 * wire.WINDOW).to_i32()
+    if Mac.option(into, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [size], 4) != 0 { fail Failure { message: "no buffer for the output" } }
+    let work = Mac.once() { pump(fd, into) }
+    Mac.submit(Mac.queue(c"boxcrane.output", .Some(Mac.queue_attr_qos(.None, 0x21, 0))), work)
+    objc.once_block_release(move work)
+    ends[0]
+}
+
+priv fn pump(fd: i32, into: i32) needs { Mac } {
+    let buffer = Vec.filled<u8>(wire.CHUNK, 0)
+    loop {
+        let n = Mac.read(fd, mut buffer.items.slice_mut(0, wire.CHUNK), wire.CHUNK)
+        if n <= 0 || !write_all(into, buffer.view_of()[0..n.to_u64()]) { break }
+    }
+    let _ = Mac.shutdown(fd, 2)
+    let _ = Mac.close(into)
 }
 
 priv struct Outcome {
@@ -48,9 +74,12 @@ priv struct Outcome {
 }
 
 /// Passes on what the command prints until it ends, and answers its exit code.
-priv fn follow(fd: i32, input: bool, stop: i32 = -1) -> Outcome needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
+priv fn follow(line: Line, input: bool, stop: i32 = -1) -> Outcome needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
+    let guest = line.fd
+    let fd = buffered(guest)?
+    let owed: u64 = 0
     if input {
-        let task = Mac.once() { feed(fd) }
+        let task = Mac.once() { feed(guest) }
         Mac.submit(Mac.queue(c"boxcrane.stdin", .None), task)
         objc.once_block_release(move task)
     }
@@ -82,18 +111,25 @@ priv fn follow(fd: i32, input: bool, stop: i32 = -1) -> Outcome needs { Mac, obj
             },
             _ => fail Failure { message: "the VM said something unknown" },
         }
+        owed += 5 + len
+        while owed >= wire.CREDIT_BATCH {
+            if line.credit >= 0 { let _ = Mac.write(line.credit, "+", 1) }
+            owed -= wire.CREDIT_BATCH
+        }
     }
 }
 
 priv fn execute_vm(m: Machine, request: wire.Request) -> Outcome needs { wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Signals } fails { Failure } {
     let sent = request.clone()
     if m.save { sent.stored = stored(m.disk) }
+    sent.window = wire.WINDOW
     let payload = std.json.encode(sent)
     if payload.len() > 1_048_576 { fail Failure { message: "command is too long" } }
     let line = boot(m)?
     // VZ has the file open. Even SIGKILL now leaves no throwaway disk.
     if !m.save { std.sys.Fs.remove(m.disk) ?? () }
-    session(line.fd, request, payload) catch {
+    if line.credit < 0 { sent.window = 0; payload = std.json.encode(sent) }
+    session(line, request, payload) catch {
         Failure { message } => {
             let fds: [u64; 1] = [watch(line.story)]
             if Mac.poll(mut fds, 1, 0) <= 0 { fail Failure { message } }
@@ -107,9 +143,9 @@ priv fn execute_vm(m: Machine, request: wire.Request) -> Outcome needs { wire.So
     }
 }
 
-priv fn session(fd: i32, request: wire.Request, payload: str) -> Outcome needs { Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Tty, std.sys.Signals } fails { Failure } {
-    send(fd, "R", payload)?
-    if !request.tty { return follow(fd, request.input)? }
+priv fn session(line: Line, request: wire.Request, payload: str) -> Outcome needs { Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Tty, std.sys.Signals } fails { Failure } {
+    send(line.fd, "R", payload)?
+    if !request.tty { return follow(line, request.input)? }
     let stdin = std.os.from_raw(0)
     defer { let _ = std.os.into_raw(move stdin) }
     let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch {
@@ -119,7 +155,7 @@ priv fn session(fd: i32, request: wire.Request, payload: str) -> Outcome needs {
     let .Some(stop) = std.sys.Signals.poll_fd(signals) else { fail Failure { message: "cannot wait for terminal signals" } }
     let saved = std.sys.Tty.raw_mode(stdin) catch { std.sys.IoError { .. } => fail Failure { message: "cannot enter raw mode" } }
     defer std.sys.Tty.restore(stdin, saved) ?? ()
-    follow(fd, true, stop.raw_fd())?
+    follow(line, true, stop.raw_fd())?
 }
 
 pub fn execute(m: Machine, request: wire.Request) -> u8 needs { wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Signals } fails { Failure } {

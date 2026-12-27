@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import resource
 import signal
 import socket
 import statistics
@@ -539,6 +540,62 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
         m("stop", "tiny")
         m("rm", "tiny", "--yes")
 
+    def test_many_calls_at_once(self):
+        files, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (files, hard))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (4096, hard))
+        self.machine("start", "dev", "--cpus", "1", "--memory", "512")
+        calls = []
+        self.addCleanup(lambda: [p.kill() for p in calls])
+
+        def call(script, *args, files=4096):
+            p = subprocess.Popen([BOX, "machine", "exec", "dev", "--", "sh", "-c", script, "sh", *args], env=self.env,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (files, hard)))
+            calls.append(p)
+            return p
+
+        def finish(running, data):
+            with concurrent.futures.ThreadPoolExecutor(len(running)) as pool:
+                ended = list(pool.map(lambda p, text: p.communicate(text, timeout=60), running, data))
+            return [(p.returncode, *output) for p, output in zip(running, ended)]
+
+        # One ssh process on the Mac serves the calls. It inherits the caller's file
+        # limit, 256 in a terminal, and quits at file number 1024. Calls that do not
+        # fit must neither fail nor end those that run.
+        config = Path(self.machine("config", "dev").decode().strip())
+
+        def end_ssh():
+            subprocess.run(["/usr/bin/ssh", "-F", config, "-O", "exit", "dev"], env=self.env, check=True, capture_output=True)
+
+        for files in (4096, 256):
+            end_ssh()
+            finish([call("true", files=files)], [b""])
+            running = [call("echo up; cat", files=files) for _ in range(270)]
+            for p in running:
+                self.assertEqual(p.stdout.readline(), b"up\n")
+            ended = finish(running, [b"done"] * len(running))
+            self.assertEqual({(code, out) for code, out, _ in ended}, {(0, b"done")})
+
+        # sshd must not drop logins at random while others are under way.
+        port = next(line.split()[1] for line in config.read_text().splitlines() if line.split()[0] == "Port")
+        logins = [socket.create_connection(("127.0.0.1", int(port)), timeout=5) for _ in range(60)]
+        for sock in logins:
+            with sock:
+                self.assertTrue(sock.recv(64).startswith(b"SSH-2.0-"))
+
+        # The answers belong to the right calls. Without a shared connection all calls
+        # log in at once, and ssh says so. With one it adds nothing.
+        data = [f"{i} ".encode() * 1000 for i in range(60)]
+        for shared in (True, True, False):
+            if not shared:
+                end_ssh()
+            running = [call('cat; echo "$1" >&2; exit "$1"', str(i), files=256) for i in range(60)]
+            for i, (code, out, err) in enumerate(finish(running, data)):
+                self.assertEqual((code, out), (i, data[i]), err)
+                if shared:
+                    self.assertEqual(err, f"{i}\n".encode())
+
     def test_stop_returns_dead_blocks(self):
         m = self.machine
         m("start", "dev", "--cpus", "1", "--memory", "512")
@@ -552,6 +609,28 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
         self.assertLess(allocated(disk), before - (1400 << 20))
         m("start", "dev")
         self.guest("sha256sum", "-c", "sum")
+
+    def test_limits_for_large_projects(self):
+        self.machine("start", "dev", "--cpus", "2", "--memory", "1024", "--docker")
+        # A dev server watches each file, and a database maps many small regions.
+        self.guest("python3", "-c", """
+import ctypes, os
+linux = ctypes.CDLL(None, use_errno=True)
+watcher = linux.inotify_init1(0)
+os.mkdir("many")
+for i in range(50000):
+    open(f"many/{i}", "w").close()
+    if linux.inotify_add_watch(watcher, b"many/%d" % i, 2) < 0:
+        raise OSError(ctypes.get_errno(), f"cannot watch file {i}")
+""")
+        self.guest("python3", "-c", """
+import mmap
+private = mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+regions = [mmap.mmap(-1, mmap.PAGESIZE, private, i % 2 + 1) for i in range(100000)]
+""")
+        self.guest("sh", "-c", "sudo tar -C /opt/boxcrane -c busybox | docker import - tiny")
+        limits = self.guest("docker", "run", "--rm", "tiny", "/busybox", "sh", "-c", "ulimit -Sn; ulimit -Hn")
+        self.assertEqual(limits, b"1024\n524288\n")
 
     def test_ssh_rst_resilience(self):
         self.machine("start", "dev", "--memory", "2048")
@@ -573,6 +652,129 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
             with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
                 self.assertTrue(s.recv(64).startswith(b"SSH-2.0-"))
         self.assertEqual(self.guest("echo", "alive"), b"alive\n")
+
+    def test_docker_stop(self):
+        m = self.machine
+        m("start", "dev", "--memory", "1536", "--docker")
+        # No network needed: the image holds only links into the guest's own /usr.
+        self.guest("sh", "-ec", """
+            mkdir -p image/usr && cd image && ln -s usr/bin bin && ln -s usr/lib lib
+            tar -c . | docker import - guest
+            run() { name=$1; shift; docker run -d --network none -v /usr:/usr:ro --name $name "$@"; }
+            run plain --restart always guest /usr/local/bin/node -e 'setInterval(() => {}, 1000)'
+            run once guest /usr/local/bin/node -e '
+                process.once("SIGTERM", () => setTimeout(() => process.exit(3), 1000)); setInterval(() => {}, 1000)'
+            run init --init guest sh -c 'trap "sleep 1; exit 4" TERM; while :; do sleep .1; done'
+            run saves --restart unless-stopped -v "$HOME:/data" guest sh -c '
+                trap "sleep 1; echo saved >> /data/log; exit 0" TERM; while :; do sleep .1; done'
+        """)
+
+        def containers():
+            out = self.guest("docker", "inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}",
+                             "plain", "once", "init", "saves")
+            return out.decode().splitlines()
+
+        def stop():
+            began = time.monotonic()
+            m("stop", "dev")  # fails if the disk could not be made read-only
+            took = time.monotonic() - began
+            time.sleep(.5)  # the Mac may hold the disk a moment longer
+            return took
+
+        time.sleep(31)  # a younger container may still be setting itself up
+        self.assertLess(stop(), 6)
+        m("start", "dev")
+        self.assertEqual(containers(), ["true 0", "false 3", "false 4", "true 0"])
+        self.assertEqual(self.guest("cat", "log"), b"saved\n")
+        # The young container without a handler gets its 10 s, even without dockerd.
+        self.guest("sudo", "pkill", "-KILL", "-x", "dockerd")
+        self.assertGreater(stop(), 9)
+        m("start", "dev")
+        self.assertEqual(containers()[::3], ["true 0", "true 0"])
+        self.assertEqual(self.guest("cat", "log"), b"saved\nsaved\n")
+
+    def test_docker_build(self):
+        # A layer that writes into a folder from an earlier layer needs file
+        # capabilities and other extended attributes on the ext4 disk.
+        self.machine("start", "dev", "--memory", "2048", "--docker")
+        self.guest("sh", "-ec", "sudo tar -C /opt/boxcrane -c busybox | docker import - base; mkdir app; cat > app/Dockerfile",
+                   data=b"""FROM base
+WORKDIR /app
+COPY package.json ./
+RUN ["/busybox", "cp", "package.json", "installed"]
+COPY . .
+RUN ["/busybox", "touch", "installed"]
+CMD ["/busybox", "cat", "installed", "server.js"]
+""")
+        self.guest("sh", "-ec", "cd app; echo one > package.json; echo two > server.js; docker build -t app .")
+        self.assertEqual(self.guest("docker", "run", "--rm", "--network", "none", "app"), b"one\ntwo\n")
+        self.guest("sh", "-ec", "cp /bin/true tool; sudo setcap cap_net_raw+ep tool; getcap tool | grep cap_net_raw")
+
+    def test_docker_starts_when_used(self):
+        m = self.machine
+        running = "pgrep -xc dockerd || true"
+
+        def restart():
+            m("stop", "dev")  # fails if the disk could not be made read-only
+            time.sleep(.5)  # the Mac may hold the disk a moment longer
+            m("start", "dev")
+
+        m("start", "dev", "--memory", "1536", "--docker")
+        self.assertEqual(self.guest("stat", "-c", "%F %U %G %a", "/run/docker.sock"), b"socket root docker 660\n")
+        self.assertEqual(self.guest("sh", "-c", running), b"0\n")
+        # Many first clients at once, straight to the socket and as impatient as Go.
+        self.assertEqual(self.guest("python3", "-c", """
+import socket
+clients = [socket.socket(socket.AF_UNIX) for _ in range(200)]
+for c in clients:
+    c.setblocking(False)
+    c.connect("/run/docker.sock")
+    c.send(b"GET /_ping HTTP/1.0\\r\\n\\r\\n")
+for c in clients:
+    c.settimeout(30)
+print({c.recv(12) for c in clients})
+"""), b"{b'HTTP/1.0 200'}\n")
+
+        # Only containers that restart by themselves bring dockerd up with the VM.
+        self.guest("sh", "-ec", """
+            mkdir -p image/usr && cd image && ln -s usr/bin bin && ln -s usr/lib lib && tar -c . | docker import - guest
+            docker run -d --init --network none -v /usr:/usr:ro --name web guest sleep 1000""")
+        restart()
+        self.assertEqual(self.guest("sh", "-c", running), b"0\n")
+        self.guest("docker", "update", "--restart", "on-failure", "web")
+        self.guest("docker", "start", "web")
+        restart()
+        self.assertEqual(self.guest("pgrep", "-fxc", "sleep 1000"), b"1\n")
+
+        # The next client starts a dockerd that was killed.
+        time.sleep(3)
+        self.guest("sudo", "pkill", "-KILL", "-x", "dockerd")
+        self.assertEqual(self.guest("docker", "ps", "-a", "--format", "{{.Names}}"), b"web\n")
+        self.guest("docker", "rm", "-f", "web")
+
+        # A dockerd that cannot start says why, and the workspace works without it.
+        self.guest("sudo", "sh", "-c", "mkdir -p /etc/docker; echo '{ bad' >/etc/docker/daemon.json")
+        restart()
+        for command in (["ps"], ["build", "image"]):
+            p = subprocess.run([BOX, "machine", "exec", "dev", "--", "docker", *command], env=self.env,
+                               capture_output=True, timeout=5)
+            self.assertEqual(p.returncode, 1)
+            self.assertRegex(p.stderr, b"Docker did not start: .*daemon.json: invalid character.*boxcrane-docker.log")
+        self.guest("sudo", "rm", "/etc/docker/daemon.json")
+        time.sleep(3.1)
+        self.assertEqual(self.guest("docker", "ps", "-q"), b"")
+
+        # Stopped in the middle of a start.
+        m("stop", "dev")
+        time.sleep(.5)
+        for wait in (0, .05, .1):
+            m("start", "dev")
+            client = subprocess.Popen([BOX, "machine", "exec", "dev", "--", "docker", "ps"], env=self.env,
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(wait)
+            m("stop", "dev")
+            client.wait(timeout=10)
+            time.sleep(.5)
 
     @unittest.skipUnless(os.environ.get("TEST_NET"), "needs Docker Hub")
     def test_compose(self):
