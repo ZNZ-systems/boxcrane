@@ -508,6 +508,28 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
         m("start", "dev")
         self.guest("sha256sum", "-c", "sum")
 
+    def test_limits_for_large_projects(self):
+        self.machine("start", "dev", "--cpus", "2", "--memory", "1024", "--docker")
+        # A dev server watches each file, and a database maps many small regions.
+        self.guest("python3", "-c", """
+import ctypes, os
+linux = ctypes.CDLL(None, use_errno=True)
+watcher = linux.inotify_init1(0)
+os.mkdir("many")
+for i in range(50000):
+    open(f"many/{i}", "w").close()
+    if linux.inotify_add_watch(watcher, b"many/%d" % i, 2) < 0:
+        raise OSError(ctypes.get_errno(), f"cannot watch file {i}")
+""")
+        self.guest("python3", "-c", """
+import mmap
+private = mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+regions = [mmap.mmap(-1, mmap.PAGESIZE, private, i % 2 + 1) for i in range(100000)]
+""")
+        self.guest("sh", "-c", "sudo tar -C /opt/boxcrane -c busybox | docker import - tiny")
+        limits = self.guest("docker", "run", "--rm", "tiny", "/busybox", "sh", "-c", "ulimit -Sn; ulimit -Hn")
+        self.assertEqual(limits, b"1024\n524288\n")
+
     def test_ssh_rst_resilience(self):
         self.machine("start", "dev", "--memory", "2048")
         cfg = Path(self.machine("config", "dev").decode().strip()).read_text()
