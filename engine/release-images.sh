@@ -18,6 +18,8 @@ command -v zstd >/dev/null 2>&1 || {
   exit 1
 }
 
+# out/kernel may be older than kernel.defconfig or kernel.patch.
+./kernel.sh
 cp -f out/kernel "$out/kernel"
 zstd -T0 -19 -f -o "$out/ubuntu.img.zst" out/ubuntu.img
 (

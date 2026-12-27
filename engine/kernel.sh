@@ -10,14 +10,15 @@ out="$PWD/out"
   exit 1
 }
 
+# kernel.patch holds our changes to this source and says why each one is there.
 version=6.18.71
 source_url="https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$version.tar.xz"
 source_sha=d11c81147c62c5e79497a5b21c53e157cc76ffca768b677f52d8433664896536
-defconfig_sha="$(shasum -a 256 < kernel.defconfig | cut -d' ' -f1)"
+config_sha="$(cat kernel.defconfig kernel.patch | shasum -a 256 | cut -d' ' -f1)"
 stamp="$out/cache/kernel-16k.meta"
-cached="$out/cache/kernel-16k-$version-$defconfig_sha"
+cached="$out/cache/kernel-16k-$version-$config_sha"
 
-if [[ "${1:-}" != "--force" && -f "$cached" && -f "$stamp" ]] && [[ "$(cat "$stamp")" == "$version:$defconfig_sha" ]]; then
+if [[ "${1:-}" != "--force" && -f "$cached" && -f "$stamp" ]] && [[ "$(cat "$stamp")" == "$version:$config_sha" ]]; then
   cp -c "$cached" "$out/kernel"
   shasum -a 256 < "$out/kernel" | cut -d' ' -f1 > "$out/cache/kernel-16k.sha256"
   echo "Using cached 16 KB Apple-silicon kernel ($version)."
@@ -42,6 +43,7 @@ cpus="$(sysctl -n hw.ncpu 2>/dev/null || echo 8)"
 HOME="$stage" "$out/boxcrane" machine start kbuild --cpus "$cpus" --memory 8192 --no-docker
 HOME="$stage" "$out/boxcrane" machine exec kbuild -- bash -c 'mkdir -p ~/kbuild && cat > ~/kbuild/linux.tar.xz' < "$out/cache/linux-$version.tar.xz"
 HOME="$stage" "$out/boxcrane" machine exec kbuild -- bash -c 'cat > ~/kbuild/defconfig' < kernel.defconfig
+HOME="$stage" "$out/boxcrane" machine exec kbuild -- bash -c 'cat > ~/kbuild/patch' < kernel.patch
 
 HOME="$stage" "$out/boxcrane" machine exec kbuild -- bash <<'BUILD'
 set -euo pipefail
@@ -50,6 +52,7 @@ sudo apt-get install -y -qq --no-install-recommends bc bison flex libssl-dev lib
 cd ~/kbuild
 tar xf linux.tar.xz
 cd linux-*
+git apply ../patch
 mkdir -p ../out
 cp ../defconfig ../out/.config
 make O=../out ARCH=arm64 LLVM=1 olddefconfig >/dev/null
@@ -65,6 +68,6 @@ HOME="$stage" "$out/boxcrane" machine stop kbuild
 
 mv "$stage/Image" "$cached"
 cp -c "$cached" "$out/kernel"
-printf '%s:%s\n' "$version" "$defconfig_sha" > "$stamp"
+printf '%s:%s\n' "$version" "$config_sha" > "$stamp"
 shasum -a 256 < "$out/kernel" | cut -d' ' -f1 > "$out/cache/kernel-16k.sha256"
 echo "Built 16 KB Apple-silicon kernel ($version) -> $out/kernel"
