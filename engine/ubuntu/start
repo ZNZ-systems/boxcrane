@@ -43,15 +43,50 @@ Subsystem sftp internal-sftp
 CONFIG
 /usr/sbin/sshd -D -e -f /run/boxcrane/sshd_config </dev/null >/dev/null 2>/var/log/boxcrane-ssh.log &
 sshd=$!
+docker_log=/var/log/boxcrane-docker.log
+docker_holder= docker_pid=
+# Docker's socket is there from the start, but dockerd starts with its first client.
+# engine/guest/docker.blood holds the socket. That is the program in /proc/1/exe.
+start_docker() {
+  local when=later i
+  local containers=(/var/lib/docker/containers/*/)
+  : >"$docker_log"
+  # Containers that restart by themselves need dockerd now. So do Swarm services, and
+  # everything that does not clearly say no.
+  if [[ -e /var/lib/docker/swarm/docker-state.json ]] || { [[ -e ${containers[0]} ]] &&
+      [[ -n $(grep -LE '"RestartPolicy":\{"Name":"(no)?"' "${containers[@]/%/hostconfig.json}" 2>&1) ]]; }; then
+    when=now
+  fi
+  # With these settings dockerd must make the socket itself, or keeps containers elsewhere.
+  if ! grep -qsE '"(hosts|group|data-root)"' /etc/docker/daemon.json; then
+    (exec -a docker-socket /proc/1/exe "$when" "$(type -P dockerd)" -H fd://) </dev/null >>"$docker_log" 2>&1 &
+    docker_holder=$!
+    for i in {1..200}; do
+      [[ ! -S /run/docker.sock ]] && kill -0 "$docker_holder" || break
+      sleep .005
+    done
+  fi
+  if [[ -S /run/docker.sock ]]; then
+    chgrp docker /run/docker.sock
+  else
+    [[ -z $docker_holder ]] || kill -KILL "$docker_holder"
+    docker_holder= when=now
+    dockerd </dev/null >>"$docker_log" 2>&1 &
+    docker_pid=$!
+    for i in {1..1500}; do
+      [[ ! -S /run/docker.sock ]] && kill -0 "$docker_pid" || break
+      ! grep -q 'API listen on' "$docker_log" || return 0  # only over TCP
+      sleep .01
+    done
+  fi
+  # dockerd answers once those containers run again.
+  [[ $when == later ]] || /proc/1/exe ask ||
+    echo "boxcrane: Docker does not answer: $(tail -n 1 "$docker_log"). See $docker_log in the workspace." >&2
+}
 if [[ $3 == docker ]]; then
-  dockerd </dev/null > /var/log/boxcrane-docker.log 2>&1 &
-  docker_pid=$!
-  for i in {1..150}; do
-    if docker info >/dev/null 2>&1; then break; fi
-    kill -0 "$docker_pid" || { tail /var/log/boxcrane-docker.log >&2; exit 1; }
-    sleep 0.1
-  done
-  docker info >/dev/null
+  set +e
+  start_docker
+  set -e
 fi
 for i in {1..250}; do
   [[ -e /run/boxcrane/sshd.pid ]] && break
@@ -67,9 +102,174 @@ while [[ $stop_requested -eq 0 && ! -e /run/boxcrane/stop ]]; do
   kill -0 "$sshd" 2>/dev/null || break
 done
 kill "$sshd" 2>/dev/null || true
-if [[ -n ${docker_pid:-} ]]; then
-  kill "$docker_pid" 2>/dev/null || true
-  wait "$docker_pid" || true
+# A container whose main process has no handler for the stop signal never notices it:
+# Linux drops the signal, and dockerd waits 10 s before it kills the container. This
+# helper sees that happen. It attaches to the main processes just before dockerd signals
+# them, which does not pause them. If the signal arrives while its action is the default,
+# it is lost. Once only such containers are left, the helper kills them, as dockerd would.
+# dockerd keeps deciding, with the full grace period, when the signal is handled, ignored
+# or read with sigwait (tini, --init), when the container has its own stop timeout, and
+# when it is younger than 30 s, because it may still be setting itself up.
+read -r -d '' watcher <<'PYTHON' || true
+import contextlib, ctypes, glob, json, os, re, signal
+
+trace = ctypes.CDLL(None).ptrace
+trace.argtypes = [ctypes.c_long] * 4
+CONT, SEIZE, LISTEN, ANY_CHILD = 7, 0x4206, 0x4208, 0x40000000
+TASKS = "/run/docker/containerd/daemon/io.containerd.runtime.v2.task/moby/*/init.pid"
+
+def read(path):
+    with open(path) as file:
+        return file.read()
+
+def main_processes():
+    found = {}
+    for path in glob.glob(TASKS):
+        try:
+            pid = int(read(path))
+        except (OSError, ValueError):
+            continue
+        if os.path.exists(f"/proc/{pid}"):
+            found[pid] = path.split("/")[-2]
+    return found
+
+def stop_signal(pid, container):
+    """The signal to look out for, or None to leave the container to dockerd."""
+    config = json.loads(read(f"/var/lib/docker/containers/{container}/config.v2.json"))["Config"]
+    name = (config.get("StopSignal") or "TERM").removeprefix("SIG")
+    started = int(read(f"/proc/{pid}/stat").rsplit(")", 1)[1].split()[19]) / 100
+    age = float(read("/proc/uptime").split()[0]) - started
+    first = re.search(r"^NSpid:.*\t1$", read(f"/proc/{pid}/status"), re.M)
+    if first and age > 30 and config.get("StopTimeout") is None and name in ("TERM", "INT", "QUIT"):
+        return signal.Signals["SIG" + name]
+
+def default_action(pid, number):
+    status = read(f"/proc/{pid}/status")
+    masks = re.findall(r"^Sig(?:Ign|Cgt):\t(\w+)$", status, re.M)
+    return not any(int(mask, 16) >> (number - 1) & 1 for mask in masks)
+
+signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGCHLD])
+watched, lost = {}, set()
+for pid, container in main_processes().items():
+    try:
+        number = stop_signal(pid, container)
+        if number and trace(SEIZE, pid, 0, 0) == 0:
+            watched[pid] = number
+    except Exception:
+        pass  # not as expected, so dockerd decides
+print("ready", flush=True)
+while left := main_processes():
+    while watched:
+        pid, status = os.waitpid(-1, os.WNOHANG | ANY_CHILD)
+        if not pid:
+            break
+        if not os.WIFSTOPPED(status):
+            del watched[pid]
+            continue
+        number = os.WSTOPSIG(status)
+        if status >> 16:  # not a signal: a job control stop, or its end
+            trace(LISTEN if number != signal.SIGTRAP else CONT, pid, 0, 0)
+            continue
+        if number == watched[pid] and default_action(pid, number):
+            lost.add(pid)
+        trace(CONT, pid, 0, number)
+    if left.keys() <= lost:
+        for pid in left:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+    signal.sigtimedwait([signal.SIGCHLD], .02)
+PYTHON
+
+# Nothing of Docker may outlive this, or the disk cannot be made read-only.
+stop_docker() {
+  local tasks=/run/docker/containerd/daemon/io.containerd.runtime.v2.task/moby
+  local dockerd= containerd pid id i config alone= helper= ready limit=25
+  local -A live
+  containers() {
+    local file
+    live=()
+    for file in "$tasks"/*/init.pid; do
+      pid=
+      read -r pid <"$file"
+      if [[ -n $pid && -d /proc/$pid ]]; then
+        id=${file%/init.pid}
+        live[$pid]=${id##*/}
+      fi
+    done
+  }
+  if [[ -n $docker_holder ]]; then
+    # Nothing may start dockerd from here on. While stopped, the holder cannot fork.
+    kill -STOP "$docker_holder"
+    dockerd=$(pgrep -P "$docker_holder")
+    kill -KILL "$docker_holder"
+  fi
+  dockerd=${dockerd:-$docker_pid}
+  if [[ -z $dockerd || ! -d /proc/$dockerd ]]; then
+    # Someone may have started dockerd by hand.
+    dockerd=$(</run/docker.pid)
+    [[ -n $dockerd && $(</proc/"$dockerd"/comm) == dockerd ]] || dockerd=none
+  fi
+  containerd=$(</run/docker/containerd/containerd.pid)
+  if [[ -n $containerd && ! -d /proc/$containerd ]]; then
+    # Without its containerd, dockerd can only kill the containers, after 12 s.
+    kill -KILL "$dockerd"
+  fi
+  containers
+  if (( ${#live[@]} )); then
+    exec {ready}< <(exec python3 -Ic "$watcher")
+    helper=$!
+    read -r -t 2 -u "$ready"
+  fi
+  kill "$dockerd"
+  # dockerd gives up by itself 5 s after the longest stop timeout, but at least after 15 s.
+  for id in "${live[@]}"; do
+    config=$(</var/lib/docker/containers/"$id"/config.v2.json)
+    [[ $config =~ \"StopTimeout\":(-?[0-9]+) ]] || continue
+    (( BASH_REMATCH[1] >= 0 )) || limit=1000000
+    (( BASH_REMATCH[1] + 15 <= limit )) || limit=$(( BASH_REMATCH[1] + 15 ))
+  done
+  (( limit += SECONDS ))
+  while sleep .005; do
+    containers
+    if [[ -d /proc/$dockerd ]]; then
+      [[ -n $containerd ]] || containerd=$(</run/docker/containerd/containerd.pid)
+      # At the end, dockerd looks only once per second whether its containerd has ended.
+      # It has closed all its files by then, so there is nothing left to wait for.
+      if (( SECONDS >= limit )) || { [[ -n $containerd && ! -d /proc/$containerd && /proc/$dockerd/fd/2 -ef $docker_log ]] &&
+          [[ $(grep -E 'Starting up|Daemon shutdown complete' "$docker_log" | tail -n 1) == *complete* ]]; }; then
+        kill -KILL "$dockerd"
+      fi
+    elif (( ! ${#live[@]} )); then
+      break
+    elif [[ -z $alone ]]; then
+      # dockerd was killed or gave up. Its containers still get a signal and 10 s.
+      alone=1
+      limit=$(( SECONDS + 10 ))
+      for pid in "${!live[@]}"; do
+        config=$(</var/lib/docker/containers/"${live[$pid]}"/config.v2.json)
+        [[ $config =~ \"StopSignal\":\"([^\"]+) ]] && kill -s "${BASH_REMATCH[1]}" "$pid" || kill "$pid"
+      done
+    elif (( SECONDS >= limit )); then
+      break
+    fi
+  done
+  [[ -z $helper ]] || kill "$helper"
+  # Normally nothing is left here.
+  leftovers() { pgrep -x 'dockerd|containerd|containerd-shim' || grep -q 'populated 1' /sys/fs/cgroup/docker/cgroup.events; }
+  if leftovers; then
+    [[ -z ${live[*]} ]] || kill -KILL "${!live[@]}"
+    echo 1 >/sys/fs/cgroup/docker/cgroup.kill
+    pkill -KILL -x 'dockerd|containerd-shim'
+    pkill -x containerd
+    for i in {1..300}; do
+      leftovers || break
+      (( i != 100 )) || pkill -KILL -x containerd
+      sleep .01
+    done
+  fi
+}
+if [[ $3 == docker || -e /run/docker.pid ]]; then
+  (set +eu; stop_docker) &>/dev/null || true
 fi
 # Give processes time to finish writing before the disk is remounted.
 if pkill -TERM -u agent 2>/dev/null; then

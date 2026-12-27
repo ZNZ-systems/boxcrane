@@ -6,6 +6,7 @@ namespace guest
 pub fn publish(port: u16, control: i32, credit: i32) needs { Linux, Pty, std.sys.ProcSys, wire.Sockets } fails { Broken } {
     let listener = listen_on(wire.FORWARD)?
     defer { let _ = Pty.close(listener) }
+    ack_at_once()
     let addr: [u8; 16] = [2, 0, (port >> 8).to_u8(), (port & 255).to_u8(), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
     let child = Linux.fork_child()
     must(child, "starting port forwarder")?
@@ -30,6 +31,26 @@ pub fn publish(port: u16, control: i32, credit: i32) needs { Linux, Pty, std.sys
         let _ = Pty.close(peer)
     }
     Pty.exit(0)
+}
+
+/// Linux holds an ACK back for about 40 ms when it expects to send data soon.
+/// A server without TCP_NODELAY, and sshd behind `machine forward`, wait for that
+/// ACK before the next small write, so each reply in pieces took 50 ms. Both hops
+/// run over 127.0.0.1. The price is one more ACK per message for all programs there.
+/// This is `ip route change table local local 127.0.0.1 dev lo src 127.0.0.1 quickack 1`,
+/// which busybox cannot do. Errors are ignored: only speed depends on it.
+priv fn ack_at_once() needs { Linux, Pty } {
+    let change: [u8; 64] = [
+        64, 0, 0, 0, 24, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, // RTM_NEWROUTE, REQUEST | REPLACE
+        2, 32, 0, 0, 255, 2, 254, 2, 0, 0, 0, 0, // IPv4 /32, table local, scope host, type local
+        8, 0, 1, 0, 127, 0, 0, 1, // RTA_DST
+        8, 0, 4, 0, 1, 0, 0, 0, // RTA_OIF: lo is always 1
+        8, 0, 7, 0, 127, 0, 0, 1, // RTA_PREFSRC
+        12, 0, 8, 0, 8, 0, 15, 0, 1, 0, 0, 0, // RTA_METRICS: RTAX_QUICKACK 1
+    ]
+    let netlink = Linux.socket(16, 3 | 0x80000, 0)
+    let _ = Linux.write(netlink, change, 64)
+    let _ = Pty.close(netlink)
 }
 
 priv fn serve_peer(peer: i32, addr: [u8; 16]) needs { Linux, Pty, wire.Sockets } {
