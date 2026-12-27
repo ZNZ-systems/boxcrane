@@ -4,17 +4,24 @@
 git tag v0.8.0 && git push origin v0.8.0
 ```
 
-The release workflow runs on Apple silicon (`macos-15`) and:
+The release workflow runs on Depot Apple silicon (`depot-macos-15`) and:
 
 1. checks the tag and its access to the Homebrew tap, before changing anything,
-2. runs `blood check && blood test` and builds the release `boxcrane` CLI, signed `boxcrane-vm` host, and arm64 Linux `ramdisk`,
+2. runs `blood check && blood test` and builds the release `boxcrane` CLI, `bx` wrapper, signed `boxcrane-vm` host, arm64 Linux `ramdisk`, and bundled agent skills,
 3. publishes a GitHub release with the archive and its checksum,
 4. points the formula in [pzep1/homebrew-tap](https://github.com/pzep1/homebrew-tap) at that archive,
 5. adds `boxcrane.mcpb` to the release and lists it in the [MCP registry](https://registry.modelcontextprotocol.io) as `io.github.pzep1/boxcrane`.
 
+To attach the prebuilt 16 KB Linux kernel and Ubuntu 24.04 ARM64 base image for zero-build `bx init`, package them on an Apple silicon Mac and upload to the release:
+
+```sh
+engine/release-images.sh dist/images
+gh release upload v0.8.0 dist/images/kernel dist/images/ubuntu.img.zst dist/images/SHA256SUMS --clobber
+```
+
 Every step can run again safely. If a run failed because of the workflow itself, fix the workflow on `main` and start it by hand for the same tag: `gh workflow run release.yml -f tag=v0.8.0`.
 
-Try the result on an Apple silicon Mac afterwards: `brew install pzep1/tap/boxcrane && boxcrane --demo`.
+Try the result on an Apple silicon Mac afterwards: `brew install pzep1/tap/boxcrane && bx init && bx start dev`.
 
 The tap is a separate repository. The workflow writes to it with a deploy key, stored here as the secret `HOMEBREW_TAP_DEPLOY_KEY`. To replace it, make a key with `ssh-keygen`, add the public half to the tap with `gh repo deploy-key add --allow-write`, and store the private half with `gh secret set`.
 
