@@ -1,0 +1,172 @@
+/// Commands without input in a running workspace, without starting another program.
+///
+/// `boxcrane-vm` can do the same and more, but starting it takes longer than a short
+/// command. engine/wire/commands.blood describes the two sides of this conversation.
+/// Whenever something here is not as expected before the command is sent, nothing has run
+/// yet and `boxcrane-vm` does it, over SSH if it has to.
+namespace boxcrane
+
+const HERE: u8 = 'H'
+/// How long Linux may take to say that it is there.
+const ANSWER_LIMIT: u64 = 1_000_000_000
+const LINE_LIMIT: u64 = 65536
+const FRAME_LIMIT: u64 = 65536
+
+/// The line that the shell in Linux runs for `bx exec` and `bx run`.
+pub fn shell_line(action: str, words: Vec<str>) -> str {
+    let line = if action == "run" { "cd project && exec" } else { "exec" }
+    for word in words { line.push(" '${word.replace("'", "'\\''")}'") }
+    line
+}
+
+/// Sends `line` to a workspace. None if nothing has run.
+pub fn ask_inside(home: str, name: str, line: str) -> Option<std.os.Fd> needs { std.sys.Net, std.os.Libc } {
+    if line.len() > LINE_LIMIT || !valid_vm_name(name) { return .None }
+    let call = std.os.unix_connect("$home/Library/Application Support/boxcrane/machines/$name/forward.sock") catch {
+        std.os.Errno { .. } => return .None
+    }
+    let word = std.bytes.Bytes.new()
+    let ready = try {
+        // Where `bx forward` names its ports, a command says nothing.
+        std.sys.Net.send(call, [0, 0, 0, 0])?
+        std.sys.read_fd_within(call.borrow().raw_fd(), "the workspace", mut word, ANSWER_LIMIT, false)?
+        word.len() == 1 && word.byte(0) == HERE
+    } catch { std.sys.IoError { .. } => false }
+    if !ready { std.sys.Net.close_quiet(move call); return .None }
+    let said = std.bytes.Bytes.new()
+    said.push_str("R")
+    said.push_u32_le(line.len().to_u32())
+    said.push_str(line)
+    said.push_str("I") // no input
+    said.push_u32_le(0)
+    // If this fails, the answer is missing too. There is no way back from here.
+    std.sys.Net.send(call, said.view_of()) ?? ()
+    .Some(call)
+}
+
+/// What has arrived and is not used yet.
+priv struct Heard { bytes: std.bytes.Bytes = std.bytes.Bytes.new(), at: u64 = 0 }
+
+/// The next frame: its letter and its data, or none if the workspace is gone.
+priv fn next_frame(call: std.os.Fd, mut h: Heard) -> Option<(u8, Vec<u8>)> needs { std.sys.Net, std.os.Libc } {
+    loop {
+        let have = h.bytes.len() - h.at
+        if have >= 5 {
+            let size = h.bytes.byte(h.at + 1).to_u64() | (h.bytes.byte(h.at + 2).to_u64() << 8) | (h.bytes.byte(h.at + 3).to_u64() << 16) | (h.bytes.byte(h.at + 4).to_u64() << 24)
+            if size > FRAME_LIMIT { return .None }
+            if have >= 5 + size {
+                let kind = h.bytes.byte(h.at)
+                let from = h.at + 5
+                let data = h.bytes.view_range(from, from + size).to_vec()
+                h.at = from + size
+                if h.at == h.bytes.len() { h.bytes.clear(); h.at = 0 }
+                return .Some((kind, data))
+            }
+        }
+        if h.at > 0 {
+            h.bytes.copy_within(0, h.at, have)
+            h.bytes.resize(have, 0)
+            h.at = 0
+        }
+        let got = try {
+            std.sys.Net.recv_upto(call, mut h.bytes, FRAME_LIMIT + 5)?
+        } catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { return .None }
+    }
+}
+
+priv fn code_of(data: Vec<u8>) -> u8 {
+    std.num.min(std.num.parse_u64(std.sys.decode_utf8_lossy(data)) ?? 255, 255).to_u8()
+}
+
+/// The process of a VM holds a lock on its folder for as long as it lives.
+pub fn is_running(folder: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let fd = std.sys.Fs.open(folder, .ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => return false }
+    // LOCK_SH and LOCK_NB. Closing gives it back.
+    let held = (try std.os.Libc.flock(fd.borrow().raw_fd(), 5)).is_err()
+    std.sys.Fs.close_quiet(move fd)
+    held
+}
+
+/// Why Linux has crashed, from the log of a workspace. It is there before anyone is cut off.
+pub fn crash_of(log: str) -> str {
+    for line in log.split("\n") {
+        if line.starts_with("engine: Linux ") { return "${line[8..line.len()]}." }
+    }
+    ""
+}
+
+/// Writes all of `data` and answers 0, or the error that stopped it. This is `put` of
+/// engine/host/output.blood once more, see there: a full pipe can refuse data, and that is
+/// no error. The reader is just slow.
+pub fn put(fd: i32, data: [u8]) -> i32 needs { std.os.Libc, std.sys.Clock } {
+    let at: u64 = 0
+    while at < data.len() {
+        let n = std.os.Libc.write(fd, data[at..data.len()]) catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN && code != std.os.EINTR { return code }
+                0
+            }
+        }
+        if n > 0 { at += n.to_u64(); continue }
+        // poll cannot wait for every kind of file. Then look again a little later.
+        let one = std.os.poll_batch(fd, std.os.POLLOUT)
+        let ready = std.os.Libc.poll(mut one, std.ffi.CNfds.from_u64(1), -1) catch { std.os.Errno { .. } => 0 }
+        if ready != 1 || one.items[0].revents & 32 != 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    0
+}
+
+/// What to say when `put` stopped at an error.
+pub fn unwritten(code: i32) -> str { "cannot write the output: ${std.os.Errno.message(std.os.Errno { code })}" }
+
+priv fn complain(text: str) needs { std.os.Libc, std.sys.Clock } { let _ = put(2, std.bytes.of_str("boxcrane: $text\n")) }
+
+/// Passes on what the command prints and answers its exit code.
+pub fn follow_inside(move call: std.os.Fd, home: str, name: str) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.ProcSys, std.sys.Clock, std.os.Libc } {
+    defer std.sys.Net.close_quiet(move call)
+    // A closed pipe shall be an error like the others and not end this process.
+    let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
+    let heard = Heard {}
+    // What stopped the writing to each of the two. Nothing more goes there then.
+    let out: i32 = 0
+    let err: i32 = 0
+    while next_frame(call, mut heard) is .Some((kind, data)) {
+        match kind {
+            'O' => if out == 0 {
+                out = put(1, data)
+                if out == std.os.EPIPE {
+                    // As in `bx exec ... | head`. The command notices when it writes again.
+                    std.sys.Net.send(call, ['X', 0, 0, 0, 0]) ?? ()
+                } else if out != 0 { complain(unwritten(out)) } // the command shall finish its work
+            },
+            'E' => if err == 0 {
+                err = put(2, data)
+                if err != 0 && err != std.os.EPIPE { complain(unwritten(err)) }
+            },
+            // Not the command's own code if output is missing although nobody has closed the pipe.
+            'Q' => return if out != 0 && out != std.os.EPIPE || err != 0 && err != std.os.EPIPE { 125 } else { code_of(data) },
+            'C' => (), // about input, which there is none of
+            _ => break,
+        }
+    }
+    let folder = "$home/Library/Application Support/boxcrane/machines/$name"
+    let what = if is_running(folder) { "lost the connection to $name" } else { "$name has stopped" }
+    complain("$what. ${crash_of(std.sys.Fs.read_text("$folder/boot.log") ?? "")}".trim())
+    255
+}
+
+/// Whether this call is one for this file: no input, and nobody has closed the output, or
+/// the connection would get its number.
+pub fn without_input() -> bool needs { std.os.Libc, std.sys.Fs } {
+    let .Ok(null) = try std.sys.Fs.stat("/dev/null") else { return false }
+    let first: Option<std.sys.Stat> = .None
+    for number in 0i32..=2 {
+        let file = std.os.from_raw(number)
+        let found = try std.sys.Fs.stat_fd(file)
+        let _ = std.os.into_raw(move file)
+        let .Ok(info) = found else { return false }
+        if number == 0 { first = .Some(info) }
+    }
+    first is .Some(info) && info.dev == null.dev && info.inode == null.inode
+}

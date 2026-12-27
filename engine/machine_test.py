@@ -38,7 +38,9 @@ socketserver.ThreadingTCPServer(("127.0.0.1", 8889), Handler).serve_forever()
 
 class Workspace(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="agent test ")
+        # In the usual place the path would be too long for the socket of a workspace. Then
+        # `boxcrane` cannot call it and leaves everything to boxcrane-vm.
+        temp = tempfile.TemporaryDirectory(prefix="agent test ", dir="/tmp")
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
         self.env = {"HOME": temp.name, "PATH": "/usr/bin:/bin", "TERM": "xterm-256color"}
