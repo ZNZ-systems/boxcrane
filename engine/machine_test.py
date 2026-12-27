@@ -686,8 +686,9 @@ for cid in (1, 2, 3, 0xffffffff):  # loopback, the Mac, this VM, any
         # An idle workspace gives up old page cache. A minute lasts 0.1 s here.
         script = (BOX.parent / "ubuntu-start").read_text()
         trim = script[script.index("trim_cache() {"):script.index("trim_cache </dev/null")]
-        guest("sudo", "timeout", "3", "bash", "-c", "sleep() { command sleep .1; }\n" + trim +
-              "head -c 900M /dev/zero > /var/tmp/big; sync; cat /var/tmp/big > /dev/null; trim_cache", code=124)
+        # The disk work is not part of the 3 s: sync alone can take over a second on a busy Mac.
+        guest("sudo", "sh", "-c", "head -c 900M /dev/zero > /var/tmp/big; sync; cat /var/tmp/big > /dev/null")
+        guest("sudo", "timeout", "3", "bash", "-c", "sleep() { command sleep .1; }\n" + trim + "trim_cache", code=124)
         cache = guest("awk", "/^(Active|Inactive).file/{s+=$2} END{print int(s/1024)}", "/proc/meminfo")
         self.assertLess(int(cache), 400)
 
