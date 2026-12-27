@@ -167,6 +167,25 @@ class Linux(unittest.TestCase):
             kept = self.vm("--name", "lab", "--", "sh", "-c", f"grep -lx new /root/{kind}* | wc -l")
             self.assertEqual(int(kept.stdout), 50, f"{kind} files that kept their content")
 
+    def test_synced_files_survive_dead_host(self):
+        # Every line names its file, so text from another file shows.
+        p = self.start("--name", "lab", "--", "sh", "-ec", """
+            mkdir /root/w; cd /root/w
+            awk 'BEGIN { for (f = 1; f <= 1500; f++) { for (i = 0; i < 500; i++) print f, "synced" >f; close(f) } }'
+            sync
+            ls | xargs sed -i s/synced/edited/
+            sleep 0.2; echo ready; sleep 60""", stdout=subprocess.PIPE)
+        self.assertTrue(select.select([p.stdout], [], [], 15)[0])
+        self.assertEqual(p.stdout.readline(), b"ready\n")
+        p.kill()
+        p.wait(timeout=5)
+        lab = self.home / "Library/Application Support/boxcrane/vms/lab"
+        (lab / ".session").rename(lab / "root.img")
+        # The edits may be lost. The synced text may not.
+        lines = self.vm("--name", "lab", "--", "sh", "-c", """
+            cd /root/w; awk '$1 == FILENAME && /^[0-9]+ (synced|edited)$/ { n++ } END { print n + 0 }' *""").stdout
+        self.assertEqual(int(lines), 1500 * 500, "lines still in their own file")
+
     def test_terminal(self):
         master, slave = pty.openpty()
         self.addCleanup(os.close, master)
