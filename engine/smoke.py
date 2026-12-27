@@ -35,8 +35,9 @@ class Linux(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
             proc.wait(timeout=5)
-            if proc.stdout:
-                proc.stdout.close()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream:
+                    stream.close()
 
         self.addCleanup(stop)
         return proc
@@ -156,6 +157,57 @@ class Linux(unittest.TestCase):
         p.wait(timeout=5)
         with self.assertRaises(ConnectionRefusedError):
             socket.create_connection(("127.0.0.1", port), timeout=1)
+
+    def test_stderr_latency(self):
+        p = self.start("-i", "--", "sh", "-c", "echo READY; read x; echo ERR >&2; sleep 0.8",
+                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertTrue(select.select([p.stdout], [], [], 10)[0])
+        self.assertEqual(p.stdout.readline(), b"READY\n")
+        # Stay silent long enough that a polling backoff would have stalled stderr.
+        time.sleep(0.75)
+        t0 = time.monotonic()
+        p.stdin.write(b"go\n")
+        p.stdin.flush()
+        self.assertTrue(select.select([p.stderr], [], [], 5)[0])
+        self.assertEqual(p.stderr.readline(), b"ERR\n")
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.1, f"stderr delayed by {elapsed * 1000:.1f} ms")
+        p.stdin.close()
+        self.assertEqual(p.wait(timeout=5), 0)
+
+    def test_dropped_stdout_pipe(self):
+        # yes | head -n 5: closing stdout must tear down the VM promptly.
+        p = self.start("--", "yes", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        for _ in range(5):
+            self.assertTrue(select.select([p.stdout], [], [], 5)[0])
+            self.assertEqual(p.stdout.readline(), b"y\n")
+        p.stdout.close()
+        self.assertEqual(p.wait(timeout=5), 141)
+        self.assertEqual(p.stderr.read(), b"")
+
+        # dd 200MB | head -c 1024: large binary stream must also exit promptly.
+        p2 = self.start("--", "dd", "if=/dev/zero", "bs=1M", "count=200",
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        got = b""
+        while len(got) < 1024:
+            self.assertTrue(select.select([p2.stdout], [], [], 5)[0])
+            chunk = p2.stdout.read(1024 - len(got))
+            self.assertTrue(chunk)
+            got += chunk
+        p2.stdout.close()
+        self.assertEqual(p2.wait(timeout=5), 141)
+
+        # Named VM disk must not be overwritten with an unflushed clone on broken pipe.
+        self.vm("--name", "pipecheck", "--", "sh", "-c", "echo safe >/root/n")
+        p3 = self.start("--name", "pipecheck", "--", "sh", "-c", "echo dirty >/root/n; yes",
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        for _ in range(5):
+            self.assertTrue(select.select([p3.stdout], [], [], 5)[0])
+            self.assertEqual(p3.stdout.readline(), b"y\n")
+        p3.stdout.close()
+        self.assertEqual(p3.wait(timeout=5), 141)
+        self.assertEqual(self.vm("--name", "pipecheck", "--", "cat", "/root/n").stdout, b"safe\n")
+        self.vm("rm", "pipecheck", "--yes")
 
     @unittest.skipUnless(os.environ.get("TEST_NET"), "set TEST_NET=1 to contact Alpine")
     def test_packages(self):

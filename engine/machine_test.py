@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import tempfile
@@ -122,12 +123,110 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
                     try:
                         with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as res:
                             self.assertEqual(res.read(), b"hello\n")
-                            return
+                            break
                     except OSError:
                         time.sleep(.1)
-                self.fail("no answer from Linux")
+                else:
+                    self.fail("no answer from Linux")
             finally:
                 p.terminate()
+                p.wait(timeout=5)
+        with self.assertRaises(OSError):
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                pass
+
+    def test_large_repo_import_and_diff(self):
+        m = self.machine
+        m("start", "dev", "--memory", "3072")
+        repo = self.home / "huge"
+        repo.mkdir()
+
+        def git(*args, data=None):
+            return subprocess.run(["git", *args], cwd=repo, env=self.env, check=True,
+                                  input=data, capture_output=True).stdout
+
+        line = "def compute_value(idx, scale): return (idx * 31 + scale * 17) ^ 0x5a5a5a\n"
+        body = line * 140
+        for i in range(5000):
+            sub = repo / f"pkg_{i // 100:02d}"
+            sub.mkdir(exist_ok=True)
+            (sub / f"mod_{i:04d}.py").write_text(f"# module {i}\n" + body)
+        (repo / ".gitignore").write_text("*.ignored\n")
+        git("init", "-q", "-b", "main")
+        git("add", ".")
+        git("-c", "user.name=Test", "-c", "user.email=test@localhost", "commit", "-qm", "init 5k")
+
+        m("import", "dev", repo)
+        self.assertEqual(m("diff", "dev"), b"")
+
+        # Test committed edit, staged edit (real .git/index must stay untouched),
+        # unstaged edit, untracked file, ignored file, binary file, deletion, rename.
+        mutate = """
+        set -eu
+        cd project
+        echo '# committed' >> pkg_00/mod_0002.py
+        git add pkg_00/mod_0002.py
+        git commit -qm 'agent commit'
+        echo '# staged' >> pkg_00/mod_0003.py
+        git add pkg_00/mod_0003.py
+        echo '# unstaged' >> pkg_00/mod_0000.py
+        head -c 512 /dev/zero > new.bin
+        echo 'untracked' > untracked.txt
+        echo 'secret' > skip.ignored
+        rm pkg_00/mod_0001.py
+        mv pkg_00/mod_0004.py pkg_00/mod_0004_renamed.py
+        """
+        self.guest("bash", "-ec", mutate)
+        staged_before = self.guest("git", "-C", "project", "diff", "--cached", "--name-status")
+        patch = m("diff", "dev")
+        staged_after = self.guest("git", "-C", "project", "diff", "--cached", "--name-status")
+        self.assertEqual(staged_before, staged_after)
+        self.assertNotIn(b"skip.ignored", patch)
+        git("apply", "--check", "-", data=patch)
+        git("apply", "-", data=patch)
+        self.assertIn("# unstaged\n", (repo / "pkg_00/mod_0000.py").read_text())
+        self.assertIn("# committed\n", (repo / "pkg_00/mod_0002.py").read_text())
+        self.assertIn("# staged\n", (repo / "pkg_00/mod_0003.py").read_text())
+        self.assertFalse((repo / "pkg_00/mod_0001.py").exists())
+        self.assertTrue((repo / "pkg_00/mod_0004_renamed.py").exists())
+        self.assertEqual((repo / "new.bin").read_bytes(), bytes(512))
+        self.assertEqual((repo / "untracked.txt").read_text(), "untracked\n")
+        self.assertFalse((repo / "skip.ignored").exists())
+
+        # Missing .git/index fallback must still produce the exact same patch.
+        self.guest("rm", "-f", "project/.git/index")
+        self.assertEqual(m("diff", "dev"), patch)
+
+    def test_crash_recovery_controlmaster(self):
+        m = self.machine
+        m("start", "dev", "--memory", "2048")
+        self.assertEqual(self.guest("echo", "warm"), b"warm\n")
+        machine_dir = Path(m("config", "dev").decode().strip()).parent
+        pids = [
+            int(pid)
+            for pid in subprocess.check_output(
+                ["/usr/sbin/lsof", "-t", "--", str(machine_dir)], text=True
+            ).split()
+            if int(pid) != os.getpid()
+        ]
+        self.assertTrue(pids, "expected running boxcrane-vm holding machine directory lock")
+        for pid in pids:
+            os.kill(pid, signal.SIGKILL)
+        for _ in range(50):
+            if b"stopped" in m("list"):
+                break
+            time.sleep(0.05)
+        self.guest("true", code=125)
+        m("start", "dev")
+        self.assertEqual(self.guest("echo", "recovered"), b"recovered\n")
+
+    def test_constrained_machine(self):
+        m = self.machine
+        m("start", "tiny", "--cpus", "1", "--memory", "512")
+        for _ in range(10):
+            self.assertEqual(self.guest("true", name="tiny"), b"")
+        m("stop", "tiny")
+        m("rm", "tiny", "--yes")
 
     @unittest.skipUnless(os.environ.get("TEST_NET"), "needs Docker Hub")
     def test_compose(self):
