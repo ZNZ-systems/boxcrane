@@ -54,3 +54,61 @@ test "find_vm_engine locates boxcrane-vm beside binary or in user runtime dirs" 
         assert find_vm_engine("$root/bin/boxcrane", "$root/home") == .Some("$root/bin/boxcrane-vm")
     }
 }
+
+test "RawContainer.summary omits http:// URL for SSH port 22 while keeping web ports" {
+    let raw = RawContainer {
+        id: "dev",
+        configuration: RawConfiguration {
+            id: "dev",
+            image: RawImage { reference: "boxcrane/ubuntu:24.04" },
+            published_ports: [
+                RawPort { container_port: 22, host_port: 57919, proto: "tcp" },
+                RawPort { container_port: 8080, host_port: 8080, proto: "tcp" },
+            ],
+        },
+        status: RawStatus { state: "running" },
+    }
+    let c = raw.summary()
+    assert c.ports.len() == 2
+    assert c.ports[0].container == 22 && c.ports[0].url.is_empty()
+    assert c.ports[1].container == 8080 && c.ports[1].url == "http://localhost:8080"
+}
+
+test "allocated_file_bytes reports real disk blocks for sparse files and falls back on missing paths" {
+    provide { std.sys.Host, std.os.Libc } {
+        let p = "/tmp/boxcrane-sparse-test-${std.sys.Process.pid()}-${std.sys.Clock.now()}.img"
+        defer { std.sys.Fs.remove(p) ?? () }
+        // Missing file falls back to apparent size
+        assert allocated_file_bytes(p, 12345) == 12345
+        // Sparse 100 MiB file created via truncate has far fewer allocated bytes than apparent len
+        let cmd = std.sys.command("/usr/bin/truncate")
+        cmd.args = ["-s", "104857600", p.clone()]
+        let r = try std.sys.Process.run_status(cmd)
+        if r is .Ok(out) && (out.status is .Code { code: 0 }) {
+            let alloc = allocated_file_bytes(p, 104857600)
+            assert alloc >= 0 && alloc < 1048576
+        }
+    }
+}
+
+test "validate_machine_args handles version, per-command help, unknown commands, and exec usage" {
+    assert validate_machine_args(["--version"], true)? == .Some("boxcrane $VERSION\n")
+    assert validate_machine_args(["-v"], false)? == .Some("boxcrane $VERSION\n")
+
+    let .Some(start_h) = validate_machine_args(["start", "--help"], true)? else { assert false; return }
+    assert start_h.contains("Usage: bx start") && !start_h.contains("boxcrane machine")
+
+    let .Some(root_h) = validate_machine_args(["--help"], true)? else { assert false; return }
+    assert root_h.contains("Usage: bx ") && !root_h.contains("boxcrane machine")
+
+    // `--help` after `--` in exec/run belongs to the guest command, not bx
+    assert validate_machine_args(["exec", "dev", "--", "ls", "--help"], true)? is .None
+    assert validate_machine_args(["run", "dev", "--", "pytest", "--help"], true)? is .None
+
+    // Unknown command never leaks `boxcrane machine` in bx mode
+    assert (try validate_machine_args(["bogus"], true)) is .Err(f) && f.message.contains("unknown command \"bogus\"") && f.hint == "See: bx --help"
+
+    // Missing `-- COMMAND` gives clean bx usage
+    assert (try validate_machine_args(["exec", "dev"], true)) is .Err(f) && f.message == "usage: bx exec NAME -- COMMAND"
+    assert (try validate_machine_args(["exec", "dev", "--"], true)) is .Err(f) && f.message == "usage: bx exec NAME -- COMMAND"
+}
