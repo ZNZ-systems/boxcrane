@@ -18,7 +18,7 @@ engine/out/boxcrane vm
 
 Setup downloads about 700 MiB, mostly the [Kata 4.3.1 release archive](https://github.com/kata-containers/kata-containers/releases/tag/4.3.1). It checks the downloads against pinned SHA-256 hashes, extracts the arm64 kernel, and builds a 4 GiB sparse disk from the [Alpine 3.25.1 mini root filesystem](https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/). Extraction happens as root **inside** a temporary offline Linux VM. Setup checks the new disk with `e2fsck` before replacing the template. Rerunning setup leaves named disks alone.
 
-Keep `boxcrane`, `boxcrane-vm`, `kernel`, `ramdisk` and `alpine.img` together. The compiler, build tools and download cache are only needed for rebuilding.
+Keep `boxcrane`, `boxcrane-vm`, `libboxcrane.dylib`, `kernel`, `ramdisk` and `alpine.img` together. Without the library VMs work, but their connections are several times slower. The compiler, build tools and download cache are only needed for rebuilding.
 
 ## Keep a toolbox and clone it
 
@@ -57,7 +57,7 @@ macOS has 253 addresses for the VMs of all apps and lends each for an hour. So `
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-(cd engine && blood pkg fetch && blood check engine.main && blood check guest.main && blood check wire)
+(cd engine && blood pkg fetch && blood check engine.main && blood check guest.main && blood check wire && blood check pair)
 engine/setup.sh
 python3 engine/smoke.py
 TEST_NET=1 python3 engine/smoke.py

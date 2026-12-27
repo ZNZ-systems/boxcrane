@@ -17,8 +17,9 @@ if [[ "$(stat -f %d ubuntu.img)" != "$(stat -f %d "$runtime")" ]]; then
 fi
 stage="$(mktemp -d "$runtime/.install.XXXXXXXX")"
 trap 'rm -rf "$stage"' EXIT
-cp -c kernel ramdisk boxcrane boxcrane-vm ubuntu-start ubuntu.img "$stage/"
+cp -c kernel ramdisk boxcrane boxcrane-vm libboxcrane.dylib ubuntu-start ubuntu.img "$stage/"
 codesign --verify "$stage/boxcrane-vm"
+codesign --verify "$stage/libboxcrane.dylib"
 cat >"$stage/bx" <<'SCRIPT'
 #!/bin/sh
 export BOXCRANE_BX=1

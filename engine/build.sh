@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the engine into engine/out: the program for the Mac, signed so that it may
-# start VMs, and the ramdisk with the program that runs inside them.
+# start VMs, its library, and the ramdisk with the program that runs inside them.
 #
 # Needs Blood (~/.blood/bin) and lld (brew install lld).
 # The first build downloads the link libraries from Alpine.
@@ -44,4 +44,5 @@ mv -f "$stage/libboxcrane.dylib" "$out/"
 (cd host && blood build engine.main --release --lto thin -o "$out/boxcrane-vm")
 codesign --sign - --force --entitlements host/engine.entitlements "$out/boxcrane-vm"
 codesign --verify "$out/boxcrane-vm"
+[[ "$(DYLD_PRINT_LIBRARIES=1 "$out/boxcrane-vm" 2>&1)" == */libboxcrane.dylib* ]] || { echo "build: boxcrane-vm does not load libboxcrane.dylib" >&2; exit 1; }
 cp ubuntu/start "$out/ubuntu-start"

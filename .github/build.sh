@@ -28,8 +28,9 @@ blood pkg fetch
 blood build --release --lto thin -o "$stage/boxcrane"
 
 engine/build.sh
-cp engine/out/boxcrane-vm engine/out/ramdisk engine/out/ubuntu-start "$stage/"
+cp engine/out/boxcrane-vm engine/out/libboxcrane.dylib engine/out/ramdisk engine/out/ubuntu-start "$stage/"
 codesign --verify "$stage/boxcrane-vm"
+codesign --verify "$stage/libboxcrane.dylib"
 
 cat >"$stage/bx" <<'SCRIPT'
 #!/bin/sh
@@ -43,5 +44,5 @@ mkdir -p "$stage/skills/boxcrane"
 cp skills/boxcrane/SKILL.md "$stage/skills/boxcrane/SKILL.md"
 
 cp LICENSE README.md "$stage/"
-tar -czf "$out/$name" -C "$stage" boxcrane bx boxcrane-vm ramdisk ubuntu-start skills LICENSE README.md
+tar -czf "$out/$name" -C "$stage" boxcrane bx boxcrane-vm libboxcrane.dylib ramdisk ubuntu-start skills LICENSE README.md
 (cd "$out" && shasum -a 256 "$name" > "$name.sha256")

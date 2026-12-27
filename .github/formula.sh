@@ -17,7 +17,7 @@ class Boxcrane < Formula
   depends_on "zstd"
 
   def install
-    libexec.install "boxcrane", "bx", "boxcrane-vm", "ramdisk", "ubuntu-start", "skills"
+    libexec.install "boxcrane", "bx", "boxcrane-vm", "libboxcrane.dylib", "ramdisk", "ubuntu-start", "skills"
     bin.install_symlink libexec/"boxcrane"
     bin.install_symlink libexec/"bx"
   end
