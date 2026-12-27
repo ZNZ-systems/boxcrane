@@ -276,9 +276,12 @@ priv fn run_worker(move queue: Shared<Mutex<McpQueue>>, move desk: Shared<Mutex<
 /// One active worker task in the bounded MCP pool.
 linear struct Worker { id: u64, task: std.tasks.Task<(), std.tasks.NoError> }
 
+/// One step from the input stream: a line, a clean end of input, or a stop signal.
+pub enum LineEvent { Line(str), Eof, Stop }
+
 /// Where lines come from. Waits without polling, and ends when there is no more
 /// input or somebody asked the process to stop.
-pub service Lines { fn next() -> Option<str>; }
+pub service Lines { fn next() -> LineEvent; }
 
 /// Answers messages until the input ends. Tool calls run on a bounded worker
 /// pool so long commands do not block quick questions and bursts cannot spawn
@@ -294,7 +297,16 @@ pub fn serve(offer: Offer)
     let queue = Shared.new_mutex<McpQueue>(McpQueue { pending: std.VecDeque.new<McpJob>() })
     scope {
         let workers: Vec<Worker> = Vec.new_linear<Worker>()
-        while Lines.next() is .Some(line) {
+        let stopped = false
+        loop {
+            let line = match Lines.next() {
+                .Line(l) => l,
+                .Eof => break,
+                .Stop => {
+                    stopped = true
+                    break
+                },
+            }
             if line.trim().is_empty() { continue }
             let .Ok(message) = try parse_message(line) else {
                 refuse("null", -32700, "not valid JSON")
@@ -343,12 +355,15 @@ pub fn serve(offer: Offer)
                 _ => refuse(message.id, -32601, "unknown method ${message.method}"),
             }
         }
-        // The input is gone, so drop queued work and halt any running workers.
-        queue.with_mutex { mut q =>
-            q.closed = true
-            q.pending.clear()
+        // On a shutdown signal, drop queued work and halt in-flight workers.
+        // On a clean EOF (such as piped one-shot requests), drain accepted work.
+        if stopped {
+            queue.with_mutex { mut q =>
+                q.closed = true
+                q.pending.clear()
+            }
+            desk.with_mutex { mut d => for s in mut d.slips { s.halted = true } }
         }
-        desk.with_mutex { mut d => for s in mut d.slips { s.halted = true } }
         workers.drain_with { move w => finish(move w) }
     }
     Shared.release_mutex(move queue)
