@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import pty
 import resource
 import re
 import signal
@@ -719,6 +720,84 @@ except ChildProcessError: print("no child")"""
             for words in (("sh", "-c", "kill -9 $$"), ("sh", "-c", "sleep .2 & echo hi; exit 4"), ("printf", "%s|", "é", "", "it's", "$HOME")):
                 p = self.over_ssh(*words, stdin=subprocess.DEVNULL)
                 self.assertEqual(self.guest(*words, code=p.returncode), p.stdout, words)
+
+    def test_input_that_breaks_off(self):
+        """A command never takes the part of its input that has arrived for all of it."""
+        self.machine("start", "dev", "--cpus", "2", "--memory", "512")
+        # Puts the new file in place as soon as its input ends, sooner than `cat && mv` can.
+        swap = """import os
+with open("part", "wb") as f:
+    while data := os.read(0, 9999): f.write(data); f.flush()
+os.rename("part", "all")"""
+
+        def call(stdin, *words):
+            p = subprocess.Popen([BOX, "machine", "exec", "dev", "--", *words], env=self.env, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            for clean in (p.stdout.close, p.stderr.close, p.wait, p.kill):
+                self.addCleanup(clean)
+            return p
+
+        def result(p):
+            return *p.communicate(timeout=20), p.returncode
+
+        def until(test):
+            self.guest("sh", "-c", f"for i in $(seq 400); do {test} && exit; sleep .01; done; exit 1")
+
+        with self.subTest("a directory: nothing runs"):
+            folder = os.open("/", os.O_RDONLY)
+            self.addCleanup(os.close, folder)
+            self.assertEqual(result(call(folder, "touch", "ran")), (b"", b"boxcrane: cannot read the input: Is a directory\n", 125))
+            self.guest("test", "!", "-e", "ran")
+
+        with self.subTest("a connection that is reset"):
+            with socket.create_server(("127.0.0.1", 0)) as server, socket.create_connection(server.getsockname()) as far:
+                near, _ = server.accept()
+                with near:
+                    p = call(near, "python3", "-c", swap)
+                far.sendall(b"half")
+                until("test -s part")
+                far.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            self.assertEqual(result(p), (b"", b"boxcrane: cannot read the input: Connection reset by peer\n", 125))
+            self.guest("sh", "-c", "sleep .2; rm part; test ! -e all")
+
+        with self.subTest("a client that is killed"):
+            for words in (("python3", "-c", swap), ("sudo", "python3", "-c", swap), ("sh", "-c", "cat >part && mv part all")) * 5:
+                line, writer = os.pipe()
+                p = call(line, *words)
+                os.close(line)
+                os.write(writer, b"half")
+                until("test -s part")
+                p.kill()
+                p.wait()
+                os.close(writer)
+                self.guest("sh", "-c", "sleep .2; sudo rm part; test ! -e all")
+
+        with self.subTest("what ignores SIGTERM ends with its input, long before SIGKILL"):
+            for sudo in ((), ("sudo",)):
+                line, writer = os.pipe()
+                p = call(line, *sudo, "sh", "-c", "trap '' TERM; echo >up; cat; echo >ended")
+                os.close(line)
+                until("test -e up")
+                p.kill()
+                os.close(writer)
+                until("test -e ended")
+                self.guest("sudo", "rm", "up", "ended")
+
+        with self.subTest("no input, or a terminal that this job may not read, is just the end"):
+            bx = f"'{BOX}' machine exec dev -- sh -c 'cat; echo end'"
+            for none in ("<&-", "0>/dev/null"):
+                p = subprocess.run(["/bin/bash", "-c", f"{bx} {none}"], env=self.env, capture_output=True, timeout=20)
+                self.assertEqual((p.stdout, p.stderr, p.returncode), (b"end\n", b"", 0))
+            pid, terminal = pty.fork()
+            if pid == 0:
+                os.execve("/bin/bash", ["bash", "-c", f"trap '' TTIN; set -m; {bx} >'{self.home}/said' 2>&1 & wait"], self.env)
+            os.write(terminal, b"typed\n")
+            for _ in range(200):
+                if (self.home / "said").exists() and (self.home / "said").read_bytes():
+                    break
+                time.sleep(.05)
+            os.close(terminal)  # or the shell waits at its end until someone reads what was typed
+            os.waitpid(pid, 0)
+            self.assertEqual((self.home / "said").read_bytes(), b"end\n")
 
     def test_all_output_arrives(self):
         """Or the call fails and says why. Output must never be cut without a word."""
