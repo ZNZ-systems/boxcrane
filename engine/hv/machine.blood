@@ -16,6 +16,8 @@ pub struct Setup {
     pub memory: u64 = 1_073_741_824
     /// vda, vdb and so on.
     pub disks: Vec<Disk> = []
+    /// For VM sockets. Whoever has a copy can call the guest.
+    pub sockets: Option<hv.vsock.Door> = .None
     /// All that Linux prints goes to this descriptor. If that is a full pipe, Linux waits.
     pub console: i32
     /// If not -1, a line with a name and the time in ticks goes here at every step of a start.
@@ -48,7 +50,7 @@ pub struct Device {
 }
 
 /// Every kind of device has one line here and one in Machine.tell().
-pub enum Model { Disk { disk: Disk } }
+pub enum Model { Disk { disk: Disk }, Sockets { door: hv.vsock.Door } }
 
 /// What anyone needs to reach the CPUs from outside.
 priv struct Reach {
@@ -82,8 +84,9 @@ const LOOK: u64 = 5_000_000_000
 
 /// Runs a VM until it ends, and answers why. When this returns, no CPU of it runs any more
 /// and nothing writes to its disks.
-pub fn run(s: Setup) -> Ending needs { Mac, Memory, Lines, Naps, std.sys.Threads, std.sys.Stdio } {
+pub fn run(s: Setup) -> Ending needs { Mac, Memory, Lines, Naps, hv.vsock.Unix, std.sys.Threads, std.sys.Stdio } {
     let m = Shared.new(prepare(s) catch { Failed { why } => return .Failed(why) })
+    let operators = Shared.with(m) { m => m.connect_calls() }
     let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
     for i in 0..s.cpus {
         match move std.sys.Thread.spawn(Post { m: m.share(), cpu: i }, { move p => serve(move p) }) {
@@ -100,10 +103,40 @@ pub fn run(s: Setup) -> Ending needs { Mac, Memory, Lines, Naps, std.sys.Threads
     }
     Shared.with(m) { m => m.watch_naps() }
     Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+    if s.sockets is .Some(door) { door.close() }
+    Vec.drain_with(move operators) { move t => std.sys.Thread.join(move t) }
     let _ = Mac.vm_destroy()
     let ending = Shared.with(m) { m => m.ending.with { mut e => e.clone() } }
     Shared.release_with(move m) { move m => dismantle(move m) }
     ending ?? .Failed("the VM ended without a reason")
+}
+
+priv struct Operator { virtio: Shared<Virtio>, door: hv.vsock.Door }
+
+/// VM sockets have a thread of their own, so that no CPU waits for them.
+priv fn Machine.connect_calls(m: Machine) -> Vec<std.sys.Thread<()>> needs { Mac, Memory, Lines, hv.vsock.Unix, std.sys.Threads, std.sys.Stdio } {
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    for d in m.devices {
+        let .Sockets(door) = d.model else { continue }
+        match move std.sys.Thread.spawn(Operator { virtio: d.virtio.share(), door }, { move o => operate(move o) }) {
+            .Ok(t) => threads.push_linear(move t),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                let Operator { virtio, door } = move arg
+                Shared.release_with(move virtio) { move v => v.drop() }
+                stop(m, .Failed("no thread for the VM sockets"))
+            },
+        }
+    }
+    threads
+}
+
+priv fn operate(move o: Operator) needs { Mac, Memory, Lines, hv.vsock.Unix, std.sys.Stdio } {
+    let _ = Mac.set_qos(0x21, 0)
+    let Operator { virtio, door } = move o
+    let device = hv.vsock.Device.new(door)
+    Shared.with(virtio) { v => device.serve(v) }
+    Shared.release_with(move virtio) { move v => v.drop() }
 }
 
 priv fn prepare(s: Setup) -> Machine needs { Mac, Memory, std.sys.Stdio } fails { Failed } {
@@ -133,7 +166,7 @@ priv fn prepare(s: Setup) -> Machine needs { Mac, Memory, std.sys.Stdio } fails 
     let seed = Vec.filled<u8>(72, 0)
     Mac.random(mut seed.items.slice_mut(0, 72), 72)
     let tree = Board {
-        cpus: s.cpus, memory: s.memory, distributor, redistributors, redistributors_size, devices: s.disks.len(),
+        cpus: s.cpus, memory: s.memory, distributor, redistributors, redistributors_size, devices: s.disks.len() + (if s.sockets is .Some(_) { 1 } else { 0 }),
         args: s.args.clone(), ramdisk: files.ramdisk, ramdisk_size: files.ramdisk_size, seed,
     }.tree()
     if tree.len() > TREE_ROOM { fail Failed { why: "the arguments for Linux are too long" } }
@@ -144,6 +177,7 @@ priv fn prepare(s: Setup) -> Machine needs { Mac, Memory, std.sys.Stdio } fails 
     let _ = cpus[0].entries.send(Entry { pc: files.kernel, x0: files.tree })
     let devices: Vec<Device> = Vec.new_linear<Device>()
     for d in s.disks { devices.push_linear(Device { virtio: Shared.new(Virtio.new(ram, d.kind(), FIRST_VIRTIO_SPI + devices.len().to_u32())), model: .Disk(d) }) }
+    if s.sockets is .Some(door) { devices.push_linear(Device { virtio: Shared.new(Virtio.new(ram, hv.vsock.kind(), FIRST_VIRTIO_SPI + devices.len().to_u32())), model: .Sockets(door) }) }
     Machine {
         ram, cpus, devices, console: s.console, trace: s.trace,
         reach: Mutex.new(Reach { offset: Mac.ticks(), ids: Vec.filled(s.cpus, NONE) }), round: Atomic.new(0), missing: std.sync.Latch.new(s.cpus),
@@ -160,7 +194,7 @@ priv fn dismantle(move m: Machine) needs { Mac } {
     Vec.drain_with(move devices) { move d =>
         let Device { virtio, model } = move d
         Shared.release_with(move virtio) { move v => v.drop() }
-        match model { .Disk(disk) => disk.close() }
+        match model { .Disk(disk) => disk.close(), .Sockets(_) => {} }
     }
     let _ = Mutex.into_inner(move reach)
     let _ = Mutex.into_inner(move ending)
@@ -302,7 +336,7 @@ priv fn wait_outside(m: Machine) needs { Mac } {
 }
 
 /// An access to an address that is not RAM. Answers what the guest reads.
-priv fn access(m: Machine, at: u64, n: u64, write: bool, value: u64) -> u64 needs { Mac, Memory, Lines, std.sys.Stdio } fails { Failed } {
+priv fn access(m: Machine, at: u64, n: u64, write: bool, value: u64) -> u64 needs { Mac, Memory, Lines, hv.vsock.Unix, std.sys.Stdio } fails { Failed } {
     if at >= VIRTIO && at < VIRTIO + VIRTIO_STEP * m.devices.len() {
         let i = (at - VIRTIO) / VIRTIO_STEP
         return Shared.with(m.devices[i].virtio) { v =>
@@ -317,10 +351,10 @@ priv fn access(m: Machine, at: u64, n: u64, write: bool, value: u64) -> u64 need
     fail Failed { why: "Linux ${if write { "wrote to" } else { "read from" }} the address 0x${hex(at)}, where there is nothing" }
 }
 
-priv fn Machine.tell(m: Machine, i: u64, v: Virtio, e: Event) needs { Mac, Memory, Lines, std.sys.Stdio } {
-    let .Ring(queue) = e else { return }
+priv fn Machine.tell(m: Machine, i: u64, v: Virtio, e: Event) needs { Mac, Memory, Lines, hv.vsock.Unix, std.sys.Stdio } {
     match m.devices[i].model {
-        .Disk(disk) => disk.ring(v, queue),
+        .Disk(disk) => if e is .Ring(queue) { disk.ring(v, queue) },
+        .Sockets(door) => if e != Event.Nothing { door.ring() },
     }
 }
 
