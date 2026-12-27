@@ -1,11 +1,13 @@
 """Run after agents.sh on Apple silicon. No access to the user's VM store."""
 import concurrent.futures
+import contextlib
 import fcntl
 import json
 import os
 from pathlib import Path
 import signal
 import socket
+import statistics
 import struct
 import subprocess
 import tempfile
@@ -17,6 +19,16 @@ import urllib.request
 from smoke import add_dead_blocks, allocated
 
 BOX = Path(__file__).resolve().parent / "out" / "boxcrane"
+
+# For each line with a number N it replies with N small writes. Python leaves Nagle on.
+PIECES = b"""import socketserver
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        for line in self.rfile:
+            for _ in range(int(line)):
+                self.wfile.write(b"x")
+socketserver.ThreadingTCPServer(("127.0.0.1", 8889), Handler).serve_forever()
+"""
 
 
 class Workspace(unittest.TestCase):
@@ -152,30 +164,65 @@ codex sandbox -c 'sandbox_mode="workspace-write"' -- bash -ec '
         self.assertEqual((repo / "bin").read_bytes(), bytes(512))
         self.guest("git", "-C", "project", "diff", "--cached", "--exit-code")
 
+    @contextlib.contextmanager
+    def forward(self, guest_port):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        with subprocess.Popen([BOX, "machine", "forward", "dev", f"{port}:{guest_port}"], env=self.env) as p:
+            try:
+                yield port
+            finally:
+                p.terminate()
+                p.wait(timeout=5)
+
     def test_forward(self):
         self.machine("start", "dev", "--memory", "2048")
         self.machine("forward", "dev", "8000:65536", code=125)
         self.guest("tmux", "new", "-d", "echo hello > index.html && python3 -m http.server 8888 --bind 127.0.0.1")
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        with subprocess.Popen([BOX, "machine", "forward", "dev", f"{port}:8888"], env=self.env) as p:
-            try:
-                for _ in range(50):
-                    try:
-                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as res:
-                            self.assertEqual(res.read(), b"hello\n")
-                            break
-                    except OSError:
-                        time.sleep(.1)
-                else:
-                    self.fail("no answer from Linux")
-            finally:
-                p.terminate()
-                p.wait(timeout=5)
+        with self.forward(8888) as port:
+            for _ in range(50):
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as res:
+                        self.assertEqual(res.read(), b"hello\n")
+                        break
+                except OSError:
+                    time.sleep(.1)
+            else:
+                self.fail("no answer from Linux")
         with self.assertRaises(OSError):
             with socket.create_connection(("127.0.0.1", port), timeout=1):
                 pass
+
+        # Replies in small writes cross two guest sockets, server to sshd and sshd to the
+        # relay. Neither may wait 40 ms or more for a delayed ACK.
+        self.guest("sh", "-c", "cat > pieces.py", data=PIECES)
+        self.guest("tmux", "new", "-d", "python3 pieces.py")
+        with self.forward(8889) as port:
+            for _ in range(50):
+                try:
+                    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+                    s.sendall(b"1\n")
+                    if s.recv(1) == b"x":
+                        break
+                    s.close()
+                except OSError:
+                    pass
+                time.sleep(.1)
+            else:
+                self.fail("no answer from Linux")
+            took = {1: [], 3: []}
+            with s:
+                for i in range(40):
+                    pieces = 3 if i % 2 else 1
+                    t0 = time.monotonic()
+                    s.sendall(b"%d\n" % pieces)
+                    got = b""
+                    while len(got) < pieces:
+                        got += s.recv(8) or self.fail("connection closed")
+                    took[pieces].append(time.monotonic() - t0)
+        one, three = (statistics.median(took[n]) * 1000 for n in (1, 3))
+        self.assertLess(three, one + 20, f"one write {one:.1f} ms, three writes {three:.1f} ms")
 
     def test_waits_for_others_to_let_go(self):
         m = self.machine
