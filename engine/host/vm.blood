@@ -271,7 +271,9 @@ pub fn call(b: Booting, m: Machine) -> Line needs { wire.Sockets, Mac, objc.Bloc
 pub fn connect_port(vm: Obj, queue: Obj, port: u32) -> i32 needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
     let answer: [i32; 2] = [0, 0]
     if Mac.pipe(mut answer) != 0 { fail Failure { message: "no pipe for the connection" } }
-    defer { let _ = Mac.close(answer[0]); let _ = Mac.close(answer[1]) }
+    defer { let _ = Mac.close(answer[0]) }
+    // The answer can come after we gave up. So its end of the pipe belongs to the call:
+    // by then our number for it could be that of another connection.
     let tell = answer[1]
     let call = Mac.once() { connect_on_queue(vm, tell, port) }
     Mac.sync(queue, call)
@@ -296,14 +298,17 @@ priv fn start_on_queue(vm: Obj, console: i32) needs { Mac, objc.BlockRuntime, st
     objc.block_release(move done)
 }
 
+/// Writes the number of the connection to `tell`, or four times 255, and closes it.
 priv fn connect_on_queue(vm: Obj, tell: i32, port: u32) needs { Mac, objc.BlockRuntime, std.sys.Stdio } {
-    let .Some(socket) = Mac.first(Mac.sockets(vm)) else { return }
+    let .Some(socket) = Mac.first(Mac.sockets(vm)) else { let _ = Mac.close(tell); return }
     let done = Mac.on_connection() { c, _ =>
         // The connection closes its own descriptor when it goes, so keep another.
         let fd = if c is .Some(connection) { Mac.dup(Mac.descriptor(connection)) } else { -1 }
         let bytes = std.bytes.Bytes.new()
         bytes.push_u32_le(if fd < 0 { 0xFFFF_FFFF } else { fd.to_u32() })
-        let _ = Mac.write(tell, bytes.view_of(), 4)
+        // Nobody reads any more: then nobody else will close the connection.
+        if Mac.write(tell, bytes.view_of(), 4) != 4 && fd >= 0 { let _ = Mac.close(fd) }
+        let _ = Mac.close(tell)
     }
     Mac.connect(socket, port, done)
     objc.block_release(move done)

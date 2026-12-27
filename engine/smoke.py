@@ -3,6 +3,7 @@ import concurrent.futures
 import fcntl
 import hashlib
 import os
+import re
 from pathlib import Path
 import pty
 import select
@@ -546,6 +547,49 @@ class Linux(unittest.TestCase):
         seen = b"00000 " + self.expect(master, b"00999 " + b"x" * 68 + b"\r\n")
         self.assertEqual(seen.replace(b"\r", b""), lines)
         self.assertEqual(p.wait(timeout=5), 8)
+
+    def test_late_answer(self):
+        # Apple's process answers calls to the VM only after we gave up on them (15 s), as it
+        # may when the Mac is overloaded. No byte of that may reach another connection.
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            port = reserved.getsockname()[1]
+        p = self.start("--publish", f"{port}:8000", "--", "sh", "-c",
+                       "yes 0123456 | head -c 4000 > /tmp/right; nc -lk -p 8000 -e /bin/cat /tmp/right & "
+                       "until grep -q ':1F40 ' /proc/net/tcp*; do sleep 0.02; done; echo ready; wait",
+                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.assertEqual(p.stdout.readline(), b"ready\n")
+        host = int(subprocess.check_output(["pgrep", "-f", f"boxcrane-vm --vm --publish {port}:8000"]).split()[0])
+        services = subprocess.check_output(["launchctl", "print", f"pid/{host}"], text=True)
+        apple = int(re.search(r"(\d+)\s+-\s+com\.apple\.Virtualization\.VirtualMachine", services).group(1))
+        right = b"0123456\n" * 500
+        wrong, whole = [], []
+        end = time.monotonic() + 18
+
+        def clients():
+            while time.monotonic() < end:
+                got = b""
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=17) as s:
+                        while chunk := s.recv(65536):
+                            got += chunk
+                except OSError:
+                    pass
+                (whole if got == right else wrong if not right.startswith(got) else []).append(got[:16])
+                time.sleep(.02)
+
+        threads = [threading.Thread(target=clients) for _ in range(40)]
+        os.kill(apple, signal.SIGSTOP)
+        try:
+            for t in threads:
+                t.start()
+            time.sleep(15.6)
+        finally:
+            os.kill(apple, signal.SIGCONT)
+        for t in threads:
+            t.join()
+        self.assertEqual(wrong, [])
+        self.assertGreater(len(whole), 40)
 
     def test_network_address(self):
         # Every new MAC takes one of macOS's 253 addresses for an hour.
