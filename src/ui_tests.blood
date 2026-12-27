@@ -67,3 +67,352 @@ test "demo fleet and the Yard render and respond to navigation" {
         }
     }
 }
+
+/// Reference original `wrap` implementation for exact parity verification.
+priv fn ref_wrap(text: str, width: u64) -> Vec<str> {
+    let room = std.num.max(width, 1)
+    let out: Vec<str> = []
+    let now = ""
+    for word in text.split(" ") {
+        let rest = word.clone()
+        if !now.is_empty() && cells(now) + 1 + cells(rest) <= room {
+            now.push(" ")
+            now.push(rest)
+            continue
+        }
+        if !now.is_empty() { out.push(now.clone()) }
+        while cells(rest) > room {
+            let head = ""
+            for c in rest.chars() {
+                let one = ""
+                std.text.push_char(mut one, c)
+                if cells(head) + cells(one) > room { break }
+                head.push(one)
+            }
+            if head.is_empty() { break }
+            out.push(head.clone())
+            rest = rest[head.len()..rest.len()].clone()
+        }
+        now = rest
+    }
+    out.push(now)
+    out
+}
+
+priv fn same_line(a: Line, b: Line) -> bool {
+    if a.spans.len() != b.spans.len() { return false }
+    for i in 0..a.spans.len() {
+        if a.spans[i].text != b.spans[i].text || a.spans[i].ink != b.spans[i].ink { return false }
+    }
+    true
+}
+
+priv fn make_test_state(n: u64) -> State {
+    let s = State.new(Settings {})
+    s.width = 120
+    s.height = 36
+    s.now = std.time.Timestamp { ns: 1_750_000_000_000_000_000 }
+    s.clock_ns = 10_000_000_000
+    let containers: Vec<RawContainer> = []
+    let items: Vec<Item> = []
+    for i in 0..n {
+        let running = i % 3 != 2
+        let role = if i % 2 == 0 { "worker" } else { "gateway" }
+        let name = "prod-cluster-$role-node-${1000 + i}"
+        let st = if running { "running" } else { "stopped" }
+        let cfg = RawConfiguration {
+            id: name.clone(),
+            init_process: RawProcess { executable: "/bin/app", arguments: ["--id", "$i"] },
+            platform: RawMachine { os: "linux", architecture: "arm64" },
+            creation_date: "2025-05-01T10:00:00Z",
+            image: RawImage { reference: "ghcr.io/test/app:v1" },
+            published_ports: if running { [RawPort { container_port: 8080, host_port: 9000 + i.to_i64(), proto: "tcp" }] } else { [] },
+            resources: RawResources { cpus: 2, memory_in_bytes: 1_073_741_824 },
+        }
+        let status = RawStatus {
+            networks: if running { [RawAddress { network: "default", ipv4: "10.0.0.${(i % 200) + 1}/24" }] } else { [] },
+            started_date: "2025-05-10T12:00:00Z",
+            state: st.clone(),
+        }
+        containers.push(RawContainer { id: name.clone(), configuration: cfg, status })
+        items.push(Item { name: name.clone(), state: st, container: name })
+    }
+    let shot = Snapshot {
+        status: "running",
+        version: "0.9.0",
+        lists: [items, [], [], [Item { name: "builder", state: "running" }], [], [], [], [], [Item { name: "system", state: "running" }]],
+        containers,
+    }
+    s.take(move shot)
+    for i in 0..n {
+        if i % 3 == 2 { continue }
+        let name = s.shot.containers[i].name()
+        let readings: Vec<Sample> = []
+        for k in 0..20u64 {
+            readings.push(Sample { cpu: 15.0 + k.to_f64(), memory: (64_000_000 + k * 1_000_000).to_f64(), receive: 5000.0, send: 2500.0, read: 1024.0, write: 512.0 })
+        }
+        s.histories.insert(name, History { readings, last: Counters { at_ns: s.clock_ns, processes: 4, receive: 100_000.0, send: 50_000.0, read: 20_000.0, write: 10_000.0 } })
+    }
+    s
+}
+
+test "wrap matches reference across ASCII, unbroken, UTF-8, CJK, emoji, and edge widths" {
+    let long_ascii = std.bytes.Bytes.with_capacity(4096)
+    for i in 0..4096u64 { long_ascii.push_byte((97u64 + (i % 26)).to_u8()) }
+    let unbroken = std.bytes.Bytes.into_str_lossy(move long_ascii)
+    let wrapped = wrap(unbroken, 80)
+    assert wrapped.len() == 52
+    assert wrapped[0].len() == 80
+    assert wrapped[51].len() == 16
+    assert std.text.join(wrapped, "") == unbroken
+
+    let cases: Vec<str> = [
+        "", " ", "   ", "a", "hello world", "a  b   c ",
+        "short words that wrap nicely across several lines",
+        "supercalifragilisticexpialidocious end",
+        "日本語テスト🚀🔥café_naïve_αβγδ_container_🚀_",
+        "mix 日本語 words 🚀🚀 fire 🔥🔥 café naïve",
+        "e\u{0301}e\u{0301}e\u{0301}abcdef",
+        "👩\u{200d}🚀👩\u{200d}🚀abc 🇺🇸🇯🇵🇬🇧 👍🏽👍🏿end",
+        "tab\there\tand\tmore",
+    ]
+    for width in [0u64, 1u64, 2u64, 3u64, 5u64, 8u64, 15u64, 80u64] {
+        for c in cases {
+            assert wrap(c, width) == ref_wrap(c, width)
+        }
+    }
+}
+
+test "blanks returns exact ASCII space strings across inline, cached, and long lengths" {
+    for n in [0u64, 1u64, 23u64, 24u64, 64u64, 80u64, 255u64, 256u64, 257u64, 513u64] {
+        let s = blanks(n)
+        assert s.len() == n
+        for i in 0..n { assert s.byte(i) == 32 }
+    }
+}
+
+test "body_len and body_slice match body exactly across output, logs, processes, inspect, overview, and stats" {
+    let s = make_test_state(6)
+    let f = frame(s)
+
+    // 1. LOGS tab with mixed plain, ANSI, error/warn/non-ASCII lines
+    s.open_tab(LOGS)
+    s.log_ready = true
+    let logs: Vec<str> = []
+    for i in 0..80u64 {
+        if i % 10 == 0 { logs.push("\u{1b}[31mERROR item=$i\u{1b}[0m") }
+        else if i % 7 == 0 { logs.push("\u{1b}[33mWARN\titem=$i\u{1b}[0m") }
+        else if i % 11 == 0 { logs.push("café FATAL item=$i") }
+        else { logs.push("INFO normal log line $i") }
+    }
+    s.log = move logs
+    let all_logs = body(s, f)
+    assert body_len(s, f) == all_logs.len()
+    for (from, cnt) in [(0u64, 0u64), (0u64, 12u64), (17u64, 25u64), (70u64, 30u64), (100u64, 10u64)] {
+        let sl = body_slice(s, f, from, cnt)
+        let end = std.num.min(from + cnt, all_logs.len())
+        let expected_len = if from >= end { 0 } else { end - from }
+        assert sl.len() == expected_len
+        for k in 0..expected_len { assert same_line(sl[k], all_logs[from + k]) }
+    }
+
+    // 2. PROCESSES tab (verify header row 0 stays faint while scrolled rows stay text)
+    s.open_tab(PROCESSES)
+    s.text = ["UID PID CMD", "root 1 /sbin/init", "app 42 /bin/server", "app 43 /bin/worker"]
+    let all_proc = body(s, f)
+    assert body_len(s, f) == 4
+    let proc_mid = body_slice(s, f, 1, 3)
+    assert proc_mid.len() == 3
+    for k in 0..3u64 { assert same_line(proc_mid[k], all_proc[1 + k]) }
+    assert proc_mid[0].spans[0].ink.color == s.theme.text
+    let proc_top = body_slice(s, f, 0, 2)
+    assert proc_top[0].spans[0].ink.color == s.theme.faint
+    assert proc_top[1].spans[0].ink.color == s.theme.text
+
+    // 3. INSPECT tab (pretty JSON + compact JSON)
+    s.open_tab(INSPECT)
+    s.text = [
+        "{",
+        "  \"name\": \"web\",",
+        "  \"url\" : \"http://localhost:8080\",",
+        "  \"count\": 42,",
+        "  \"active\": true",
+        "}",
+    ]
+    let all_insp = body(s, f)
+    assert body_len(s, f) == all_insp.len()
+    let insp_sl = body_slice(s, f, 1, 4)
+    assert insp_sl.len() == 4
+    for k in 0..4u64 { assert same_line(insp_sl[k], all_insp[1 + k]) }
+
+    // 4. Output overlay (non-empty and empty)
+    s.output = .Some(Output { title: "Build", lines: ["\u{1b}[32mstep 1\u{1b}[0m", "step\t2", "done"], running: false })
+    let all_out = body(s, f)
+    assert body_len(s, f) == 3
+    let out_sl = body_slice(s, f, 1, 2)
+    assert out_sl.len() == 2
+    assert same_line(out_sl[0], all_out[1]) && same_line(out_sl[1], all_out[2])
+    s.output = .Some(Output { title: "Empty", lines: [], running: true })
+    assert body_len(s, f) == 1
+    assert same_line(body_slice(s, f, 0, 5)[0], body(s, f)[0])
+    s.output = .None
+
+    // 5. OVERVIEW & STATS tabs
+    s.open_tab(OVERVIEW)
+    let all_ov = body(s, f)
+    assert body_len(s, f) == all_ov.len()
+    let ov_sl = body_slice(s, f, 2, 5)
+    assert ov_sl.len() == std.num.min(5, if all_ov.len() > 2 { all_ov.len() - 2 } else { 0 })
+    for k in 0..ov_sl.len() { assert same_line(ov_sl[k], all_ov[2 + k]) }
+
+    s.open_tab(STATS)
+    let all_st = body(s, f)
+    assert body_len(s, f) == all_st.len()
+    assert same_line(body_slice(s, f, 0, 3)[0], all_st[0])
+}
+
+test "json_line, without_escapes, and log classification preserve exact styling" {
+    let t = theme_named("harbor")
+    // json_line: keys muted, string values text, punctuation faint, literals receive
+    let jl = json_line(t, "{\"key\" : \"http://x:80\", \"n\": 123, \"ok\": true}")
+    assert jl.plain() == "{\"key\" : \"http://x:80\", \"n\": 123, \"ok\": true}"
+    assert jl.spans[0].text == "{" && jl.spans[0].ink.color == t.faint
+    assert jl.spans[1].text == "\"key\"" && jl.spans[1].ink.color == t.muted
+    assert jl.spans[2].text == " : " && jl.spans[2].ink.color == t.faint
+    assert jl.spans[3].text == "\"http://x:80\"" && jl.spans[3].ink.color == t.text
+    assert jl.spans[7].text == "123" && jl.spans[7].ink.color == t.receive
+    assert jl.spans[11].text == "true" && jl.spans[11].ink.color == t.receive
+
+    // Compact long JSON prefix lexing in draw() matches full json_line().cut()
+    let s = make_test_state(2)
+    s.open_tab(INSPECT)
+    let big = std.bytes.Bytes.with_capacity(4096)
+    big.push_str("{")
+    for i in 0..120u64 {
+        if i > 0 { big.push_str(",") }
+        big.push_str("\"field_")
+        big.push_u64(i)
+        big.push_str("\":\"value_")
+        big.push_u64(i)
+        big.push_str("\"")
+    }
+    big.push_str("}")
+    let compact_json = std.bytes.Bytes.into_str_lossy(move big)
+    s.text = [compact_json.clone()]
+    let f = frame(s)
+    let drawn = draw(s)
+    let expected_plain = json_line(s.theme, compact_json).cut(f.main_w).plain()
+    assert drawn[f.body_y + 4].plain().contains(expected_plain)
+
+    // without_escapes strips CSI, OSC, controls, expands tabs, keeps clean UTF-8
+    assert without_escapes("plain utf8 日本語") == "plain utf8 日本語"
+    assert without_escapes("\u{1b}[31;1mERR\u{1b}[0m\tok\u{1b}]0;title\u{07}!") == "ERR    ok!"
+
+    // log_line word-boundary classification (via body on LOGS)
+    s.open_tab(LOGS)
+    s.log_ready = true
+    s.log = ["INFO errors=0 my_error=1", "WARN disk almost full", "WARN then FATAL crash", "café exception raised"]
+    let styled = body(s, f)
+    assert styled[0].spans[0].ink.color == s.theme.text
+    assert styled[1].spans[0].ink.color == s.theme.warn
+    assert styled[2].spans[0].ink.color == s.theme.error
+    assert styled[3].spans[0].ink.color == s.theme.error
+}
+
+test "filtered sidebar, container_idx, search hit caching, and popup rendering stay coherent" {
+    let s = make_test_state(12)
+    // container_idx lookup matches every container
+    for c in s.shot.containers {
+        assert s.container(c.name()) is .Some(found) && found.name() == c.name()
+    }
+    assert s.container("does-not-exist").is_none()
+
+    // Case-insensitive sidebar filtering
+    s.filter = "WoRkEr"
+    assert s.count(CONTAINERS) == 6
+    assert s.items(CONTAINERS).len() == 6
+    let col = side(s, 48, 30)
+    assert col.lines[0].plain().contains("6 of 12")
+    assert draw(s).len() == 36
+    s.filter = "no-such-container"
+    assert s.count(CONTAINERS) == 0
+    assert draw(s).len() == 36
+    s.filter = ""
+
+    // Search hit caching and automatic invalidation on log mutation / query change
+    s.open_tab(LOGS)
+    s.log_ready = true
+    s.log = ["boot ok", "ERROR alpha", "info beta", "Error gamma", "done"]
+    s.key("ctrl+f")
+    s.key("paste error")
+    s.key("enter")
+    assert s.found() == [1u64, 3u64]
+    assert s.found_count() == 2
+    assert s.match_at == 1
+    s.key("n")
+    assert s.match_at == 0
+    s.key("N")
+    assert s.match_at == 1
+    // Mutating log directly (append, then same-length replace) must invalidate cache cleanly
+    s.log.push("FATAL ERROR delta")
+    assert s.found() == [1u64, 3u64, 5u64]
+    assert s.found_count() == 3
+    s.log[5] = "all good delta"
+    assert s.found() == [1u64, 3u64]
+    assert s.found_count() == 2
+    s.key("esc")
+    assert s.search.is_empty() && s.found_count() == 0
+
+    // Popup overlay with wide Unicode content preserves row count & width
+    s.confirm = .Some(Confirm { question: "Delete 日本語🚀 container?", job: Job { doing: "del", done: "deleted" } })
+    let pop_rows = draw(s)
+    assert pop_rows.len() == s.height
+    assert pop_rows.any { r => r.plain().contains("Delete 日本語🚀 container?") }
+}
+
+test "Yard slot count, read-only draw, resize sync, and empty/narrow bounds hold" {
+    // yard_slot_count matches yard_slots().len() across widths and levels
+    for w in [10u64, 13u64, 18u64, 24u64, 27u64] {
+        for lv in [1u64, 5u64, 16u64, 30u64] {
+            for name in ["", "web", "prod-us-east-1-worker-pool-node-1000"] {
+                assert yard_slot_count(name, w, lv) == yard_slots(name, w, lv).len()
+            }
+        }
+    }
+
+    // Multi-container Yard: open, advance without mutating list, resize, navigate, draw
+    let s = make_test_state(15)
+    s.open_yard()
+    assert s.yard.is_some()
+    let lines1 = draw(s)
+    assert lines1.len() == s.height
+    s.clock_ns += 83_333_333
+    s.advance_yard()
+    let lines2 = draw(s)
+    assert lines2.len() == s.height
+    // Resize to huge 240x80 and back to narrow 60x10 and tiny 40x12
+    s.width = 240
+    s.height = 80
+    s.clock_ns += 83_333_333
+    s.advance_yard()
+    assert draw(s).len() == 80
+    s.width = 60
+    s.height = 10
+    s.clock_ns += 83_333_333
+    s.advance_yard()
+    assert draw(s).len() >= 1
+    s.width = 40
+    s.height = 12
+    assert draw(s)[0].plain().contains("60x10")
+
+    // Empty fleet Yard renders empty message cleanly
+    let empty = State.new(Settings {})
+    empty.width = 100
+    empty.height = 30
+    empty.loaded = true
+    empty.shot.status = "running"
+    empty.open_yard()
+    let empty_rows = draw(empty)
+    assert empty_rows.len() == 30
+    assert empty_rows.any { r => r.plain().contains("yard is empty") }
+}
