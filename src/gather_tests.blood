@@ -232,12 +232,17 @@ priv struct SlowCli {
     delay_ms: i64 = 0
     fail_status: bool = false
     stats_calls: u64 = 0
+    /// Calls that run now, and the most that ever ran at once.
+    open: u64 = 0
+    most: u64 = 0
 }
 
 priv layer Cli.SlowFake(move st: Shared<Mutex<SlowCli>>): Cli needs { std.sys.Clock } {
     fn start(call: Call, halted: () -> bool) -> Ran {
         let (delay, out, fail_it) = st.with_mutex { mut s =>
             s.calls.push(std.text.join(call.args, " "))
+            s.open += 1
+            s.most = std.num.max(s.most, s.open)
             if call.args[0] == "stats" { s.stats_calls += 1 }
             let is_status = call.args.len() >= 2 && call.args[0] == "system" && call.args[1] == "status"
             if is_status && s.fail_status {
@@ -259,6 +264,7 @@ priv layer Cli.SlowFake(move st: Shared<Mutex<SlowCli>>): Cli needs { std.sys.Cl
             }
         }
         if delay > 0 { std.sys.Clock.sleep(std.time.millis(delay)) }
+        st.with_mutex { mut s => s.open -= 1 }
         if fail_it { Ran { code: 1, err: "Error: unregistered" } } else { Ran { code: 0, out } }
     }
     fn stream(args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64 { 0 }
@@ -266,33 +272,30 @@ priv layer Cli.SlowFake(move st: Shared<Mutex<SlowCli>>): Cli needs { std.sys.Cl
 
 test "gather folds system_status, skips non-deep spawns, and avoids duplicate system version in tmux fallback" {
     provide { std.sys.Host, std.tasks.PoolTasks, Account.Fake, Variables.Fake, Halt.Never } {
-        let st = Shared.new_mutex<SlowCli>(SlowCli { delay_ms: 150, fail_status: true })
+        let st = Shared.new_mutex<SlowCli>(SlowCli { delay_ms: 300, fail_status: true })
         defer Shared.release_mutex(move st)
         provide { Cli.SlowFake(st.share()) } {
             let slow = Slow {}
-            let t0 = std.sys.Clock.now()
             let shot = gather(mut slow, true, "", [])
-            let deep_ms = (std.sys.Clock.now() - t0) / 1_000_000
             assert shot.status == "running" && shot.version == "1.8.0"
             // In tmux fallback on deep tick, `system version` is called only ONCE (not twice!)
-            let version_calls = st.with_mutex { mut s =>
+            let (version_calls, deep_calls, side_by_side) = st.with_mutex { mut s =>
                 let n: u64 = 0
                 for c in s.calls { if c.starts_with("system version") { n += 1 } }
+                let seen = (n, s.calls.len(), s.most)
                 s.calls.clear()
                 s.fail_status = false
-                n
+                s.most = 0
+                seen
             }
             assert version_calls == 1
-            // Folded into scope: wall time is ~1x delay, not 2x-3x
-            assert deep_ms < 280
+            // All at once, none after another. Not measured with a clock: a busy machine is slow.
+            assert side_by_side == deep_calls
 
             // Steady-state non-deep tick on CONTAINERS tab only spawns system status + list (2 spawns!)
-            let t1 = std.sys.Clock.now()
             let _ = gather(mut slow, false, "", [], CONTAINERS)
-            let fast_ms = (std.sys.Clock.now() - t1) / 1_000_000
-            let steady_calls = st.with_mutex { mut s => let n = s.calls.len(); s.calls.clear(); n }
-            assert steady_calls == 2
-            assert fast_ms < 280
+            let (steady_calls, steady_most) = st.with_mutex { mut s => let seen = (s.calls.len(), s.most); s.calls.clear(); seen }
+            assert steady_calls == 2 && steady_most == 2
 
             // Non-deep tick on IMAGES tab also refreshes images (3 spawns)
             let _ = gather(mut slow, false, "", [], IMAGES)
