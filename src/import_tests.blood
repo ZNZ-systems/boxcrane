@@ -1,0 +1,74 @@
+namespace boxcrane
+
+/// Runs an import for real, first from a damaged repo, then from a good one. The
+/// last arguments are the command. It reads $$1/repo and should make $$1/linux/$$2.
+/// The script $$1/vm stands in for Linux.
+const TRIAL: str = """
+set -eu
+made="$$1/linux/$$2"
+cd "$$1"
+shift 2
+mkdir linux repo
+cat > vm <<'VM'
+#!/bin/sh
+while [ "$$1" != -- ]; do shift; done
+shift
+cd "$${0%/*}/linux" && export HOME="$$PWD"
+test -e ../lost-connection || exec "$$@"
+{ sleep .1; env --default-signal=PIPE "$$@"; } 2>&1 | true
+VM
+chmod 755 vm
+# With this size the archive of the damaged repo ends exactly between two files.
+head -c 8704 /dev/urandom > repo/a
+echo b > repo/b
+git -C repo init -q
+git -C repo add -A
+git -C repo -c user.name=t -c user.email=t@localhost commit -qm x
+blob=$$(git -C repo rev-parse HEAD:b)
+blob="repo/.git/objects/$${blob:0:2}/$${blob:2}"
+mv "$$blob" lost
+if "$$@"; then echo 'It accepted a damaged repo.'; exit 1; fi
+# The same when nobody reads the messages from Linux any more.
+touch lost-connection
+"$$@" || true
+rm lost-connection
+if test -e "$$made" || find linux | grep -F .import.; then echo 'It left files behind.'; exit 1; fi
+mv lost "$$blob"
+"$$@"
+test "$$(git -C "$$made" rev-parse 'boxcrane-base^{tree}')" = "$$(git -C repo rev-parse 'HEAD^{tree}')"
+"""
+
+priv fn trial(folder: str, made: str, command: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/bash")
+    cmd.args = ["-c", TRIAL.clone(), "trial", folder.clone(), made.clone()]
+    for word in command { cmd.args.push(word.clone()) }
+    let r = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "cannot start bash" }
+    if r.status is .Code { code: 0 } { "ok" } else { "${r.stdout}\n${r.stderr}" }
+}
+
+// The half that runs in the VM needs GNU tar and mv.
+@target(os: "linux")
+test "ws import takes all of HEAD or nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("boxcrane-import")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = dir.path().clone()
+        let plan = parse_ws(["import", "dev", "a1", "$folder/repo"])?
+        assert trial(folder, "workspaces/a1", build_ws_argv(plan, "$folder/vm", "")) == "ok"
+    }
+}
+
+@target(os: "linux")
+test "import to another Mac takes all of HEAD or nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("boxcrane-import")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = dir.path().clone()
+        let host = RemoteHost { name: "mini", target: "p@mini", bx: "$folder/vm" }
+        let argv = build_remote_argv(host, ["import", "dev", "$folder/repo"], "")?
+        // Run here what ssh would run on the other Mac.
+        let command = argv.slice(0, 5)
+        command.append_move(["/bin/sh", "-c", argv[argv.len() - 1].clone()])
+        assert trial(folder, "project", command) == "ok"
+    }
+}

@@ -1,0 +1,148 @@
+Our changes to the pinned Linux source. kernel.sh applies this file with `git apply`.
+
+virtio_pci: poll a device reset every 20-50 us instead of every tick
+
+Linux resets each virtio device before it uses it, and waits until the device
+says that it is done. Upstream sleeps with msleep(1) in between. At HZ=100 that
+is 10-20 ms for every device, and most of the time that Linux needed to boot.
+Like upstream, this waits for as long as the device takes.
+
+--- a/drivers/virtio/virtio_pci_modern.c
++++ b/drivers/virtio/virtio_pci_modern.c
+@@ -562,7 +562,7 @@
+ 	 * including MSI-X interrupts, if any.
+ 	 */
+ 	while (vp_modern_get_status(mdev))
+-		msleep(1);
++		usleep_range(20, 50);
+ 
+ 	/* Flush pending VQ/configuration callbacks. */
+ 	vp_synchronize_vectors(vdev);
+
+virtio_balloon: send free page reports in buffers that the host may read
+
+The host never reads or writes the reported pages. But macOS shows a virtual
+device only the addresses of buffers it may read, and upstream marks these as
+writable.
+
+--- a/drivers/virtio/virtio_balloon.c
++++ b/drivers/virtio/virtio_balloon.c
+@@ -207,8 +207,11 @@
+ 	struct virtqueue *vq = vb->reporting_vq;
+ 	unsigned int unused, err;
+ 
+-	/* We should always be able to add these buffers to an empty queue. */
+-	err = virtqueue_add_inbuf(vq, sg, nents, vb, GFP_NOWAIT);
++	/*
++	 * We should always be able to add these buffers to an empty queue.
++	 * macOS shows a virtual device only the addresses of buffers it may read.
++	 */
++	err = virtqueue_add_outbuf(vq, sg, nents, vb, GFP_NOWAIT);
+ 
+ 	/*
+ 	 * In the extremely unlikely case that something has occurred and we
+
+page_reporting: do not kill a process for memory that is being reported
+
+While Linux reports free blocks to the host it cannot use them. If a process
+needed most of the memory just then, upstream killed it. Now the allocator looks
+again until the blocks are back. If the host leaves a report unanswered for a
+second, it is suspended, and the kill goes ahead.
+
+--- a/mm/page_reporting.c
++++ b/mm/page_reporting.c
+@@ -5,6 +5,7 @@
+ #include <linux/gfp.h>
+ #include <linux/export.h>
+ #include <linux/module.h>
++#include <linux/oom.h>
+ #include <linux/delay.h>
+ #include <linux/scatterlist.h>
+ 
+@@ -139,6 +140,42 @@
+ }
+ 
+ /*
++ * When free pages last left to be reported, or came back. The lowest bit is set
++ * while they are away.
++ */
++static unsigned long page_reporting_moved = (INITIAL_JIFFIES - HZ) & ~1UL;
++
++static int page_reporting_send(struct page_reporting_dev_info *prdev,
++			       struct scatterlist *sgl, unsigned int nents)
++{
++	WRITE_ONCE(page_reporting_moved, jiffies | 1);
++	return prdev->report(prdev, sgl, nents);
++}
++
++/*
++ * Pages that are being reported look allocated. If they are away, or were a
++ * moment ago, have the allocator look again instead of killing a process for
++ * memory that is free. A host that leaves a report unanswered for a second is
++ * suspended, and its pages are as good as used. Never wait and then let the kill
++ * happen: memory may have come back meanwhile.
++ */
++static int page_reporting_oom_notify(struct notifier_block *nb,
++				     unsigned long unused, void *freed)
++{
++	unsigned long moved = READ_ONCE(page_reporting_moved);
++
++	if (time_is_after_jiffies(moved + (moved & 1 ? HZ : HZ / 10))) {
++		schedule_timeout_uninterruptible(1);
++		*(unsigned long *)freed += 1;
++	}
++	return NOTIFY_OK;
++}
++
++static struct notifier_block page_reporting_oom_nb = {
++	.notifier_call = page_reporting_oom_notify,
++};
++
++/*
+  * The page reporting cycle consists of 4 stages, fill, report, drain, and
+  * idle. We will cycle through the first 3 stages until we cannot obtain a
+  * full scatterlist of pages, in that case we will switch to idle.
+@@ -223,7 +260,7 @@
+ 		spin_unlock_irq(&zone->lock);
+ 
+ 		/* begin processing pages in local list */
+-		err = prdev->report(prdev, sgl, PAGE_REPORTING_CAPACITY);
++		err = page_reporting_send(prdev, sgl, PAGE_REPORTING_CAPACITY);
+ 
+ 		/* reset offset since the full list was reported */
+ 		*offset = PAGE_REPORTING_CAPACITY;
+@@ -294,7 +331,7 @@
+ 	leftover = PAGE_REPORTING_CAPACITY - offset;
+ 	if (leftover) {
+ 		sgl = &sgl[offset];
+-		err = prdev->report(prdev, sgl, leftover);
++		err = page_reporting_send(prdev, sgl, leftover);
+ 
+ 		/* flush any remaining pages out from the last report */
+ 		spin_lock_irq(&zone->lock);
+@@ -330,7 +367,9 @@
+ 	sg_init_table(sgl, PAGE_REPORTING_CAPACITY);
+ 
+ 	for_each_zone(zone) {
++		WRITE_ONCE(page_reporting_moved, jiffies | 1);
+ 		err = page_reporting_process_zone(prdev, sgl, zone);
++		WRITE_ONCE(page_reporting_moved, jiffies & ~1UL);
+ 		if (err)
+ 			break;
+ 	}
+@@ -387,6 +426,7 @@
+ 
+ 	/* Assign device to allow notifications */
+ 	rcu_assign_pointer(pr_dev_info, prdev);
++	register_oom_notifier(&page_reporting_oom_nb);
+ 
+ 	/* enable page reporting notification */
+ 	if (!static_key_enabled(&page_reporting_enabled)) {
+@@ -407,6 +447,7 @@
+ 	if (prdev == rcu_dereference_protected(pr_dev_info,
+ 				lockdep_is_held(&page_reporting_mutex))) {
+ 		/* Disable page reporting notification */
++		unregister_oom_notifier(&page_reporting_oom_nb);
+ 		RCU_INIT_POINTER(pr_dev_info, NULL);
+ 		synchronize_rcu();
+ 

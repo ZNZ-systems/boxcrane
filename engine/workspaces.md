@@ -24,11 +24,13 @@ bx start dev --cpus 8 --memory 12288 --docker
 bx shell dev
 ```
 
-Adjust the CPU and memory limits to leave room for macOS. The example uses 8 virtual CPUs and 12 GiB RAM. The defaults are 4 CPUs and 8 GiB. Docker starts only when enabled. Settings persist across starts. Use `--no-docker` at the next start to disable it.
+Adjust the CPU and memory limits to leave room for macOS. The example uses 8 virtual CPUs and 12 GiB RAM. The defaults are 4 CPUs and 8 GiB. Memory is a limit, not a reservation. On macOS 27 or newer, memory that Linux frees is available to the Mac again within seconds, without compression or swapping. A workspace that has been idle for five minutes also gives up its file cache, except for one eighth of its RAM. The number in Activity Monitor falls only once macOS takes the memory, and can rise until then. Docker works only when enabled. Settings persist across starts. Use `--no-docker` at the next start to disable it.
 
-The first script builds the signed Blood host, the Linux guest init, a sparse 64 GiB Ubuntu 24.04 disk and Boxcrane’s 16 KB-page Apple silicon Linux 6.18.71 kernel (`engine/kernel.sh` + `engine/kernel.defconfig`). It downloads a [Kata bootstrap kernel and Alpine tools](README.md), [Ubuntu Base](https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/), Linux 6.18.71 source and Node.js with pinned hashes. Provisioning and kernel compilation run inside temporary VMs using Ubuntu packages and the npm registry. Package updates can change the resulting image. Allow a few GiB of free space for setup plus space for your projects. The template is checked with e2fsck before installation.
+The first script builds the signed Blood host, the Linux guest init, a sparse 64 GiB Ubuntu 24.04 disk and Boxcrane’s 16 KB-page Apple silicon Linux 6.18.71 kernel (`engine/kernel.sh` + `engine/kernel.defconfig` + `engine/kernel.patch`). It downloads a [Kata bootstrap kernel and Alpine tools](README.md), [Ubuntu Base](https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/), Linux 6.18.71 source and Node.js with pinned hashes. Provisioning and kernel compilation run inside temporary VMs using Ubuntu packages and the npm registry. Package updates can change the resulting image. Allow a few GiB of free space for setup plus space for your projects. The template is checked with e2fsck before installation.
 
 The second script installs `bx` in `~/.local/bin` and a private copy of the runtime in `~/.local/share/boxcrane/agents`. It leaves the Homebrew release and your shell configuration alone. Without installing, substitute `engine/out/boxcrane machine` for `bx` throughout. Rebuilding updates the base for future machines. Existing Ubuntu disks keep their packages.
+
+To update later, pull the checkout and run both scripts again. If only the kernel changed, `engine/kernel.sh` followed by `engine/install-agents.sh` is enough. It compiles the kernel in a temporary VM with up to 12 CPUs and 8 GiB of RAM, and only when the config, patch or version changed. Existing workspaces use the new kernel from their next start. With an older kernel every VM starts more slowly and keeps the memory that it no longer uses, `docker build` fails for most Dockerfiles, and `ping` needs `sudo`. Images pulled with it lack file capabilities until you remove them and pull them again. `bx init` downloads a prebuilt kernel and keeps the one that is there, so run `bx init --force` after an update. That also replaces the Ubuntu base image and the installed skills.
 
 ## Install agent skills
 
@@ -76,6 +78,10 @@ bx forward dev 8080:3000
 ```
 
 Leave the last command running and visit http://127.0.0.1:8080 for a service listening on guest port 3000. Press Ctrl-C to close the tunnel. For a container, publish its service to the guest loopback interface. Docker Engine, Compose and Buildx run in Ubuntu. No Docker Desktop or Apple container daemon is needed for this workflow.
+
+With `--docker`, the Docker socket is there from the start, but `dockerd` starts when something first connects to it. Until then Docker takes about 4 MB of the Mac's memory, afterwards about 400 MB until the workspace stops. The first command waits about 0.2 seconds longer. Containers with a restart policy and Swarm services start `dockerd` together with the workspace, and so does an `/etc/docker/daemon.json` with `hosts`, `group` or `data-root`.
+
+If `dockerd` cannot start, the workspace still opens, and Docker commands say what is wrong. The log is `/var/log/boxcrane-docker.log` in the guest. After you have fixed the cause, the next command that comes at least 3 seconds after the failure tries again. A `dockerd` that ends later is started again by the next Docker command, which stops containers that kept running without it and applies restart policies, as on any Linux host. `sudo pkill dockerd` is therefore enough to load a changed `daemon.json`, unless you add `hosts`, `group` or `data-root`: those need a restart of the workspace.
 
 ## Work on two approaches at once
 
@@ -139,7 +145,7 @@ ssh -F "$config" dev
 scp -F "$config" ./input.txt dev:/tmp/
 ```
 
-The path stays the same when the port and host key change after reboot. Boxcrane pins the guest's public host key from the VM channel, creates a separate client key for each workspace, and disables SSH agent forwarding. The relay accepts eight simultaneous connections per machine.
+The path stays the same when the port and host key change after reboot. Boxcrane pins the guest's public host key from the VM channel, creates a separate client key for each workspace, and disables SSH agent forwarding. About 300 commands can run in a workspace at once: 250 share one SSH connection, the others log in by themselves, and the relay takes 64 connections.
 
 If this Mac is already reachable by SSH under an alias such as `studio`, run these from another Mac. They reuse that connection without publishing the guest's SSH server.
 
@@ -162,6 +168,8 @@ bx start dev
 Stopping ends all processes, including detached agents. It keeps files. It also gives the space of deleted files back to the Mac, once about 1 GiB can be reclaimed. A machine that is never stopped does not shrink. A fork shares those blocks with its source, so stop both to free them. Removing a stopped machine deletes its local disk and SSH identity. Disks are at `~/Library/Application Support/boxcrane/machines/NAME/root.img`. The sibling `boot.log` records startup errors. If Linux crashes or reboots, the workspace stops at once, open sessions end with exit code 255, and `boot.log` keeps the last console output. The next `bx` command says why. Start it again with `bx start`. The disk is writable while running. Abrupt host exits rely on ext4 journal recovery. Never edit a mounted image on the Mac.
 
 Each workspace keeps its MAC address, so it normally gets the same IP address at the next start. Forks and copies get their own. If macOS gives no address, for example because other VMs use all 253, the workspace starts after about 5 seconds and says so. `shell`, `exec` and `forward` work without one, and the network comes up by itself later. `/run/dhcp.log` in the guest shows the attempts.
+
+Docker containers get their stop signal and up to 10 seconds, or their own stop timeout. A container that has run for more than 30 seconds and has no handler for the signal would never notice it, so it is ended as soon as the other containers have stopped. Restart policies apply again at the next start.
 
 Use trusted workloads. The guest user has passwordless sudo, Docker access when enabled and outbound networking through NAT, including access to reachable LAN services. SSH and Boxcrane tunnels bind only to loopback. Other services started inside the VM choose their own bind addresses.
 
