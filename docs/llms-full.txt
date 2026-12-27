@@ -1,0 +1,148 @@
+# Boxcrane — Complete Technical Reference (v0.8.0)
+
+> Boxcrane is a free, MIT-licensed native Linux VM runtime and persistent Ubuntu workspace platform for Apple silicon Macs, written 100% in Blood. It talks directly to Apple Virtualization.framework with zero external container CLI dependencies (no Apple `container` CLI, no Docker Desktop, no QEMU, no always-on background daemons).
+
+Website: https://pzep1.github.io/boxcrane/
+Repository: https://github.com/pzep1/boxcrane
+Latest Release: https://github.com/pzep1/boxcrane/releases/latest
+License: MIT
+
+---
+
+## 1. What Boxcrane Solves
+
+Apple silicon Macs have fast CPU cores and NVMe storage, yet file-heavy developer and coding-agent workflows (monorepo `pnpm install`, `git clean`, Rust/C++ builds, Docker Compose, Linux sandboxing) are bottlenecked by macOS APFS metadata overhead and host OS differences. Many developers rent cloud Linux dev boxes (such as Boat.dev) or run heavy virtualization stacks (Docker Desktop, Lima, Colima, Apple `container` daemons).
+
+Boxcrane runs arm64 Ubuntu 24.04 directly on Apple silicon hardware virtualization with a custom **16 KB-page Linux 6.18.71 kernel** matching Apple silicon's native 16 KB hardware page size, on a sparse ext4 disk backed by APFS. Editors and AI agent logins stay on macOS; working trees, package stores, compilers, Docker Engine, and tests run at native Linux speed inside the guest.
+
+---
+
+## 2. Architecture (100% Blood, Zero External Daemons)
+
+Every component is written in Blood (compiled to native ARM64 Mach-O / static musl Linux ELF):
+
+- **`boxcrane` / `bx` (4.3 MB Mach-O):** Single CLI binary providing persistent Ubuntu workspaces (`bx` / `boxcrane machine`), disposable Alpine VMs (`boxcrane vm`), live terminal TUI, the Yard visualizer, Compose runner, throwaway sandboxes, and stdio JSON-RPC MCP server.
+- **`boxcrane-vm` (798 KB signed Mach-O):** Host hypervisor wrapper calling Apple `Virtualization.framework` directly via Objective-C FFI (`com.apple.security.virtualization` entitlement). Zero background daemons when VMs are stopped.
+- **`ramdisk` (402 KB initramfs):** Custom arm64 Linux PID 1 written in Blood. Handles guest mount setup, multiplexed vsock/wire framing, PTY forwarding, port-forward relays, automatic `FITRIM` / APFS block reclamation on shutdown, and immediate virtio-console crash/panic/reboot detection.
+- **Custom 16 KB Linux 6.18.71 Kernel (15 MB):** Built with `ARM64_16K_PAGES`, 3-level `VA_BITS=47`, `ARM64_TLB_RANGE`, multi-size Transparent Huge Pages (mTHP), `SLUB_CPU_PARTIAL`, and Clang ThinLTO (`-mcpu=apple-m1`). Eliminates ~12× minor page faults compared to standard 4 KB-page guest kernels (36k vs 425k minor faults).
+- **Storage:** 64 GiB sparse ext4 Ubuntu 24.04 ARM64 disk (`noatime,commit=60,data=writeback,noauto_da_alloc`, host `VZDiskImageSynchronizationModeFsync`). APFS copy-on-write clones enable instant `bx fork` (232 ms live fork), and automatic TRIM returns 100% of deleted guest disk blocks back to macOS APFS on exit.
+
+---
+
+## 3. Benchmarks & Measured Performance
+
+### A. Macro Workload: `git clean + warm pnpm install` across 35 JS projects (~374k files)
+
+Upstream benchmark: https://github.com/NullVoxPopuli/disk-perf-git-and-pnpm (commit `076ac40da88dbdc37b3a5a8901934b5e7f67b223`).
+Matched versions on all systems: Node.js 22.11.0, pnpm 10.2.1, Git 2.53.0. All warm figures are medians of 7 runs; cold-boot figures are medians of 3 stop → start → clean → install runs with an empty Linux page cache. Host RAM (`phys_footprint`) and CPU measured via XNU `proc_pid_rusage`.
+
+| System | Git clean | Warm pnpm install | Warm full cycle | Cold-boot 1st cycle | Idle RAM / CPU | Peak RAM | 7-run host CPU |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Boxcrane · M6 (12 vCPU, 12 GiB, 16 KB, no Docker) | 1.09 s | 5.86 s | 6.95 s | 10.17 s (0.62 s boot) | 279 MB · 0.14% | 3.93 GB | 129.6 CPU-s |
+| Boxcrane · M6 (12 vCPU, 12 GiB, 16 KB, `--docker`) | 1.14 s | 5.96 s | 7.10 s | — (0.65 s boot) | 783 MB · 0.35% | — | — |
+| Apple `container` 1.8.0 · M6 (12 vCPU, 12 GiB, 4 KB Kata) | 1.99 s | 8.12 s | 10.09 s | 11.51 s (0.54 s boot) | 641 MB · 0.35% | 4.81 GB | 262.7 CPU-s |
+| Ryzen AI Max+ 395 · Ubuntu 26.04 (32 threads, 61 GiB, 990 PRO NVMe) | 2.86 s | 8.25 s | 11.10 s | — | — | — | — |
+| Native macOS 27.2.1 · M6 (FileVault APFS) | 25.15 s | 20.16 s | 45.21 s | — | — | — | — |
+
+Key ratios on the exact same Apple M6 Mac and SSD:
+- **6.51× faster** than native macOS (`6.95 s` vs `45.21 s`; `6.37×` with `--docker` at `7.10 s`; `6.26×` capped at 8 vCPUs at `7.22 s`).
+- **22.1× faster** `git clean` than native macOS (`1.09–1.14 s` vs `25.15 s`).
+- **4.45× faster** than warm native macOS even when cold-booting a stopped VM with an empty Linux page cache (`10.17 s`).
+- **1.45× faster**, **2.30× less idle RAM**, **880 MB less peak RAM**, and **2.03× less host CPU** than Apple `container` 1.8.0 (which also runs 5 always-on background daemons taking 29–36 MB even with 0 VMs running; Boxcrane runs 0 daemons).
+
+### B. Engine, Wire, CLI, TUI & MCP Measurements (Apple M6)
+
+- `bx exec -- true`: **7.08 ms** (multiplexed ControlMaster SSH; down from 218.5 ms = **30.9× faster**)
+- `bx run -- git status`: **7.48 ms** (down from 220.2 ms = **29.4× faster**)
+- `bx diff`: **9.60 ms** (down from 235.7 ms = **24.5× faster**)
+- `bx stop`: **32.6 ms** (down from 575.8 ms = **17.7× faster**)
+- `bx start` (cold boot to SSH): **356 ms** (4 vCPU) / **571–646 ms** (12 vCPU)
+- `bx fork` (live APFS copy-on-write clone): **232 ms**
+- `vm --publish` 128 MiB TCP relay: **826.8 MB/s** idle (down/up from 137.8 MB/s = **6.0× faster**); 10-held + 6-active concurrent connections pass in **2.1–4.4 ms**
+- `bx forward` 128 MiB guest→host TCP: **724.3 MB/s** (**7.0× faster**)
+- `bx exec` 128 MiB bulk SSH: **680.8 MB/s** (**7.5× faster**)
+- `stderr` wake latency after 750 ms idle: **0.29 ms** (down from 558.6 ms = **1,957× faster**)
+- Automatic APFS TRIM on VM exit: **100%** of deleted guest blocks freed (64.0 / 64.0 MiB test payload reclaimed: 204.2 → 140.2 MiB)
+- Guest crash/panic/reboot detection: **396 ms** clean exit code 125 (previously hung indefinitely)
+- Native `boxcrane ps --json` (`PATH=/nonexistent`, 8 VMs): **11.8 ms** (0 external binaries)
+- Native `boxcrane status --json` (live Linux `/proc` telemetry): **50.6 ms** multiplexed (`0.75 ms` guest `/proc` work) vs ~2,000 ms for Apple `container stats`
+- MCP server (`boxcrane mcp`): **855k pipelined pings/sec**, **3.41 MB** peak RSS, **0.11 ms** quick-lane ping while slow probes run concurrently (non-blocking `QUICK`/`LONG` lanes)
+- TUI & Yard compiled Blood frames: **17.8–19.1 µs** (5K–20K log/inspect scroll & search, 50–110× faster), **25.1 µs** (The Yard 200 workspaces, 12.2× faster)
+
+---
+
+## 4. Installation & Quick Start
+
+### Homebrew (recommended)
+```sh
+brew install pzep1/tap/boxcrane
+bx init
+bx start dev --docker
+```
+
+### Shell installer (no Homebrew)
+```sh
+curl -fsSL https://raw.githubusercontent.com/pzep1/boxcrane/main/install.sh | sh
+bx init && bx start dev --docker
+```
+
+What `bx init` does:
+1. Downloads and SHA-256 verifies the prebuilt 16 KB Linux kernel (`kernel`) and sparse-compressed Ubuntu 24.04 ARM64 disk (`ubuntu.img.zst`) from GitHub Releases into `~/Library/Application Support/boxcrane/runtime`.
+2. Configures `~/.ssh/config.d/boxcrane` (`Host bx-*`) and inserts `Include config.d/boxcrane` into `~/.ssh/config` so `ssh bx-dev` and Remote SSH editors work immediately.
+3. Installs the Boxcrane skill for Claude Code (`~/.claude/skills/boxcrane`) and Codex (`~/.agents/skills/boxcrane`).
+
+---
+
+## 5. Core Workflows & CLI Reference
+
+### Persistent Ubuntu Workspaces (`bx` / `boxcrane machine`)
+- `bx start NAME [--cpus N] [--memory MiB] [--docker|--no-docker]` — boot Ubuntu in the background
+- `bx import NAME DIR` — copy committed Git `HEAD` into `~/project` (no local edits, history, or remotes)
+- `bx run NAME -- CMD` — run a command inside `~/project`
+- `bx exec NAME -- CMD` — run a command in the Linux home directory
+- `bx shell NAME` — attach or reattach a persistent `tmux` shell
+- `bx agent NAME` — start or reattach Codex inside Linux (`tmux`)
+- `bx diff NAME` — export a binary-safe Git patch against the imported snapshot (`bx diff dev | git apply --check`)
+- `bx fork FROM TO` — instant APFS copy-on-write VM disk clone (gets fresh SSH keys)
+- `bx forward NAME H:G` — tunnel Mac `127.0.0.1:H` to Linux `127.0.0.1:G`
+- `bx stop NAME` / `bx rm NAME --yes` — stop (triggering APFS TRIM) or delete a workspace
+- `bx list [--json]` / `bx config NAME` / `bx ssh-config`
+
+### Shared-VM Multi-Agent Workspaces (`bx ws`)
+Run multiple isolated coding agents inside a single running VM sharing one kernel, one page cache, one pnpm/cargo store, and one Docker daemon at **0 MB extra VM RAM**:
+- `bx ws import VM WS DIR` — import Git `HEAD` into `~/workspaces/WS`
+- `bx ws create VM WS` — create an empty workspace
+- `bx ws fork VM SRC DST` — clone a workspace inside the VM (~8.5 ms guest work, 0 MB extra RAM)
+- `bx ws exec VM WS [--isolated] -- CMD` — run inside the workspace (`--isolated` wraps in `unshare --user --map-root-user --mount` with a private `/tmp`, +3.4 ms overhead)
+- `bx ws run / shell / agent / diff / list / rm`
+
+### Always-On Remote Mac mini / Studio (`bx remote`)
+Turn an always-on Apple silicon Mac into a self-hosted, zero-cloud-bill Boat.dev reachable from a MacBook over SSH or Tailscale:
+- `bx remote add NAME TARGET [--bx PATH] [--port N] [--identity FILE]`
+- `bx remote list [--json]` / `bx remote default NAME` / `bx remote rm NAME`
+- `bx --host NAME ...` (or `BX_HOST=NAME`): forwards `start`, `import` (streaming), `run`, `exec`, `shell`, `diff`, `ws`, and `forward` (private Unix-socket chained tunnel).
+
+### Disposable Alpine VMs (`boxcrane vm`)
+- `boxcrane vm [--name NAME] [--net] [--share DIR:ro] [--publish H:G] -- CMD` — boots in ~180–200 ms.
+
+### Native Dashboard, Sandboxes & MCP Server (`boxcrane`)
+- `boxcrane` — live TUI with `/proc` telemetry (`y` for the Yard, `ctrl+p` command palette, `boxcrane --demo` without booting a VM)
+- `boxcrane ps --json` / `boxcrane status --json` / `boxcrane logs NAME` / `boxcrane diagnose NAME --json` / `boxcrane wait NAME`
+- `boxcrane sandbox run/create/exec/read/write/rm`
+- `claude mcp add boxcrane -- boxcrane mcp` (options: `--sandbox-only`, `--read-only`)
+
+---
+
+## 6. Frequently Asked Questions
+
+**Why is Linux inside Boxcrane 6.5× faster than native macOS on the same Mac?**
+File-heavy workloads like `git clean` and `pnpm install` create and unlink hundreds of thousands of files. macOS APFS enforces synchronous metadata journaling, Endpoint Security / Spotlight / FileVault checks, and higher per-syscall overhead. Inside Boxcrane, files live on a Linux ext4 volume with a custom 16 KB-page kernel matching Apple silicon's hardware page size—making `git clean` 22.1× faster (1.09 s vs 25.15 s) while V8 JavaScript execution runs at 100.2% of bare-metal M6 speed.
+
+**Does Boxcrane require Docker Desktop or Apple's `container` CLI?**
+No. Since v0.8.0, Boxcrane has zero dependency on Apple's `container` CLI, Docker Desktop, OrbStack, Lima, or QEMU. Everything runs on Boxcrane's own Blood Virtualization.framework engine (`boxcrane-vm`) and Blood Linux PID 1 (`ramdisk`). Optional Docker Engine runs inside Ubuntu when started with `--docker`.
+
+**How does Boxcrane compare to Apple `container`, Docker Desktop, and cloud dev boxes like Boat.dev?**
+Compared to Apple `container` 1.8.0 on the same M6 Mac, Boxcrane is 1.45× faster (6.95 s vs 10.09 s), uses 2.3× less idle RAM (279 MB vs 641 MB), burns half the host CPU (129.6 vs 262.7 CPU-s), and leaves 0 daemons running when stopped (vs 5). Compared to cloud Linux dev boxes like Boat.dev, Boxcrane gives you persistent Ubuntu workspaces, fast forks, SSH, and parallel agents locally on Apple silicon—or remotely on your own always-on Mac mini via `bx remote`—with zero monthly cloud VM bill.
+
+**What are Boxcrane's current limitations?**
+Apple silicon macOS only (arm64); no x86_64/Rosetta translation; no Linux GPU passthrough (run local LLMs natively on macOS Metal/MLX and reach them over loopback/vsock); Ubuntu guests run Blood PID 1 + `tini` rather than `systemd`; workspaces live on guest ext4 synced via Git snapshot import (`bx import`) and patch export (`bx diff`) rather than live VirtioFS host mounts (which preserves ext4 speed).

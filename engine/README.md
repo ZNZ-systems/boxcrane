@@ -4,7 +4,7 @@ For a persistent Ubuntu environment with SSH, tmux, Codex, Git project import, l
 
 `boxcrane vm` opens an Alpine Linux shell on your Mac. Type `exit` to throw the VM away. Use `--name` to keep its disk. The Blood host uses macOS Virtualization.framework directly. The Blood guest runs as PID 1. Neither setup nor runtime needs Docker or Apple's `container`.
 
-The container dashboard, Compose, MCP and sandbox commands are also written in Blood and drive Apple's `container` CLI.
+The dashboard, the Yard, Compose, MCP server, and sandbox commands are also written in Blood and run directly over Boxcrane's native VM engine with zero external container CLI dependencies.
 
 ## Try it
 
