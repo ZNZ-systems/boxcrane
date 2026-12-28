@@ -9,6 +9,7 @@ import pty
 import resource
 import re
 import select
+import shutil
 import signal
 import socket
 import statistics
@@ -175,6 +176,27 @@ class Workspace(unittest.TestCase):
             m("stop", "copy")
             m("rm", "copy", "--yes")
         self.assertLess(min(waits), 15, waits)
+
+    def test_bx_is_boxcrane(self):
+        """`bx` is a second name of the program. Also through links, and in messages of boxcrane-vm."""
+        folder = self.home / "a folder"
+        folder.mkdir()
+        for file in ("boxcrane", "boxcrane-vm", "libboxcrane.dylib"):
+            shutil.copy2(BOX.with_name(file), folder)
+        os.link(folder / "boxcrane", folder / "bx")
+        (self.home / "bin").mkdir()
+        for name, to in ("bx", "bx"), ("crate", "bx"), ("boxcrane", "boxcrane"):
+            (self.home / "bin" / name).symlink_to(folder / to)
+        machine = self.home / "Library/Application Support/boxcrane/machines/dev"
+        machine.mkdir(parents=True)
+        (machine / "root.img").touch()
+        for name, words, called in ("bx", [], "bx"), ("crate", [], "bx"), ("boxcrane", ["machine"], "boxcrane machine"):
+            def says(*args):
+                p = subprocess.run([self.home / "bin" / name, *words, *args], capture_output=True, env=self.env, timeout=10)
+                return p.returncode, (p.stdout + p.stderr).decode()
+            self.assertTrue(says("--help")[1].startswith(f"Usage: {called} "))
+            self.assertEqual(says("strat", "dev"), (2, f'boxcrane: unknown command "strat"\nDid you mean: {called} start\n'))
+            self.assertEqual(says("exec", "dev", "--", "true"), (125, f"engine: dev is stopped. Run {called} start dev\n"))
 
     def test_agent_roundtrip(self):
         m = self.machine
