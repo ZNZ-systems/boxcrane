@@ -1,0 +1,85 @@
+/// The file behind a disk, and all that a disk does with it. Tests put another one in its place.
+namespace hv
+
+@derive(Copy)
+pub struct Image {
+    priv fd: i32
+    /// Whole sectors.
+    pub bytes: u64
+    /// Where the file is mapped. Only at_hand() uses this, and nobody reads there: a file
+    /// that becomes shorter would end our process.
+    priv map: u64
+    /// The smallest hole that its file system can make, or 0 if it makes none.
+    pub hole: u64
+}
+
+/// Every answer is the truth about the whole request. A part never counts as done, as the
+/// guest would take what is missing for data.
+pub shareable service Images {
+    fn read(i: Image, pieces: Vec<Piece>, at: u64) -> bool;
+    fn write(i: Image, pieces: Vec<Piece>, at: u64) -> bool;
+    /// All that was written before is safe from the end of this process and of macOS.
+    fn flush(i: Image) -> bool;
+    /// Gives the blocks back to the Mac. They read as zeros. Only whole holes.
+    fn punch(i: Image, at: u64, n: u64) -> bool;
+    fn zero(i: Image, at: u64, n: u64) -> bool;
+    /// Whether macOS has all of it in its memory, so that nobody waits for the SSD.
+    fn at_hand(i: Image, at: u64, n: u64) -> bool;
+}
+
+pub fn Image.open(path: str) -> Image needs { Mac, Memory } fails { Failed } {
+    let (fd, size) = open_file(path, true)?
+    let bytes = size / 512 * 512
+    // PROT_READ, MAP_SHARED. Without the map, at_hand() says no, and all goes to threads.
+    let map = if bytes > 0 { Memory.map(0, bytes, 1, 1, fd, 0) } else { std.u64.MAX }
+    // _PC_MIN_HOLE_SIZE. Anything but a power of two would be useless here.
+    let hole = std.num.max(Mac.limit_of(fd, 27), 0).to_u64()
+    if hole < 512 || hole > 1_048_576 || (hole & (hole - 1)) != 0 { hole = 0 }
+    Image { fd, bytes, map, hole }
+}
+
+pub fn Image.close(i: Image) needs { Mac, Memory } {
+    if i.map != std.u64.MAX { let _ = Memory.unmap(i.map, i.bytes) }
+    let _ = Mac.close(i.fd)
+}
+
+const F_PUNCHHOLE: i32 = 99
+const MINCORE_INCORE: u8 = 1
+/// Zeros are written in steps of this many bytes.
+const STEP: u64 = 65536
+
+pub layer Images.Mac: Images needs { Mac, Memory } {
+    fn read(i: Image, pieces: Vec<Piece>, at: u64) -> bool { (Memory.file_to_guest(i.fd, pieces, pieces.len().to_i32(), at.to_i64()) ?? -1) == length(pieces).to_i64() }
+
+    fn write(i: Image, pieces: Vec<Piece>, at: u64) -> bool { (Memory.guest_to_file(i.fd, pieces, pieces.len().to_i32(), at.to_i64()) ?? -1) == length(pieces).to_i64() }
+
+    // As Apple's framework does with .fsync: into the SSD, but not out of its cache.
+    fn flush(i: Image) -> bool { Mac.flush(i.fd) == 0 }
+
+    fn punch(i: Image, at: u64, n: u64) -> bool {
+        // struct fpunchhole: flags, reserved, offset, length.
+        let hole: [u64; 3] = [0, at, n]
+        (Mac.control(i.fd, F_PUNCHHOLE, hole) ?? -1) == 0
+    }
+
+    fn zero(i: Image, at: u64, n: u64) -> bool {
+        let zeros = Vec.filled<u8>(std.num.min(n, STEP), 0)
+        let done: u64 = 0
+        while done < n {
+            let step = std.num.min(n - done, zeros.len())
+            if Mac.write_at(i.fd, zeros, step, (at + done).to_i64()) != step.to_i64() { return false }
+            done += step
+        }
+        true
+    }
+
+    fn at_hand(i: Image, at: u64, n: u64) -> bool {
+        // A byte for each page of the Mac.
+        let pages: [u8; 16] = [0; 16]
+        let from = at / PAGE * PAGE
+        let count = (at + n - from + PAGE - 1) / PAGE
+        if i.map == std.u64.MAX || count > 16 || Mac.pages_at_hand(i.map + from, at + n - from, mut pages) != 0 { return false }
+        for p in 0..count { if (pages[p] & MINCORE_INCORE) == 0 { return false } }
+        true
+    }
+}

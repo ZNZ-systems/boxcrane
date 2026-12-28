@@ -5,7 +5,8 @@
 /// The guest may write any register at any time, in any order and from several CPUs. Three
 /// locks, always taken in this order: registers, queue, line. A device holds the lock of a
 /// queue while it works on its requests, so a reset waits for that, and afterwards nobody
-/// touches the RAM that the guest had lent.
+/// touches the RAM that the guest had lent. If other threads are to work on a request after
+/// the lock is gone, the device borrows it: a reset waits until all of these have come back.
 namespace hv
 
 /// Interrupts to the guest. A level: the line stays up until the guest has seen the reason.
@@ -70,19 +71,25 @@ pub struct Virtio {
     priv spi: u32
     priv registers: Mutex<Registers>
     priv queues: Vec<Mutex<Queue>>
+    /// For each queue, how many more requests may be borrowed.
+    priv loans: Vec<std.sync.Semaphore>
     priv line: Mutex<Line>
 }
 
 pub fn Virtio.new(ram: Ram, move kind: Kind, spi: u32) -> Virtio {
     let queues: Vec<Mutex<Queue>> = Vec.new_linear<Mutex<Queue>>()
-    for _ in kind.queues { queues.push_linear(Mutex.new(Queue.closed(ram))) }
+    let loans: Vec<std.sync.Semaphore> = []
+    for n in kind.queues {
+        queues.push_linear(Mutex.new(Queue.closed(ram)))
+        loans.push(std.sync.Semaphore.new(n.to_u64()))
+    }
     let places = Vec.filled(kind.queues.len(), Place {})
     kind.features |= VERSION_1 | INDIRECT | EVENT_INDEX
-    Virtio { ram, kind, spi, registers: Mutex.new(Registers { places }), queues, line: Mutex.new(Line {}) }
+    Virtio { ram, kind, spi, registers: Mutex.new(Registers { places }), queues, loans, line: Mutex.new(Line {}) }
 }
 
 pub fn Virtio.drop(move v: Virtio) {
-    let Virtio { ram, kind, spi, registers, queues, line } = move v
+    let Virtio { ram, kind, spi, registers, queues, loans, line } = move v
     let _ = Mutex.into_inner(move registers)
     let _ = Mutex.into_inner(move line)
     Vec.drain_with(move queues) { move q => let _ = Mutex.into_inner(move q) }
@@ -112,6 +119,25 @@ pub fn Virtio.work_off(v: Virtio, queue: u64, answer: (mut Request) -> u64) need
             }
         }
     } catch { Broken { why } => v.complain("queue $queue: $why") }
+}
+
+/// Before a request leaves the lock of its queue, whose holder calls this. A right driver
+/// never has more requests under way than the queue has places. Without this limit, a
+/// hostile one could fill the memory of the Mac with them.
+pub fn Virtio.borrow(v: Virtio, i: u64) fails { Broken } {
+    if !v.loans[i].try_acquire(1) { fail Broken { why: "more requests than it has places" } }
+}
+
+/// When nobody will touch the pieces of the request any more, and it was handed back.
+pub fn Virtio.bring_back(v: Virtio, i: u64) { v.loans[i].release(1) }
+
+/// Closes a queue. Afterwards nobody uses what the guest had lent. The caller holds the lock
+/// of the registers, so the guest cannot open it again before that.
+priv fn Virtio.close(v: Virtio, i: u64) {
+    v.queues[i].with { mut q => q.close() }
+    let all = v.kind.queues[i].to_u64()
+    v.loans[i].acquire(all)
+    v.loans[i].release(all)
 }
 
 /// Interrupts the guest, for QUEUES or CONFIG. From any thread.
@@ -213,7 +239,7 @@ priv fn Virtio.configure(v: Virtio, mut r: Registers, at: u64, word: u32) -> Eve
 /// The guest writes how far it has come, or 0 to begin again.
 priv fn Virtio.enter(v: Virtio, mut r: Registers, status: u32) -> Event needs { Lines } {
     if status == 0 {
-        for i in 0..v.queues.len() { v.queues[i].with { mut q => q.close() } }
+        for i in 0..v.queues.len() { v.close(i) }
         r = Registers { places: Vec.filled(v.queues.len(), Place {}) }
         v.line.with { mut l =>
             if l.reasons != 0 { Lines.set(v.spi, false) }
@@ -232,15 +258,15 @@ priv fn Virtio.enter(v: Virtio, mut r: Registers, status: u32) -> Event needs { 
 
 /// An open queue keeps what it was opened with, whatever is written to the registers.
 priv fn Virtio.set_up(v: Virtio, r: Registers, i: u64, open: bool) needs { Lines, std.sys.Stdio } {
-    if open && (r.status & FEATURES_OK) == 0 { return }
+    if open && ((r.status & FEATURES_OK) == 0 || v.queues[i].with({ mut q => q.is_open() })) { return }
+    // One that has broken is closed already, but may still have lent something.
+    v.close(i)
+    if !open { return }
+    let place = r.places[i]
     try {
-        v.queues[i].with { mut q =>
-            if !open { q.close(); return }
-            if q.is_open() { return }
-            let place = r.places[i]
-            if place.size > v.kind.queues[i] { fail Broken { why: "a queue of ${place.size} places" } }
-            q = Queue.open(v.ram, place, r.accepted)?
-        }
+        if place.size > v.kind.queues[i] { fail Broken { why: "a queue of ${place.size} places" } }
+        let fresh = Queue.open(v.ram, place, r.accepted)?
+        v.queues[i].with { mut q => q = fresh }
     } catch { Broken { why } => v.complain("queue $i: $why") }
 }
 
