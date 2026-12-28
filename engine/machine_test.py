@@ -1344,6 +1344,10 @@ except OSError as e: print(e.strerror)"""
 
         def held():
             """MB that macOS would have to compress or swap to get back from the VM."""
+            if not APPLE:
+                # vmmap does not count the memory that only Linux has touched, but this does.
+                out = subprocess.run(["/usr/bin/footprint", *(x for pid in pids for x in ("-p", pid))], capture_output=True, text=True).stdout
+                return sum(float(n) * {"KB": 1 / 1024, "MB": 1, "GB": 1024}[unit] for n, unit in re.findall(r"phys_footprint: ([\d.]+) (KB|MB|GB)", out))
             most = 0
             for pid in pids:
                 out = subprocess.run(["vmmap", "-summary", pid], capture_output=True, text=True).stdout
