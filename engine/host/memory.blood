@@ -16,15 +16,58 @@ const PAGE: u64 = 16384
 const MADV_FREE: i32 = 5
 const MADV_FREE_REUSABLE: i32 = 7
 
+/// How this process reaches the memory of the VM. `device` is a pipe in which macOS puts the
+/// address of the balloon when it makes the VM, and whoever reads it puts it back. -1: it cannot.
+@derive(Copy)
+pub struct Memory { queue: Obj, device: i32, back: i32 }
+
+pub fn Memory.known(m: Memory) -> bool { m.device >= 0 }
+
+/// Where this process sees `n` bytes of the VM's memory, which Linux knows by the address `at`.
+/// 0 if that is no memory of the VM. This is the only place that knows how it is done.
+/// The view stays for as long as the process, and so does the memory below it.
+pub fn guest_memory(m: Memory, at: u64, n: u64) -> u64 needs { Mac, objc.BlockRuntime } {
+    let fds: [u64; 1] = [watch(m.device)]
+    let device: [u64; 1] = [0]
+    if Mac.poll(mut fds, 1, 0) != 1 || Mac.read_words(m.device, mut device, 8) != 8 { return 0 }
+    let _ = Mac.write_words(m.back, device, 8)
+    let answer: [i32; 2] = [-1, -1]
+    if Mac.pipe(mut answer) != 0 { return 0 }
+    let balloon = Obj { raw: device[0] }
+    let tell = answer[1]
+    let look = Mac.once() {
+        let view = Mac.guest_view(balloon, at, n)
+        let found: u64 = if view is .Some(v) && Mac.length(v) >= n { Mac.view_bytes(Mac.retain(v)) } else { 0 }
+        let _ = Mac.write_words(tell, [found], 8)
+    }
+    Mac.sync(m.queue, look)
+    objc.once_block_release(move look)
+    let found: [u64; 1] = [0]
+    let _ = Mac.read_words(answer[0], mut found, 8)
+    let _ = Mac.close(answer[0])
+    let _ = Mac.close(answer[1])
+    found[0]
+}
+
 /// Apple's own balloon cannot report. Devices of our own need macOS 27. Before
 /// that, the VM simply keeps its memory.
-pub fn return_memory(config: Obj) needs { Mac, objc.BlockRuntime } {
-    let .Some(kind) = Mac.find_class(c"VZCustomVirtioDeviceConfiguration") else { return }
-    let .Some(kind_of_provider) = Mac.find_class(c"VZCustomVirtioDeviceDelegateProvider") else { return }
-    let .Some(kind_of_settings) = Mac.find_class(c"VZVirtioDeviceSpecificConfiguration") else { return }
+pub fn return_memory(config: Obj) -> Memory needs { Mac, objc.BlockRuntime } {
+    // Its own queue, so connections to the VM never wait for it. Linux cannot use
+    // the reported blocks until the answer, so it runs at the priority of the VM.
+    let queue = Mac.queue(c"boxcrane.memory", .Some(Mac.queue_attr_qos(.None, 0x21, 0)))
+    let none = Memory { queue, device: -1, back: -1 }
+    let .Some(kind) = Mac.find_class(c"VZCustomVirtioDeviceConfiguration") else { return none }
+    let .Some(kind_of_provider) = Mac.find_class(c"VZCustomVirtioDeviceDelegateProvider") else { return none }
+    let .Some(kind_of_settings) = Mac.find_class(c"VZVirtioDeviceSpecificConfiguration") else { return none }
+    let address: [i32; 2] = [-1, -1]
+    let _ = Mac.pipe(mut address)
+    let tell = address[1]
 
     let class = Mac.new_class(Mac.c_object(), c"BoxcraneMemory", 0)
-    let created = Mac.on_message() { me, _, device => Mac.set_delegate(device, me) }
+    let created = Mac.on_message() { me, _, device =>
+        Mac.set_delegate(device, me)
+        let _ = Mac.write_words(tell, [Mac.retain(device).raw], 8)
+    }
     let _ = Mac.add_method(class, Mac.selector(c"customVirtioConfiguration:didCreateDevice:"), Mac.method(created), c"v@:@@")
     objc.block_release(move created)
     let reported = Mac.on_message() { _, _, reports => give_back(reports) }
@@ -40,11 +83,9 @@ pub fn return_memory(config: Obj) needs { Mac, objc.BlockRuntime } {
     Mac.set_queue_count(balloon, 3)
     Mac.set_features(Mac.optional_features(balloon), REPORTING_FEATURE)
     Mac.set_settings(balloon, Mac.settings(Mac.alloc(kind_of_settings), Mac.zeroes(Mac.c_data(), 16)))
-    // Its own queue, so connections to the VM never wait for it. Linux cannot use
-    // the reported blocks until the answer, so it runs at the priority of the VM.
-    let queue = Mac.queue(c"boxcrane.memory", .Some(Mac.queue_attr_qos(.None, 0x21, 0)))
     Mac.set_provider(balloon, Mac.provider(Mac.alloc(kind_of_provider), queue, Mac.new(class)))
     Mac.set_custom_devices(config, list(balloon))
+    Memory { queue, device: address[0], back: tell }
 }
 
 /// Linux may use the blocks again once a report is returned, so that comes last.

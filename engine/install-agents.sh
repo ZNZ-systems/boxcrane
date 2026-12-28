@@ -20,12 +20,8 @@ trap 'rm -rf "$stage"' EXIT
 cp -c kernel ramdisk boxcrane boxcrane-vm libboxcrane.dylib ubuntu-start ubuntu.img "$stage/"
 codesign --verify "$stage/boxcrane-vm"
 codesign --verify "$stage/libboxcrane.dylib"
-cat >"$stage/bx" <<'SCRIPT'
-#!/bin/sh
-export BOXCRANE_BX=1
-exec "$HOME/.local/share/boxcrane/agents/boxcrane" machine "$@"
-SCRIPT
-chmod 700 "$stage/bx"
+# Called by this name, boxcrane is bx. Some disks know no hard links.
+ln "$stage/boxcrane" "$stage/bx" 2>/dev/null || cp "$stage/boxcrane" "$stage/bx"
 mv -f "$stage"/* "$runtime/"
 [[ -L "$bin" ]] || ln -s "$runtime/bx" "$bin"
 echo "Installed $bin. Run bx start dev or bx --help."

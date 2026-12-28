@@ -32,13 +32,9 @@ cp engine/out/boxcrane-vm engine/out/libboxcrane.dylib engine/out/ramdisk engine
 codesign --verify "$stage/boxcrane-vm"
 codesign --verify "$stage/libboxcrane.dylib"
 
-cat >"$stage/bx" <<'SCRIPT'
-#!/bin/sh
-export BOXCRANE_BX=1
-dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
-exec "$dir/boxcrane" machine "$@"
-SCRIPT
-chmod 755 "$stage/bx"
+# Called by this name, boxcrane is bx. Not a symbolic link: installers move the files one by
+# one, and it would lead nowhere in between.
+ln "$stage/boxcrane" "$stage/bx"
 
 mkdir -p "$stage/skills/boxcrane"
 cp skills/boxcrane/SKILL.md "$stage/skills/boxcrane/SKILL.md"

@@ -1,0 +1,213 @@
+/// Both ends of a stream in one process, without a VM. Plain shared memory is the slot.
+namespace wire
+
+priv shareable extern service Test {
+    fn socketpair(family: i32, kind: i32, protocol: i32, @ptr mut ends: [i32]) -> i32 = "socketpair";
+    fn option(fd: i32, layer: i32, name: i32, @ptr value: [i32], n: u32) -> i32 = "setsockopt";
+    fn map(at: u64, n: u64, access: i32, flags: i32, fd: i32, from: i64) -> u64 = "mmap";
+}
+
+/// How the guest of a test behaves.
+@derive(Copy, Eq)
+priv enum Guest { Honest, Refuses, BadHead, BadTail }
+
+const PAGE: u64 = 7
+
+priv fn pair() -> [i32; 2] needs { Test } {
+    let ends: [i32; 2] = [-1, -1]
+    let _ = Test.socketpair(1, 1, 0, mut ends)
+    for fd in ends { let _ = Test.option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4) }
+    ends
+}
+
+priv fn mac_side(tcp: i32, peer: i32, slot: u64, mapped: bool) -> bool needs { std.Unsafe, Sockets, std.sys.Clock } {
+    let .Some(st) = open(tcp, peer, WIDE | RINGS, -1, -1, true) else { return false }
+    defer close(mut st)
+    loop {
+        let fine = match go_on(mut st) {
+            .Wants { .. } => if slot == 0 { stay(mut st) } else { ask(mut st, 3) },
+            .Lent(page) => enter(mut st, if mapped && page == PAGE { slot } else { 0 }, SPIN),
+            .Ended(drained) => return drained,
+            _ => false,
+        }
+        if !fine { return false }
+    }
+}
+
+/// Answers whether it ended well, and whether it was in the slot.
+priv fn guest_side(tcp: i32, peer: i32, slot: u64, how: Guest) -> (bool, bool) needs { std.Unsafe, Sockets, std.sys.Clock } {
+    let .Some(st) = open(tcp, peer, WIDE | RINGS) else { return (false, false) }
+    defer close(mut st)
+    let used = false
+    loop {
+        let fine = match go_on(mut st) {
+            .Asked(n) => if how == .Refuses || n != 3 { stay(mut st) } else {
+                used = true
+                let lent = lend(mut st, slot, PAGE, SPIN)
+                lent
+            },
+            .Done => left(mut st),
+            .Ended(drained) => return (drained, used),
+            _ => false,
+        }
+        if !fine { return (false, used) }
+    }
+}
+
+priv fn byte_at(i: u64, seed: u64) -> u8 { ((i * 31 + (i >> 8) * 7 + (i >> 16) + seed) & 255).to_u8() }
+
+/// Writes n bytes and then ends this direction.
+priv fn write_out(fd: i32, n: u64, seed: u64) needs { Sockets } {
+    let buffer = Vec.filled<u8>(100_003, 0)
+    let at: u64 = 0
+    while at < n {
+        let k = std.num.min(n - at, 100_003)
+        for i in 0..k { buffer[i] = byte_at(at + i, seed) }
+        let from: u64 = 0
+        while from < k {
+            let sent = (try Sockets.send(fd, buffer.view_of()[from..k], k - from, std.os.MSG_NOSIGNAL)).ok() ?? -1
+            if sent <= 0 { return }
+            from += sent.to_u64()
+        }
+        at += k
+    }
+    let _ = Sockets.shutdown(fd, std.os.SHUT_WR)
+}
+
+/// Reads to the end. How many bytes came, or the maximum if one of them was wrong.
+priv fn read_in(fd: i32, seed: u64) -> u64 needs { Sockets } {
+    let buffer = std.bytes.Bytes.new()
+    buffer.resize(70_001, 0)
+    let at: u64 = 0
+    loop {
+        let got = (try Sockets.read(fd, mut buffer.slice_mut(0, 70_001), 70_001)).ok() ?? -1
+        if got <= 0 { return at }
+        for i in 0..got.to_u64() { if buffer.byte(i) != byte_at(at + i, seed) { return std.u64.MAX } }
+        at += got.to_u64()
+    }
+}
+
+/// Keeps writing nonsense where the guest's indexes are: more than fits in the ring to the Mac,
+/// or more than the Mac has ever sent.
+priv fn lie(slot: u64, how: Guest) needs { std.Unsafe } {
+    while how != .Honest && how != .Refuses && word(slot + 2048) == 0 {
+        if how == .BadHead { put(slot, 1u64 << 40) } else { put(slot + 384, 1u64 << 40) }
+    }
+}
+
+priv struct Passed { up: u64, down: u64, mac: bool, guest: bool, used: bool }
+
+priv fn stream(up: u64, down: u64, how: Guest = .Honest, slots: bool = true, mapped: bool = true) -> Passed needs { std.Unsafe, Test, Sockets, std.sys.Clock, std.tasks.Tasks } {
+    let slot = Test.map(0, SLOT, 3, 0x1001, -1, 0)
+    let client = pair()
+    let server = pair()
+    let vm = pair()
+    let r = Passed { up: 0, down: 0, mac: false, guest: false, used: false }
+    scope {
+        let a = fork { mac_side(client[1], vm[0], if slots { slot } else { 0 }, mapped) }
+        let b = fork { guest_side(server[1], vm[1], slot, how) }
+        let c = fork { write_out(client[0], up, 1) }
+        let d = fork { write_out(server[0], down, 2) }
+        let e = fork { read_in(server[0], 1) }
+        let f = fork { read_in(client[0], 2) }
+        let liar = fork { lie(slot, how) }
+        r.mac = a.join_ok()
+        put(slot + 2048, 1)
+        liar.join_ok()
+        // A guest that lies does not end by itself. The Mac hangs up on it.
+        if !r.mac { let _ = Sockets.shutdown(vm[0], 2) }
+        let g = b.join_ok()
+        r.guest = g.0
+        r.used = g.1
+        if !r.mac { let _ = Sockets.shutdown(client[0], 2); let _ = Sockets.shutdown(server[0], 2) }
+        c.join_ok()
+        d.join_ok()
+        r.up = e.join_ok()
+        r.down = f.join_ok()
+    }
+    for fd in [client[0], server[0], vm[0], vm[1]] { let _ = Sockets.close(fd) }
+    r
+}
+
+test "a long stream moves into the slot and loses nothing" {
+    provide { Test, Sockets, std.Unsafe, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let r = stream(30_000_001, 41_000_003)
+        assert r.up == 30_000_001 && r.down == 41_000_003
+        assert r.mac && r.guest && r.used
+    }
+}
+
+test "each direction may end long before the other" {
+    provide { Test, Sockets, std.Unsafe, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let a = stream(0, 20_000_000)
+        assert a.up == 0 && a.down == 20_000_000 && a.mac && a.guest && a.used
+        let b = stream(20_000_000, 1)
+        assert b.up == 20_000_000 && b.down == 1 && b.mac && b.guest && b.used
+    }
+}
+
+test "a short stream stays on the VM socket" {
+    provide { Test, Sockets, std.Unsafe, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let r = stream(1000, 1000)
+        assert r.up == 1000 && r.down == 1000 && r.mac && r.guest && !r.used
+    }
+}
+
+test "without a slot everything stays on the VM socket" {
+    provide { Test, Sockets, std.Unsafe, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let none = stream(9_000_000, 9_000_000, .Honest, false)
+        assert none.up == 9_000_000 && none.down == 9_000_000 && none.mac && none.guest && !none.used
+        let refused = stream(9_000_000, 9_000_000, .Refuses)
+        assert refused.up == 9_000_000 && refused.down == 9_000_000 && refused.mac && refused.guest
+        let unmapped = stream(9_000_000, 9_000_000, .Honest, true, false)
+        assert unmapped.up == 9_000_000 && unmapped.down == 9_000_000 && unmapped.mac && unmapped.guest
+    }
+}
+
+test "the Mac ends a stream whose guest writes impossible indexes" {
+    provide { Test, Sockets, std.Unsafe, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        assert !stream(9_000_000, 9_000_000, .BadHead).mac
+        assert !stream(9_000_000, 9_000_000, .BadTail).mac
+    }
+}
+
+test "a client that never reads gets no slot" {
+    provide { Test, Sockets, std.Unsafe, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let client = pair()
+        let server = pair()
+        let vm = pair()
+        let slot = Test.map(0, SLOT, 3, 0x1001, -1, 0)
+        let used = false
+        scope {
+            let a = fork { mac_side(client[1], vm[0], slot, true) }
+            let b = fork { guest_side(server[1], vm[1], slot, .Honest) }
+            let c = fork { write_out(server[0], 30_000_000, 2) }
+            // By then all that fits anywhere has gone out of the server.
+            std.sys.Clock.sleep(std.time.millis(300))
+            for fd in [vm[0], client[0], server[0]] { let _ = Sockets.shutdown(fd, 2) }
+            let _ = a.join_ok()
+            used = b.join_ok().1
+            c.join_ok()
+        }
+        assert !used
+        for fd in [client[0], server[0], vm[0], vm[1]] { let _ = Sockets.close(fd) }
+    }
+}
+
+test "a side that looks in vain a few times sleeps at once for a while, and then looks again" {
+    let s = Slot {}
+    for _ in 0..3 {
+        for _ in 0..MISSES {
+            begin_wait(mut s)
+            assert s.looks
+            // The same wait can end up here more than once.
+            missed(mut s)
+            missed(mut s)
+        }
+        for _ in 0..NO_LOOKS {
+            begin_wait(mut s)
+            assert !s.looks
+            missed(mut s)
+        }
+    }
+}
