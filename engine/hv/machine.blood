@@ -22,6 +22,8 @@ pub struct Setup {
     pub network: Option<hv.net.Card> = .None
     /// All that Linux prints goes to this descriptor. If that is a full pipe, Linux waits.
     pub console: i32
+    /// If not -1, the VM ends once this descriptor has something to read, or its other end closes.
+    pub leash: i32 = -1
     /// If not -1, a line with a name and the time in ticks goes here at every step of a start.
     pub trace: i32 = -1
 }
@@ -31,9 +33,14 @@ pub enum Ending {
     PowerOff
     /// Linux restarted itself, which it also does after a panic (with panic=-1).
     Reset
+    /// Whoever holds the leash wanted it.
+    Told
     /// The VM could not start, or the guest did what we do not support.
     Failed { why: str }
 }
+
+/// All that run() needs, for real.
+pub bundle Own = { Mac, Memory, Lines.Gic, Naps.Mac, hv.net.Vmnet, hv.vsock.Unix, std.sys.Threads.Live }
 
 /// Where a CPU begins, and what it finds in its first register.
 @derive(Copy)
@@ -78,17 +85,22 @@ priv struct Machine {
     missing: std.sync.Latch
     ending: Mutex<Option<Ending>>
     over: Atomic<bool>
-    ended: std.sync.WaitFlag
+    /// A pipe that gets one byte at the end.
+    ended: [i32; 2]
 }
 
 const MIB: u64 = 1_048_576
-/// How often to look whether the Mac has slept.
-const LOOK: u64 = 5_000_000_000
+/// How often to look whether the Mac has slept, in milliseconds.
+const LOOK: i32 = 5000
 
-/// Runs a VM until it ends, and answers why. When this returns, no CPU of it runs any more
-/// and nothing writes to its disks.
+/// Runs a VM until it ends, and answers why. When this returns, no CPU of it runs any more,
+/// and its disks are closed.
 pub fn run(s: Setup) -> Ending needs { Mac, Memory, Lines, Naps, hv.net.Vmnet, hv.vsock.Unix, std.sys.Threads, std.sys.Stdio } {
-    let m = Shared.new(prepare(s) catch { Failed { why } => return .Failed(why) })
+    let m = Shared.new(prepare(s) catch { Failed { why } => {
+        for d in s.disks { d.close() }
+        let _ = Mac.vm_destroy()
+        return .Failed(why)
+    } })
     let helpers = Shared.with(m) { m => m.get_help() }
     let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
     for i in 0..s.cpus {
@@ -104,7 +116,7 @@ pub fn run(s: Setup) -> Ending needs { Mac, Memory, Lines, Naps, hv.net.Vmnet, h
             },
         }
     }
-    Shared.with(m) { m => m.watch_naps() }
+    Shared.with(m) { m => m.watch(s.leash) }
     Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
     if s.sockets is .Some(door) { door.close() }
     if s.network is .Some(card) { card.cable.quiet() }
@@ -195,6 +207,8 @@ priv fn prepare(s: Setup) -> Machine needs { Mac, Memory } fails { Failed } {
     if tree.len() > TREE_ROOM { fail Failed { why: "the arguments for Linux are too long" } }
     ram.write(files.tree, tree.view_of()) catch { Broken { why } => fail Failed { why } }
 
+    let ended: [i32; 2] = [-1, -1]
+    if Mac.pipe(mut ended) != 0 { fail Failed { why: "no pipe for the VM" } }
     let cpus: Vec<Cpu> = Vec.new_linear<Cpu>()
     for i in 0..s.cpus { cpus.push_linear(Cpu { on: Atomic.new(i == 0), inside: Atomic.new(false), entries: std.sync.Channel.new(1) }) }
     let _ = cpus[0].entries.send(Entry { pc: files.kernel, x0: files.tree })
@@ -206,7 +220,7 @@ priv fn prepare(s: Setup) -> Machine needs { Mac, Memory } fails { Failed } {
     Machine {
         ram, cpus, devices, console: s.console, trace: s.trace,
         reach: Mutex.new(Reach { offset: Mac.ticks(), ids: Vec.filled(s.cpus, NONE) }), round: Atomic.new(0), missing: std.sync.Latch.new(s.cpus),
-        ending: Mutex.new(Option<Ending>.None), over: Atomic.new(false), ended: std.sync.WaitFlag.new(),
+        ending: Mutex.new(Option<Ending>.None), over: Atomic.new(false), ended,
     }
 }
 
@@ -223,7 +237,7 @@ priv fn dismantle(move m: Machine) needs { Mac } {
     }
     let _ = Mutex.into_inner(move reach)
     let _ = Mutex.into_inner(move ending)
-    std.sync.WaitFlag.close(move ended)
+    for fd in ended { let _ = Mac.close(fd) }
 }
 
 /// The framework gives a VM 64 GiB of addresses, unless we ask for more.
@@ -316,7 +330,7 @@ priv fn stop(m: Machine, ending: Ending) needs { Mac } {
     put(m.over, true)
     for i in 0..m.cpus.len() { std.sync.Channel.close(m.cpus[i].entries) }
     m.reach.with { mut r => kick(r) }
-    m.ended.notify_all()
+    let _ = Mac.write(m.ended[1], [0], 1)
 }
 
 /// Gets every CPU out of the guest. One that is just on its way in turns back at once.
@@ -328,12 +342,23 @@ priv fn kick(r: Reach) needs { Mac } {
     }
 }
 
+/// Waits for the end of the VM, or of the leash.
+///
 /// While the Mac sleeps its counter stands still, and so does Linux, whose clock would be
 /// late for ever after. So its counter jumps ahead by that time, as in a VM on a Linux host.
 /// Programs in the guest then see that the time has passed: what waited for longer is late.
-priv fn Machine.watch_naps(m: Machine) needs { Mac, Naps } {
+priv fn Machine.watch(m: Machine, leash: i32) needs { Mac, Naps } {
     let known = Naps.total()
-    while !m.ended.wait_timeout(LOOK) {
+    loop {
+        // struct pollfd: the descriptor, POLLIN, and what poll() answers. It skips -1.
+        let readable: u64 = 1 << 32
+        let fds: [u64; 2] = [m.ended[0].to_u64() | readable, if leash < 0 { 0xFFFF_FFFF } else { leash.to_u64() | readable }]
+        let _ = Mac.poll(mut fds, 2, LOOK)
+        if (fds[0] >> 48) != 0 { return }
+        if (fds[1] >> 48) != 0 {
+            stop(m, .Told)
+            return
+        }
         let now = Naps.total()
         // The two clocks behind this are not read at the same moment, so ignore 10 ms.
         if now > known + 240_000 {
