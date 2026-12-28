@@ -2335,8 +2335,8 @@ print(pages >> 6)
         # A container uses a file of its image. Linux counts that for containerd, which has
         # unpacked it, and not for the container.
         self.guest("sh", "-ec", """mkdir image; sudo cp /opt/boxcrane/busybox image; head -c 40M /dev/urandom >image/big; head -c 40M /dev/urandom >mine
-            tar -C image -c . | docker import - box; docker run -d --name c box /busybox sh -c '/busybox cat /big >/dev/null; /busybox sleep 900'; sync""")
-        big = "/proc/$(docker inspect -f '{{.State.Pid}}' c)/root/big"
+            tar -C image -c . | docker import - box; docker run -d --name cc box /busybox sh -c '/busybox cat /big >/dev/null; /busybox sleep 900'; sync""")
+        big = "/proc/$(docker inspect -f '{{.State.Pid}}' cc)/root/big"
         programs = "/usr/bin/dockerd", "/usr/bin/containerd"
         self.assertEqual(cached(big, "mine"), 80)
         self.assertGreater(cached(*programs), 80)
