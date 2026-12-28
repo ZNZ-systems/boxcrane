@@ -125,6 +125,8 @@ pub struct Block {
     priv urgent: Atomic<bool>
     /// It waits for those that push, so they stop and none may begin.
     priv still: Atomic<bool>
+    /// The VM has ended, so nobody needs a flush that is fast.
+    priv over: Atomic<bool>
     /// Whoever pushes has one of these meanwhile.
     priv hands: std.sync.Semaphore
     /// Whoever flushes has this, and large writes wait for it: what comes after a flush must
@@ -135,17 +137,20 @@ pub struct Block {
 }
 
 pub fn Block.new(disk: Disk) -> Block { Block { disk, jobs: std.sync.Channel.new(0), flushes: std.sync.Channel.new(0), lost: Atomic.new(false), doubt: Atomic.new(DOUBT), taken: [Atomic.new(false), Atomic.new(false)],
-    misses: [Atomic.new(NONE), Atomic.new(NONE), Atomic.new(NONE), Atomic.new(NONE)], oldest: Atomic.new(0), backlog: Backlog.new(disk.image.bytes), bell: std.sync.Channel.new(PUSHERS), urgent: Atomic.new(false), still: Atomic.new(false), hands: std.sync.Semaphore.new(HANDS), road: Mutex.new(()) } }
+    misses: [Atomic.new(NONE), Atomic.new(NONE), Atomic.new(NONE), Atomic.new(NONE)], oldest: Atomic.new(0), backlog: Backlog.new(disk.image.bytes), bell: std.sync.Channel.new(PUSHERS), urgent: Atomic.new(false), still: Atomic.new(false), over: Atomic.new(false), hands: std.sync.Semaphore.new(HANDS), road: Mutex.new(()) } }
 
 /// Its threads finish what was asked for, and end. No CPU may ring any more.
 pub fn Block.stop(b: Block) {
+    // First, or a thread that finds its channel closed could still push for seconds. What is
+    // not on the SSD stays with macOS, as before. Only a flush has to wait for it.
+    put(b.over, true)
     std.sync.Channel.close(b.jobs)
     std.sync.Channel.close(b.flushes)
     std.sync.Channel.close(b.bell)
 }
 
 pub fn Block.drop(move b: Block) needs { Mac, Memory } {
-    let Block { disk, jobs, flushes, lost, doubt, taken, misses, oldest, backlog, bell, urgent, still, hands, road } = move b
+    let Block { disk, jobs, flushes, lost, doubt, taken, misses, oldest, backlog, bell, urgent, still, over, hands, road } = move b
     let _ = Mutex.into_inner(move road)
     std.sync.Channel.release(move bell)
     std.sync.Channel.release(move jobs)
@@ -353,7 +358,7 @@ priv fn call_pushers(b: Block) { for _ in 0..PUSHERS { let _ = b.bell.try_send((
 /// Pushes one part out. False if there was none. What did not get to the SSD may be gone from
 /// the memory too, and then an fsync() finds nothing wrong. So it counts as a failed flush.
 priv fn Block.push_one(b: Block) -> bool needs { Images, Mac } {
-    match b.backlog.push(b.disk.image, b.still) {
+    match b.backlog.push(b.disk.image, b.still, b.over) {
         .Nothing => return false,
         .Bad => b.lost.store(true, std.sync.Ordering.SeqCst),
         .Good => {},
@@ -372,7 +377,7 @@ priv fn Block.push_out(b: Block) needs { Images, Mac } {
 }
 
 /// Who only looked before taking the permit could begin after stand_still(), while fsync() runs.
-priv fn Block.push_with_permit(b: Block) -> bool needs { Images, Mac } { b.hands.with_permit(1) { => !is_set(b.still) && b.push_one() } }
+priv fn Block.push_with_permit(b: Block) -> bool needs { Images, Mac } { b.hands.with_permit(1) { => !is_set(b.still) && !is_set(b.over) && b.push_one() } }
 
 /// Before a large write. If the SSD has more to do than it may, help it first. And let a flush
 /// pass.
@@ -390,12 +395,12 @@ priv fn Block.wait_for_room(b: Block) needs { Images, Mac } {
 priv fn Block.clear_the_way(b: Block) needs { Images, Mac } {
     b.stand_still()
     let waiting = b.backlog.bytes()
-    if waiting < WORTH { return }
+    if waiting < WORTH || is_set(b.over) { return }
     let enough = b.backlog.all_pushed() + waiting
     put(b.urgent, true)
     put(b.still, false)
     call_pushers(b)
-    while b.backlog.all_pushed() < enough {
+    while b.backlog.all_pushed() < enough && !is_set(b.over) {
         let some = b.push_one()
         if !some { break }
     }
