@@ -26,11 +26,6 @@ const LIMIT: u64 = PATIENCE + 1_000_000_000
 /// After the last work, look for more for so long before the thread sleeps. To wake it costs
 /// about as much. An idle VM never gets here.
 const LOOK: u64 = 30_000
-/// macOS reports a full Unix socket as writable only when it is empty again, although it
-/// takes more as soon as something was read. So a stream would stop after each megabyte.
-/// While somebody reads, try again after RETRY, and give up after EAGER without success.
-const RETRY: u64 = 8_000
-const EAGER: u64 = 30_000
 /// Requests taken from the guest before the others get their turn.
 const ROUND: u64 = 256
 /// Linux only frees memory when it hears that packets have left, and each word costs it an
@@ -40,8 +35,11 @@ const RECEIPTS: u64 = 64
 const TURN: u64 = 16
 /// Of macOS, for one readv or writev.
 const PIECES: u64 = 1024
-/// Room in each socket, for a stream that shall not stop while the other side is busy.
-const ROOM: i32 = 1_048_576
+/// The most room in a socket, which is all that a fast stream needs, and the least.
+const ROOM: i32 = 524_288
+const LITTLE: i32 = 8192
+/// For all sockets together, see room().
+const BUDGET: i32 = 25_165_824
 
 const DESCRIPTORS: u64 = 2 * MOST + 2048
 
@@ -103,9 +101,6 @@ priv struct Wire {
     full: bool = false
     /// It has its turn in Device.due.
     due: bool = false
-    /// It is in Device.eager, and when it last took something.
-    eager: bool = false
-    moved: u64 = 0
     /// The guest sends no more, or is gone. After the last data the descriptor hears that.
     mute: bool = false
     over: bool = false
@@ -220,9 +215,6 @@ pub struct Device {
     priv door: Door
     /// Connections with something for their descriptor.
     priv due: Vec<u32> = []
-    /// Full ones that somebody reads at this moment, and when they were last tried.
-    priv eager: Vec<u32> = []
-    priv tried: u64 = 0
     priv buffers: std.VecDeque<Buffer> = std.VecDeque.new()
     /// Places in the guest's queue that wait for descriptors.
     priv kept: u64 = 0
@@ -316,15 +308,28 @@ priv fn takes(d: Door, near: i32) -> bool needs { Unix } {
     }
 }
 
+/// How much may wait in the socket with this number. A program that does not read keeps that
+/// filled, and the memory for it belongs to the network of the whole Mac, which has 170 MiB.
+///
+/// macOS gives out the lowest free number. So a few connections get ROOM and many get less
+/// each, and nobody has to count them: 176 of them, all that the engine makes, hold less than
+/// 40 MiB even if nobody reads at either end.
+priv fn room(fd: i32) -> i32 { std.num.clamp(BUDGET / (fd + 1), LITTLE, ROOM) }
+
 /// Calls, and does not wait for the answer, which is the first byte: see connect().
 pub fn Door.begin(d: Door, port: u32) -> i32 needs { Unix } {
     let ends: [i32; 2] = [-1, -1]
     if Unix.pair(1, 1, 0, mut ends) != 0 { return -1 }
     let near = ends[0]
     let far = ends[1]
+    let most = room(std.num.max(near, far))
     for fd in ends {
         stay_ours(fd)
-        let _ = Unix.option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [ROOM], 4)
+        let _ = Unix.option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [most], 4)
+        // macOS calls a full socket writable again once no more than this is left in it. That
+        // is 8 KB unless asked, so a stream would stop until it is empty. With half, it goes
+        // on early, and in large pieces.
+        let _ = Unix.option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, [most / 2], 4)
         let _ = Unix.option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
     }
     never_block(far)
@@ -365,7 +370,6 @@ pub fn Device.serve(mut d: Device, v: hv.Virtio) needs { Unix, hv.Memory, hv.Lin
 /// Does what there is to do, without waiting. False if there was nothing.
 pub fn Device.round(mut d: Device, v: hv.Virtio) -> bool needs { Unix, hv.Memory, hv.Lines, std.sys.Stdio } {
     let busy = d.listen(false)
-    d.try_again()
     // Both locks, for all that touches guest RAM: the guest gets it back when it resets the
     // device, and that waits for these locks.
     let more = try {
@@ -466,33 +470,6 @@ priv fn Device.take_calls(mut d: Device) needs { Unix } {
             d.wires[slot.to_u64()].begin(fd)
         }
     }
-}
-
-/// See RETRY.
-priv fn Device.try_again(mut d: Device) {
-    if d.eager.is_empty() { return }
-    let now = std.perf.now_ns()
-    if now - d.tried < RETRY { return }
-    d.tried = now
-    let some = std.mem.take(mut d.eager)
-    for slot in some {
-        let i = slot.to_u64()
-        d.wires[i].eager = false
-        if !d.wires[i].full || now - d.wires[i].moved > EAGER { continue }
-        d.wires[i].full = false
-        d.is_due(slot)
-    }
-}
-
-/// It takes no more. Tries again soon if it has just taken something.
-priv fn Device.is_full(mut d: Device, slot: u32, moved: bool) {
-    let i = slot.to_u64()
-    d.wires[i].full = true
-    let now = std.perf.now_ns()
-    if moved { d.wires[i].moved = now }
-    if d.wires[i].eager || now - d.wires[i].moved > EAGER { return }
-    d.wires[i].eager = true
-    d.eager.push(slot)
 }
 
 priv fn Device.is_due(mut d: Device, slot: u32) {
@@ -606,15 +583,15 @@ priv fn Device.pour(mut d: Device, slot: u32, mut from: hv.Queue) -> bool needs 
                 d.table.passed(slot, done)
                 if saved > 0 {
                     d.wires[i].saved_from += done
-                    if done == saved { d.wires[i].saved = std.bytes.Bytes.new(); d.wires[i].saved_from = 0 } else { d.is_full(slot, true) }
+                    if done == saved { d.wires[i].saved = std.bytes.Bytes.new(); d.wires[i].saved_from = 0 } else { d.wires[i].full = true }
                 } else {
-                    if !d.wires[i].skip(done) { d.is_full(slot, done > 0) }
+                    if !d.wires[i].skip(done) { d.wires[i].full = true }
                     d.kept -= d.wires[i].release(mut from)?
                 }
             },
             .Err(e) => {
                 if e.code == std.os.EINTR { continue }
-                if e.code == std.os.EAGAIN { d.is_full(slot, false) } else if e.code == std.os.EPIPE {
+                if e.code == std.os.EAGAIN { d.wires[i].full = true } else if e.code == std.os.EPIPE {
                     d.wires[i].discard()
                     d.kept -= d.wires[i].release(mut from)?
                     d.nobody_reads(slot)

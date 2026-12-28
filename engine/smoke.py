@@ -467,8 +467,9 @@ class Linux(unittest.TestCase):
 
     def test_wide_pipe(self):
         if not APPLE:
-            # The device for VM sockets makes these itself, with the same room for all.
-            self.assertEqual(set(self.pipes(BOX)), {1048576})
+            # The device for VM sockets makes these itself. A few connections get much room.
+            sizes = set(self.pipes(BOX))
+            self.assertTrue(sizes and min(sizes) > 131072 and max(sizes) <= 524288, sizes)
             return
         # Without libboxcrane.dylib VMs work and nobody is told, so only this notices.
         ours = 524288  # The host's own buffer for output, see buffered() in main.blood.
