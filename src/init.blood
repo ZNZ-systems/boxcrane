@@ -86,7 +86,12 @@ priv fn write_private_file(path: str, content: [u8]) needs { std.sys.Fs, std.sys
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(next), .Truncate, 0o600) catch {
         std.sys.IoError { .. } => fail failed("cannot write $next")
     }
-    let wrote = try std.sys.Fs.write_all(fd, content)
+    // On the drive before the rename. Otherwise, if macOS dies, a file of the user such as
+    // ~/.ssh/config can come back empty.
+    let wrote = try {
+        std.sys.Fs.write_all(fd, content)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
     std.sys.Fs.close_quiet(move fd)
     if wrote is .Err(_) {
         std.sys.Fs.remove(next) ?? ()
@@ -169,7 +174,9 @@ pub fn sync_ssh_config(home: str) -> str needs { std.sys.Fs, std.sys.Process } f
     std.sys.Fs.create_dir_mode(ssh_dir, 448) ?? ()
     std.sys.Fs.create_dir_mode(conf_d, 448) ?? ()
     let target = "$conf_d/boxcrane"
-    write_private_file(target, render_ssh_config_d(home))?
+    // After every start and stop. It rarely changes, and to write it means to wait for the drive.
+    let wanted = render_ssh_config_d(home)
+    if (std.sys.Fs.read_text(target) ?? "") != wanted { write_private_file(target, wanted)? }
 
     let named = "$ssh_dir/config"
     // It can be a link into a folder of dotfiles. The link stays, and what it points to changes.
@@ -272,6 +279,15 @@ priv fn sha256_file(path: str) -> str needs { std.sys.Process } fails { Failure 
     out[0..64].lower()
 }
 
+/// Waits until a new file survives the death of macOS. Without that, a part of it can be
+/// missing afterwards, although it has its name and its size.
+priv fn put_on_drive(path: str) needs { std.sys.Fs } fails { Failure } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => fail failed("cannot read $path") }
+    let done = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close_quiet(move fd)
+    if done is .Err(_) { fail failed("cannot write $path to the drive") }
+}
+
 priv fn copy_runtime_binaries(bin_dir: str, rt_dir: str) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
     if bin_dir == rt_dir { return }
     for name in ["boxcrane-vm", "libboxcrane.dylib", "ramdisk", "ubuntu-start"] {
@@ -358,6 +374,8 @@ priv fn fetch_runtime_images(bin_dir: str, home: str, target_dir: str, release_u
         Failure { message, .. } => fail Failure { code: "failed", message: "failed to decompress ubuntu.img.zst ($message)", hint: "Install zstd (brew install zstd) or run engine/agents.sh to build locally" }
     }
     let _ = run_cmd("/bin/chmod", ["600", k_path.clone(), img_path.clone()])?
+    // Every workspace starts as a clone of this disk, and nobody checks it again.
+    for path in [k_path.clone(), img_path.clone()] { put_on_drive(path)? }
     std.sys.Fs.rename(k_path, "$dest/kernel") catch {
         std.sys.IoError { .. } => fail failed("cannot install $dest/kernel")
     }

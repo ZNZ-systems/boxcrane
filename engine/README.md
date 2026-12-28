@@ -32,7 +32,7 @@ bcvm=./engine/out/boxcrane
 ```
 
 - Each invocation boots a new VM. A name saves filesystem changes, including package installs, across boots. RAM, processes, `/tmp`, shares and networking settings last one boot.
-- Each boot works on an APFS clone. The guest flushes and remounts the root disk read-only before the host atomically replaces the saved image. **A nonzero guest exit still saves changes.** Killing the host before that point keeps the previous disk. A stale working copy is discarded on the next boot of that name.
+- Each boot works on an APFS clone. The guest flushes and remounts the root disk read-only before the host atomically replaces the saved image. **A nonzero guest exit still saves changes.** When the command returns, the new disk is on the drive, so it survives a crash of macOS or a power cut. Killing the host before that point keeps the previous disk. A stale working copy is discarded on the next boot of that name.
 - Before that, the guest gives blocks of deleted files back to the Mac, so the sparse image can shrink.
 - If the Mac's disk is full, Linux cannot write to its own. After the first write that fails, its disk becomes read-only and programs get errors. The command then ends with exit code 125, a line says why, and a named disk keeps its previous contents.
 - If Linux crashes or reboots, the VM ends at once with exit code 125 and one line that says why. With `--net` the command prints that line at once but exits two seconds later, so that macOS can finish making the network interface. Otherwise macOS would keep it for ever. A named disk then keeps its previous contents. A power-off from inside Linux ends the VM too.
