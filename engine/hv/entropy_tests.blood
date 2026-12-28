@@ -1,0 +1,57 @@
+namespace hv
+
+/// Asks the device once, with a single buffer. Answers how many bytes it says it wrote, or
+/// None if it did not answer.
+priv fn asked(mut d: Driver, v: Virtio, at: u64, n: u64, flags: u64) -> Option<u32> needs { Mac, Memory, Lines, std.sys.Stdio } {
+    d.describe(DESCRIPTORS, 0, at, n, flags, 0) ?? ()
+    d.send(0) ?? ()
+    give_random(v)
+    let last = d.sent.wrapping_sub(1).to_u64() % d.size
+    if (d.ram.load16(USED + 2) ?? 0) != d.sent { return .None }
+    .Some(d.ram.load32(USED + 4 + 8 * last + 4) ?? 9999)
+}
+
+/// How many of `n` bytes at DATA are not 0.
+priv fn filled(d: Driver, n: u64) -> u64 needs { Memory } {
+    let bytes = Vec.filled<u8>(n, 0)
+    d.ram.read(DATA, mut bytes.items.slice_mut(0, n)) ?? ()
+    bytes.filter({ b => b != 0 }).len()
+}
+
+test "entropy: fills the room of the guest, up to 256 bytes at a time" {
+    provide { Mac, Memory, Lines.Loose, std.sys.Stdio.Null } {
+        let d = driver(8)
+        let v = Virtio.new(d.ram, entropy(), 7)
+        v.queue(0).with { mut q => q = Queue.open(d.ram, d.place(), 0) ?? Queue.closed(d.ram) }
+        let wrote = asked(mut d, v, DATA, 64, 2)
+        let some = filled(d, 64)
+        let beyond = filled(d, 4096) - some
+        let one = d.ram.load64(DATA) ?? 0
+        let again = asked(mut d, v, DATA, 64, 2)
+        let other = d.ram.load64(DATA) ?? 0
+        // As much as there is in this RAM. A guest could keep us busy for hours otherwise.
+        let huge = asked(mut d, v, DATA, 0x10_0000 - 0x1_0000, 2)
+        let nothing = asked(mut d, v, DATA, 64, 0)
+        let empty = asked(mut d, v, DATA, 0, 2)
+        v.drop()
+        // One byte in 256 is a 0.
+        assert wrote == .Some(64) && some > 48 && beyond == 0
+        assert again == .Some(64) && other != one
+        assert huge == .Some(256) && nothing == .Some(0) && empty == .Some(0)
+    }
+}
+
+test "entropy: room outside of RAM breaks the queue, and a reset repairs it" {
+    provide { Mac, Memory, Lines.Loose, std.sys.Stdio.Null } {
+        let d = driver(8)
+        let v = Virtio.new(d.ram, entropy(), 7)
+        v.queue(0).with { mut q => q = Queue.open(d.ram, d.place(), 0) ?? Queue.closed(d.ram) }
+        let outside = asked(mut d, v, BASE + SIZE - 32, 64, 2)
+        let broken = v.read(0x70, 4)
+        let open = v.queue(0).with { mut q => q.is_open() }
+        let _ = v.write(0x70, 4, 0)
+        let after = v.read(0x70, 4)
+        v.drop()
+        assert outside is .None && broken == 64 && !open && after == 0
+    }
+}
