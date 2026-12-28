@@ -1,0 +1,304 @@
+/// The network card of the guest: [virtio 1.2] 5.1.
+///
+/// This file turns requests of the guest into packets for vmnet and back. Packets go
+/// straight from and into the RAM of the guest, many with one call. It knows neither
+/// threads nor macOS, so all of it can be tested without a VM: see wire.blood for those.
+///
+/// The guest is hostile. It chooses how its buffers are cut, and what the header in front of
+/// each packet says. What makes no sense is dropped, or breaks its own queue.
+namespace hv.net
+
+/// Queues, as the specification numbers them.
+pub const TO_GUEST: u64 = 0
+pub const FROM_GUEST: u64 = 1
+
+/// What Linux may leave to us, and we to Linux: checksums, and cutting TCP into packets.
+const CHECKSUM: u64 = 0x1
+const GUEST_CHECKSUM: u64 = 0x2
+const HAS_MAC: u64 = 0x20
+const GUEST_TCP4: u64 = 0x80
+const GUEST_TCP6: u64 = 0x100
+const TCP4: u64 = 0x800
+const TCP6: u64 = 0x1000
+/// One packet may fill several buffers. Without this each needs one of 64 KB.
+const MERGED: u64 = 0x8000
+const STATUS: u64 = 0x1_0000
+
+pub const FEATURES: u64 = CHECKSUM | GUEST_CHECKSUM | HAS_MAC | GUEST_TCP4 | GUEST_TCP6 | TCP4 | TCP6 | MERGED | STATUS
+
+/// Bytes in front of each packet, for vmnet as well as for the guest.
+pub const HEADER: u64 = 12
+/// Of an Ethernet frame.
+const FRAME: u64 = 14
+/// Packets for one call. vmnet takes 256.
+pub const BATCH: u64 = 64
+/// Pieces for one call, and for one packet, which is what macOS takes in a list.
+pub const SPANS: u64 = 4096
+const LONGEST: u64 = 1024
+
+/// `struct iovec`.
+@repr(C) @derive(Copy)
+pub struct Span { pub at: u64, pub n: u64 }
+
+/// `struct vmpktdesc`: how long the packet is, and where its spans are.
+@repr(C) @derive(Copy)
+pub struct Packet {
+    pub size: u64
+    pub spans: u64
+    pub count: u32
+    pub flags: u32 = 0
+}
+
+/// What goes to vmnet with one call.
+pub struct Desk {
+    pub packets: Vec<Packet> = []
+    pub spans: Vec<Span> = []
+    /// Where C finds a copy of the spans, and room for one header per packet.
+    pub table: u64
+    pub headers: u64
+}
+
+priv fn Desk.clear(mut d: Desk) {
+    d.packets.clear()
+    d.spans.clear()
+}
+
+/// Adds the packet whose spans begin at `first`.
+priv fn Desk.close_packet(mut d: Desk, first: u64, size: u64) {
+    d.packets.push(Packet { size, spans: d.table + 16 * first, count: (d.spans.len() - first).to_u32() })
+}
+
+/// What to do after one step: interrupt the guest, and go on at once or wait for a bell.
+@derive(Copy, Eq, Show)
+pub struct Step {
+    pub wake: bool = false
+    pub again: bool = false
+    /// vmnet has no more packets for the guest. Not so if only the guest has no more room.
+    pub empty: bool = false
+}
+
+/// What the guest reads as configuration: its MAC address, that the cable is plugged in, one
+/// pair of queues, and the longest IP packet.
+pub fn config(mac: [u8; 6]) -> Vec<u8> {
+    let c: Vec<u8> = []
+    for b in mac { c.push(b) }
+    c.append_copy([1, 0, 1, 0, 0xDC, 5])
+    c
+}
+
+/// "a:bc:0:0:0:1", as macOS writes it, or with two digits each.
+pub fn mac_from(text: str) -> Option<[u8; 6]> {
+    let mac: [u8; 6] = [0, 0, 0, 0, 0, 0]
+    let parts = text.split(":")
+    if parts.len() != 6 { return .None }
+    for i in 0..6 {
+        let part: [u8] = parts[i]
+        if part.len() == 0 || part.len() > 2 { return .None }
+        for c in part {
+            let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+            mac[i] = (mac[i] << 4) | digit
+        }
+    }
+    // The lowest bit is for groups, and a card without an address is none.
+    if (mac[0] & 1) != 0 || mac == [0, 0, 0, 0, 0, 0] { return .None }
+    .Some(mac)
+}
+
+priv fn half_word(h: [u8; 12], i: u64) -> u64 { h[i].to_u64() | (h[i + 1].to_u64() << 8) }
+
+/// Makes the header of a packet from the guest safe for macOS, or refuses it. `size` is that
+/// of the frame behind it. The guest cannot change it any more: this is our copy.
+pub fn header_is_right(mut h: [u8; 12], size: u64) -> bool {
+    let sum = (h[0] & 1) != 0
+    // How it is cut, without the bit that says that a congestion mark goes along.
+    let cut = h[1] & 0x7F
+    let front = half_word(h, 2)
+    let piece = half_word(h, 4)
+    let from = half_word(h, 6)
+    let at = half_word(h, 8)
+    // Only this flag is for us. The last field is only for packets to the guest.
+    h[0] = h[0] & 1
+    h[10] = 0
+    h[11] = 0
+    if sum && (from < FRAME || from + at + 2 > size) { return false }
+    if cut == 0 {
+        // Nothing to cut, so nothing may say how.
+        for i in 1..6 { h[i] = 0 }
+        return true
+    }
+    // TCP in IPv4 or IPv6. It has to be summed up again for each piece.
+    (cut == 1 || cut == 4) && sum && piece > 0 && front <= size
+}
+
+/// Writes behind the first `skip` bytes of the room of a request.
+priv fn poke(room: [hv.Piece], skip: u64, bytes: [u8]) needs { hv.Memory } {
+    let at: u64 = 0
+    for p in room {
+        for i in 0..bytes.len() {
+            let want = skip + i
+            if want >= at && want < at + p.len() { let _ = hv.Memory.copy_out(p.host() + (want - at), bytes[i..i + 1], 1) }
+        }
+        at += p.len()
+        if at >= skip + bytes.len() { return }
+    }
+}
+
+/// Packets for the guest. Its empty buffers wait here until they are full.
+pub struct Receiver {
+    priv held: Vec<hv.Request>
+    priv count: u64 = 0
+    /// Which of the held requests is the first of each packet, and one more.
+    priv firsts: Vec<u64> = []
+    /// The longest packet with its header. vmnet wants room for that in every packet.
+    priv most: u64
+    pub desk: Desk
+}
+
+pub fn Receiver.new(places: u64, most: u64, table: u64, headers: u64) -> Receiver {
+    let held: Vec<hv.Request> = []
+    for _ in 0..places { held.push(hv.Request.empty()) }
+    Receiver { held, most, desk: Desk { table, headers } }
+}
+
+/// The guest has taken its buffers back.
+pub fn Receiver.forget(mut r: Receiver) { r.count = 0 }
+
+/// One call. `read` fills the packets on the desk, sets their sizes, and answers how many
+/// there were. Afterwards, wait for a bell unless `again`: from vmnet for a new packet, or
+/// from the guest for a new buffer.
+pub fn Receiver.step(mut r: Receiver, mut q: hv.Queue, read: (mut Desk) -> u64 from { read }) -> Step needs { hv.Memory } fails { hv.Broken } {
+    if !q.is_open() {
+        r.count = 0
+        return Step {}
+    }
+    errdefer q.close()
+    while r.count < r.held.len() && q.next(mut r.held[r.count])? {
+        if r.held[r.count].sent.len() > 0 { fail hv.Broken { why: "a buffer for packets that holds something" } }
+        r.count += 1
+    }
+    r.lay_out()?
+    if r.desk.packets.is_empty() { return Step { again: q.rest()? } }
+    let got = std.num.min(read(mut r.desk), r.desk.packets.len())
+    if got == 0 { return Step { empty: true } }
+    r.share_out(mut q, got)?
+    Step { wake: q.publish()?, again: true }
+}
+
+/// Makes as many packets as there is room for, each from as many buffers as the longest
+/// packet may need. Most are much shorter, and leave buffers for the next call.
+priv fn Receiver.lay_out(mut r: Receiver) fails { hv.Broken } {
+    r.desk.clear()
+    r.firsts.clear()
+    let i: u64 = 0
+    while r.desk.packets.len() < BATCH {
+        let begin = i
+        let first = r.desk.spans.len()
+        let room: u64 = 0
+        while room < r.most && i < r.count {
+            for p in r.held[i].room {
+                if room == r.most { break }
+                let n = std.num.min(p.len(), r.most - room)
+                if n == 0 { continue }
+                r.desk.spans.push(Span { at: p.host(), n })
+                room += n
+            }
+            i += 1
+            if r.desk.spans.len() - first > LONGEST { fail hv.Broken { why: "buffers too small for a packet" } }
+        }
+        if room < r.most || r.desk.spans.len() > SPANS {
+            r.desk.spans.truncate(first)
+            i = begin
+            break
+        }
+        r.firsts.push(begin)
+        r.desk.close_packet(first, room)
+    }
+    r.firsts.push(i)
+}
+
+/// Gives the guest the buffers that were filled, and keeps the others for the next call.
+priv fn Receiver.share_out(mut r: Receiver, mut q: hv.Queue, got: u64) needs { hv.Memory } fails { hv.Broken } {
+    let kept: u64 = 0
+    for k in 0..r.desk.packets.len() {
+        let left = if k < got { std.num.min(r.desk.packets[k].size, r.most) } else { 0 }
+        if left < HEADER { left = 0 }
+        let used: u64 = 0
+        let room: u64 = 0
+        for i in r.firsts[k]..r.firsts[k + 1] {
+            if room >= left { break }
+            room += hv.length(r.held[i].room)
+            used += 1
+        }
+        // How many buffers this packet fills.
+        if used > 0 { poke(r.held[r.firsts[k]].room, 10, [used.to_u8(), (used >> 8).to_u8()]) }
+        for i in r.firsts[k]..r.firsts[k + 1] {
+            if i < r.firsts[k] + used {
+                let n = std.num.min(left, hv.length(r.held[i].room))
+                q.hand_back(r.held[i], n)?
+                left -= n
+            } else {
+                r.keep(i, mut kept)
+            }
+        }
+    }
+    for i in r.firsts[r.desk.packets.len()]..r.count { r.keep(i, mut kept) }
+    r.count = kept
+}
+
+priv fn Receiver.keep(mut r: Receiver, i: u64, mut kept: u64) {
+    if i != kept { r.held.swap(i, kept) }
+    kept += 1
+}
+
+/// Packets from the guest.
+pub struct Sender {
+    priv held: Vec<hv.Request>
+    priv most: u64
+    /// Packets that no right driver sends.
+    pub dropped: u64 = 0
+    pub desk: Desk
+}
+
+pub fn Sender.new(most: u64, table: u64, headers: u64) -> Sender {
+    let held: Vec<hv.Request> = []
+    for _ in 0..BATCH { held.push(hv.Request.empty()) }
+    Sender { held, most, desk: Desk { table, headers } }
+}
+
+/// One call. `write` sends what is on the desk. After that, the buffers belong to the guest
+/// again. Wait for a bell of the guest unless `again`.
+pub fn Sender.step(mut s: Sender, mut q: hv.Queue, write: (mut Desk) -> () from { write }) -> Step needs { hv.Memory } fails { hv.Broken } {
+    if !q.is_open() { return Step {} }
+    errdefer q.close()
+    s.desk.clear()
+    let n: u64 = 0
+    // One packet has at most LONGEST spans and one for its header.
+    while n < s.held.len() && s.desk.spans.len() + LONGEST < SPANS && q.next(mut s.held[n])? {
+        if !s.lay_out(n) { s.dropped = s.dropped.wrapping_add(1) }
+        n += 1
+    }
+    if n == 0 { return Step { again: q.rest()? } }
+    if !s.desk.packets.is_empty() { write(mut s.desk) }
+    for i in 0..n { q.hand_back(s.held[i], 0)? }
+    Step { wake: q.publish()?, again: true }
+}
+
+/// Puts the packet of request `i` on the desk, or answers false if it is none.
+priv fn Sender.lay_out(mut s: Sender, i: u64) -> bool needs { hv.Memory } {
+    let size = hv.length(s.held[i].sent)
+    if s.held[i].room.len() > 0 || size < HEADER + FRAME || size > s.most { return false }
+    let header: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let _ = hv.take(mut s.held[i].sent, mut header)
+    if !header_is_right(mut header, size - HEADER) { return false }
+    let first = s.desk.spans.len()
+    let at = s.desk.headers + HEADER * s.desk.packets.len()
+    let _ = hv.Memory.copy_out(at, header, HEADER)
+    s.desk.spans.push(Span { at, n: HEADER })
+    for p in s.held[i].sent { if p.len() > 0 { s.desk.spans.push(Span { at: p.host(), n: p.len() }) } }
+    if s.desk.spans.len() - first > LONGEST {
+        s.desk.spans.truncate(first)
+        return false
+    }
+    s.desk.close_packet(first, size)
+    true
+}
