@@ -21,7 +21,7 @@ import time
 import unittest
 import urllib.request
 
-from smoke import add_dead_blocks, allocated, full_disk, read_slowly
+from smoke import add_dead_blocks, allocated, copy_disk, fill_up, full_disk, read_slowly
 
 BOX = Path(__file__).resolve().parent / "out" / "boxcrane"
 PANIC = """echo 2 >/proc/sys/vm/panic_on_oom
@@ -1627,6 +1627,78 @@ except OSError as e: print(e.strerror)"""
         self.assertLess(allocated(disk), before - (1400 << 20))
         m("start", "dev")
         self.guest("sha256sum", "-c", "sum")
+
+    def test_full_mac_disk(self):
+        """There is no older disk to go back to. So Linux stops writing before it damages a file,
+        and whoever stops or copies the workspace hears that data is missing, and why."""
+        def bx(*args):
+            p = subprocess.run([BOX, "machine", *args], capture_output=True, text=True, env=self.env, timeout=60)
+            return p.returncode, p.stderr
+
+        with full_disk("4g", "APFS", "/tmp") as disk:
+            home, self.env["HOME"] = self.env["HOME"], disk
+            image = Path(disk, "Library/Application Support/boxcrane/machines/dev/root.img")
+            image.parent.mkdir(parents=True)
+            copy_disk(BOX.with_name("ubuntu.img"), image)
+            fill_up(disk, 1500 << 20)
+            try:
+                code, said = bx("start", "dev", "--cpus", "2", "--memory", "1024")
+                self.assertEqual(code, 0, said)
+                self.assertRegex(said, r"boxcrane: This Mac has only 15\d\d MB of free disk space")
+                self.guest("sh", "-c", "seq 1 300000 >old; sha256sum old >sum; sync")
+                # Until the stop all goes over SSH. After the next start nothing does.
+                image.with_name("forward.sock").rename(image.with_name("away"))
+                fill_up(disk, 100 << 20)
+                # The image holds some hundred MB that Linux does not use. Those can be filled.
+                self.guest("sh", "-c", "head -c 1200M /dev/urandom >big; sync")
+                code, said = bx("exec", "dev", "--", "sh", "-c", "echo new >old")
+                self.assertNotEqual(code, 0)
+                self.assertIn("Read-only file system", said)
+                lost = "Linux could not write everything to its disk"
+                code, said = bx("fork", "dev", "copy")
+                self.assertEqual(code, 125)
+                self.assertIn(lost + ", so a copy would lack what was written last", said)
+                code, said = bx("stop", "dev")
+                self.assertEqual(code, 125)
+                self.assertRegex(said, r"dev has stopped, but data is lost\. " + lost + r", because this Mac's disk is full: only \d+ MB are free")
+                self.assertRegex(said, r"What was written in the last [34] minutes before it ended may be missing, older files are complete")
+                self.assertIn("dev is stopped. " + lost, bx("exec", "dev", "--", "true")[1])
+                os.unlink(disk + "/ballast")
+                self.assertEqual(bx("start", "dev")[0], 0)
+                self.assertEqual(self.guest("sh", "-c", "sha256sum -c sum && echo new >new"), b"old: OK\n")
+                with self.subTest("a healthy disk, but the home belongs to root"):
+                    self.guest("sudo", "chown", "root:root", "/home/agent")
+                    self.assertEqual(bx("fork", "dev", "healthy"), (0, ""))
+                    self.guest("sudo", "chown", "agent:agent", "/home/agent")
+                self.assertEqual(bx("stop", "dev"), (0, ""))
+                # A start ends early, as with Ctrl-C, but its VM already runs. The log of the run before says SAVED.
+                self.assertTrue(image.with_name("boot.log").read_text().endswith("\nSAVED\n"))
+                p = subprocess.Popen([BOX, "machine", "start", "dev"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env, start_new_session=True)
+                end = time.monotonic() + 20
+                while not (logs := [f for f in image.parent.glob("start-*.log") if "PORT " in f.read_text()]):
+                    self.assertLess(time.monotonic(), end)
+                os.killpg(p.pid, signal.SIGKILL)  # a test in the background may ignore SIGINT
+                log = logs[0]
+                self.assertEqual(p.wait(timeout=10), -signal.SIGKILL)
+                while time.monotonic() < end and "\nready\n" not in log.read_text():
+                    time.sleep(.01)
+                # Only names, and there is space again. What is in the journal already has its space.
+                fill_up(disk, 0)
+                self.guest("sh", "-c", """for i in $(seq 100); do
+                    mkdir d$i; (cd d$i; seq 5000 | xargs touch); sync
+                    ! sudo dmesg | grep -q "Aborting journal" || exit 0
+                done; exit 1""")
+                os.unlink(disk + "/ballast")
+                code, said = bx("fork", "dev", "copy")
+                self.assertEqual(code, 125)
+                self.assertIn(lost + ", so a copy would lack what was written last", said)
+                code, said = bx("stop", "dev")
+                self.assertEqual(code, 125)
+                self.assertIn("dev has stopped, but data is lost. " + lost, said)
+                self.assertIn(f"See {log}", said)
+            finally:
+                self.shutdown()
+                self.env["HOME"] = home
 
     def test_limits_for_large_projects(self):
         self.machine("start", "dev", "--cpus", "2", "--memory", "1024", "--docker")
