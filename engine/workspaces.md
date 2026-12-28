@@ -147,11 +147,13 @@ Run `bx` from a MacBook against an always-on Apple silicon Mac over SSH or Tails
 ```sh
 bx remote add mini user@mac-mini.ts.net
 bx remote default mini
-bx start dev --cpus 12 --memory 16384 --docker
+bx start dev --cpus 8 --memory 16384 --docker
 bx import dev .
 bx run dev -- npm test
 bx forward dev 8080:3000    # private Unix-socket chain to localhost:8080
 ```
+
+Leave about a third of the CPUs to macOS. On a 12-core Mac that was also busy itself, builds in a VM with 12 or 10 CPUs sometimes stood still for seconds. With 8 they did not.
 
 Override the default host per command with `bx --host local ...` or `BX_HOST=mini`.
 
@@ -194,6 +196,8 @@ bx start dev
 Stopping ends all processes, whoever owns them, including detached agents. Containers get the time that Docker gives them. Everything else gets SIGTERM, and SIGKILL about half a second later. From the beginning of a stop, new commands are refused with `dev is stopping` and exit code 125. Half a second is short for a database that you run without Docker, so stop it yourself first. Stopping keeps files. It also gives the space of deleted files back to the Mac, once about 1 GiB can be reclaimed. A machine that is never stopped does not shrink. A fork shares those blocks with its source, so stop both to free them. Removing a stopped machine deletes its local disk and SSH identity. Disks are at `~/Library/Application Support/boxcrane/machines/NAME/root.img`. The sibling `boot.log` records startup errors. If Linux crashes or reboots, the workspace stops at once, open sessions end with exit code 255, and `boot.log` keeps the last console output. The next `bx` command says why. Start it again with `bx start`. The disk is writable while running. If the VM is killed, ext4 recovers its journal at the next start. Work of about the last two minutes can be lost, unless the program called fsync. Older files stay whole. Never edit a mounted image on the Mac.
 
 What a program in Linux has synced survives a crash of Linux, of Boxcrane and of macOS. After a power cut it is all there too if Apple's framework runs the VM. With our own VM program the last moments before a power cut can be missing, but older synced files are whole. A stopped workspace survives both. A fork survives a crash of macOS once `bx fork` has returned, and only then does its name appear. After a power cut right after that it can be missing, but the original is whole. If the disk of a workspace is missing, `bx start` says so and does not make a new, empty one.
+
+Databases and other programs that sync after every small change wait for this. With Apple's framework each flush of the disk takes about 4 ms on an M6. Writing 4 KB to the end of a file and calling `fsync` needs two of them, and so does a sqlite commit in WAL mode. With our own VM program, which macOS 27 and later use, a flush is much shorter: a program that saves a small file now and then waits about 5 ms each time, and about 18 ms with Apple's framework. Most other work hardly notices: installing packages with pnpm took 2 % longer with Apple's framework than without these flushes. A VM that `boxcrane vm` throws away, one without `--name`, does not flush its disk at all, so `fsync` there costs almost nothing and saves nothing.
 
 If the Mac's disk runs full, Linux cannot write to its own disk any more. It then becomes read-only at once, and programs report `Read-only file system`. What was written from then on and in about the three minutes before is lost. Older files stay whole. `bx stop` ends with an error that says how much is missing, even if that is only a file of Linux itself, and `bx fork` refuses to make a copy. Free some space on the Mac, then run `bx stop` and `bx start`. `bx start` warns if less than 2 GB are free.
 

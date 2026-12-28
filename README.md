@@ -121,7 +121,7 @@ Drive a remote Apple silicon Mac over SSH or Tailscale from your MacBook:
 ```sh
 bx remote add mini user@mac-mini.ts.net
 bx remote default mini
-bx start dev --cpus 12 --memory 16384 --docker
+bx start dev --cpus 8 --memory 16384 --docker
 bx import dev . && bx run dev -- npm test
 ```
 
