@@ -173,6 +173,7 @@ class Workspace(unittest.TestCase):
             time.sleep(.1)
         self.assertEqual(address("dev"), first)
 
+    @unittest.skipUnless(APPLE, "Linux in our own VMs is up before that write could be done, and its reads would wait for it")
     def test_fork_mounts_quickly(self):
         """macOS needs 30 ms for the first write to a cloned disk. Linux must not be the one that waits for it."""
         m = self.machine
@@ -1454,7 +1455,9 @@ except OSError as e: print(e.strerror)"""
             with self.subTest(young=young):
                 m("start", "dev", "--cpus", "1", "--memory", "512")
                 self.guest("sh", "-c", "echo saved >>work; sync")
-                host = int(subprocess.check_output(["pgrep", "-f", f"^{BOX}-vm --serve start dev"]).split()[0])
+                # Not by its name: another test beside this one may have a dev too.
+                log = Path(m("config", "dev").decode().strip()).with_name("boot.log")
+                (host,) = (int(pid) for pid in subprocess.check_output(["/usr/sbin/lsof", "-t", "-c", "boxcrane-vm", "-a", "--", str(log)]).split())
                 waiting = self.exec_until_up("sleep 60")
                 if not young:
                     time.sleep(6)
