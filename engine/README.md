@@ -49,7 +49,7 @@ After installing Python in the example above, run this from a project directory 
 
 Open <http://127.0.0.1:8080> on the Mac. The guest sees the folder read-only at `/workspace`. Only share files you want the guest and the server to read. Boxcrane refuses your whole home directory and its parents. No Mac folder is shared by default.
 
-`--publish` binds IPv4 loopback on the Mac and connects to guest loopback through a virtio socket. It works offline. One TCP mapping, eight simultaneous clients and a two-minute idle timeout are supported. It answers even while nobody reads the output of the command, which then waits, as in any pipe. A separate `--net` switch enables NAT and DHCP for that boot. Treat a networked guest as having access to your network.
+`--publish` binds IPv4 loopback on the Mac and connects to guest loopback through a virtio socket. It works offline. One TCP mapping, eight simultaneous clients and a two-minute idle timeout are supported. It answers even while nobody reads the output of the command, which then waits, as in any pipe. On macOS 27, long streams and quick exchanges leave that socket and go through memory that Linux lends to the Mac: 2 MB for each stream, one stream for each 256 MB of the VM's memory, at most 16. Linux keeps such a page aside until the VM ends. Further streams, and all of them on an older macOS, use the socket. A separate `--net` switch enables NAT and DHCP for that boot. Treat a networked guest as having access to your network.
 
 macOS has 253 addresses for the VMs of all apps and lends each for an hour. So `--net` runs one after another share one MAC address and with that one IP address, and parallel runs use the lowest free `.net-N` slot in `~/Library/Application Support/boxcrane/vms`.
 

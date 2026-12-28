@@ -7,16 +7,22 @@ priv fn set_nonblock(fd: i32) -> bool needs { Mac } {
     (try Mac.fcntl(fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK)) is .Ok(_)
 }
 
-/// How much macOS holds for a client. Many that are slow could otherwise use up all network buffers
-/// of the Mac, so only streams in a slot get FAST_BUFFER, and there are few. A connection can never
-/// receive faster than its listener was set for when it began. So the listener has the large size too,
-/// and serve_client() makes each client small again.
-const CLIENT_BUFFER: i32 = 524288
-const FAST_BUFFER: i32 = 4194304
+/// How much macOS holds for a client in each direction. All programs of the Mac share 168 MB of
+/// network buffers, and if they run out, macOS cuts off all sockets of the one that holds most. So
+/// clients that stop reading, or servers that do, must not add up: 80 MB at worst, with a client in
+/// every line, every slot and every place where clients wait.
+///
+/// Set nothing on a listener. While clients wait there, macOS takes 128 KB from each. A size of
+/// ours would count for them too, and would limit for good how fast their connection can receive.
+const CLIENT_BUFFER: i32 = 131072
+/// For a stream in one of the first slots. Less to send makes it slower, more to receive does not help.
+const FAST_SEND: i32 = 2097152
+const FAST_RECEIVE: i32 = 524288
+const FAST_SLOTS: u64 = 8
 
-priv fn set_buffers(fd: i32, size: i32) needs { Mac } {
-    let _ = Mac.option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, [size], 4)
-    let _ = Mac.option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [size], 4)
+priv fn set_buffers(client: i32, send: i32, receive: i32) needs { Mac } {
+    let _ = Mac.option(client, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [send], 4)
+    let _ = Mac.option(client, std.os.SOL_SOCKET, std.os.SO_RCVBUF, [receive], 4)
 }
 
 /// Bind only IPv4 loopback, before starting the command. Never expose a
@@ -26,7 +32,6 @@ pub fn listen_early(port: u16) -> i32 needs { Mac, std.sys.Stdio } fails { Failu
     let listener = Mac.socket(2, 1, 0)
     let addr: [u8; 16] = [16, 2, (port >> 8).to_u8(), (port & 255).to_u8(), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
     let _ = Mac.option(listener, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, [1], 4)
-    set_buffers(listener, FAST_BUFFER)
     if listener < 0 || Mac.bind(listener, addr, 16) != 0 || Mac.listen(listener, 128) != 0 {
         fail Failure { message: "cannot listen on 127.0.0.1:$port" }
     }
@@ -169,7 +174,7 @@ priv fn serve_client(
         if initial_peer >= 0 { return_peer(initial_peer, idle_w, cap_r, cap_w) }
         return
     }
-    set_buffers(client, CLIENT_BUFFER)
+    set_buffers(client, CLIENT_BUFFER, CLIENT_BUFFER)
     let _ = Mac.option(client, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, [1], 4)
     // macOS can lose the reset of a client that is gone, which then keeps its worker for
     // ever. SO_KEEPALIVE and TCP_KEEPALIVE: ask after 30 s of silence.
