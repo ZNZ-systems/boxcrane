@@ -122,8 +122,8 @@ def fill_up(folder, left):
         os.fsync(f.fileno())
 
 
-# Inserted into our programs. The flushes named in FAIL_CALLS fail with FAIL_WITH, but only for the
-# disks of VMs, so that nothing else is in the way.
+# Inserted into our programs. The flushes named in FAIL_CALLS fail with FAIL_WITH, but only for files
+# with FAIL_FILES in their path: the disks of VMs, so that nothing else is in the way.
 BAD_DRIVE = r"""
 #include <errno.h>
 #include <fcntl.h>
@@ -135,7 +135,7 @@ BAD_DRIVE = r"""
 static int refuses(int fd, const char *call) {
     char path[MAXPATHLEN] = "";
     fcntl(fd, F_GETPATH, path);
-    return strstr(getenv("FAIL_CALLS"), call) && strstr(path, "root.img") ? (errno = atoi(getenv("FAIL_WITH"))) : 0;
+    return strstr(getenv("FAIL_CALLS"), call) && strstr(path, getenv("FAIL_FILES")) ? (errno = atoi(getenv("FAIL_WITH"))) : 0;
 }
 static int my_fcntl(int fd, int command, ...) {
     va_list rest;
@@ -152,12 +152,12 @@ REPLACE(my_fcntl, fcntl) REPLACE(my_fsync, fsync)
 """
 
 
-def bad_drive(folder, code, calls):
+def bad_drive(folder, code, calls, files="root.img"):
     """The environment for a Boxcrane whose drive refuses these flushes with this error."""
     library = Path(folder, "drive.dylib")
     if not library.exists():
         subprocess.run(["/usr/bin/clang", "-dynamiclib", "-x", "c", "-", "-o", library], input=BAD_DRIVE.encode(), check=True)
-    return {"DYLD_INSERT_LIBRARIES": str(library), "FAIL_WITH": str(code), "FAIL_CALLS": calls}
+    return {"DYLD_INSERT_LIBRARIES": str(library), "FAIL_WITH": str(code), "FAIL_CALLS": calls, "FAIL_FILES": files}
 
 
 class MortalMac:
@@ -737,20 +737,25 @@ class Linux(unittest.TestCase):
         """Nobody may read that something is saved if macOS could not write it to the drive."""
         root, good = self.home / "Library/Application Support/boxcrane/vms", dict(self.env)
         self.vm("--name", "lab", "--", "true")
-        for calls, code, ends in (("full", errno.EIO, 125), ("barrier", errno.EIO, 125), ("full barrier", errno.ENOTSUP, 0), ("full barrier fsync", errno.ENOTSUP, 125)):
-            with self.subTest(calls=calls, error=errno.errorcode[code]):
-                self.env = good | bad_drive(self.home, code, calls)
-                # The first flush of a copy is a barrier. If that fails, nothing of the copy is left.
-                p = self.vm("clone", "lab", "copy", code=ends)
-                if ends:
-                    self.assertIn(b"macOS could not write", p.stderr)
-                    self.assertIn(os.strerror(code).encode(), p.stderr)
-                self.assertEqual((root / "copy/root.img").exists(), calls == "full" or not ends)
+        # Which flushes fail, in which files, with what, and whether then a copy, its name and a run come to a good end.
+        for calls, files, code, copied, named, ran in (
+            ("full", "root.img", errno.EIO, True, True, False),
+            ("barrier", "root.img", errno.EIO, False, False, True),
+            ("barrier", "/copy/root.img", errno.EIO, False, True, True),  # only once it has its name
+            ("full barrier", "root.img", errno.ENOTSUP, True, True, True),  # the drive does not know them
+            ("full barrier fsync", "root.img", errno.ENOTSUP, False, False, False),
+        ):
+            with self.subTest(calls=calls, files=files, error=errno.errorcode[code]):
+                self.env = good | bad_drive(self.home, code, calls, files)
+                for args, fine in ((("clone", "lab", "copy"), copied), (("--name", "lab", "--", "true"), ran)):
+                    said = self.vm(*args, code=0 if fine else 125).stderr.decode()
+                    if not fine:
+                        self.assertRegex(said, "macOS could not write .*root.img to its drive: " + os.strerror(code))
+                    self.assertEqual("copy is there, but may not survive a crash" in said, args[0] == "clone" and named and not fine)
+                self.assertEqual((root / "copy/root.img").exists(), named)
                 self.assertEqual([f.name for f in root.iterdir() if f.name.startswith(".copy-")], [])
-                p = self.vm("--name", "lab", "--", "true", code=125 if "full" in calls and ends else 0)
-                self.assertEqual(b"macOS could not write" in p.stderr, "full" in calls and ends > 0)
                 self.env = good
-                if (root / "copy/root.img").exists():
+                if named:
                     self.vm("rm", "copy", "--yes")
 
     def test_saved_files_survive_dead_macos(self):
