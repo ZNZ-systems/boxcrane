@@ -798,6 +798,61 @@ test "sockets: random packets of a hostile guest, with real descriptors behind t
     }
 }
 
+/// Calls again and again, says something and leaves, without a look at what the guest says.
+priv fn come_and_go(door: Door, times: u64, stop: Atomic<bool>) needs { Unix } {
+    for i in 0..times {
+        let fd = door.connect(7)
+        if fd < 0 { break }
+        let at: u64 = 0
+        while at < 30_000 {
+            let n = blurt(fd, 7, at, 30_000 - at)
+            if n <= 0 { break }
+            at += n.to_u64()
+        }
+        // At a different moment each time.
+        let until = std.perf.now_ns() + (i % 64) * 500
+        while std.perf.now_ns() < until {}
+        let _ = Unix.close(fd)
+    }
+    stop.store(true, std.sync.Ordering.Release)
+}
+
+/// Talks to everybody without a pause until `stop`, and hears what they say. How many have left.
+priv fn chat(mut g: Guest, door: Door, stop: Atomic<bool>) -> u64 needs { hv.Memory, Unix } fails { hv.Broken } {
+    let gone: u64 = 0
+    let since = std.perf.now_ns()
+    loop {
+        let _ = g.hear(door)?
+        while gone < g.peers.len() && g.peers[gone].gone { gone += 1 }
+        if gone < g.peers.len() { let _ = g.say(gone, 65_536, door)? }
+        if gone == g.peers.len() && stop.load(std.sync.Ordering.Acquire) { return gone }
+        if std.perf.now_ns() - since > 30_000_000_000 { return 0 }
+    }
+}
+
+test "sockets: a program that leaves while the guest talks to it has said all that it has said" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        begin(mut g, v)?
+        let .Some(door) = Door.open() else { assert false; return }
+        let stop: Atomic<bool> = Atomic.new(false)
+        let all = scope {
+            let device = fork { serve_all(door, v) }
+            let program = fork { come_and_go(door, 1500, stop) }
+            let gone = try chat(mut g, door, stop)
+            stop.store(true, std.sync.Ordering.Release)
+            door.close()
+            std.tasks.Task.join_ok(move program)
+            std.tasks.Task.join_ok(move device)
+            gone
+        }
+        assert all is .Ok(1500)
+        for p in g.peers { assert p.got == 30_000 && p.wrong == 0 }
+    }
+}
+
 /// Whether a read of `fd` would return within `ms`, with data or with the end.
 priv fn returns(fd: i32, ms: i32) -> bool needs { Unix } {
     let fds: [u64; 1] = [fd.to_u64() | (1 << 32)]
