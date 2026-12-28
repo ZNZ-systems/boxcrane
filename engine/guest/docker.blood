@@ -19,10 +19,20 @@ const CLOEXEC: i32 = 0x80000
 /// After a failed start, clients get the reason for this long before one of them
 /// causes the next try. A program that keeps asking cannot keep the CPU busy.
 const PAUSE: u64 = 3_000_000_000
+/// containerd runs after about 50 ms. But daemon.json can name one that runs already.
+const STARTING: u64 = 2_000_000_000
 
 pub extern service Daemon {
     fn umask(mode: u32) -> u32 = "umask";
+    fn read_ahead(number: i64, ...file: i64, from: i64, bytes: i64) -> i64 = "syscall";
+    fn forget(number: i64, ...file: i64, from: i64, bytes: i64, advice: i64) -> i64 = "syscall";
+    fn open_process(number: i64, ...process: i64, flags: i64) -> i64 = "syscall";
+    fn advise(number: i64, ...process: i64, @ptr areas: [u64], count: i64, advice: i64, flags: i64) -> i64 = "syscall";
 }
+
+/// How many KB Linux reads from the disk around a page that a program misses. A file keeps the
+/// value that this has when it is opened.
+const AROUND: str = "/sys/block/vda/queue/read_ahead_kb"
 
 @derive(std.Json)
 struct Refusal { message: str }
@@ -63,9 +73,14 @@ pub fn ask_docker() -> bool needs { Linux, Pty, wire.Sockets } {
 
 /// The name of this process in ps and top, at most 15 characters.
 pub fn take_name(name: str) needs { std.sys.Fs } {
-    let .Ok(comm) = try std.sys.Fs.open("/proc/self/comm", .WriteOnly) else { return }
-    std.sys.Fs.write_all(comm, std.bytes.of_str(name)) ?? ()
-    std.sys.Fs.close_quiet(move comm)
+    tell("/proc/self/comm", name)
+}
+
+/// Writes to a file of the kernel, where nothing can be created, emptied or renamed.
+priv fn tell(file: str, word: str) needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(file, .WriteOnly) else { return }
+    std.sys.Fs.write_all(fd, std.bytes.of_str(word)) ?? ()
+    std.sys.Fs.close_quiet(move fd)
 }
 
 pub fn hold_docker(args: Vec<str>) needs { Linux, Pty, Daemon, wire.Sockets, std.sys.ProcSys, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { Broken } {
@@ -79,16 +94,36 @@ pub fn hold_docker(args: Vec<str>) needs { Linux, Pty, Daemon, wire.Sockets, std
     // Clients wait in here while dockerd starts. Go fails at once if it is full.
     must(Linux.listen(listener, 4096), "listening")?
     let wanted = args[0] == "now"
+    // Only our own VM trims Docker, see engine/ubuntu/start.
+    let own = (std.sys.Fs.read_text("/proc/cmdline") ?? "").trim().split(" ").any({ word => word == "boxcrane.own" })
     let command = args.slice(1, args.len())
     let buffer = Vec.filled<u8>(4096, 0)
     while wanted || readable(listener, -1) {
         wanted = false
         let began = std.sys.Clock.now()
+        // Both are read as a whole here, because a start needs most of them. After that dockerd
+        // and containerd miss single pages, once trim_docker has given their files back. With 8 MB
+        // around each of these, 30 MB came back within seconds.
+        let usual = std.sys.Fs.read_text(AROUND) ?? ""
+        if own {
+            load(command[0])
+            load("${std.path.parent(command[0]) ?? ""}/containerd")
+            tell(AROUND, "128")
+        }
         let child = Linux.fork_child()
-        if child < 0 { std.sys.Clock.sleep(std.time.seconds(1)); continue }
         if child == 0 { become_docker(listener, command) }
+        // Containers that dockerd starts by itself must get the usual value, or a database keeps the
+        // small one for as long as it runs. None can start before containerd does.
         let status: [i32; 1] = [0]
-        must(Pty.wait(child, mut status, 0), "waiting for dockerd")?
+        let gone: i32 = 0
+        while own && child > 0 && gone == 0 && !runs_here("/containerd") && std.sys.Clock.now() - began < STARTING {
+            std.sys.Clock.sleep(std.time.millis(5))
+            gone = Pty.wait(child, mut status, 1) // WNOHANG
+        }
+        if own { tell(AROUND, usual.trim()) }
+        if child < 0 { std.sys.Clock.sleep(std.time.seconds(1)); continue }
+        if gone == 0 { gone = Pty.wait(child, mut status, 0) }
+        must(gone, "waiting for dockerd")?
         // dockerd says READY=1 when it begins to answer, and STOPPING=1 at its end.
         let ready = false
         while readable(notices, 0) {
@@ -103,6 +138,75 @@ pub fn hold_docker(args: Vec<str>) needs { Linux, Pty, Daemon, wire.Sockets, std
             now = std.sys.Clock.now()
         }
     }
+}
+
+/// Whether a process in our cgroup, where dockerd and its helpers are, runs a program whose path
+/// ends like this. Those of containers are elsewhere.
+priv fn runs_here(end: str) -> bool needs { std.sys.Fs } {
+    let path = (std.sys.Fs.read_text("/proc/self/cgroup") ?? "").trim().split("::")
+    for pid in (std.sys.Fs.read_text("/sys/fs/cgroup${path[path.len() - 1]}/cgroup.procs") ?? "").trim().split("\n") {
+        if !pid.is_empty() && (std.sys.Fs.read_link("/proc/$pid/exe") ?? "").ends_with(end) { return true }
+    }
+    false
+}
+
+/// Drops what Linux has read of Docker's programs, for the Mac: `files`, and what of them dockerd
+/// and containerd have mapped. Whatever they need, they read again.
+///
+/// Not by the memory of their cgroup, because that also has the files of all images that were
+/// unpacked since the start. Linux would take those from containers that are using them.
+pub fn drop_programs(group: str, files: Vec<str>) needs { Linux, Pty, Daemon, std.sys.Fs } {
+    // Only processes of this group: a container can have a dockerd of its own.
+    for line in (std.sys.Fs.read_text("$group/cgroup.procs") ?? "").trim().split("\n") {
+        let pid = std.num.parse_u64(line) ?? 0
+        if pid == 0 { continue }
+        // Open before anything is read, so that all of it is about the same process.
+        let process = Daemon.open_process(434, pid.to_i64(), 0)
+        if process < 0 { continue }
+        let program = std.sys.Fs.read_link("/proc/$pid/exe") ?? ""
+        if files.any({ f => f == program }) && (program.ends_with("/dockerd") || program.ends_with("/containerd")) {
+            let areas = areas_of(std.sys.Fs.read_text("/proc/$pid/maps") ?? "", program)
+            // MADV_PAGEOUT. It leaves out what another process has mapped too.
+            if !areas.is_empty() { let _ = Daemon.advise(440, process, areas, (areas.len() / 2).to_i64(), 21, 0) }
+        }
+        let _ = Pty.close(process.to_i32())
+    }
+    for file in files {
+        let fd = provide { std.mem.Arena } { Linux.open(std.ffi.CStr.from_str(file) ?? c"", 0x80000) }
+        // POSIX_FADV_DONTNEED, for what nobody has mapped.
+        if fd >= 0 { let _ = Daemon.forget(223, fd.to_i64(), 0, 0, 4); let _ = Pty.close(fd) }
+    }
+}
+
+/// Address and length of each area of /proc/PID/maps that shows this file and is not written to.
+priv fn areas_of(maps: str, file: str) -> Vec<u64> {
+    let areas: Vec<u64> = []
+    for line in maps.split("\n") {
+        if !line.ends_with(" $file") { continue }
+        let words = line.split(" ")
+        let ends = words[0].split("-")
+        if words.len() < 2 || ends.len() != 2 || words[1].contains("w") { continue }
+        let from = from_hex(ends[0])
+        areas.push(from)
+        areas.push(from_hex(ends[1]) - from)
+    }
+    areas
+}
+
+priv fn from_hex(text: str) -> u64 {
+    let n: u64 = 0
+    for c in std.bytes.of_str(text) { n = n * 16 + (if c >= 'a' { c - 'a' + 10 } else { c - '0' }).to_u64() }
+    n
+}
+
+/// Has Linux read a file into its cache, and does not wait for that.
+priv fn load(file: str) needs { Linux, Pty, Daemon, std.sys.Fs } {
+    let size = try { std.sys.Fs.stat(file)?.len } catch { std.sys.IoError { .. } => return }
+    let fd = provide { std.mem.Arena } { Linux.open(std.ffi.CStr.from_str(file) ?? c"", 0x80000) } // O_CLOEXEC
+    if fd < 0 { return }
+    // For more at once, readahead() leaves out the rest.
+    for i in 0..size / 1_048_576 + 1 { let _ = Daemon.read_ahead(213, fd.to_i64(), (i * 1_048_576).to_i64(), 1_048_576) }
+    let _ = Pty.close(fd)
 }
 
 /// The child: hands over the socket as systemd would, sd_listen_fds(3).

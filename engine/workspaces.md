@@ -97,7 +97,11 @@ A command that ends by itself never takes anything with it. Three kinds run on w
 
 Leave the last command running and visit http://127.0.0.1:8080 for a service listening on guest port 3000. Press Ctrl-C to close the tunnel. For a container, publish its service to the guest loopback interface. Docker Engine, Compose and Buildx run in Ubuntu. No Docker Desktop or Apple container daemon is needed for this workflow.
 
-With `--docker`, the Docker socket is there from the start, but `dockerd` starts when something first connects to it. Until then Docker takes about 4 MB of the Mac's memory, afterwards about 400 MB until the workspace stops. The first command waits about 0.2 seconds longer. Containers with a restart policy and Swarm services start `dockerd` together with the workspace, and so does an `/etc/docker/daemon.json` with `hosts`, `group` or `data-root`.
+With `--docker`, the Docker socket is there from the start, but `dockerd` starts when something first connects to it. Until then Docker takes about 4 MB of the Mac's memory, afterwards about 400 MB until the workspace stops. The first command waits about 0.2 seconds longer.
+
+In Boxcrane's own VM, `dockerd` and `containerd` leave the memory again that their program files take, once Docker has had no work for 40 seconds, and at most every five minutes. The next Docker command then takes a few milliseconds longer. Work is everything that takes Docker 200 ms of CPU within 10 seconds, such as a build, and every container that is new or gone. Health checks and `docker exec` are too small to count, and so is a very slow pull. Files of images and containers stay where they are. In this VM each CPU also sets fewer free pages aside for itself, with or without Docker.
+
+Containers with a restart policy and Swarm services start `dockerd` together with the workspace, and so does an `/etc/docker/daemon.json` with `hosts`, `group` or `data-root`.
 
 If `dockerd` cannot start, the workspace still opens, and Docker commands say what is wrong. The log is `/var/log/boxcrane-docker.log` in the guest. After you have fixed the cause, the next command that comes at least 3 seconds after the failure tries again. A `dockerd` that ends later is started again by the next Docker command, which stops containers that kept running without it and applies restart policies, as on any Linux host. `sudo pkill dockerd` is therefore enough to load a changed `daemon.json`, unless you add `hosts`, `group` or `data-root`: those need a restart of the workspace.
 

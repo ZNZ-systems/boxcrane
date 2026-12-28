@@ -46,6 +46,12 @@ with open("part", "wb") as f:
 os.rename("part", "all")"""
 
 
+def trim_functions(pause):
+    """The part of ubuntu/start that gives file cache back, with a look every `pause` seconds and not every 10."""
+    script = (BOX.parent / "ubuntu-start").read_text()
+    return script[script.index("trim_docker() {"):script.index("trim_cache </dev/null")] + f"pause() {{ command sleep {pause}; }}\n"
+
+
 class Workspace(unittest.TestCase):
     def setUp(self):
         # In the usual place the path would be too long for the socket of a workspace. Then
@@ -1959,11 +1965,10 @@ except OSError as e: print(e.strerror)"""
         self.assertEqual(guest("awk", "/^oom_kill/{print $2}", "/proc/vmstat"), b"0\n")
 
         # An idle workspace gives up old page cache. A minute lasts 0.1 s here.
-        script = (BOX.parent / "ubuntu-start").read_text()
-        trim = script[script.index("trim_cache() {"):script.index("trim_cache </dev/null")]
+        trim = trim_functions(.016)
         # The disk work is not part of the 3 s: sync alone can take over a second on a busy Mac.
         guest("sudo", "sh", "-c", "head -c 900M /dev/zero > /var/tmp/big; sync; cat /var/tmp/big > /dev/null")
-        guest("sudo", "timeout", "3", "bash", "-c", "sleep() { command sleep .1; }\n" + trim + "trim_cache", code=124)
+        guest("sudo", "timeout", "3", "bash", "-c", trim + "trim_cache", code=124)
         cache = guest("awk", "/^(Active|Inactive).file/{s+=$2} END{print int(s/1024)}", "/proc/meminfo")
         self.assertLess(int(cache), 400)
 
@@ -2287,6 +2292,66 @@ CMD ["/busybox", "cat", "installed", "server.js"]
         self.assertEqual(self.guest("docker", "run", "--rm", "--network", "none", "app"), b"one\ntwo\n")
         self.guest("sh", "-ec", "cp /bin/true tool; sudo setcap cap_net_raw+ep tool; getcap tool | grep cap_net_raw")
 
+    def test_docker_gives_memory_back(self):
+        """In our own VM Docker's programs leave the memory of a quiet workspace once, and nothing else does."""
+        self.machine("start", "dev", "--memory", "2048", "--docker")
+        group = "/sys/fs/cgroup/boxcrane-docker"
+        lists = "/proc/sys/vm/percpu_pagelist_high_fraction"
+        around = "/sys/block/vda/queue/read_ahead_kb"
+        usual = int(self.guest("cat", around))
+        self.guest("docker", "ps")
+        # Only these programs were opened with a small value. Containers get the usual one.
+        self.assertEqual(int(self.guest("cat", around)), usual)
+        if b"boxcrane.own" not in self.guest("cat", "/proc/cmdline").split():
+            # Apple's framework would not give the memory to the Mac.
+            self.guest("test", "!", "-e", group)
+            self.assertEqual(self.guest("cat", lists), b"0\n")
+            return
+        self.assertEqual(self.guest("cat", lists), b"128\n")
+        self.assertEqual(self.guest("sh", "-c", "cat /proc/$(pgrep -xo dockerd)/cgroup /proc/$(pgrep -xo containerd)/cgroup"), b"0::/boxcrane-docker\n" * 2)
+
+        self.guest("sh", "-c", "cat >cached.py", data=b"""import ctypes, os, sys
+c, pages = ctypes.CDLL(None), 0
+c.mmap.restype = ctypes.c_void_p
+for name in sys.argv[1:]:
+    fd = os.open(name, os.O_RDONLY)
+    size = os.fstat(fd).st_size
+    at = ctypes.c_void_p(c.mmap(None, ctypes.c_size_t(size), 1, 1, fd, ctypes.c_long(0)))
+    there = (ctypes.c_ubyte * ((size + 16383) // 16384))()
+    assert c.mincore(at, ctypes.c_size_t(size), there) == 0
+    pages += sum(n & 1 for n in there)
+print(pages >> 6)
+""")
+
+        def cached(*files):
+            """MB of these files that Linux has in its memory."""
+            return int(self.guest("sudo", "sh", "-c", f"python3 cached.py {' '.join(files)}"))
+
+        def look(times, meanwhile="true"):
+            # Every 0.3 s and not every 10 s. The workspace's own first trim is 40 s away.
+            trim = f"daemons={group}\n{trim_functions(.3)}trim_cache"
+            self.guest("sudo", "bash", "-c", f"({meanwhile}) & timeout {times * .3} bash -c \"$1\"; wait", "-", trim)
+
+        # A container uses a file of its image. Linux counts that for containerd, which has
+        # unpacked it, and not for the container.
+        self.guest("sh", "-ec", """mkdir image; sudo cp /opt/boxcrane/busybox image; head -c 40M /dev/urandom >image/big; head -c 40M /dev/urandom >mine
+            tar -C image -c . | docker import - box; docker run -d --name c box /busybox sh -c '/busybox cat /big >/dev/null; /busybox sleep 900'; sync""")
+        big = "/proc/$(docker inspect -f '{{.State.Pid}}' c)/root/big"
+        programs = "/usr/bin/dockerd", "/usr/bin/containerd"
+        self.assertEqual(cached(big, "mine"), 80)
+        self.assertGreater(cached(*programs), 80)
+
+        # Then somebody reads the programs again, and that is no reason for another trim.
+        look(24, f"sleep 3; python3 cached.py {' '.join(programs)} >left; cat {' '.join(programs)} >/dev/null")
+        self.assertLess(int(self.guest("cat", "left")), 50)
+        self.assertGreater(cached(*programs), 110)
+        self.assertEqual(cached(big, "mine"), 80)
+
+        # What Docker misses comes back in small steps, and not with 8 MB around each page.
+        self.guest("sudo", "/proc/1/exe", "drop", group, *programs)
+        self.guest("docker", "ps")
+        self.assertLess(cached(*programs), 60)
+
     def test_docker_starts_when_used(self):
         m = self.machine
         running = "pgrep -xc dockerd || true"
@@ -2322,6 +2387,8 @@ print({c.recv(12) for c in clients})
         self.guest("docker", "start", "web")
         restart()
         self.assertEqual(self.guest("pgrep", "-fxc", "sleep 1000"), b"1\n")
+        # Its memory must not count as that of Docker, see trim_docker in ubuntu/start.
+        self.assertTrue(self.guest("sh", "-c", "cat /proc/$(pgrep -fxo 'sleep 1000')/cgroup").startswith(b"0::/docker/"))
 
         # The next client starts a dockerd that was killed.
         time.sleep(3)
