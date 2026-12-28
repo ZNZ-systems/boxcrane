@@ -22,7 +22,7 @@ const PATIENCE: u64 = 10_000_000_000
 pub fn lock_folder(path: str, how: i32 = OWN) -> i32 needs { Mac, std.sys.Clock } fails { Failure } {
     provide { std.mem.Arena } {
         let fd = Mac.open(std.ffi.CStr.from_str(path) ?? c"", 0)
-        if fd < 0 { fail Failure { message: "cannot open $path" } }
+        if fd < 0 { fail Failure { message: "cannot open $path${if_full(std.path.parent(path) ?? "")}" } }
         let end = std.sys.Clock.now() + PATIENCE
         while std.sys.Clock.now() < end {
             if Mac.lock(fd, how) == 0 { return fd }
@@ -119,6 +119,93 @@ pub fn await_disk(disk: str) needs { Mac, std.sys.Clock } fails { Failure } {
     }
 }
 
+/// How to give a file to the drive. fsync() alone leaves out where to find a block that is new in
+/// the file, and in a clone every block is new when it is first written. The same goes for a new
+/// name. macOS writes that by itself up to 30 s later. If it dies before, that is lost.
+///
+/// F_FULLFSYNC, 4 ms: it also survives a power cut.
+pub const FOR_GOOD: i32 = 51
+/// F_BARRIERFSYNC, 0.3 ms: it survives the death of macOS. After a power cut it can be missing,
+/// but then all that was written later is missing too.
+pub const IN_ORDER: i32 = 85
+
+/// fsync(), for a drive that knows neither.
+const PLAIN: i32 = 0
+
+/// The error that kept a file from the drive, or 0. `ask` makes one call. Only for a drive that
+/// does not know it the next one counts. After any other error something may be missing, and the
+/// next call would find nothing wrong any more.
+pub fn flush(how: i32, ask: i32 -> Result<i32, std.os.Errno>) -> i32 {
+    let calls: Vec<i32> = if how == IN_ORDER { [IN_ORDER, FOR_GOOD, PLAIN] } else { [FOR_GOOD, PLAIN] }
+    let error: i32 = 0
+    for call in calls {
+        loop {
+            error = match ask(call) {
+                .Ok(_) => 0,
+                .Err(e) => e.code,
+            }
+            if error != std.os.EINTR { break }
+        }
+        if !std.os.full_sync_unsupported(error) && error != std.os.ENOTTY { break }
+    }
+    error
+}
+
+/// Gives a file, its name and all that was written before to the drive. It does not matter who has
+/// written it: Apple's VM process may still have it open.
+pub fn secure(path: str, how: i32) needs { Mac } fails { Failure } {
+    provide { std.mem.Arena } {
+        let fd = Mac.open(std.ffi.CStr.from_str(path) ?? c"", CLOSE_ON_EXEC)
+        if fd < 0 { fail Failure { message: "macOS could not open $path to write it to its drive" } }
+        let error = flush(how) { call =>
+            try { if call == PLAIN { Mac.fsync(fd)? } else { Mac.fcntl(fd, call, 0)? } }
+        }
+        let _ = Mac.close(fd)
+        if error != 0 {
+            fail Failure { message: "macOS could not write $path to its drive: ${std.os.Errno.message(std.os.Errno { code: error })}${if_full(path)}" }
+        }
+    }
+}
+
+/// Makes a copy of a disk under a new name. The name appears only once the copy is whole and on
+/// the drive. So if this ends early, nobody takes what is left for a disk of that name.
+pub fn copy_as(source: str, root: str, name: str) needs { Mac, std.sys.Fs, std.sys.Clock } fails { Failure } {
+    // Not a valid name, so no command sees it.
+    let fresh = "$root/.copy-$name"
+    drop_unfinished(root)
+    reserve(fresh, true)?
+    std.sys.Fs.remove("$fresh/root.img") ?? ()
+    try {
+        clone_disk(source, "$fresh/root.img")?
+        secure("$fresh/root.img", IN_ORDER)?
+    } catch { Failure { message, .. } => { std.sys.Fs.remove_tree(fresh) ?? (); fail Failure { message } } }
+    // An empty folder of that name may be there, for example after an rm. Or a first start has just
+    // made it: then it is locked.
+    if std.sys.Fs.exists("$root/$name") ?? false { let _ = lock_folder("$root/$name")? }
+    std.sys.Fs.rename(fresh, "$root/$name") catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.remove_tree(fresh) ?? ()
+            fail Failure { message: "cannot make $root/$name${if_full(root)}. If it holds files but no disk, remove $name first" }
+        },
+    }
+    // Not for good: that takes 4 ms and more, and after a power cut the source is still whole.
+    secure("$root/$name/root.img", IN_ORDER) catch { Failure { message, .. } => fail Failure { message: "$name is there, but may not survive a crash of the Mac. $message" } }
+}
+
+/// Removes copies that somebody began and never finished. They hold on to blocks that their
+/// source has long given up. One that is a minute old and that nobody has locked has no owner.
+priv fn drop_unfinished(root: str) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    for d in std.sys.Fs.list(root) ?? [] {
+        if !d.name.starts_with(".copy-") { continue }
+        let left = "$root/${d.name}"
+        let .Ok(info) = try std.sys.Fs.stat(left) else { continue }
+        if std.sys.Clock.wall().ns - info.modified.ns < 60_000_000_000 { continue }
+        let .Ok(lock) = try lock_folder(left) else { continue }
+        std.sys.Fs.remove_tree(left) ?? ()
+        let _ = Mac.close(lock)
+    }
+}
+
 /// KiB that a sparse disk occupies, or too many if that is unknown.
 pub fn stored(path: str) -> u64 needs { Mac } {
     provide { std.mem.Arena } {
@@ -186,7 +273,7 @@ pub fn saved_disk(path: str) -> bool needs { std.sys.Fs } fails { Failure } {
 /// Lock the directory, whose inode stays the same across atomic disk replaces.
 pub fn reserve(dir: str, create: bool, how: i32 = OWN) needs { Mac, std.sys.Fs, std.sys.Clock } fails { Failure } {
     if create { std.sys.Fs.create_dir_mode(dir, 448) ?? () }
-    let .Ok(info) = try std.sys.Fs.stat(dir) else { fail Failure { message: "cannot open $dir" } }
+    let .Ok(info) = try std.sys.Fs.stat(dir) else { fail Failure { message: "cannot open $dir${if_full(std.path.parent(dir) ?? "")}" } }
     if info.kind != .Dir { fail Failure { message: "expected a directory at $dir" } }
     let _ = lock_folder(dir, how)?
 }
@@ -211,14 +298,14 @@ pub fn manage(root: str, args: Vec<str>) -> u8 needs { Mac, std.sys.Fs, std.sys.
     let dir = "$root/${args[1]}"
     reserve(dir, false, if copy { READ } else { OWN })?
     let source = "$dir/root.img"
-    if !saved_disk(source)? { fail Failure { message: "no saved disk for ${args[1]}" } }
+    let there = saved_disk(source)?
+    // A start that failed can leave files but no disk. Those can be removed too.
+    if !there && (copy || (std.sys.Fs.list(dir) ?? []).is_empty()) { fail Failure { message: "no saved disk for ${args[1]}" } }
     if copy {
-        let dest = "$root/${args[2]}"
-        reserve(dest, true)?
-        if saved_disk("$dest/root.img")? { fail Failure { message: "${args[2]} already exists" } }
-        clone_disk(source, "$dest/root.img")?
+        if saved_disk("$root/${args[2]}/root.img")? { fail Failure { message: "${args[2]} already exists" } }
+        copy_as(source, root, args[2])?
     } else {
-        std.sys.Fs.remove(source) catch { std.sys.IoError { .. } => fail Failure { message: "cannot remove $source" } }
+        if there { std.sys.Fs.remove(source) catch { std.sys.IoError { .. } => fail Failure { message: "cannot remove $source" } } }
         std.sys.Fs.remove("$dir/.session") ?? ()
     }
     0

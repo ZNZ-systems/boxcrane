@@ -2,6 +2,7 @@
 import concurrent.futures
 import contextlib
 import ctypes
+import errno
 import fcntl
 import hashlib
 import os
@@ -119,6 +120,104 @@ def fill_up(folder, left):
             except OSError:  # smaller pieces may still fit
                 most //= 2
         os.fsync(f.fileno())
+
+
+# Inserted into our programs. The flushes named in FAIL_CALLS fail with FAIL_WITH, but only for files
+# with FAIL_FILES in their path: the disks of VMs, so that nothing else is in the way.
+BAD_DRIVE = r"""
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/param.h>
+#include <unistd.h>
+static int refuses(int fd, const char *call) {
+    char path[MAXPATHLEN] = "";
+    fcntl(fd, F_GETPATH, path);
+    return strstr(getenv("FAIL_CALLS"), call) && strstr(path, getenv("FAIL_FILES")) ? (errno = atoi(getenv("FAIL_WITH"))) : 0;
+}
+static int my_fcntl(int fd, int command, ...) {
+    va_list rest;
+    va_start(rest, command);
+    void *argument = va_arg(rest, void *);
+    va_end(rest);
+    if (command == F_FULLFSYNC && refuses(fd, "full")) return -1;
+    if (command == F_BARRIERFSYNC && refuses(fd, "barrier")) return -1;
+    return fcntl(fd, command, argument);
+}
+static int my_fsync(int fd) { return refuses(fd, "fsync") ? -1 : fsync(fd); }
+#define REPLACE(mine, theirs) __attribute__((used, section("__DATA,__interpose"))) static struct { const void *a, *b; } i_##theirs = {(void *)mine, (void *)theirs};
+REPLACE(my_fcntl, fcntl) REPLACE(my_fsync, fsync)
+"""
+
+
+def bad_drive(folder, code, calls, files="root.img"):
+    """The environment for a Boxcrane whose drive refuses these flushes with this error."""
+    library = Path(folder, "drive.dylib")
+    if not library.exists():
+        subprocess.run(["/usr/bin/clang", "-dynamiclib", "-x", "c", "-", "-o", library], input=BAD_DRIVE.encode(), check=True)
+    return {"DYLD_INSERT_LIBRARIES": str(library), "FAIL_WITH": str(code), "FAIL_CALLS": calls, "FAIL_FILES": files}
+
+
+class MortalMac:
+    """A volume for the files of a Mac, and what is left of them if macOS dies at a moment.
+
+    The volume is in a disk image, and that image in RAM. die() empties the cache of the image's
+    device, which no file system takes part in, and clones the image. So the clone holds what
+    macOS had given to its drive by then, and nothing that it only had in mind."""
+
+    def __init__(self):
+        self.devices, self.deaths = [], 0
+        self.temp = tempfile.TemporaryDirectory(dir="/tmp")
+        self.home, self.name = Path(self.temp.name, "home"), "mortal" + str(os.getpid())
+        self.home.mkdir()
+        self.ram = Path("/Volumes", self.name)
+
+    def tool(self, *args):
+        return subprocess.run(args, check=True, capture_output=True, text=True, timeout=60).stdout
+
+    def attach(self, *args):
+        self.devices.append(self.tool("/usr/bin/hdiutil", "attach", *args).split()[0])
+        return self.devices[-1]
+
+    def detach(self, device):
+        subprocess.run(["/usr/bin/hdiutil", "detach", "-quiet", "-force", device], timeout=60)
+        self.devices.remove(device)
+
+    def __enter__(self):
+        try:
+            ram = self.attach("-nomount", "ram://3000000")  # 1.5 GB, but only what is written takes memory
+            self.tool("/usr/sbin/diskutil", "quiet", "eraseVolume", "APFS", self.name, ram)
+            self.tool("/usr/bin/hdiutil", "create", "-quiet", "-size", "700m", "-fs", "APFS", "-volname", "mac", "-type", "UDIF", str(self.ram / "0.dmg"))
+            self.device = self.attach("-nobrowse", "-noverify", "-mountpoint", str(self.home), str(self.ram / "0.dmg"))
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
+
+    def __exit__(self, *_):
+        for device in self.devices[::-1]:
+            self.detach(device)
+        self.temp.cleanup()
+
+    def die(self):
+        with open(self.device.replace("/dev/disk", "/dev/rdisk"), "rb", buffering=0) as f:
+            fcntl.ioctl(f, 0x20006416)  # DKIOCSYNCHRONIZECACHE
+        self.deaths += 1
+        left = self.ram / f"{self.deaths}.dmg"
+        if ctypes.CDLL(None).clonefile(bytes(self.ram / "0.dmg"), bytes(left), 0):
+            raise OSError("clonefile")
+        return left
+
+    @contextlib.contextmanager
+    def after(self, left):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            device = self.attach("-nobrowse", "-noverify", "-mountpoint", folder, str(left))
+            try:
+                yield Path(folder)
+            finally:
+                self.detach(device)
 
 
 def send_buffers(pid):
@@ -633,6 +732,59 @@ class Linux(unittest.TestCase):
         echo(20_000_001, True)
         # Two if the end of one was still under way.
         self.assertIn(lent(), (state(1), state(2)))
+
+    def test_failed_flush_is_no_success(self):
+        """Nobody may read that something is saved if macOS could not write it to the drive."""
+        root, good = self.home / "Library/Application Support/boxcrane/vms", dict(self.env)
+        self.vm("--name", "lab", "--", "true")
+        # Which flushes fail, in which files, with what, and whether then a copy, its name and a run come to a good end.
+        for calls, files, code, copied, named, ran in (
+            ("full", "root.img", errno.EIO, True, True, False),
+            ("barrier", "root.img", errno.EIO, False, False, True),
+            ("barrier", "/copy/root.img", errno.EIO, False, True, True),  # only once it has its name
+            ("full barrier", "root.img", errno.ENOTSUP, True, True, True),  # the drive does not know them
+            ("full barrier fsync", "root.img", errno.ENOTSUP, False, False, False),
+        ):
+            with self.subTest(calls=calls, files=files, error=errno.errorcode[code]):
+                self.env = good | bad_drive(self.home, code, calls, files)
+                for args, fine in ((("clone", "lab", "copy"), copied), (("--name", "lab", "--", "true"), ran)):
+                    said = self.vm(*args, code=0 if fine else 125).stderr.decode()
+                    if not fine:
+                        self.assertRegex(said, "macOS could not write .*root.img to its drive: " + os.strerror(code))
+                    self.assertEqual("copy is there, but may not survive a crash" in said, args[0] == "clone" and named and not fine)
+                self.assertEqual((root / "copy/root.img").exists(), named)
+                self.assertEqual([f.name for f in root.iterdir() if f.name.startswith(".copy-")], [])
+                self.env = good
+                if named:
+                    self.vm("rm", "copy", "--yes")
+
+    def test_saved_files_survive_dead_macos(self):
+        """Once Linux was told that they are on the disk, and once a command has ended with 0."""
+        disks = "Library/Application Support/boxcrane/vms/lab"
+        look = 'seq 1 200000 | cmp - /root/seq && cat /root/state'
+        with MortalMac() as mac:
+            self.env["HOME"] = str(mac.home)
+            (mac.home / disks).mkdir(parents=True)
+            copy_disk(BOX.with_name("alpine.img"), mac.home / disks / "root.img")
+            self.vm("--name", "lab", "--", "sh", "-c", "echo old >/root/state")
+            with open(mac.home / disks / "root.img") as f:
+                fcntl.fcntl(f, 51)  # F_FULLFSYNC, so that at least this disk is there
+            p = self.start("--name", "lab", "-i", "--", "sh", "-c", "seq 1 200000 >/root/seq; echo new >/root/state; sync; echo synced; read x",
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.assertEqual(p.stdout.readline(), b"synced\n")
+            running = mac.die()
+            p.communicate(b"\n", timeout=20)
+            self.assertEqual(p.returncode, 0)
+            ended = mac.die()
+            self.vm("clone", "lab", "copy")
+            copied = mac.die()
+            for when, name, left in (("while it runs", "lab", running), ("after it has ended", "lab", ended), ("after it was copied", "copy", copied)):
+                with self.subTest(when), mac.after(left) as home:
+                    if left == running:
+                        os.replace(home / disks / ".session", home / disks / "root.img")
+                    self.env["HOME"] = str(home)
+                    self.assertIn(name.encode(), self.vm("list").stdout.split())
+                    self.assertEqual(self.vm("--name", name, "--", "sh", "-c", look).stdout, b"new\n")
 
     def test_publish_resilience(self):
         with socket.socket() as reserved:
