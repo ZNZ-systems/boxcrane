@@ -17,6 +17,7 @@ import socket
 import statistics
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import threading
@@ -87,18 +88,152 @@ def read_slowly(command, stream, **kw):
         return p.wait(timeout=10), data
 
 
+# In the environment of all that this run starts, so that end_rest() finds it.
+MARK = {"TEST_RUN": str(os.getpid())}
+
+
+class End:
+    told = 0  # the first signal
+    in_test = False
+
+
+# A signal waits until these are done. In between nobody else knows what they have just made.
+WHOLE = [subprocess.Popen.__init__.__code__, tempfile.TemporaryDirectory.__init__.__code__]
+
+
+def told_to_end(number, frame):
+    """SIGTERM and Ctrl-C interrupt a test once. They never interrupt a clean-up."""
+    End.told = End.told or number
+    if not End.in_test:
+        return
+    while frame:
+        if frame.f_code in WHOLE:
+            threading.Timer(.01, os.kill, (os.getpid(), number)).start()
+            return
+        frame = frame.f_back
+    End.in_test = False
+    raise KeyboardInterrupt
+
+
+class Case(unittest.TestCase):
+    """After SIGTERM or Ctrl-C the clean-ups of the test still run, but no further test."""
+
+    def run(self, result=None):
+        if not End.told:
+            super().run(result)
+        if End.told:
+            result.stop()
+
+    def _callTestMethod(self, method):
+        self.env.update(MARK)
+        try:
+            try:
+                End.in_test = True
+                if End.told:
+                    raise KeyboardInterrupt
+                method()
+            finally:
+                End.in_test = False
+        except KeyboardInterrupt as e:
+            # unittest would skip the clean-ups. Any other exception would only end a subtest.
+            raise RuntimeError(f"ended by {signal.Signals(End.told).name}") from e
+
+
+def main():
+    signal.signal(signal.SIGTERM, told_to_end)
+    if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:  # as in the background of a script
+        signal.signal(signal.SIGINT, told_to_end)
+    result = unittest.main(verbosity=2, exit=False).result
+    sys.exit(128 + End.told if End.told else not result.wasSuccessful())
+
+
+def end_rest():
+    """After a signal, ends what the other clean-ups could not. If it cuts off a start, the VM goes
+    on without it, and `machine stop` does not reach a Linux that still boots."""
+    begin, asked = time.monotonic(), set()
+    while End.told and (seconds := time.monotonic() - begin) < 10:
+        rows = subprocess.run(["/bin/ps", "-Eaxww", "-o", "pid=,command="], capture_output=True, text=True, errors="replace", start_new_session=True).stdout
+        pids = [int(row.split()[0]) for row in rows.splitlines() if "TEST_RUN=" + MARK["TEST_RUN"] in row.split()]
+        if not pids:
+            return
+        for pid in pids:
+            with contextlib.suppress(OSError):
+                # A VM with a network may need some seconds, or macOS keeps its interface for ever.
+                if seconds > 6:
+                    os.kill(pid, signal.SIGKILL)
+                elif pid not in asked:
+                    os.kill(pid, signal.SIGTERM)
+                    asked.add(pid)
+        time.sleep(.05)
+
+
+HANGS = 20  # seconds. A disk image is normally there after one or two.
+
+
+def hdiutil(*args, limit=5):
+    """Calls hdiutil. If that hangs, it ends hdiutil's own processes, and nothing else."""
+    # A signal to all of us must not end hdiutil alone. Its helpers would go on, and nobody would find them.
+    with subprocess.Popen(["/usr/bin/hdiutil", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True) as p:
+        try:
+            out = p.communicate(timeout=limit)[0]
+        except BaseException:
+            # Mostly it is newfs that hangs. Without it macOS clears up by itself.
+            for name in ("newfs_", ""):
+                rows = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,ucomm="], capture_output=True, text=True).stdout.splitlines()
+                family = [p.pid]
+                for parent in family:
+                    family += [int(row.split()[0]) for row in rows if int(row.split()[1]) == parent]
+                for row in rows:
+                    pid, _, program = row.split(None, 2)
+                    if int(pid) in family and program.startswith(name):
+                        with contextlib.suppress(OSError):
+                            os.kill(int(pid), signal.SIGKILL)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    p.communicate(timeout=3)
+                    break
+            raise
+    if p.returncode and args[0] != "detach":
+        raise subprocess.CalledProcessError(p.returncode, p.args)
+    return out
+
+
+def drop_image(image):
+    """Detaches a disk image if it is there. If macOS does not let go of it, its helper has to end."""
+    for last in (False, False, True):
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            mine = [i for i in plistlib.loads(hdiutil("info", "-plist"))["images"] if os.path.realpath(i.get("image-path", "/")) == os.path.realpath(image)]
+            if not mine:
+                return
+            if last and mine[0].get("hdid-pid"):
+                with contextlib.suppress(OSError):
+                    os.kill(mine[0]["hdid-pid"], signal.SIGKILL)
+            for disk in {re.match(r"/dev/disk\d+", part["dev-entry"])[0] for part in mine[0]["system-entities"]}:
+                hdiutil("detach", "-force", disk)
+        time.sleep(.2)
+
+
 @contextlib.contextmanager
 def full_disk(size="2m", kind="HFS+", place=None):
-    """A folder on a disk of its own, by default with room for less than 2 MB."""
+    """A folder on a disk of its own, by default with room for less than 2 MB.
+
+    Now and then macOS hangs while it makes such a disk, and then nobody on this Mac gets
+    another one. So there is a time limit and a second try, and the disk always goes away."""
     with tempfile.TemporaryDirectory(dir=place) as folder:
-        image, disk = folder + "/image.dmg", folder + "/disk"
+        disk, images = folder + "/disk", (folder + "/first.dmg", folder + "/second.dmg")
         os.mkdir(disk)
-        subprocess.run(["/usr/bin/hdiutil", "create", "-quiet", "-size", size, "-fs", kind, "-volname", "full", image], check=True)
-        subprocess.run(["/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", disk, image], check=True)
         try:
+            for image in images:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    hdiutil("create", "-quiet", "-size", size, "-fs", kind, "-volname", "full", image, limit=HANGS)
+                    hdiutil("attach", "-quiet", "-nobrowse", "-mountpoint", disk, image, limit=HANGS)
+                    break
+                drop_image(image)
+            else:
+                raise RuntimeError("macOS hangs while it makes a disk image")
             yield disk
         finally:
-            subprocess.run(["/usr/bin/hdiutil", "detach", "-quiet", "-force", disk], check=True)
+            for image in images:
+                drop_image(image)
 
 
 def copy_disk(image, to):
@@ -182,7 +317,7 @@ class MortalMac:
         self.ram = Path("/Volumes", self.name)
 
     def tool(self, *args):
-        return subprocess.run(args, check=True, capture_output=True, text=True, timeout=60).stdout
+        return subprocess.run(args, check=True, capture_output=True, text=True, timeout=60, start_new_session=True).stdout
 
     def attach(self, *args):
         self.devices.append(self.tool("/usr/bin/hdiutil", "attach", *args).split()[0])
@@ -196,7 +331,7 @@ class MortalMac:
         try:
             ram = self.attach("-nomount", "ram://3000000")  # 1.5 GB, but only what is written takes memory
             self.tool("/usr/sbin/diskutil", "quiet", "eraseVolume", "APFS", self.name, ram)
-            self.tool("/usr/bin/hdiutil", "create", "-quiet", "-size", "700m", "-fs", "APFS", "-volname", "mac", "-type", "UDIF", str(self.ram / "0.dmg"))
+            hdiutil("create", "-quiet", "-size", "700m", "-fs", "APFS", "-volname", "mac", "-type", "UDIF", str(self.ram / "0.dmg"), limit=HANGS)
             self.device = self.attach("-nobrowse", "-noverify", "-mountpoint", str(self.home), str(self.ram / "0.dmg"))
         except BaseException:
             self.__exit__()
@@ -227,6 +362,9 @@ class MortalMac:
                 self.detach(device)
 
 
+WHOLE.append(MortalMac.attach.__code__)
+
+
 def send_buffers(pid):
     """The sizes that macOS gives the send buffers of a process's Unix stream sockets."""
     lib, fds, info = ctypes.CDLL(None), (ctypes.c_int32 * 2048)(), ctypes.create_string_buffer(792)
@@ -240,10 +378,11 @@ def send_buffers(pid):
     return sizes
 
 
-class Linux(unittest.TestCase):
+class Linux(Case):
     def setUp(self):
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
+        self.addCleanup(end_rest)
         self.home = Path(home.name)
         # No Apple container, Docker, or other helper can be found via PATH.
         self.env = {"HOME": home.name, "PATH": "/nonexistent", **CHOICE}
@@ -259,6 +398,9 @@ class Linux(unittest.TestCase):
 
         def stop():
             if proc.poll() is None:
+                proc.terminate()  # see end_rest()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=3)
                 proc.kill()
             proc.wait(timeout=5)
             for stream in (proc.stdin, proc.stdout, proc.stderr):
@@ -1309,4 +1451,4 @@ class Linux(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    main()
