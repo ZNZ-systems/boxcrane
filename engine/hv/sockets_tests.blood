@@ -505,6 +505,43 @@ test "sockets: a guest program that only stops to listen never blocks the writer
     }
 }
 
+priv extern service Trick { fn put_in_place(fd: i32, of: i32) -> i32 = "dup2"; }
+
+test "sockets: a descriptor that fails ends its connection for both, and nothing is sent twice" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, Trick, std.sys.Stdio.Null } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        // The reading end of a pipe cannot be written to, and the other one cannot be read.
+        let ends: [i32; 2] = [0, 0]
+        assert Unix.pipe(mut ends) == 0
+        for reading in [false, true] {
+            let other = dial(mut d, v, mut g, 6)?
+            let fd = dial(mut d, v, mut g, 5)?
+            let i = g.peers.len() - 1
+            let slot = g.peers[i].number.to_u64() & 0xFFFF
+            assert Trick.put_in_place(if reading { ends[1] } else { ends[0] }, d.wires[slot].fd) >= 0
+            if reading { d.table.readable(slot.to_u32()) } else { for _ in 0u64..20 { let _ = g.say(i, 50_000, d.door)? } }
+            settle(mut d, v, mut g)?
+            // A reset, and no word about an end.
+            assert g.peers[i].gone && g.peers[i].mac_ended == 0
+            let wrong: u64 = 0
+            assert sip(fd, 5, 0, 10, mut wrong) == 0
+            let _ = Unix.close(fd)
+            // All packets are back, and the other connection does not notice.
+            assert g.free.len() == SLOTS && d.kept == 0
+            assert g.say(i - 1, 700, d.door)? == 700
+            settle(mut d, v, mut g)?
+            assert sip(other, 6, 0, 1000, mut wrong) == 700 && wrong == 0
+            let _ = Unix.close(other)
+            settle(mut d, v, mut g)?
+            assert clean(d)
+        }
+        for fd in ends { let _ = Unix.close(fd) }
+    }
+}
+
 test "sockets: 2,000 connections at once" {
     provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
         let g = some_guest()?
