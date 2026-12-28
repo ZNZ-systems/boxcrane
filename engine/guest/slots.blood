@@ -1,0 +1,100 @@
+/// Lends the Mac memory for fast streams, see wire/ring.blood.
+///
+/// Each slot is a huge page: Linux never moves one, and never reports it to the Mac as free. All
+/// slots are one file in memory that the first process of the VM holds open. So a page stays out
+/// of other hands however a forwarder ends, also while the Mac still writes to it.
+/// A page is taken when a stream first asks for its slot, and then kept.
+namespace guest
+
+const HUGE: str = "/sys/kernel/mm/hugepages/hugepages-2048kB/nr_overcommit_hugepages"
+/// More than the Mac ever asks for.
+const SLOTS: u64 = 16
+
+/// The file for all slots, without any memory yet. -1 if this Linux has no such pages.
+pub fn slot_file() -> i32 needs { Linux, Pty } {
+    // MFD_CLOEXEC, MFD_HUGETLB and the size of a page as a power of two.
+    let fd = Linux.memory_file(c"boxcrane slots", 1 | 4 | (21 << 26))
+    if fd >= 0 && Linux.resize(fd, (SLOTS * wire.SLOT).to_i64()) == 0 { return fd }
+    let _ = Pty.close(fd)
+    -1
+}
+
+/// struct flock for one slot. Linux drops the lock when the process ends, and by then it cannot
+/// write to the slot any more. A process that still has the slot of an earlier stream keeps
+/// others out in the same way.
+priv fn lock(file: i32, slot: u64, kind: u64, wait: bool = false) -> bool needs { Linux } {
+    let range: [u64; 4] = [kind, slot * wire.SLOT, wire.SLOT, 0]
+    Linux.lock(file, if wait { 7 } else { 6 }, mut range) == 0
+}
+
+/// Where the slot is for this process, and which huge page of Linux's memory it is.
+@derive(Copy)
+priv struct Lent { slot: u64, at: u64, page: u64 }
+
+priv fn take_slot(file: i32, slot: u64) -> Option<Lent> needs { Linux, Pty, std.sys.Fs } {
+    if file < 0 || slot >= SLOTS || !lock(file, slot, 1) { return .None }
+    let at = map_slot(file, slot)
+    let page = if at > 0 { page_of(at) } else { 0 }
+    if page > 0 {
+        // PR_SET_TIMERSLACK, for the naps in ring.blood. Linux adds 50 us to each otherwise.
+        let _ = Linux.own_setting(29, 1, 0, 0, 0)
+        return .Some(Lent { slot, at, page })
+    }
+    if at > 0 { let _ = Linux.unmap(at, wire.SLOT) }
+    let _ = lock(file, slot, 2)
+    .None
+}
+
+priv fn give_slot(file: i32, lent: Lent) needs { Linux } {
+    let _ = Linux.unmap(lent.at, wire.SLOT)
+    let _ = lock(file, lent.slot, 2)
+}
+
+/// Linux gives a file huge pages only up to a number that is normally 0. Raise it just for this
+/// moment, or other programs would find such pages that did not look for them before.
+priv fn map_slot(file: i32, slot: u64) -> u64 needs { Linux, Pty, std.sys.Fs } {
+    // PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE. MAP_FAILED is the highest number.
+    let at = Linux.map(0, wire.SLOT, 3, 0x8001, file, (slot * wire.SLOT).to_i64())
+    if at < 0xFFFF_FFFF_FFFF_F000 { return at }
+    if !lock(file, SLOTS, 1, true) { return 0 }
+    let before = (std.sys.Fs.read_text(HUGE) ?? "").trim()
+    let count = std.num.parse_u64(before) ?? 0
+    allow_huge(count + SLOTS)
+    at = Linux.map(0, wire.SLOT, 3, 0x8001, file, (slot * wire.SLOT).to_i64())
+    allow_huge(count)
+    let _ = lock(file, SLOTS, 2)
+    if at < 0xFFFF_FFFF_FFFF_F000 { at } else { 0 }
+}
+
+/// std.sys.write_text() would make a new file and rename it, which /sys does not allow.
+priv fn allow_huge(count: u64) needs { Linux, Pty } {
+    provide { std.mem.Arena } {
+        let fd = Linux.open(std.ffi.CStr.from_str(HUGE) ?? c"", 1)
+        if fd < 0 { return }
+        let text = "$count"
+        let _ = Linux.write(fd, text, text.len())
+        let _ = Pty.close(fd)
+    }
+}
+
+/// From /proc/self/pagemap: eight bytes for each small page, with its number in the lowest 55
+/// bits, and the highest bit set if it is there. 0 if this cannot be a slot.
+priv fn page_of(at: u64) -> u64 needs { Linux, Pty } {
+    let small = Linux.setting(30).to_u64() // _SC_PAGESIZE
+    let fd = Linux.open(c"/proc/self/pagemap", 0x80000)
+    let entry: [u8; 8] = [0; 8]
+    let n = Linux.read_at(fd, mut entry, 8, (at / small * 8).to_i64())
+    let _ = Pty.close(fd)
+    if n != 8 || entry[7] & 128 == 0 { return 0 }
+    let number: u64 = 0
+    for i in 0..7 { number |= entry[i].to_u64() << (8 * i) }
+    let address = (number & 0x7F_FFFF_FFFF_FFFF) * small
+    if address % wire.SLOT == 0 { address / wire.SLOT } else { 0 }
+}
+
+/// How long the forwarder may look again before it sleeps. With one CPU that would only keep the
+/// server from its work. With more, just the first streams do it, so that some CPUs stay free.
+priv fn patience(slot: u64) -> u64 needs { Linux } {
+    // _SC_NPROCESSORS_ONLN
+    if slot < Linux.setting(84).to_u64() / 2 { wire.SPIN } else { 0 }
+}

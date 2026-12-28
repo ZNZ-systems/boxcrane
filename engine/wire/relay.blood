@@ -33,6 +33,7 @@ pub const WIDE_WINDOW: u64 = 1048576
 
 const HDR_CREDIT: u32 = 0x8000_0000
 const HDR_EOF_ACK: u32 = 0xC000_0000
+const HDR_RING: u32 = 0x4000_0000
 const HDR_MASK: u32 = 0xC000_0000
 const HDR_VAL: u32 = 0x3FFF_FFFF
 
@@ -45,6 +46,9 @@ pub shareable extern service Sockets {
     fn write(fd: i32, @ptr buf: [u8], n: u64) -> i64 = "write";
     fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
     fn close(fd: i32) -> i32 = "close";
+    // The same with addresses, for ring.blood.
+    fn read_parts(fd: i32, @ptr parts: [u64], count: i32) -> i64 fails { std.os.Errno } = "readv";
+    fn send_from(fd: i32, at: u64, n: u64, flags: i32) -> i64 fails { std.os.Errno } = "send";
 }
 
 // Ring buffer sized to the window, allocated lazily only when TCP writes backpressure.
@@ -62,7 +66,15 @@ priv struct PeerOut {
     end: u64 = 0
 }
 
-priv struct State {
+/// A stream between a TCP socket and the VM socket. See open().
+pub struct Stream {
+    tcp: i32
+    peer: i32
+    stop: i32
+    leaving: i32
+    told: bool
+    peer_flags: i32
+    slot: Slot = Slot {}
     window: u64
     chunk: u64
     down: DownBuf = DownBuf {}
@@ -85,6 +97,7 @@ priv struct State {
 //   0x0000_0001..0x0004_0000 DATA(len) + payload bytes, at most a chunk
 //   0x8000_0000 | n        CREDIT(n) bytes delivered to TCP
 //   0xC000_0000 | n        EOF_ACK + final n credits after TCP SHUT_WR
+//   0x4000_0000 | x        about memory of the VM, see ring.blood
 pub fn start(peer: i32, size: u8 = PLAIN, port: u16 = 0) -> bool needs { Sockets } {
     let bytes: [u8; 3] = [size, (port & 255).to_u8(), (port >> 8).to_u8()]
     let count: u64 = if port > 0 { 3 } else { 1 }
@@ -224,9 +237,9 @@ priv fn deliver_down(mut d: DownBuf, tcp: i32, data: [u8], window: u64, mut cred
     down_push(mut d, data, window)
 }
 
-priv fn maybe_credit(mut st: State, tcp: i32, peer: i32) -> bool needs { Sockets } {
-    if st.down_eof_recv && st.down.len == 0 && !st.down_eof_acked {
-        let _ = Sockets.shutdown(tcp, std.os.SHUT_WR)
+priv fn maybe_credit(mut st: Stream) -> bool needs { std.Unsafe, Sockets } {
+    if st.down_eof_recv && st.down.len == 0 && !st.down_eof_acked && ring_empty(st) {
+        let _ = Sockets.shutdown(st.tcp, std.os.SHUT_WR)
         if !peer_out_push_hdr(mut st.peer_out, HDR_EOF_ACK | st.down_credits.to_u32()) { return false }
         st.down_credits = 0
         st.down_eof_acked = true
@@ -234,17 +247,17 @@ priv fn maybe_credit(mut st: State, tcp: i32, peer: i32) -> bool needs { Sockets
         if !peer_out_push_hdr(mut st.peer_out, HDR_CREDIT | st.down_credits.to_u32()) { return false }
         st.down_credits = 0
     }
-    flush_peer(mut st.peer_out, peer)
+    flush_peer(mut st.peer_out, st.peer)
 }
 
-priv fn read_peer(mut st: State, tcp: i32, peer: i32) -> bool needs { Sockets } {
+priv fn read_peer(mut st: Stream) -> bool needs { std.Unsafe, Sockets, std.sys.Clock } {
     let rounds: u64 = 0
-    while rounds < 8 && (!st.down_eof_recv || !st.up_eof_acked) {
+    while rounds < 8 && expects_more(st) {
         // Once peer's EOF has arrived, only 4-byte CREDIT/EOF_ACK frames can follow
         // for this stream. Reading at most 4 - hdr_got bytes prevents consuming the
         // next reused stream's 1-byte start marker.
         let max_read = if st.down_eof_recv { 4 - st.hdr_got } else { st.rx.len() }
-        match try Sockets.read(peer, mut st.rx.slice_mut(0, max_read), max_read) {
+        match try Sockets.read(st.peer, mut st.rx.slice_mut(0, max_read), max_read) {
             .Ok(raw) => {
                 if raw <= 0 { return false }
                 let got = raw.to_u64()
@@ -253,7 +266,8 @@ priv fn read_peer(mut st: State, tcp: i32, peer: i32) -> bool needs { Sockets } 
                     if st.frame_rem > 0 {
                         let avail = got - pos
                         let take = if avail < st.frame_rem { avail } else { st.frame_rem }
-                        if !deliver_down(mut st.down, tcp, st.rx.view_range(pos, pos + take), st.window, mut st.down_credits) { return false }
+                        if !deliver_down(mut st.down, st.tcp, st.rx.view_range(pos, pos + take), st.window, mut st.down_credits) { return false }
+                        count(mut st, take, true)
                         pos += take
                         st.frame_rem -= take
                         continue
@@ -281,7 +295,7 @@ priv fn read_peer(mut st: State, tcp: i32, peer: i32) -> bool needs { Sockets } 
                     let kind = h & HDR_MASK
                     let val = (h & HDR_VAL).to_u64()
                     if kind == 0 {
-                        if st.down_eof_recv { return false }
+                        if st.down_eof_recv || (val > 0 && st.slot.rx.on) { return false }
                         if val == 0 {
                             st.down_eof_recv = true
                         } else {
@@ -296,11 +310,9 @@ priv fn read_peer(mut st: State, tcp: i32, peer: i32) -> bool needs { Sockets } 
                         if st.send_credit + val != st.window { return false }
                         st.send_credit = st.window
                         st.up_eof_acked = true
-                    } else {
-                        return false
-                    }
+                    } else if !heard(mut st, val) { return false }
                 }
-                if !maybe_credit(mut st, tcp, peer) { return false }
+                if !maybe_credit(mut st) { return false }
                 rounds += 1
                 if !st.down_eof_recv && got < 4096 { break }
             },
@@ -314,26 +326,27 @@ priv fn read_peer(mut st: State, tcp: i32, peer: i32) -> bool needs { Sockets } 
     true
 }
 
-priv fn read_tcp(mut st: State, tcp: i32, peer: i32) -> bool needs { Sockets } {
+priv fn read_tcp(mut st: Stream) -> bool needs { Sockets, std.sys.Clock } {
     let rounds: u64 = 0
     while rounds < 8 && !st.up_eof_sent && st.send_credit > 0 && peer_out_len(st.peer_out) <= 128 {
         let want = if st.send_credit < st.chunk { st.send_credit } else { st.chunk }
         if !peer_out_prepare(mut st.peer_out, 4 + want) { return false }
         let base = st.peer_out.end
-        match try Sockets.read(tcp, mut st.peer_out.buf.slice_mut(base + 4, base + 4 + want), want) {
+        match try Sockets.read(st.tcp, mut st.peer_out.buf.slice_mut(base + 4, base + 4 + want), want) {
             .Ok(raw) => {
                 if raw < 0 { return false }
                 if raw == 0 {
                     st.up_eof_sent = true
                     st.peer_out.buf.put_u32_le(base, 0)
                     st.peer_out.end = base + 4
-                    return flush_peer(mut st.peer_out, peer)
+                    return flush_peer(mut st.peer_out, st.peer)
                 }
                 let u = raw.to_u64()
                 st.peer_out.buf.put_u32_le(base, u.to_u32())
                 st.peer_out.end = base + 4 + u
                 st.send_credit -= u
-                if !flush_peer(mut st.peer_out, peer) { return false }
+                count(mut st, u, false)
+                if !flush_peer(mut st.peer_out, st.peer) { return false }
                 rounds += 1
                 if u < 4096 || peer_out_len(st.peer_out) > 128 { break }
             },
@@ -347,11 +360,18 @@ priv fn read_tcp(mut st: State, tcp: i32, peer: i32) -> bool needs { Sockets } {
     true
 }
 
-priv fn watch(fd: i32, read: bool, write: bool) -> u64 {
-    if !read && !write { return 0xFFFF_FFFF }
-    let mask: u64 = if read { 1 } else { 0 }
-    if write { mask |= 4 }
-    fd.to_u64() | (mask << 32)
+/// What a stream needs from whoever runs it. All but the first are about a slot, see ring.blood.
+pub enum Step {
+    /// It is over. True if the VM socket can carry the next one.
+    Ended { drained: bool }
+    /// The Mac shall find a free slot: ask() or stay().
+    Wants
+    /// The Mac shall map this huge page: enter().
+    Lent { page: u64 }
+    /// The guest shall lend this slot: lend() or stay().
+    Asked { slot: u64 }
+    /// The guest can take the slot back: left().
+    Done
 }
 
 /// Owns tcp. Uses a sliding credit window of the size named at the start over
@@ -359,72 +379,124 @@ priv fn watch(fd: i32, read: bool, write: bool) -> u64 {
 /// cleanly across connections once both EOFs and all credits have drained.
 /// Ends early once `stop` is readable or closed. Writes one byte to `leaving` when nothing
 /// more comes from tcp, since the other side may need a while to end too, or at the end.
-pub fn relay(tcp: i32, peer: i32, size: u8 = PLAIN, stop: i32 = -1, leaving: i32 = -1) -> bool needs { Sockets } {
-    let told = leaving < 0
-    let drained = pass_on(tcp, peer, size, stop, leaving, mut told)
-    if !told { let _ = Sockets.write(leaving, [0], 1) }
-    drained
+pub fn relay(tcp: i32, peer: i32, size: u8 = PLAIN, stop: i32 = -1, leaving: i32 = -1) -> bool needs { std.Unsafe, Sockets, std.sys.Clock } {
+    let .Some(st) = open(tcp, peer, size, stop, leaving) else { return false }
+    defer close(mut st)
+    // Without RINGS it asks for nothing on the way.
+    go_on(mut st) is .Ended(drained) && drained
 }
 
-priv fn pass_on(tcp: i32, peer: i32, size: u8, stop: i32, leaving: i32, mut told: bool) -> bool needs { Sockets } {
-    let peer_flags = Sockets.fcntl(peer, std.os.F_GETFL, 0) catch {
-        std.os.Errno { .. } => { let _ = Sockets.close(tcp); return false }
-    }
-    let tcp_flags = Sockets.fcntl(tcp, std.os.F_GETFL, 0) catch {
-        std.os.Errno { .. } => { let _ = Sockets.close(tcp); return false }
-    }
-    if (try Sockets.fcntl(peer, std.os.F_SETFL, peer_flags | std.os.O_NONBLOCK)) is .Err(_) {
+/// Takes tcp over, also if this fails. `size` may have the flag RINGS.
+pub fn open(tcp: i32, peer: i32, size: u8, stop: i32 = -1, leaving: i32 = -1, mac: bool = false) -> Option<Stream> needs { Sockets } {
+    let peer_flags = Sockets.fcntl(peer, std.os.F_GETFL, 0) catch { std.os.Errno { .. } => -1 }
+    let tcp_flags = Sockets.fcntl(tcp, std.os.F_GETFL, 0) catch { std.os.Errno { .. } => -1 }
+    if peer_flags < 0 || tcp_flags < 0 || (try Sockets.fcntl(peer, std.os.F_SETFL, peer_flags | std.os.O_NONBLOCK)) is .Err(_)
+        || (try Sockets.fcntl(tcp, std.os.F_SETFL, tcp_flags | std.os.O_NONBLOCK)) is .Err(_) {
+        if peer_flags >= 0 { let _ = try Sockets.fcntl(peer, std.os.F_SETFL, peer_flags) }
+        if leaving >= 0 { let _ = Sockets.write(leaving, [0], 1) }
         let _ = Sockets.close(tcp)
-        return false
+        return .None
     }
-    defer {
-        let _ = Sockets.close(tcp)
-        let _ = try Sockets.fcntl(peer, std.os.F_SETFL, peer_flags)
-    }
-    if (try Sockets.fcntl(tcp, std.os.F_SETFL, tcp_flags | std.os.O_NONBLOCK)) is .Err(_) { return false }
-
     let window = if size == PLAIN { PLAIN_WINDOW } else { WIDE_WINDOW }
     let chunk = window / 4
     let rx = std.bytes.Bytes.with_capacity(chunk + 4)
     rx.resize(chunk + 4, 0)
-    let st = State { window, chunk, peer_out: peer_out_new(chunk), rx, send_credit: window }
+    .Some(Stream {
+        tcp, peer, stop, leaving, told: leaving < 0, peer_flags, slot: Slot { may: size & RINGS != 0, mac },
+        window, chunk, peer_out: peer_out_new(chunk), rx, send_credit: window,
+    })
+}
 
-    while !st.up_eof_sent || !st.up_eof_acked || !st.down_eof_recv || st.down.len > 0 || !st.down_eof_acked || peer_out_len(st.peer_out) > 0 {
-        let want_tcp_r = !st.up_eof_sent && st.send_credit > 0 && peer_out_len(st.peer_out) <= 128
-        let want_tcp_w = st.down.len > 0
-        let want_peer_r = !st.down_eof_recv || !st.up_eof_acked
+pub fn close(mut st: Stream) needs { Sockets } {
+    if !st.told { let _ = Sockets.write(st.leaving, [0], 1); st.told = true }
+    let _ = Sockets.close(st.tcp)
+    let _ = try Sockets.fcntl(st.peer, std.os.F_SETFL, st.peer_flags)
+}
+
+/// Both directions have ended and both sides know it.
+priv fn all_passed(st: Stream) -> bool {
+    st.up_eof_sent && st.up_eof_acked && st.down_eof_recv && st.down.len == 0 && st.down_eof_acked && peer_out_len(st.peer_out) == 0
+}
+
+/// Whether the other side still has something to say in this stream. If not, the next byte
+/// may start another one. The Mac waits until the guest has left a slot.
+priv fn expects_more(st: Stream) -> bool {
+    !st.down_eof_recv || !st.up_eof_acked || st.slot.stage == WAITING || (st.slot.mac && st.slot.stage != OUTSIDE)
+}
+
+/// Runs the stream until it needs something, see Step.
+pub fn go_on(mut st: Stream) -> Step needs { std.Unsafe, Sockets, std.sys.Clock } {
+    loop {
+        if st.slot.asked is .Some(value) {
+            st.slot.asked = .None
+            return if st.slot.mac { .Lent { page: value } } else { .Asked { slot: value } }
+        }
+        if !st.slot.mac && (st.slot.stage == UNUSED || (st.slot.stage == INSIDE && all_passed(st))) { return .Done }
+        if all_passed(st) && !expects_more(st) { return .Ended { drained: true } }
+        if wants_slot(st) { return .Wants }
+
+        let rings = st.slot.rx.on || st.slot.tx.on
+        let wait: i32 = -1
+        if rings {
+            match turn(mut st) {
+                .Broken => return .Ended { drained: false },
+                .Again => continue,
+                .Look => wait = 0,
+                // If it may not, still look at the sockets. They must never have to wait for a ring.
+                .Sleep => if !may_sleep(mut st) { awake(st); wait = 0 },
+            }
+        }
+        let want_tcp_r = !st.up_eof_sent && if st.slot.tx.on { has_room(st.slot.tx, st.slot.tx.seen) } else { st.send_credit > 0 && peer_out_len(st.peer_out) <= 128 }
+        let want_tcp_w = st.down.len > 0 || (st.slot.rx.on && st.slot.rx.seen != st.slot.rx.done)
+        let want_peer_r = expects_more(st)
         let want_peer_w = peer_out_len(st.peer_out) > 0
-        let fds: [u64; 3] = [watch(tcp, want_tcp_r, want_tcp_w), watch(peer, want_peer_r, want_peer_w), watch(stop, stop >= 0, false)]
+        let fds: [u64; 3] = [watch(st.tcp, want_tcp_r, want_tcp_w), watch(st.peer, want_peer_r, want_peer_w), watch(st.stop, st.stop >= 0, false)]
         let polled = if std.os.target() is .Linux {
-            try Sockets.poll_linux(mut fds, 3, -1)
+            try Sockets.poll_linux(mut fds, 3, wait)
         } else {
-            try Sockets.poll_mac(mut fds, 3, -1)
+            try Sockets.poll_mac(mut fds, 3, wait)
+        }
+        if rings {
+            if wait != 0 { awake(st) }
+            st.slot.looked = std.sys.Clock.now()
         }
         match polled {
             .Ok(ready) => if ready <= 0 { continue },
-            .Err(e) => if e.code == std.os.EINTR { continue } else { return false },
+            .Err(e) => if e.code == std.os.EINTR { continue } else { return .Ended { drained: false } },
         }
         let x = fds[0] >> 48
         let y = fds[1] >> 48
-        if ((x | y) & 0x28) != 0 || (stop >= 0 && fds[2] >> 48 != 0) { return false }
+        if ((x | y) & 0x28) != 0 || (st.stop >= 0 && fds[2] >> 48 != 0) { return .Ended { drained: false } }
+        if !serve_events(mut st, x, y, want_peer_r) { return .Ended { drained: false } }
+    }
+}
 
-        if st.down.len > 0 && (x & 20) != 0 {
-            if !down_flush(mut st.down, tcp, mut st.down_credits) { return false }
-            if !maybe_credit(mut st, tcp, peer) { return false }
-        }
-        let prev_out = peer_out_len(st.peer_out)
-        if prev_out > 0 && (y & 20) != 0 {
-            if !flush_peer(mut st.peer_out, peer) { return false }
-        }
-        let prev_credit = st.send_credit
-        if want_peer_r && (y & 17) != 0 {
-            if !read_peer(mut st, tcp, peer) { return false }
-        }
-        let unblocked = (prev_credit == 0 && st.send_credit > 0) || (prev_out > 128 && peer_out_len(st.peer_out) <= 128)
-        if !st.up_eof_sent && st.send_credit > 0 && peer_out_len(st.peer_out) <= 128 && ((x & 17) != 0 || unblocked) {
-            if !read_tcp(mut st, tcp, peer) { return false }
-            if st.up_eof_sent && !told { let _ = Sockets.write(leaving, [0], 1); told = true }
-        }
+priv fn serve_events(mut st: Stream, x: u64, y: u64, want_peer_r: bool) -> bool needs { std.Unsafe, Sockets, std.sys.Clock } {
+    if x & 17 != 0 { st.slot.dry = false }
+    if x & 20 != 0 { st.slot.full = false }
+    if st.down.len > 0 && (x & 20) != 0 {
+        if !down_flush(mut st.down, st.tcp, mut st.down_credits) { return false }
+        if !maybe_credit(mut st) { return false }
+    }
+    let prev_out = peer_out_len(st.peer_out)
+    if prev_out > 0 && (y & 20) != 0 {
+        if !flush_peer(mut st.peer_out, st.peer) { return false }
+    }
+    let prev_credit = st.send_credit
+    if want_peer_r && (y & 17) != 0 {
+        if !read_peer(mut st) { return false }
+    }
+    let unblocked = (prev_credit == 0 && st.send_credit > 0) || (prev_out > 128 && peer_out_len(st.peer_out) <= 128)
+    if !st.slot.tx.on && !st.up_eof_sent && st.send_credit > 0 && peer_out_len(st.peer_out) <= 128 && ((x & 17) != 0 || unblocked) {
+        if !read_tcp(mut st) { return false }
+        if st.up_eof_sent && !st.told { let _ = Sockets.write(st.leaving, [0], 1); st.told = true }
     }
     true
+}
+
+priv fn watch(fd: i32, read: bool, write: bool) -> u64 {
+    if !read && !write { return 0xFFFF_FFFF }
+    let mask: u64 = if read { 1 } else { 0 }
+    if write { mask |= 4 }
+    fd.to_u64() | (mask << 32)
 }

@@ -1,0 +1,127 @@
+/// The Mac's half of the memory that fast streams go through, see wire/ring.blood.
+namespace engine
+
+/// Which slots are free, and where this process sees those that the guest has lent before.
+/// All of it is one message in a pipe. Whoever takes it out has it alone until it is back.
+@derive(Copy)
+pub struct Slots { memory: Memory, table: i32, back: i32 }
+
+/// Slots at most, and one for each 256 MB of the VM's memory: a slot keeps its 2 MB for good.
+const SLOTS: u64 = 16
+const MEMORY_EACH: u64 = 268_435_456
+/// One bit for each free slot, what is known about the guest, then page and address of each slot.
+const TABLE: u64 = 272
+
+/// Bytes that macOS holds for a client that is slow to read. The buffers of the listener would
+/// cost such a stream a quarter of its speed. There are few slots, so this stays bounded.
+const FAST_BUFFER: i32 = 4_194_304
+
+/// Without slots, table is -1, and every stream stays on the VM socket.
+pub fn open_slots(memory: Memory, ram: u64) -> Slots needs { Mac } {
+    let none = Slots { memory, table: -1, back: -1 }
+    let count = std.num.min(ram / MEMORY_EACH, SLOTS)
+    if !memory.known() || count == 0 { return none }
+    let ends: [i32; 2] = [-1, -1]
+    if Mac.pipe(mut ends) != 0 { return none }
+    let slots = Slots { memory, table: ends[0], back: ends[1] }
+    let t: [u64; 34] = [0; 34]
+    t[0] = (1u64 << count) - 1
+    put_table(slots, t)
+    slots
+}
+
+priv fn table_of(s: Slots) -> [u64; 34] needs { Mac } {
+    let t: [u64; 34] = [0; 34]
+    let _ = Mac.read_words(s.table, mut t, TABLE)
+    t
+}
+
+priv fn put_table(s: Slots, t: [u64; 34]) needs { Mac } { let _ = Mac.write_words(s.back, t, TABLE) }
+
+/// Whether the guest knows slots. 0: not known yet.
+const NEW: u64 = 1
+const OLD: u64 = 2
+
+/// Whether to offer a slot at the start of a stream. An older guest hangs up when it hears that.
+priv fn offers(s: Slots) -> bool needs { Mac } {
+    if s.table < 0 { return false }
+    let t = table_of(s)
+    put_table(s, t)
+    t[1] != OLD
+}
+
+/// The first answer counts. A guest that has once accepted the offer can still fail for a moment.
+priv fn learn(s: Slots, what: u64) needs { Mac } {
+    let t = table_of(s)
+    if t[1] == 0 { t[1] = what }
+    put_table(s, t)
+}
+
+/// The lowest free slot. So a single stream always gets the first, whose memory is warm.
+priv fn take_free(s: Slots) -> Option<u64> needs { Mac } {
+    let t = table_of(s)
+    let slot: Option<u64> = .None
+    for i in 0..SLOTS {
+        if t[0] & (1u64 << i) != 0 { slot = .Some(i); t[0] &= ~(1u64 << i); break }
+    }
+    put_table(s, t)
+    slot
+}
+
+/// Only once this process does not touch it any more. The guest sees to its own side: it lends
+/// no slot that one of its processes still has.
+priv fn put_free(s: Slots, slot: u64) needs { Mac } {
+    let t = table_of(s)
+    t[0] |= 1u64 << slot
+    put_table(s, t)
+}
+
+/// Where this process sees the slot, or 0. A slot never moves, so it is mapped once, and a guest
+/// that names another page later gets nothing.
+priv fn see_slot(s: Slots, slot: u64, page: u64) -> u64 needs { Mac, objc.BlockRuntime } {
+    let t = table_of(s)
+    let at = 2 + 2 * slot
+    if t[at] == 0 && page > 0 {
+        t[at] = page
+        t[at + 1] = guest_memory(s.memory, page * wire.SLOT, wire.SLOT)
+    }
+    put_table(s, t)
+    if t[at] == page { t[at + 1] } else { 0 }
+}
+
+/// How long the relay looks again before it sleeps. Only the first streams do that.
+priv fn patience(slot: u64) -> u64 { if slot < 4 { wire.SPIN } else { 0 } }
+
+/// wire.relay(), with a slot for a stream that is worth it.
+priv fn carry(client: i32, peer: i32, size: u8, stop: i32, slots: Slots) -> bool needs { std.Unsafe, Mac, objc.BlockRuntime, wire.Sockets, std.sys.Clock } {
+    let .Some(stream) = wire.open(client, peer, size, stop, -1, true) else { return false }
+    let mine: Option<u64> = .None
+    loop {
+        let fine = match wire.go_on(mut stream) {
+            .Wants => {
+                if mine is .None { mine = take_free(slots) }
+                if mine is .Some(slot) { wire.ask(mut stream, slot) } else { wire.stay(mut stream) }
+            },
+            .Lent(page) => {
+                let slot = mine ?? 0
+                let at = see_slot(slots, slot, page)
+                if at > 0 {
+                    let _ = Mac.option(client, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [FAST_BUFFER], 4)
+                    let _ = Mac.option(client, std.os.SOL_SOCKET, std.os.SO_RCVBUF, [FAST_BUFFER], 4)
+                }
+                wire.enter(mut stream, at, patience(slot))
+            },
+            .Ended(drained) => {
+                wire.close(mut stream)
+                if mine is .Some(slot) { put_free(slots, slot) }
+                return drained
+            },
+            _ => false,
+        }
+        if !fine {
+            wire.close(mut stream)
+            if mine is .Some(slot) { put_free(slots, slot) }
+            return false
+        }
+    }
+}
