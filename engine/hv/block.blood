@@ -1,4 +1,4 @@
-/// A disk: [virtio 1.2] 5.2. Each CPU of the guest has a queue of its own.
+/// A disk: [virtio 1.2] 5.2.
 ///
 /// What macOS has in its memory takes less time than it takes to wake a thread. So the CPU
 /// that asks does that itself, and has its answer when it goes on. For all else it would
@@ -24,19 +24,26 @@ const DONE: u8 = 0
 const FAILED: u8 = 1
 const UNKNOWN: u8 = 2
 
-/// More queues than this only cost Linux memory and time when it starts.
-const MOST_QUEUES: u64 = 16
+/// All CPUs meet at the same lock of macOS when they read and write one file. With a queue for
+/// each of 12 CPUs, they spent their time there: a third of the requests of two queues.
+const MOST_QUEUES: u64 = 2
 /// The largest request that a CPU does itself, and the largest of which it does any number.
 const SMALL: u64 = 65536
 const TINY: u64 = 16384
 /// In ticks, 50 us: how long a CPU may answer requests before threads get all but the tiny ones.
 const PATIENCE: u64 = 1200
+/// In ticks, 200 us: then a thread takes over the queue. Several CPUs share it, so one could
+/// otherwise answer the others for as long as they ask.
+const TIRED: u64 = 4800
+/// So many requests are answered before others get the lock of the queue.
+const ROUND: u64 = 64
 /// In ticks, 30 us: a small request that takes longer had to wait for the SSD.
 const WAITED: u64 = 720
 /// After that, so many have to be in the memory of the Mac before nobody looks any more.
 const DOUBT: u32 = 64
-/// Threads that read and write. One more flushes.
-const WORKERS: u64 = 4
+/// Threads that read and write. One more flushes. With 4, large writes were slower than with
+/// Apple's framework, and 8 only took more time of the Mac's CPUs.
+const WORKERS: u64 = 6
 pub const DISK_THREADS: u64 = WORKERS + 1
 /// In sectors, for one part of a request: 2 GiB, and 16 MiB as we may have to write the zeros.
 const MOST_GIVEN_BACK: u32 = 4_194_304
@@ -85,8 +92,8 @@ pub fn Disk.kind(d: Disk, cpus: u64) -> Kind {
 @derive(Copy)
 priv struct Order { word: u32, sector: u64, verdict: Piece }
 
-/// A request that left the lock of its queue.
-priv struct Job { queue: u64, order: Order, request: Request }
+/// A request that left the lock of its queue. Or, without one, a queue to take over.
+priv struct Job { queue: u64, order: Option<Order>, request: Request }
 
 /// A disk of a running VM, for its CPUs and its threads.
 pub struct Block {
@@ -116,14 +123,23 @@ pub fn Block.drop(move b: Block) needs { Mac, Memory } {
     disk.close()
 }
 
-/// A CPU of the guest says that there is something in one of its queues.
+/// A CPU of the guest says that there is something in a queue.
 pub fn Block.ring(b: Block, v: Virtio, queue: u64) needs { Images, Mac, Memory, Lines, std.sys.Stdio } {
+    if !b.serve(v, queue, Mac.ticks() + TIRED) { return }
+    // The guest was not asked to ring again, so nobody else looks until a thread does.
+    let _ = b.jobs.send(Job { queue, order: .None, request: Request {} })
+}
+
+/// Until the queue is empty, or until then. True if there may be more.
+priv fn Block.serve(b: Block, v: Virtio, queue: u64, until: u64) -> bool needs { Images, Mac, Memory, Lines, std.sys.Stdio } {
     let begun = Mac.ticks()
     let r = Request {}
     try {
-        v.queue(queue).with { mut q =>
-            loop {
-                while q.next(mut r)? {
+        loop {
+            let more = v.queue(queue).with { mut q =>
+                let left = ROUND
+                while left > 0 && q.next(mut r)? {
+                    left -= 1
                     let order = read_order(mut r)?
                     let now = Mac.ticks()
                     if b.is_quick(order, r, now - begun < PATIENCE) {
@@ -132,23 +148,28 @@ pub fn Block.ring(b: Block, v: Virtio, queue: u64) needs { Images, Mac, Memory, 
                         continue
                     }
                     v.borrow(queue)?
-                    let job = Job { queue, order, request: std.mem.replace(mut r, Request {}) }
+                    let job = Job { queue, order: .Some(order), request: std.mem.replace(mut r, Request {}) }
                     // Both are open for as long as there are CPUs.
                     let _ = if order.word == SYNC { b.flushes.send(move job) } else { b.jobs.send(move job) }
                 }
                 if q.publish()? { v.raise(QUEUES) }
-                if !q.rest()? { break }
+                left == 0 || q.rest()?
             }
+            if !more { return false }
+            if Mac.ticks() > until { return true }
         }
     } catch { Broken { why } => v.complain("queue $queue: $why") }
+    false
 }
 
 /// For each of the DISK_THREADS, until stop().
-pub fn Block.work(b: Block, v: Virtio, thread: u64) needs { Images, Memory, Lines, std.sys.Stdio } {
+pub fn Block.work(b: Block, v: Virtio, thread: u64) needs { Images, Mac, Memory, Lines, std.sys.Stdio } {
     if thread < WORKERS {
         while (try b.jobs.recv()) is .Ok(job) {
-            let written = b.answer(job.order, mut job.request)
-            finish(v, job, written)
+            if job.order is .Some(order) {
+                let written = b.answer(order, mut job.request)
+                finish(v, job, written)
+            } else { let _ = b.serve(v, job.queue, std.u64.MAX) }
         }
         return
     }
@@ -160,7 +181,7 @@ pub fn Block.work(b: Block, v: Virtio, thread: u64) needs { Images, Memory, Line
         while b.flushes.try_recv() is .Ok(next) { waiting.push(move next) }
         let status = b.flush()
         for job in waiting {
-            let _ = fill([job.order.verdict], [status])
+            if job.order is .Some(order) { let _ = fill([order.verdict], [status]) }
             finish(v, job, 1)
         }
     }

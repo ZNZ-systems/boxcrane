@@ -1,0 +1,527 @@
+namespace hv
+
+/// A disk that runs, with all its threads.
+priv struct Rig { v: Shared<Virtio>, b: Shared<Block> }
+
+/// What a thread of the disk works with. A thread cannot use what its test provides, so it
+/// brings the pretended Mac along, if there is one.
+priv struct Hand { v: Shared<Virtio>, b: Shared<Block>, thread: u64, store: Shared<Mutex<Store>> }
+
+priv fn Rig.leave(move r: Rig) needs { Mac, Memory } {
+    let Rig { v, b } = move r
+    Shared.release_with(move v) { move v => v.drop() }
+    Shared.release_with(move b) { move b => b.drop() }
+}
+
+priv fn Rig.work(r: Rig, thread: u64) needs { Images, Mac, Memory, Lines, std.sys.Stdio } { Shared.with(r.v) { v => Shared.with(r.b) { b => b.work(v, thread) } } }
+
+priv fn work(move h: Hand) needs { Mac, Memory, Lines, std.sys.Stdio } {
+    let Hand { v, b, thread, store } = move h
+    let r = Rig { v, b }
+    let pretended = Shared.with(r.b) { b => b.disk.image.fd < 0 }
+    if pretended {
+        provide { Images.Pretended(store.share()) } { r.work(thread) }
+    } else {
+        provide { Images.Mac } { r.work(thread) }
+    }
+    Shared.release_mutex(move store)
+    Rig.leave(move r)
+}
+
+/// Calls `body` with a disk that Linux has started, and ends its threads.
+priv fn rig(disk: Disk, store: Shared<Mutex<Store>>, body: (Rig) -> ()) needs { Mac, Memory, Lines, std.sys.Threads, std.sys.Stdio } {
+    let r = Rig { v: Shared.new(Virtio.new(some_ram(), disk.kind(2), 7)), b: Shared.new(Block.new(disk)) }
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    for thread in 0..DISK_THREADS {
+        match move std.sys.Thread.spawn(Hand { v: r.v.share(), b: r.b.share(), thread, store: store.share() }, { move h => work(move h) }) {
+            .Ok(t) => threads.push_linear(move t),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                let Hand { v, b, thread, store } = move arg
+                Shared.release_mutex(move store)
+                Rig.leave(Rig { v, b })
+            },
+        }
+    }
+    start(r)
+    body(r)
+    Shared.with(r.b) { b => b.stop() }
+    Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+    Rig.leave(move r)
+}
+
+/// With a disk that is a file.
+priv fn real_rig(disk: Disk, body: (Rig) -> ()) needs { Mac, Memory, Lines, std.sys.Threads, std.sys.Stdio } {
+    let store = some_store(0)
+    rig(disk, store, body)
+    Shared.release_mutex(move store)
+}
+
+/// Where a queue is, and the eight requests that it can have under way: three descriptors, a
+/// head, a verdict and 16 KiB for each.
+const PLACES: u64 = 32
+const SLOTS: u64 = 8
+const ROOM: u64 = 16384
+priv fn area(queue: u64) -> u64 { BASE + 0x1_0000 + queue * 0x4_0000 }
+priv fn head_of(queue: u64, slot: u64) -> u64 { area(queue) + 0x3000 + slot * 64 }
+priv fn data_of(queue: u64, slot: u64) -> u64 { area(queue) + 0x1_0000 + slot * ROOM }
+
+priv fn set(r: Rig, at: u64, word: u64) -> Event needs { Lines, std.sys.Stdio } { Shared.with(r.v) { v => v.write(at, 4, word) } }
+
+/// As Linux begins: status, features, and where its queues are.
+priv fn start(r: Rig) needs { Lines, std.sys.Stdio } {
+    for (at, word) in [(0x70u64, 0u64), (0x70, 1), (0x70, 3), (0x24, 0), (0x20, 0x3000_1004), (0x24, 1), (0x20, 1), (0x70, 11)] { let _ = set(r, at, word) }
+    for q in 0..2 {
+        for (at, word) in [(0x30u64, q), (0x38, PLACES), (0x80, area(q)), (0x90, area(q) + 0x1000), (0xA0, area(q) + 0x2000), (0x44, 1)] { let _ = set(r, at, word) }
+    }
+    let _ = set(r, 0x70, 15)
+}
+
+/// A CPU of the guest that uses one queue.
+priv struct Client { ram: Ram, queue: u64, sent: u16 = 0, seen: u16 = 0 }
+
+priv fn client(r: Rig, queue: u64) -> Client { Client { ram: Shared.with(r.v) { v => v.ram() }, queue } }
+
+priv fn Client.send(mut c: Client, slot: u64, kind: u32, sector: u64, n: u64) needs { Memory } fails { Broken } {
+    let head = std.bytes.Bytes.new()
+    head.push_u32_le(kind)
+    head.push_u32_le(0)
+    head.push_u64_le(sector)
+    let at = head_of(c.queue, slot)
+    c.ram.write(at, head)?
+    c.ram.write(at + 32, [0xEE])?
+    let table = area(c.queue) + 16 * 4 * slot
+    let next = 4 * slot + 1
+    for (i, start, size, flags) in [(0u64, at, 16u64, 1u64), (1, data_of(c.queue, slot), n, if kind == READ { 3u64 } else { 1 }), (2, at + 32, 1, 2)] {
+        c.ram.store64(table + 16 * i, start)?
+        c.ram.store64(table + 16 * i + 8, size | (flags << 32) | ((next + i) << 48))?
+    }
+    c.ram.store16(area(c.queue) + 0x1004 + 2 * (c.sent.to_u64() % PLACES), (4 * slot).to_u16())?
+    c.sent = c.sent.wrapping_add(1)
+    c.ram.store16(area(c.queue) + 0x1002, c.sent)?
+}
+
+priv fn ring(r: Rig, queue: u64) needs { Images, Mac, Memory, Lines, std.sys.Stdio } {
+    if set(r, 0x50, queue) is .Ring(q) { Shared.with(r.v) { v => Shared.with(r.b) { b => b.ring(v, q) } } }
+}
+
+/// The next answer: which slot, and the verdict. Fails if there is none for 10 s.
+priv fn Client.answer(mut c: Client) -> (u64, u8) needs { Mac, Memory } fails { Broken } {
+    let end = Mac.ticks() + 240_000_000
+    while c.ram.load16(area(c.queue) + 0x2002)? == c.seen {
+        if Mac.ticks() > end { fail Broken { why: "no answer" } }
+        let _ = Mac.give_way()
+    }
+    let id = c.ram.load32(area(c.queue) + 0x2004 + 8 * (c.seen.to_u64() % PLACES))?
+    c.seen = c.seen.wrapping_add(1)
+    let verdict: [u8; 1] = [0]
+    c.ram.read(head_of(c.queue, id.to_u64() / 4) + 32, mut verdict)?
+    (id.to_u64() / 4, verdict[0])
+}
+
+priv fn Client.ask(mut c: Client, r: Rig, kind: u32, sector: u64, n: u64) -> u8 needs { Images, Mac, Memory, Lines, std.sys.Stdio } fails { Broken } {
+    c.send(0, kind, sector, n)?
+    ring(r, c.queue)
+    c.answer()?.1
+}
+
+priv fn Client.data(c: Client, n: u64) -> Vec<u8> needs { Memory } fails { Broken } {
+    let all = Vec.filled<u8>(n, 0)
+    c.ram.read(data_of(c.queue, 0), mut all.items.slice_mut(0, n))?
+    all
+}
+
+priv fn Client.fill(c: Client, n: u64, value: u8) needs { Memory } fails { Broken } { c.ram.write(data_of(c.queue, 0), Vec.filled<u8>(n, value))? }
+
+priv fn mark_of(at: u64) -> u8 { (at * 131 + 7).to_u8() }
+
+/// A disk of 32 sectors in a file of its own.
+const SECTORS: u64 = 32
+priv fn some_disk(folder: str) -> Disk needs { Mac, Memory, std.sys.Fs } fails { Failed, std.sys.IoError } {
+    let path = "$folder/disk"
+    let all: Vec<u8> = []
+    for at in 0..SECTORS * 512 { all.push(mark_of(at)) }
+    std.sys.Fs.write(path, all)?
+    Disk.open(path, true)?
+}
+
+/// Which sectors are what they were (1), empty (0) or anything else (2).
+priv fn sectors(mut c: Client, r: Rig) -> Vec<u8> needs { Images, Mac, Memory, Lines, std.sys.Stdio } fails { Broken } {
+    assert c.ask(r, READ, 0, SECTORS * 512)? == DONE
+    let all = c.data(SECTORS * 512)?
+    let out: Vec<u8> = []
+    for sector in 0..SECTORS {
+        let kept: u64 = 0
+        let empty: u64 = 0
+        for i in sector * 512..sector * 512 + 512 {
+            if all[i] == mark_of(i) { kept += 1 }
+            if all[i] == 0 { empty += 1 }
+        }
+        out.push(if kept == 512 { 1 } else if empty == 512 { 0 } else { 2 })
+    }
+    out
+}
+
+priv fn only(range: (u64, u64)) -> Vec<u8> { [if s >= range.0 && s < range.1 { 0u8 } else { 1 } for s in 0..SECTORS] }
+
+/// A request to give blocks back or to write zeros: sector, sectors and flags of each part.
+priv fn clear(mut c: Client, r: Rig, kind: u32, parts: [(u64, u32, u32)]) -> u8 needs { Images, Mac, Memory, Lines, std.sys.Stdio } fails { Broken } {
+    let list = std.bytes.Bytes.new()
+    for (sector, count, flags) in parts {
+        list.push_u64_le(sector)
+        list.push_u32_le(count)
+        list.push_u32_le(flags)
+    }
+    c.ram.write(data_of(c.queue, 0), list)?
+    c.ask(r, kind, 0, list.len())?
+}
+
+priv fn check_edges(r: Rig) needs { Images, Mac, Memory, Lines, std.sys.Stdio } fails { Broken } {
+    let c = client(r, 0)
+    for sector in [0u64, 31] {
+        assert c.ask(r, READ, sector, 512)? == DONE
+        let data = c.data(512)?
+        assert data[0] == mark_of(sector * 512) && data[511] == mark_of(sector * 512 + 511)
+    }
+    c.fill(1024, 0x77)?
+    assert c.ask(r, WRITE, 5, 1024)? == DONE
+    assert c.ask(r, READ, 4, 2048)? == DONE
+    let data = c.data(2048)?
+    assert data[511] == mark_of(4 * 512 + 511) && data[512] == 0x77 && data[1535] == 0x77 && data[1536] == mark_of(7 * 512)
+    // The other queue sees it too.
+    let other = client(r, 1)
+    assert other.ask(r, READ, 5, 512)? == DONE && other.data(1)? == [0x77]
+    // Behind the end, across it, no whole sector, and addresses that overflow.
+    for (sector, n) in [(32u64, 512u64), (31, 1024), (0, 500), (std.u64.MAX, 512), (36_028_797_018_963_968, 512)] {
+        c.fill(1, 0xAB)?
+        assert c.ask(r, READ, sector, n)? == FAILED && c.data(1)? == [0xAB]
+        assert c.ask(r, WRITE, sector, n)? == FAILED
+    }
+    assert c.ask(r, 99, 0, 512)? == UNKNOWN
+}
+
+test "block: reads and writes reach their sector, and nothing beyond the end" {
+    provide { Memory, Mac, Images.Mac, Lines.Loose, std.sys.Threads.Live, std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("disk")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let done = false
+        real_rig(some_disk(folder.path())?) { r => done = (try check_edges(r)) is .Ok(_) }
+        assert done
+    }
+}
+
+priv fn check_giving(r: Rig) needs { Images, Mac, Memory, Lines, std.sys.Stdio } fails { Broken } {
+    let c = client(r, 0)
+    // Not one whole block of the Mac (8 sectors), so nothing happens.
+    for part in [(1u64, 7u32, 0u32), (3, 11, 0), (9, 7, 0), (32, 0, 0)] { assert clear(mut c, r, GIVE_BACK, [part])? == DONE }
+    for wrong in [(32u64, 1u32, 0u32), (31, 2, 0), (0, 4_194_305, 0), (std.u64.MAX, 1, 0), (36_028_797_018_963_968, 8, 0)] {
+        assert clear(mut c, r, GIVE_BACK, [wrong])? == FAILED && clear(mut c, r, ZERO, [wrong])? == FAILED
+    }
+    assert clear(mut c, r, GIVE_BACK, [(0, 8, 1)])? == UNKNOWN && clear(mut c, r, ZERO, [(0, 8, 2)])? == UNKNOWN
+    for n in [0u64, 24, 257 * 16] { assert c.ask(r, GIVE_BACK, 0, n)? == FAILED }
+    assert c.ask(r, ZERO, 0, 32)? == FAILED
+    assert sectors(mut c, r)? == only((99, 99))
+    // From sector 5 to 23: the blocks at 8 and 16 are whole, the last one is not.
+    assert clear(mut c, r, GIVE_BACK, [(5, 18, 0)])? == DONE
+    assert sectors(mut c, r)? == only((8, 16))
+}
+
+test "block: only whole blocks inside the disk go back to the Mac" {
+    provide { Memory, Mac, Images.Mac, Lines.Loose, std.sys.Threads.Live, std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("disk")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let disk = some_disk(folder.path())?
+        assert disk.image.hole == 4096
+        let done = false
+        real_rig(disk) { r => done = (try check_giving(r)) is .Ok(_) }
+        assert done
+    }
+}
+
+priv fn check_zeros(r: Rig, flags: u32) needs { Images, Mac, Memory, Lines, std.sys.Stdio } fails { Broken } {
+    let c = client(r, 0)
+    assert clear(mut c, r, ZERO, [(5, 22, flags)])? == DONE
+    assert sectors(mut c, r)? == only((5, 27))
+    assert clear(mut c, r, ZERO, [(1, 2, flags)])? == DONE
+    let all = sectors(mut c, r)?
+    assert all[0] == 1 && all[1] == 0 && all[2] == 0 && all[3] == 1
+}
+
+test "block: zeros are written to the sector, with and without giving blocks back" {
+    provide { Memory, Mac, Images.Mac, Lines.Loose, std.sys.Threads.Live, std.sys.Host } {
+        for flags in [0u32, 1] {
+            let folder = std.r#test.TempDir.with_prefix("disk")?
+            defer std.r#test.TempDir.close_quiet(move folder)
+            let done = false
+            real_rig(some_disk(folder.path())?) { r => done = (try check_zeros(r, flags)) is .Ok(_) }
+            assert done
+        }
+    }
+}
+
+/// What the pretended Macs below share with their test.
+priv struct Store {
+    /// The newest version of each block of 4 KiB: written, and safe.
+    now: Vec<u64>
+    safe: Vec<u64>
+    /// Requests that are being done right now.
+    inside: u64 = 0
+    /// How long a request takes, and whether it works.
+    pause: u64 = 0
+    broken: bool = false
+    calls: u64 = 0
+}
+
+priv fn some_store(pause: u64) -> Shared<Mutex<Store>> { Shared.new_mutex(Store { now: Vec.filled<u64>(64, 0), safe: Vec.filled<u64>(64, 0), pause }) }
+
+/// Every request waits, and none is at hand, so threads do all of them.
+layer Images.Pretended(move store: Shared<Mutex<Store>>): Images needs { Memory } {
+    fn read(i: Image, pieces: Vec<Piece>, at: u64) -> bool {
+        begin(store)
+        let _ = fill(pieces, Vec.filled<u8>(length(pieces), 0x55))
+        finished(store)
+    }
+
+    fn write(i: Image, pieces: Vec<Piece>, at: u64) -> bool {
+        let first: [u8; 8] = [0; 8]
+        let rest = pieces.clone()
+        let _ = take(mut rest, mut first)
+        begin(store)
+        store.with_mutex { mut s => if !s.broken { s.now[at / 4096] = number(first, 0, 8) } }
+        finished(store)
+    }
+
+    fn flush(i: Image) -> bool {
+        // What comes from now on is not safe, whenever this ends.
+        let written = store.with_mutex { mut s => s.now.clone() }
+        begin(store)
+        store.with_mutex { mut s => if !s.broken { for k in 0..64 { s.safe[k] = std.num.max(s.safe[k], written[k]) } } }
+        finished(store)
+    }
+
+    fn punch(i: Image, at: u64, n: u64) -> bool { begin(store); finished(store) }
+    fn zero(i: Image, at: u64, n: u64) -> bool { begin(store); finished(store) }
+    fn at_hand(i: Image, at: u64, n: u64) -> bool { false }
+}
+
+priv fn begin(store: Shared<Mutex<Store>>) {
+    let pause = store.with_mutex { mut s =>
+        s.inside += 1
+        s.calls += 1
+        s.pause + s.calls * 7919 % (s.pause + 1)
+    }
+    rest_for(pause)
+}
+
+priv fn finished(store: Shared<Mutex<Store>>) -> bool { store.with_mutex { mut s => s.inside -= 1; !s.broken } }
+
+/// In nanoseconds.
+priv fn rest_for(pause: u64) {
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_timeout(pause)
+    std.sync.WaitFlag.close(move never)
+}
+
+/// A disk of 64 blocks that only exists in a Store.
+priv fn no_disk() -> Disk { Disk { image: Image { fd: -1, bytes: 262_144, map: std.u64.MAX, hole: 4096 }, keep: true } }
+
+/// What the guest knows was written, on both queues.
+priv struct Known { answered: Shared<Mutex<Vec<u64>>>, store: Shared<Mutex<Store>>, r: Rig, queue: u64, seed: u64 }
+
+/// Writes to blocks of its own and flushes in between, eight requests at a time. Answers how
+/// many blocks a flush did not cover, although their writes were answered before it was sent.
+priv fn write_and_flush(k: Known) -> u64 needs { Images, Mac, Memory, Lines, std.sys.Stdio } fails { Broken } {
+    let c = client(k.r, k.queue)
+    let x = k.seed * 104729 + k.queue + 1
+    let missing: u64 = 0
+    let version: u64 = 0
+    // For each slot: the block and version that it writes, or what a flush has to cover.
+    let blocks = Vec.filled<u64>(SLOTS, 0)
+    let versions = Vec.filled<u64>(SLOTS, 0)
+    let owed: Vec<Vec<u64>> = Vec.filled(SLOTS, [])
+    let free: Vec<u64> = [s for s in 0..SLOTS]
+    let left: u64 = 400
+    while left > 0 || free.len() < SLOTS {
+        while left > 0 && (try free.pop()).ok() is .Some(slot) {
+            left -= 1
+            if scramble(mut x) % 4 == 0 {
+                owed[slot] = k.answered.with_mutex { mut a => a.clone() }
+                c.send(slot, SYNC, 0, 0)?
+                continue
+            }
+            // Never two writes to one block at once, as Linux does not do that either.
+            version += 1
+            blocks[slot] = slot * 8 + scramble(mut x) % 4 * 2 + k.queue
+            versions[slot] = version
+            owed[slot] = []
+            c.ram.store64(data_of(k.queue, slot), version)?
+            c.send(slot, WRITE, blocks[slot] * 8, 4096)?
+        }
+        ring(k.r, k.queue)
+        let (slot, verdict) = c.answer()?
+        if verdict != DONE { missing += 1000 }
+        if owed[slot].len() > 0 {
+            let safe = k.store.with_mutex { mut s => s.safe.clone() }
+            for i in 0..64 { if safe[i] < owed[slot][i] { missing += 1 } }
+        } else { k.answered.with_mutex { mut a => a[blocks[slot]] = versions[slot] } }
+        free.push(slot)
+    }
+    missing
+}
+
+priv fn write_beside(move k: Known) -> u64 needs { Mac, Memory, Lines, std.sys.Stdio } {
+    let missing = provide { Images.Pretended(k.store.share()) } { write_and_flush(k) ?? 1_000_000 }
+    let Known { answered, store, r, queue, seed } = move k
+    Shared.release_mutex(move answered)
+    Shared.release_mutex(move store)
+    Rig.leave(move r)
+    missing
+}
+
+test "block: a flush covers every write that was answered before it, on both queues" (seed: u64) {
+    let store = some_store(20_000)
+    let answered = Shared.new_mutex(Vec.filled<u64>(64, 0))
+    let missing: Vec<u64> = []
+    provide { Memory, Mac, Lines.Loose, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        rig(no_disk(), store) { r =>
+            let threads: Vec<std.sys.Thread<u64>> = Vec.new_linear<std.sys.Thread<u64>>()
+            for queue in 0..2 {
+                let k = Known { answered: answered.share(), store: store.share(), r: Rig { v: r.v.share(), b: r.b.share() }, queue, seed }
+                match move std.sys.Thread.spawn(move k, { move k => write_beside(move k) }) {
+                    .Ok(t) => threads.push_linear(move t),
+                    .Err(e) => {
+                        let std.sys.Thread.SpawnError { arg, error } = move e
+                        missing.push(write_beside(move arg))
+                    },
+                }
+            }
+            Vec.drain_with(move threads) { move t => missing.push(std.sys.Thread.join(move t)) }
+        }
+    }
+    let written = store.with_mutex { mut s => s.calls }
+    Shared.release_mutex(move answered)
+    Shared.release_mutex(move store)
+    assert missing == [0u64, 0]
+    assert written > 500
+}
+
+test "block: what the Mac cannot do is an error, and after a failed flush none counts" {
+    let store = some_store(0)
+    let said: Vec<u8> = []
+    provide { Memory, Mac, Images.Pretended(store.share()), Lines.Loose, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        rig(no_disk(), store) { r =>
+            let c = client(r, 0)
+            for broken in [false, true, false] {
+                store.with_mutex { mut s => s.broken = broken }
+                for (kind, n) in [(READ, 4096u64), (WRITE, 4096), (SYNC, 0)] { said.push(c.ask(r, kind, 0, n) ?? 9) }
+                for kind in [GIVE_BACK, ZERO] { said.push(clear(mut c, r, kind, [(0, 8, 0)]) ?? 9) }
+            }
+        }
+    }
+    Shared.release_mutex(move store)
+    assert said[0..5] == [DONE, DONE, DONE, DONE, DONE]
+    assert said[5..10] == [FAILED, FAILED, FAILED, FAILED, FAILED]
+    assert said[10..15] == [DONE, DONE, FAILED, DONE, DONE]
+}
+
+test "block: after a reset nobody touches what the guest had lent" {
+    let store = some_store(20_000_000)
+    let during: u64 = 0
+    let after: u64 = 9
+    let data: Vec<u8> = []
+    let works: u8 = 9
+    provide { Memory, Mac, Images.Pretended(store.share()), Lines.Loose, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        rig(no_disk(), store) { r =>
+            try {
+                let c = client(r, 0)
+                for slot in 0..SLOTS { c.send(slot, READ, 0, 4096)? }
+                ring(r, 0)
+                while during == 0 { during = store.with_mutex { mut s => s.inside } }
+                let _ = set(r, 0x70, 0)
+                after = store.with_mutex { mut s => s.inside }
+                for slot in 0..SLOTS { c.ram.write(data_of(0, slot), Vec.filled<u8>(4096, 0x11))? }
+                rest_for(60_000_000)
+                for slot in 0..SLOTS {
+                    let part: [u8; 1] = [0]
+                    c.ram.read(data_of(0, slot), mut part)?
+                    data.push(part[0])
+                }
+                // And a new start works, with nothing left of the old one.
+                for q in 0..2 { for at in [0x1002u64, 0x2002] { c.ram.store16(area(q) + at, 0)? } }
+                start(r)
+                let again = client(r, 0)
+                works = again.ask(r, READ, 0, 4096)?
+            } catch { Broken { .. } => {} }
+        }
+    }
+    Shared.release_mutex(move store)
+    assert during > 0 && after == 0
+    assert data == Vec.filled<u8>(SLOTS, 0x11)
+    assert works == DONE
+}
+
+test "block: a guest cannot have more requests under way than its queue has places" {
+    let store = some_store(50_000_000)
+    let calls: u64 = 0
+    let status: u64 = 0
+    provide { Memory, Mac, Images.Pretended(store.share()), Lines.Loose, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        rig(no_disk(), store) { r =>
+            try {
+                let c = client(r, 0)
+                // The same request over and over, without waiting for an answer.
+                for _ in 0..2000 {
+                    c.send(0, READ, 0, 4096)?
+                    ring(r, 0)
+                }
+                status = Shared.with(r.v) { v => v.read(0x70, 4) }
+                let _ = set(r, 0x70, 0)
+                calls = store.with_mutex { mut s => s.calls }
+            } catch { Broken { .. } => {} }
+        }
+    }
+    Shared.release_mutex(move store)
+    // It has to reset the device, and no more than one queue was full.
+    assert status & 64 != 0
+    assert calls > 0 && calls <= 256
+}
+
+priv fn check_hostile(r: Rig, seed: u64) needs { Images, Mac, Memory, Lines, std.sys.Stdio } fails { Broken } {
+    let x = seed.wrapping_mul(6_364_136_223_846_793_005) | 1
+    let c = client(r, 0)
+    for i in 0..3000 {
+        let queue = scramble(mut x) % 2
+        c.queue = queue
+        let kind = match x % 8 { 0 => READ, 1 => WRITE, 2 => SYNC, 3 => GIVE_BACK, 4 => ZERO, 5 => NAME, _ => (x >> 8).to_u32() }
+        c.send((x >> 16) % SLOTS, kind, if x % 3 == 0 { x } else { (x >> 20) % 40 }, (x >> 30) % 9 * 512)?
+        if x % 5 == 0 { c.ram.store32(area(queue) + (x >> 34) % 0x4000 & ~3, x.to_u32())? }
+        ring(r, queue)
+        if i % 40 == 39 {
+            let _ = set(r, 0x70, 0)
+            for q in 0..2 { for at in [0x1000u64, 0x2000] { c.ram.store32(area(q) + at, 0)? } }
+            c.sent = 0
+            start(r)
+        }
+    }
+    // After a reset it is as good as new.
+    let _ = set(r, 0x70, 0)
+    for q in 0..2 { for at in [0x1000u64, 0x2000] { c.ram.store32(area(q) + at, 0)? } }
+    start(r)
+    let last = client(r, 1)
+    assert last.ask(r, READ, 0, 512)? == DONE
+}
+
+test "block: any request, any bytes in the queues, and resets in the middle" (seed: u64) {
+    provide { Memory, Mac, Images.Mac, Lines.Loose, std.sys.Threads.Live, std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("disk")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let size: u64 = 0
+        provide { std.sys.Stdio.Null } {
+            let done = false
+            real_rig(some_disk(folder.path())?) { r => done = (try check_hostile(r, seed)) is .Ok(_) }
+            assert done
+        }
+        size = std.sys.Fs.read("${folder.path()}/disk")?.len()
+        // Nothing was written behind its end.
+        assert size == SECTORS * 512
+    }
+}
