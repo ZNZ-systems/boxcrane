@@ -9,6 +9,7 @@ import pty
 import resource
 import re
 import select
+import shutil
 import signal
 import socket
 import statistics
@@ -36,6 +37,12 @@ class Handler(socketserver.StreamRequestHandler):
                 self.wfile.write(b"x")
 socketserver.ThreadingTCPServer(("127.0.0.1", 8889), Handler).serve_forever()
 """
+
+# Puts the new file in place as soon as its input ends, sooner than `cat && mv` can.
+SWAP = """import os
+with open("part", "wb") as f:
+    while data := os.read(0, 9999): f.write(data); f.flush()
+os.rename("part", "all")"""
 
 
 class Workspace(unittest.TestCase):
@@ -175,6 +182,27 @@ class Workspace(unittest.TestCase):
             m("stop", "copy")
             m("rm", "copy", "--yes")
         self.assertLess(min(waits), 15, waits)
+
+    def test_bx_is_boxcrane(self):
+        """`bx` is a second name of the program. Also through links, and in messages of boxcrane-vm."""
+        folder = self.home / "a folder"
+        folder.mkdir()
+        for file in ("boxcrane", "boxcrane-vm", "libboxcrane.dylib"):
+            shutil.copy2(BOX.with_name(file), folder)
+        os.link(folder / "boxcrane", folder / "bx")
+        (self.home / "bin").mkdir()
+        for name, to in ("bx", "bx"), ("crate", "bx"), ("boxcrane", "boxcrane"):
+            (self.home / "bin" / name).symlink_to(folder / to)
+        machine = self.home / "Library/Application Support/boxcrane/machines/dev"
+        machine.mkdir(parents=True)
+        (machine / "root.img").touch()
+        for name, words, called in ("bx", [], "bx"), ("crate", [], "bx"), ("boxcrane", ["machine"], "boxcrane machine"):
+            def says(*args):
+                p = subprocess.run([self.home / "bin" / name, *words, *args], capture_output=True, env=self.env, timeout=10)
+                return p.returncode, (p.stdout + p.stderr).decode()
+            self.assertTrue(says("--help")[1].startswith(f"Usage: {called} "))
+            self.assertEqual(says("strat", "dev"), (2, f'boxcrane: unknown command "strat"\nDid you mean: {called} start\n'))
+            self.assertEqual(says("exec", "dev", "--", "true"), (125, f"engine: dev is stopped. Run {called} start dev\n"))
 
     def test_agent_roundtrip(self):
         m = self.machine
@@ -758,12 +786,6 @@ except ChildProcessError: print("no child")"""
     def test_input_that_breaks_off(self):
         """A command never takes the part of its input that has arrived for all of it."""
         self.machine("start", "dev", "--cpus", "2", "--memory", "512")
-        # Puts the new file in place as soon as its input ends, sooner than `cat && mv` can.
-        swap = """import os
-with open("part", "wb") as f:
-    while data := os.read(0, 9999): f.write(data); f.flush()
-os.rename("part", "all")"""
-
         def call(stdin, *words):
             p = subprocess.Popen([BOX, "machine", "exec", "dev", "--", *words], env=self.env, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             for clean in (p.stdout.close, p.stderr.close, p.wait, p.kill):
@@ -776,17 +798,20 @@ os.rename("part", "all")"""
         def until(test):
             self.guest("sh", "-c", f"for i in $(seq 400); do {test} && exit; sleep .01; done; exit 1")
 
-        with self.subTest("a directory: nothing runs"):
+        with self.subTest("a directory, a socket without a connection: nothing runs"):
             folder = os.open("/", os.O_RDONLY)
             self.addCleanup(os.close, folder)
             self.assertEqual(result(call(folder, "touch", "ran")), (b"", b"boxcrane: cannot read the input: Is a directory\n", 125))
+            for lonely in (socket.socket(), socket.create_server(("127.0.0.1", 0))):
+                with lonely:
+                    self.assertEqual(result(call(lonely, "touch", "ran")), (b"", b"boxcrane: cannot read the input: Socket is not connected\n", 125))
             self.guest("test", "!", "-e", "ran")
 
         with self.subTest("a connection that is reset"):
             with socket.create_server(("127.0.0.1", 0)) as server, socket.create_connection(server.getsockname()) as far:
                 near, _ = server.accept()
                 with near:
-                    p = call(near, "python3", "-c", swap)
+                    p = call(near, "python3", "-c", SWAP)
                 far.sendall(b"half")
                 until("test -s part")
                 far.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
@@ -794,7 +819,7 @@ os.rename("part", "all")"""
             self.guest("sh", "-c", "sleep .2; rm part; test ! -e all")
 
         with self.subTest("a client that is killed"):
-            for words in (("python3", "-c", swap), ("sudo", "python3", "-c", swap), ("sh", "-c", "cat >part && mv part all")) * 5:
+            for words in (("python3", "-c", SWAP), ("sudo", "python3", "-c", SWAP), ("sh", "-c", "cat >part && mv part all")) * 5:
                 line, writer = os.pipe()
                 p = call(line, *words)
                 os.close(line)
@@ -804,6 +829,27 @@ os.rename("part", "all")"""
                 p.wait()
                 os.close(writer)
                 self.guest("sh", "-c", "sleep .2; sudo rm part; test ! -e all")
+
+        with self.subTest("every message of a datagram socket arrives"):
+            near, far = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+            with near, far:
+                for text in (b"one ", b"two ", b""):  # an empty one is the end
+                    far.send(text)
+                self.assertEqual(result(call(near, "cat")), (b"one two ", b"", 0))
+
+        with self.subTest("a named pipe ends with its last writer, however late that comes"):
+            fifo = self.home / "fifo"
+            os.mkfifo(fifo)
+            reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)  # or this would wait for the writer
+            p = call(reader, "cat")
+            os.close(reader)
+            time.sleep(.3)
+            # Fails if nobody reads the pipe any more, where a normal open would wait for ever.
+            with open(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK), "wb", buffering=0) as writer:
+                for text in (b"one ", b"two "):
+                    time.sleep(.3)
+                    writer.write(text)
+            self.assertEqual(result(p), (b"one two ", b"", 0))
 
         with self.subTest("what ignores SIGTERM ends with its input, long before SIGKILL"):
             for sudo in ((), ("sudo",)):
@@ -990,6 +1036,27 @@ while True:
             self.assertLess(time.monotonic() - began, 3)
         m("start", "dev")
         self.assertEqual(self.guest("sudo", "cat", "/root/polite"), b"bye\n")
+
+    def test_stop_during_uploads(self):
+        """It ends one process after the other. No command may take the end of the first for that of its input."""
+        m = self.machine
+        m("start", "dev", "--cpus", "4", "--memory", "1024")
+        uploads = []
+        for i in range(40):  # half of them below sudo, and half of each kind ignore SIGTERM
+            swap = "import signal; signal.signal(15, signal.SIG_IGN)\n" * (i // 2 % 2) + SWAP
+            p = subprocess.Popen([BOX, "machine", "exec", "dev", "--", *["sudo"][:i % 2], "sh", "-c", 'mkdir "$0"; cd "$0"; exec python3 -c "$1"', f"up{i}", swap],
+                                 env=self.env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for clean in (p.stdin.close, p.wait, p.kill):
+                self.addCleanup(clean)
+            p.stdin.write(b"half")
+            p.stdin.flush()
+            uploads.append(p)
+        self.guest("sh", "-c", "for i in $(seq 900); do test $(find up* -name part -size +0 | wc -l) = 40 && exit; sleep .01; done; exit 1")
+        m("stop", "dev")
+        for p in uploads:
+            self.assertEqual(p.wait(timeout=10), 255)
+        m("start", "dev")
+        self.assertEqual(self.guest("sh", "-c", "ls -d up*/all up*/part 2>/dev/null | cut -d/ -f2 | sort | uniq -c").split(), [b"40", b"part"])
 
     def test_stop_near_end_of_start(self):
         """The start then cannot log in. It must not take that for a broken workspace and kill it."""

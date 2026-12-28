@@ -7,6 +7,7 @@ import hashlib
 import os
 import re
 from pathlib import Path
+import platform
 import pty
 import select
 import signal
@@ -572,6 +573,66 @@ class Linux(unittest.TestCase):
                 after = saved.stat()
                 self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
                 self.assertEqual(self.vm("--name", "lab", "--", "sh", "-c", "cat /root/state; ls /root").stdout, b"old\nstate\n")
+
+    @unittest.skipIf(int(platform.mac_ver()[0].split(".")[0]) < 27, "macOS 27 lets a program see the memory of its VM")
+    def test_publish_through_memory(self):
+        self.streams_through_memory(0)
+
+    @unittest.skipIf(int(platform.mac_ver()[0].split(".")[0]) < 27, "macOS 27 lets a program see the memory of its VM")
+    def test_publish_through_memory_spares_huge_pages(self):
+        # What the user sets aside for a program of their own stays free.
+        self.streams_through_memory(3)
+
+    def streams_through_memory(self, aside):
+        # Long streams leave the VM socket for a huge page that Linux lends, see wire/ring.blood.
+        # If that fails they stay where they are, only slower, so nothing else would notice.
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            port = reserved.getsockname()[1]
+        pages = "/sys/kernel/mm/hugepages/hugepages-2048kB/"
+        p = self.start("--publish", f"{port}:8000", "--", "sh", "-c",
+                       f"echo 'read what; [ $what = echo ] && exec cat; cat {pages}nr_hugepages {pages}nr_overcommit_hugepages {pages}free_hugepages' >/tmp/s; "
+                       f"echo {aside} >{pages}nr_hugepages; "
+                       "nc -lk -p 8000 -e /bin/sh /tmp/s & "
+                       "until grep -q ':1F40 ' /proc/net/tcp*; do sleep .02; done; echo ready; wait",
+                       stdout=subprocess.PIPE)
+        self.assertEqual(p.stdout.readline(), b"ready\n")
+
+        def state(lent):
+            return b"%d\n0\n%d\n" % (aside + lent, aside)
+
+        def lent():
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s, s.makefile("rb") as answer:
+                s.sendall(b"pages\n")
+                return answer.read()
+
+        def echo(size, close_first):
+            data = os.urandom(1 << 20) * (size >> 20) + os.urandom(size & 0xFFFFF)
+            with socket.create_connection(("127.0.0.1", port), timeout=20) as s:
+                def send():
+                    s.sendall(b"echo\n" + data)
+                    if close_first:
+                        s.shutdown(socket.SHUT_WR)
+                sender = threading.Thread(target=send)
+                sender.start()
+                got = bytearray()
+                while len(got) < size:
+                    got += s.recv(1 << 20) or self.fail(f"the stream ended after {len(got)} of {size} bytes")
+                sender.join()
+                self.assertTrue(got == data, "the data changed on the way")
+                if close_first:
+                    self.assertEqual(s.recv(1), b"")
+
+        echo(1000, True)
+        # Linux must not offer such pages to anybody else, so the limit is back at 0.
+        self.assertEqual(lent(), state(0))
+        echo(50_000_003, True)
+        self.assertEqual(lent(), state(1))
+        # One stream after another uses the same page.
+        echo(20_000_001, False)
+        echo(20_000_001, True)
+        # Two if the end of one was still under way.
+        self.assertIn(lent(), (state(1), state(2)))
 
     def test_publish_resilience(self):
         with socket.socket() as reserved:

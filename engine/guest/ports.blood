@@ -4,10 +4,12 @@ namespace guest
 /// one worker per VM socket on demand, and each worker reuses its VM socket
 /// across sequential guest loopback connections. The Mac may call before the server
 /// listens. If `sign` names a file, calls wait until the server has made it.
-pub fn publish(listener: i32, port: u16, control: i32, credit: i32, sign: str) needs { Linux, Pty, std.sys.Fs, std.sys.ProcSys, wire.Sockets } fails { Broken } {
+pub fn publish(listener: i32, port: u16, control: i32, credit: i32, sign: str) needs { std.Unsafe, Linux, Pty, std.sys.Fs, std.sys.ProcSys, std.sys.Clock, wire.Sockets } fails { Broken } {
     defer { let _ = Pty.close(listener) }
     open_loopback()
     let addr: [u8; 16] = [2, 0, (port >> 8).to_u8(), (port & 255).to_u8(), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    // Before the fork, because this process has to keep it, see slots.blood.
+    let slots = slot_file()
     let child = Linux.fork_child()
     must(child, "starting port forwarder")?
     if child != 0 { return }
@@ -27,7 +29,7 @@ pub fn publish(listener: i32, port: u16, control: i32, credit: i32, sign: str) n
         let worker = if from_mac(peer) { Linux.fork_child() } else { -1 }
         if worker == 0 {
             let _ = Pty.close(listener)
-            serve_peer(peer, addr)
+            serve_peer(peer, addr, slots)
             Pty.exit(0)
         }
         let _ = Pty.close(peer)
@@ -82,11 +84,13 @@ priv fn open_loopback() needs { Linux, Pty } {
     let _ = Pty.close(netlink)
 }
 
-priv fn serve_peer(peer: i32, addr: [u8; 16]) needs { Linux, Pty, std.sys.Fs, std.sys.ProcSys, wire.Sockets } {
+priv fn serve_peer(peer: i32, addr: [u8; 16], slots: i32) needs { std.Unsafe, Linux, Pty, std.sys.Fs, std.sys.ProcSys, std.sys.Clock, wire.Sockets } {
     defer { let _ = Pty.close(peer) }
     loop {
-        let size = wire.started(peer)
+        let said = wire.started(peer)
+        let size = said & ~wire.RINGS
         let tcp: i32 = -1
+        if said != size && size != wire.WIDE && size != wire.PORT { break }
         if size == wire.HELLO {
             if wire.start(peer, size) { continue } else { break }
         } else if size == wire.STOP {
@@ -103,8 +107,34 @@ priv fn serve_peer(peer: i32, addr: [u8; 16]) needs { Linux, Pty, std.sys.Fs, st
         } else if size == wire.PLAIN || size == wire.WIDE {
             tcp = dial(2, addr, 16)
         } else { break }
-        if !wire.start(peer, if tcp < 0 { wire.REFUSED } else { size }) { if tcp >= 0 { let _ = Pty.close(tcp) }; break }
-        if tcp >= 0 && !wire.relay(tcp, peer, size) { break }
+        if !wire.start(peer, if tcp < 0 { wire.REFUSED } else { said }) { if tcp >= 0 { let _ = Pty.close(tcp) }; break }
+        if tcp >= 0 && !carry(tcp, peer, said, slots) { break }
+    }
+}
+
+/// wire.relay(), and lends the Mac a slot when it asks for one.
+priv fn carry(tcp: i32, peer: i32, size: u8, slots: i32) -> bool needs { std.Unsafe, Linux, Pty, std.sys.Fs, std.sys.Clock, wire.Sockets } {
+    let .Some(stream) = wire.open(tcp, peer, size) else { return false }
+    let lent: Option<Lent> = .None
+    loop {
+        let fine = match wire.go_on(mut stream) {
+            .Asked(slot) => {
+                lent = take_slot(slots, slot)
+                if lent is .Some(l) { wire.lend(mut stream, l.at, l.page, patience(slot), l.load, cpus() / 2) } else { wire.stay(mut stream) }
+            },
+            .Done => {
+                if lent is .Some(l) { give_slot(slots, l) }
+                lent = .None
+                wire.left(mut stream)
+            },
+            .Ended(drained) => {
+                // If it broke off, this process ends now, and its lock with it.
+                wire.close(mut stream)
+                return drained
+            },
+            _ => false,
+        }
+        if !fine { wire.close(mut stream); return false }
     }
 }
 
