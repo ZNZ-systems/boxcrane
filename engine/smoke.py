@@ -17,6 +17,7 @@ import socket
 import statistics
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import threading
@@ -81,12 +82,88 @@ def read_slowly(command, stream, **kw):
         return p.wait(timeout=10), data
 
 
+# In the environment of all that this run starts, so that end_rest() finds it.
+MARK = {"TEST_RUN": str(os.getpid())}
+
+
+class End:
+    told = 0  # the first signal
+    in_test = False
+
+
+# A signal waits until these are done. In between nobody else knows what they have just made.
+WHOLE = [subprocess.Popen.__init__.__code__, tempfile.TemporaryDirectory.__init__.__code__]
+
+
+def told_to_end(number, frame):
+    """SIGTERM and Ctrl-C interrupt a test once. They never interrupt a clean-up."""
+    End.told = End.told or number
+    if not End.in_test:
+        return
+    while frame:
+        if frame.f_code in WHOLE:
+            threading.Timer(.01, os.kill, (os.getpid(), number)).start()
+            return
+        frame = frame.f_back
+    End.in_test = False
+    raise KeyboardInterrupt
+
+
+class Case(unittest.TestCase):
+    """After SIGTERM or Ctrl-C the clean-ups of the test still run, but no further test."""
+
+    def run(self, result=None):
+        if not End.told:
+            super().run(result)
+        if End.told:
+            result.stop()
+
+    def _callTestMethod(self, method):
+        self.env.update(MARK)
+        try:
+            try:
+                End.in_test = True
+                if End.told:
+                    raise KeyboardInterrupt
+                method()
+            finally:
+                End.in_test = False
+        except KeyboardInterrupt as e:
+            # unittest would skip the clean-ups. Any other exception would only end a subtest.
+            raise RuntimeError(f"ended by {signal.Signals(End.told).name}") from e
+
+
+def main():
+    signal.signal(signal.SIGTERM, told_to_end)
+    if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:  # as in the background of a script
+        signal.signal(signal.SIGINT, told_to_end)
+    result = unittest.main(verbosity=2, exit=False).result
+    sys.exit(128 + End.told if End.told else not result.wasSuccessful())
+
+
+def end_rest():
+    """After a signal, ends what the other clean-ups could not. If it cuts off a start, the VM goes
+    on without it, and `machine stop` does not reach a Linux that still boots."""
+    begin = time.monotonic()
+    while End.told and (seconds := time.monotonic() - begin) < 10:
+        rows = subprocess.run(["/bin/ps", "-Eaxww", "-o", "pid=,command="], capture_output=True, text=True, errors="replace", start_new_session=True).stdout
+        pids = [int(row.split()[0]) for row in rows.splitlines() if "TEST_RUN=" + MARK["TEST_RUN"] in row.split()]
+        if not pids:
+            return
+        for pid in pids:
+            with contextlib.suppress(OSError):
+                # A VM with a network may need some seconds, or macOS keeps its interface.
+                os.kill(pid, signal.SIGTERM if seconds < 6 else signal.SIGKILL)
+        time.sleep(.05)
+
+
 HANGS = 20  # seconds. A disk image is normally there after one or two.
 
 
 def hdiutil(*args, limit=5):
     """Calls hdiutil. If that hangs, it ends hdiutil's own processes, and nothing else."""
-    with subprocess.Popen(["/usr/bin/hdiutil", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as p:
+    # A signal to all of us must not end hdiutil alone. Its helpers would go on, and nobody would find them.
+    with subprocess.Popen(["/usr/bin/hdiutil", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True) as p:
         try:
             out = p.communicate(timeout=limit)[0]
         except BaseException:
@@ -131,8 +208,6 @@ def full_disk(size="2m", kind="HFS+", place=None):
 
     Now and then macOS hangs while it makes such a disk, and then nobody on this Mac gets
     another one. So there is a time limit and a second try, and the disk always goes away."""
-    # Otherwise SIGTERM would end Python without the `finally`. Now it is an exception, as Ctrl-C is.
-    before = signal.signal(signal.SIGTERM, signal.default_int_handler)
     with tempfile.TemporaryDirectory(dir=place) as folder:
         disk, images = folder + "/disk", (folder + "/first.dmg", folder + "/second.dmg")
         os.mkdir(disk)
@@ -149,7 +224,6 @@ def full_disk(size="2m", kind="HFS+", place=None):
         finally:
             for image in images:
                 drop_image(image)
-            signal.signal(signal.SIGTERM, before)
 
 
 def copy_disk(image, to):
@@ -233,7 +307,7 @@ class MortalMac:
         self.ram = Path("/Volumes", self.name)
 
     def tool(self, *args):
-        return subprocess.run(args, check=True, capture_output=True, text=True, timeout=60).stdout
+        return subprocess.run(args, check=True, capture_output=True, text=True, timeout=60, start_new_session=True).stdout
 
     def attach(self, *args):
         self.devices.append(self.tool("/usr/bin/hdiutil", "attach", *args).split()[0])
@@ -278,6 +352,9 @@ class MortalMac:
                 self.detach(device)
 
 
+WHOLE.append(MortalMac.attach.__code__)
+
+
 def send_buffers(pid):
     """The sizes that macOS gives the send buffers of a process's Unix stream sockets."""
     lib, fds, info = ctypes.CDLL(None), (ctypes.c_int32 * 2048)(), ctypes.create_string_buffer(792)
@@ -291,10 +368,11 @@ def send_buffers(pid):
     return sizes
 
 
-class Linux(unittest.TestCase):
+class Linux(Case):
     def setUp(self):
         home = tempfile.TemporaryDirectory()
         self.addCleanup(home.cleanup)
+        self.addCleanup(end_rest)
         self.home = Path(home.name)
         # No Apple container, Docker, or other helper can be found via PATH.
         self.env = {"HOME": home.name, "PATH": "/nonexistent"}
@@ -1174,4 +1252,4 @@ class Linux(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    main()

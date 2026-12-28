@@ -12,6 +12,7 @@ import re
 import select
 import shutil
 import signal
+import smoke
 import socket
 import statistics
 import struct
@@ -46,19 +47,20 @@ with open("part", "wb") as f:
 os.rename("part", "all")"""
 
 
-class Workspace(unittest.TestCase):
+class Workspace(smoke.Case):
     def setUp(self):
         # In the usual place the path would be too long for the socket of a workspace. Then
         # `boxcrane` cannot call it and leaves everything to boxcrane-vm.
         temp = tempfile.TemporaryDirectory(prefix="agent test ", dir="/tmp")
         self.addCleanup(temp.cleanup)
+        self.addCleanup(smoke.end_rest)
         self.home = Path(temp.name)
         self.env = {"HOME": temp.name, "PATH": "/usr/bin:/bin", "TERM": "xterm-256color"}
         self.addCleanup(self.shutdown)
 
-    def machine(self, *args, data=None, code=0):
+    def machine(self, *args, data=None, code=0, timeout=90, **kw):
         p = subprocess.run([BOX, "machine", *args], input=data, capture_output=True,
-                           env=self.env, timeout=90)
+                           env=self.env, timeout=timeout, **kw)
         if code is None:
             self.assertNotEqual(p.returncode, 0, p.stdout)
         else:
@@ -69,10 +71,12 @@ class Workspace(unittest.TestCase):
         return self.machine("exec", name, "--", *args, **kw)
 
     def shutdown(self):
-        for line in self.machine("list").decode().splitlines():
+        # A signal to all of us must not end the stop. After one there is little time, see end_rest().
+        own = {"start_new_session": True, "timeout": 5 if smoke.End.told else 90}
+        for line in self.machine("list", **own).decode().splitlines():
             name, state, *_ = line.split()
             if state == "running":
-                self.machine("stop", name)
+                self.machine("stop", name, **own)
 
     def test_lifecycle(self):
         m = self.machine
@@ -1772,12 +1776,13 @@ except OSError as e: print(e.strerror)"""
             return p.returncode, p.stderr
 
         with full_disk("4g", "APFS", "/tmp") as disk:
-            home, self.env["HOME"] = self.env["HOME"], disk
             image = Path(disk, "Library/Application Support/boxcrane/machines/dev/root.img")
             image.parent.mkdir(parents=True)
             copy_disk(BOX.with_name("ubuntu.img"), image)
             fill_up(disk, 1500 << 20)
+            home = self.env["HOME"]
             try:
+                self.env["HOME"] = disk
                 code, said = bx("start", "dev", "--cpus", "2", "--memory", "1024")
                 self.assertEqual(code, 0, said)
                 self.assertRegex(said, r"boxcrane: This Mac has only 15\d\d MB of free disk space")
@@ -1833,8 +1838,11 @@ except OSError as e: print(e.strerror)"""
                 self.assertIn("dev has stopped, but data is lost. " + lost, said)
                 self.assertIn(f"See {log}", said)
             finally:
-                self.shutdown()
-                self.env["HOME"] = home
+                # Otherwise the clean-up would make this folder again, after its disk is gone.
+                try:
+                    self.shutdown()
+                finally:
+                    self.env["HOME"] = home
 
     def test_limits_for_large_projects(self):
         self.machine("start", "dev", "--cpus", "2", "--memory", "1024", "--docker")
@@ -2099,4 +2107,4 @@ print(json.dumps([[run("none"), run("bridge")] for _ in range(6)]))
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    smoke.main()
