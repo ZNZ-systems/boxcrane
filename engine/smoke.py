@@ -906,6 +906,38 @@ class Linux(unittest.TestCase):
         self.assertEqual(p.wait(timeout=6), 0)
         self.assertEqual(p.stdout.read(), b"fine\n")
 
+    @unittest.skipUnless(os.environ.get("TEST_NET"), "needs a network interface of macOS")
+    def test_signals_with_network(self):
+        # Our own program first gives macOS its interface back, which takes a moment. It still ends by the
+        # signal, and leaves alone what whoever started it wants to be ignored, as nohup does.
+        def orphans():
+            text = subprocess.check_output(["/sbin/ifconfig", "-a"], text=True)
+            return {b.split(":")[0] for b in re.split(r"\n(?=\S)", text) if b.startswith("vmenet") and "status: inactive" in b}
+
+        before = orphans()
+        for number, ready in ((signal.SIGTERM, True), (signal.SIGINT, True), (signal.SIGHUP, True), (signal.SIGTERM, False)):
+            if APPLE and not ready:
+                continue  # Then macOS keeps the interface for ever, see linger().
+            p = self.start("--net", "--memory", "256", "--", "sh", "-c", "echo ready; sleep 60", stdout=subprocess.PIPE,
+                           preexec_fn=lambda: [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGINT, signal.SIGHUP)])
+            if ready:
+                self.assertEqual(p.stdout.readline(), b"ready\n")
+            else:
+                time.sleep(.04)  # macOS is still making the interface.
+            t0 = time.monotonic()
+            p.send_signal(number)
+            self.assertEqual(p.wait(timeout=5), -number)
+            self.assertLess(time.monotonic() - t0, 1)
+
+        p = self.start("--net", "--memory", "256", "--", "sh", "-c", "echo ready; sleep .5; echo still here", stdout=subprocess.PIPE,
+                       preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+        self.assertEqual(p.stdout.readline(), b"ready\n")
+        p.send_signal(signal.SIGHUP)
+        self.assertEqual(p.stdout.read(), b"still here\n")
+        self.assertEqual(p.wait(timeout=5), 0)
+        time.sleep(.5)
+        self.assertEqual(orphans() - before, set())
+
     @unittest.skipUnless(os.environ.get("TEST_NET"), "set TEST_NET=1 to contact Alpine")
     def test_packages(self):
         self.vm("--name", "dev", "--net", "--", "apk", "add", "--no-cache", "jq")
