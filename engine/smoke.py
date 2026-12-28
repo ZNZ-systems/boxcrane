@@ -667,11 +667,21 @@ class Linux(unittest.TestCase):
             self.assertEqual(hashlib.sha256(got).hexdigest(), expected)
 
         # 16 simultaneous connections (8 idle keepalive + 8 active) must not deadlock.
-        idles = [socket.create_connection(("127.0.0.1", port), timeout=5) for _ in range(8)]
+        # nc takes one caller at a time and has a short queue. When that is full, Linux drops callers,
+        # who hear so a second later. So each one waits until nc has taken it. Then all send at once.
+        def dial():
+            s = socket.create_connection(("127.0.0.1", port), timeout=10)
+            s.sendall(b"?")
+            self.assertEqual(s.recv(1), b"?")
+            return s
+
+        idles = [dial() for _ in range(8)]
         try:
+            actives = [dial() for _ in range(8)]
+
             def active_echo(i):
                 data = bytes([i + 1]) * 131072
-                with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+                with actives[i] as s:
                     got = bytearray()
                     def rd():
                         while True:
