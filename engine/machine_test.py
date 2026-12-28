@@ -76,7 +76,7 @@ class Workspace(unittest.TestCase):
         if APPLE:
             self.assertIn("PIPE 262144\n", log, "libboxcrane.dylib is not in effect")
         else:
-            self.assertIn("PIPE 1048576\n", log, "Apple's framework runs this workspace")
+            self.assertIn("PIPE 524288\n", log, "Apple's framework runs this workspace")
             self.assertNotIn("Apple's framework", log)
         m("rm", "dev", "--yes", code=125)
         self.assertEqual(self.guest("id", "-un"), b"agent\n")
