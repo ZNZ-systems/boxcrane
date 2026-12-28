@@ -1058,6 +1058,19 @@ while True:
         m("start", "dev")
         self.assertEqual(self.guest("sh", "-c", "ls -d up*/all up*/part 2>/dev/null | cut -d/ -f2 | sort | uniq -c").split(), [b"40", b"part"])
 
+    def test_stop_finds_the_orphans(self):
+        """A process whose parent ends while the stop looks at them all is still there."""
+        self.machine("start", "dev", "--cpus", "1", "--memory", "512")
+        script = (BOX.parent / "ubuntu-start").read_text()
+        others = script[script.index("others() {"):].split("\n}\n")[0] + "\n}\n"
+        # The server 9050 was still there when its child 9040 was read, and then it was gone. 9041 is
+        # a child of the first process, and 3 one of the kernel.
+        look = """set -euo pipefail; cd "$(mktemp -d)"
+            for line in "1 init 0" "2 kthreadd 0" "3 kworker 2" "$PPID tini 1" "$$ bash $PPID" "9040 boxcrane-exec 9050" "9042 python3 9040" "9041 init 1"; do
+                read -r pid name parent <<<"$line"; mkdir -p "proc/$pid"; echo "$pid ($name) S $parent 0 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 0" >"proc/$pid/stat"
+            done\n""" + others.replace("/proc/", "proc/") + 'others; echo "${found[@]} busy=$busy"'
+        self.assertEqual(self.guest("bash", "-c", look), b"9042 9040 busy=1\n")
+
     def test_stop_near_end_of_start(self):
         """The start then cannot log in. It must not take that for a broken workspace and kill it."""
         m = self.machine
