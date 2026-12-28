@@ -395,3 +395,427 @@ a VM program that maps the kernel's file has fewer pages to copy.
  
  /*
   * When building with LTO, there is an increased risk of the compiler
+
+arm64: let a CPU look for work for a moment before it sleeps
+
+To wake a CPU that sleeps, Linux sends it an interrupt, and the CPU that sends it has to
+leave the guest for that. In git+pnpm the main thread spent 10% of its time there. A CPU
+that is still looking only needs a flag in memory. Linux has this for VMs on x86
+(cpuidle-haltpoll). This is the posted series "arm64: support poll_idle()", v10, without
+its new way to wait and without its parts for x86 and ACPI. Ours is always on.
+
+--- a/arch/arm64/Kconfig
++++ b/arch/arm64/Kconfig
+@@ -40,6 +40,7 @@
+ 	select ARCH_HAS_NMI_SAFE_THIS_CPU_OPS
+ 	select ARCH_HAS_NON_OVERLAPPING_ADDRESS_SPACE
+ 	select ARCH_HAS_NONLEAF_PMD_YOUNG if ARM64_HAFT
++	select ARCH_HAS_CPU_RELAX
+ 	select ARCH_HAS_PREEMPT_LAZY
+ 	select ARCH_HAS_PTDUMP
+ 	select ARCH_HAS_PTE_SPECIAL
+@@ -2569,6 +2570,15 @@
+ config ARCH_SUSPEND_POSSIBLE
+ 	def_bool y
+ 
++config ARCH_HAS_CPU_RELAX
++	bool
++
++config ARCH_CPUIDLE_HALTPOLL
++	bool "Enable selection of the cpuidle-haltpoll driver"
++	help
++	  cpuidle-haltpoll allows for adaptive polling based on
++	  current load before entering the idle state.
++
+ endmenu # "Power management options"
+ 
+ menu "CPU Power Management"
+--- /dev/null
++++ b/arch/arm64/include/asm/cpuidle_haltpoll.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++
++#ifndef _ARCH_HALTPOLL_H
++#define _ARCH_HALTPOLL_H
++
++static inline void arch_haltpoll_enable(unsigned int cpu) { }
++static inline void arch_haltpoll_disable(unsigned int cpu) { }
++
++/* This kernel only ever runs in a VM, so nobody has to ask for it. */
++static inline bool arch_haltpoll_want(bool force)
++{
++	return true;
++}
++#endif
+--- a/arch/arm64/include/asm/thread_info.h
++++ b/arch/arm64/include/asm/thread_info.h
+@@ -71,6 +71,7 @@
+ #define TIF_SECCOMP		11	/* syscall secure computing */
+ #define TIF_SYSCALL_EMU		12	/* syscall emulation active */
+ #define TIF_PATCH_PENDING	13	/* pending live patching update */
++#define TIF_POLLING_NRFLAG	16	/* set while polling in poll_idle() */
+ #define TIF_MEMDIE		18	/* is terminating due to OOM killer */
+ #define TIF_FREEZE		19
+ #define TIF_RESTORE_SIGMASK	20
+@@ -98,6 +99,7 @@
+ #define _TIF_SECCOMP		(1 << TIF_SECCOMP)
+ #define _TIF_SYSCALL_EMU	(1 << TIF_SYSCALL_EMU)
+ #define _TIF_PATCH_PENDING	(1 << TIF_PATCH_PENDING)
++#define _TIF_POLLING_NRFLAG	(1 << TIF_POLLING_NRFLAG)
+ #define _TIF_UPROBE		(1 << TIF_UPROBE)
+ #define _TIF_SINGLESTEP		(1 << TIF_SINGLESTEP)
+ #define _TIF_32BIT		(1 << TIF_32BIT)
+--- a/drivers/cpuidle/Kconfig
++++ b/drivers/cpuidle/Kconfig
+@@ -35,7 +35,6 @@
+ 
+ config CPU_IDLE_GOV_HALTPOLL
+ 	bool "Haltpoll governor (for virtualized systems)"
+-	depends on KVM_GUEST
+ 	help
+ 	  This governor implements haltpoll idle state selection, to be
+ 	  used in conjunction with the haltpoll cpuidle driver, allowing
+@@ -73,7 +72,7 @@
+ 
+ config HALTPOLL_CPUIDLE
+ 	tristate "Halt poll cpuidle driver"
+-	depends on X86 && KVM_GUEST
++	depends on ARCH_CPUIDLE_HALTPOLL && ARCH_HAS_CPU_RELAX
+ 	select CPU_IDLE_GOV_HALTPOLL
+ 	default y
+ 	help
+--- a/drivers/cpuidle/cpuidle-haltpoll.c
++++ b/drivers/cpuidle/cpuidle-haltpoll.c
+@@ -15,7 +15,6 @@
+ #include <linux/cpuidle.h>
+ #include <linux/module.h>
+ #include <linux/sched/idle.h>
+-#include <linux/kvm_para.h>
+ #include <linux/cpuidle_haltpoll.h>
+ 
+ static bool force __read_mostly;
+@@ -93,21 +92,12 @@
+ 	haltpoll_cpuidle_devices = NULL;
+ }
+ 
+-static bool haltpoll_want(void)
+-{
+-	return kvm_para_has_hint(KVM_HINTS_REALTIME) || force;
+-}
+-
+ static int __init haltpoll_init(void)
+ {
+ 	int ret;
+ 	struct cpuidle_driver *drv = &haltpoll_driver;
+ 
+-	/* Do not load haltpoll if idle= is passed */
+-	if (boot_option_idle_override != IDLE_NO_OVERRIDE)
+-		return -ENODEV;
+-
+-	if (!kvm_para_available() || !haltpoll_want())
++	if (!arch_haltpoll_want(force))
+ 		return -ENODEV;
+ 
+ 	cpuidle_poll_state_init(drv);
+--- a/drivers/cpuidle/governors/haltpoll.c
++++ b/drivers/cpuidle/governors/haltpoll.c
+@@ -18,7 +18,6 @@
+ #include <linux/tick.h>
+ #include <linux/sched.h>
+ #include <linux/module.h>
+-#include <linux/kvm_para.h>
+ #include <trace/events/power.h>
+ 
+ static unsigned int guest_halt_poll_ns __read_mostly = 200000;
+@@ -148,10 +147,7 @@
+ 
+ static int __init init_haltpoll(void)
+ {
+-	if (kvm_para_available())
+-		return cpuidle_register_governor(&haltpoll_governor);
+-
+-	return 0;
++	return cpuidle_register_governor(&haltpoll_governor);
+ }
+ 
+ postcore_initcall(init_haltpoll);
+
+haltpoll: look only where programs on other CPUs end the waits soon
+
+As it is, a CPU also looked while it waited for its own timer or for a device. Then it
+saves nothing, and an interrupt reaches a CPU that runs later than one that sleeps. A
+program that sleeps for 20 us again and again kept a CPU busy. Long streams through a
+forwarded port do not get faster by it either: four uploads at once lost 7% of their
+speed and took 26% more CPU time. Now only wake-ups by programs on other CPUs count, which
+the scheduler can tell apart. Any other end of a wait stops the looking: a timer, a device,
+a packet of a connection inside the VM, or a thread of the kernel, which mostly passes on
+what a device has brought.
+
+Linux polls without end while somebody holds /dev/cpu_dma_latency at 0, on every CPU that
+has nothing to do. A guest cannot promise a wake-up time, so that is ignored, as without a
+cpuidle driver.
+
+Linux compares only the sleep with the limit, not the polling in vain before it. So a CPU
+went on polling while its waits took up to twice the limit. Now the whole wait counts.
+
+Linux also stops the tick before every sleep, which takes time. Now it stays until the wait
+has lasted, as without a cpuidle driver.
+
+A CPU polls only after two short waits in a row. After a single one it also polled where
+short and long waits mix, which mostly was in vain.
+
+--- a/include/linux/sched/idle.h
++++ b/include/linux/sched/idle.h
+@@ -12,6 +12,7 @@
+ };
+ 
+ extern void wake_up_if_idle(int cpu);
++extern unsigned int sched_remote_wakeups(void);
+ 
+ /*
+  * Idle thread specific functions to determine the need_resched
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -3804,6 +3804,26 @@
+ 	return ret;
+ }
+ 
++/*
++ * rq->ttwu_pending: who sent the last wake-up that is still on its way. Kernel
++ * threads count with the interrupts, as they mostly pass on what a device brought.
++ */
++#define TTWU_BY_KERNEL	1
++#define TTWU_BY_PROGRAM	2
++
++static DEFINE_PER_CPU(unsigned int, remote_wakeups);
++
++/*
++ * Changes whenever a program on another CPU has woken a task for this CPU, also
++ * while that is still on its way. For the idle task, which asks before and after
++ * a wait.
++ */
++unsigned int sched_remote_wakeups(void)
++{
++	return __this_cpu_read(remote_wakeups) +
++	       (READ_ONCE(this_rq()->ttwu_pending) == TTWU_BY_PROGRAM);
++}
++
+ void sched_ttwu_pending(void *arg)
+ {
+ 	struct llist_node *llist = arg;
+@@ -3837,6 +3857,8 @@
+ 	 * We will receive IPI after local IRQ enabled and then enqueue it.
+ 	 * Since now nr_running > 0, idle_cpu() will always get correct result.
+ 	 */
++	if (READ_ONCE(rq->ttwu_pending) == TTWU_BY_PROGRAM)
++		__this_cpu_inc(remote_wakeups);
+ 	WRITE_ONCE(rq->ttwu_pending, 0);
+ 	rq_unlock_irqrestore(rq, &rf);
+ }
+@@ -3869,7 +3891,8 @@
+ 
+ 	p->sched_remote_wakeup = !!(wake_flags & WF_MIGRATED);
+ 
+-	WRITE_ONCE(rq->ttwu_pending, 1);
++	WRITE_ONCE(rq->ttwu_pending, in_task() && !(current->flags & PF_KTHREAD) ?
++				      TTWU_BY_PROGRAM : TTWU_BY_KERNEL);
+ #ifdef CONFIG_SMP
+ 	__smp_call_single_queue(cpu, &p->wake_entry.llist);
+ #endif
+--- a/drivers/cpuidle/governors/haltpoll.c
++++ b/drivers/cpuidle/governors/haltpoll.c
+@@ -17,14 +17,15 @@
+ #include <linux/hrtimer.h>
+ #include <linux/tick.h>
+ #include <linux/sched.h>
++#include <linux/sched/idle.h>
+ #include <linux/module.h>
+ #include <trace/events/power.h>
+ 
+-static unsigned int guest_halt_poll_ns __read_mostly = 200000;
++static unsigned int guest_halt_poll_ns __read_mostly = 50000;
+ module_param(guest_halt_poll_ns, uint, 0644);
+ 
+ /* division factor to shrink halt_poll_ns */
+-static unsigned int guest_halt_poll_shrink __read_mostly = 2;
++static unsigned int guest_halt_poll_shrink __read_mostly = 0;
+ module_param(guest_halt_poll_shrink, uint, 0644);
+ 
+ /* multiplication factor to grow per-cpu poll_limit_ns */
+@@ -32,12 +33,21 @@
+ module_param(guest_halt_poll_grow, uint, 0644);
+ 
+ /* value in us to start growing per-cpu halt_poll_ns */
+-static unsigned int guest_halt_poll_grow_start __read_mostly = 50000;
++static unsigned int guest_halt_poll_grow_start __read_mostly = 12500;
+ module_param(guest_halt_poll_grow_start, uint, 0644);
+ 
+ /* allow shrinking guest halt poll */
+ static bool guest_halt_poll_allow_shrink __read_mostly = true;
+ module_param(guest_halt_poll_allow_shrink, bool, 0644);
++
++/* sched_remote_wakeups() before the wait */
++static DEFINE_PER_CPU(unsigned int, haltpoll_remote_wakeups);
++
++/* How long the wait has lasted so far, polling included */
++static DEFINE_PER_CPU(u64, haltpoll_waited_ns);
++
++/* Waits in a row that a program on another CPU ended within the limit */
++static DEFINE_PER_CPU(unsigned int, haltpoll_short_waits);
+ 
+ /**
+  * haltpoll_select - selects the next idle state to enter
+@@ -49,12 +59,24 @@
+ 			   struct cpuidle_device *dev,
+ 			   bool *stop_tick)
+ {
+-	s64 latency_req = cpuidle_governor_latency_req(dev->cpu);
+-
+-	if (!drv->state_count || latency_req == 0) {
++	__this_cpu_write(haltpoll_remote_wakeups, sched_remote_wakeups());
++
++	/*
++	 * A request for a wake-up time (/dev/cpu_dma_latency) is ignored. The host
++	 * may take the CPU away at any time, so polling could not keep the promise,
++	 * and with a request of 0 all CPUs would poll without end.
++	 */
++	if (!drv->state_count) {
+ 		*stop_tick = false;
+ 		return 0;
+ 	}
++
++	/*
++	 * Stopping the tick costs time, so it stays until the wait has lasted, as
++	 * without a cpuidle driver. With a limit far above a tick it would stay in
++	 * every wait.
++	 */
++	*stop_tick = __this_cpu_read(haltpoll_waited_ns) > guest_halt_poll_ns;
+ 
+ 	if (dev->poll_limit_ns == 0)
+ 		return 1;
+@@ -118,10 +140,49 @@
+  */
+ static void haltpoll_reflect(struct cpuidle_device *dev, int index)
+ {
++	u64 waited = __this_cpu_read(haltpoll_waited_ns) + dev->last_residency_ns;
++
+ 	dev->last_state_idx = index;
+ 
+-	if (index != 0)
+-		adjust_poll_limit(dev, dev->last_residency_ns);
++	/*
++	 * An interrupt that brought no work, or polling in vain. The wait goes on,
++	 * and once it is longer than the limit, it is not worth polling again. If a
++	 * task arrives before the next select, the sum stays for the next wait. That
++	 * can only end the polling too early, and only once.
++	 */
++	if (!need_resched()) {
++		__this_cpu_write(haltpoll_waited_ns, waited);
++		if (waited > guest_halt_poll_ns)
++			dev->poll_limit_ns = 0;
++		return;
++	}
++	__this_cpu_write(haltpoll_waited_ns, 0);
++
++	/*
++	 * No program on another CPU ended the wait, but our own timer, a device
++	 * or a packet. Their interrupt comes anyway, and reaches a CPU that polls
++	 * later than one that sleeps, as the host has to get it out of the guest
++	 * first. A stream only loses time to readers that wake up sooner.
++	 */
++	if (sched_remote_wakeups() == __this_cpu_read(haltpoll_remote_wakeups)) {
++		__this_cpu_write(haltpoll_short_waits, 0);
++		dev->poll_limit_ns = 0;
++		return;
++	}
++
++	if (index == 0)
++		return;
++
++	/*
++	 * One short wait may be chance, and polling costs a whole CPU. Two in a row
++	 * are worth it. The limit is 0 until then, so this only counts for the start.
++	 */
++	if (waited > guest_halt_poll_ns)
++		__this_cpu_write(haltpoll_short_waits, 0);
++	else if (__this_cpu_inc_return(haltpoll_short_waits) < 2)
++		return;
++
++	adjust_poll_limit(dev, waited);
+ }
+ 
+ /**
+
+tcp: do not let an older window report replace a newer one while packets wait
+
+While a program writes to a socket, packets for it wait in a queue, and Linux
+merges them there, also reports without data. If two acknowledge the same, it kept
+the window of the one that came last. But reports can overtake each other: over
+loopback they leave from the CPU on which the reader runs, and it may change its
+CPU between two of them. If the older one came last, it said that there is hardly
+any room, and the newer one was lost. Then nothing moves until the sender asks
+again after 200 ms. That happened to about 1 of 100 downloads of 4 GB through a
+forwarded port.
+
+Now the larger window stays if two reports acknowledge the same and neither of
+them carries data. For packets that were not merged, tcp_may_update_window() decides
+in the same way, but it also accepts a 0. This drops it, because an old 0 would stop
+the sender in the same way. A receiver short of memory, which may really go back to 0
+since Linux 6.6, sends another one when it has to drop data.
+
+A time stamp cannot tell which report is newer: only packets with the same time stamp
+are merged.
+
+A report is no longer merged with data in front of it. It is newer than that data, and
+only its own sequence number shows that. So the next report is compared with this one,
+not with the data, and connections that send in both directions do not stop either.
+
+An old 0 with another time stamp is not merged and still stops the sender, as before.
+
+--- a/net/ipv4/tcp_ipv4.c
++++ b/net/ipv4/tcp_ipv4.c
+@@ -2073,7 +2073,7 @@
+ 	struct tcphdr *thtail;
+ 	struct sk_buff *tail;
+ 	unsigned int hdrlen;
+-	bool fragstolen;
++	bool fragstolen, only_acks;
+ 	u32 gso_segs;
+ 	u32 gso_size;
+ 	u64 limit;
+@@ -2135,6 +2135,14 @@
+ 	    psp_skb_coalesce_diff(tail, skb))
+ 		goto no_coalesce;
+ 
++	/* An ACK without data stays apart from data in front of it. Merged, it
++	 * would lose its sequence number, and with that the only proof that it
++	 * is newer than the data. See the window below.
++	 */
++	only_acks = skb->len == hdrlen;
++	if (only_acks && tail->len > hdrlen)
++		goto no_coalesce;
++
+ 	__skb_pull(skb, hdrlen);
+ 
+ 	shinfo = skb_shinfo(skb);
+@@ -2149,8 +2157,19 @@
+ 		TCP_SKB_CB(tail)->end_seq = TCP_SKB_CB(skb)->end_seq;
+ 
+ 		if (likely(!before(TCP_SKB_CB(skb)->ack_seq, TCP_SKB_CB(tail)->ack_seq))) {
++			/* ACKs from two CPUs can overtake each other. If both
++			 * carry no data and acknowledge the same, nothing here
++			 * tells which one is newer. Keep the larger window, or
++			 * the sender could wait for a window probe although
++			 * there is room. This also drops a real 0 of a receiver
++			 * short of memory. It sends another one when it has to
++			 * drop data.
++			 */
++			if (!only_acks ||
++			    TCP_SKB_CB(skb)->ack_seq != TCP_SKB_CB(tail)->ack_seq ||
++			    ntohs(th->window) > ntohs(thtail->window))
++				thtail->window = th->window;
+ 			TCP_SKB_CB(tail)->ack_seq = TCP_SKB_CB(skb)->ack_seq;
+-			thtail->window = th->window;
+ 		}
+ 
+ 		/* We have to update both TCP_SKB_CB(tail)->tcp_flags and
