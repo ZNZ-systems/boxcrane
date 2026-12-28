@@ -1,0 +1,713 @@
+/// The device for VM sockets: between the guest's queues and descriptors of the Mac.
+///
+/// Each connection is a pair of Unix sockets. One end is for the program that called, the
+/// other one stays here and never blocks. One thread does everything, so nothing here needs
+/// a lock but the queues themselves, and no connection can make it wait: what a descriptor
+/// does not take stays where the guest put it, and the thread goes on to the next one.
+///
+/// Data is never copied here. Out of the guest, writev() takes the packets of a connection
+/// straight from guest RAM, as many as there are. Into it, readv() fills the guest's
+/// buffers behind the place for the header. The exception is a connection that nobody
+/// reads: before its packets fill the guest's queue, they move out of the way.
+namespace hv.vsock
+
+/// The queues of the device: to the guest, from the guest, and one for events, which only
+/// matter to a VM that moves to another host.
+pub const TO_GUEST: u64 = 0
+pub const FROM_GUEST: u64 = 1
+
+const QUEUE_SIZES: [u32; 3] = [256, 1024, 16]
+
+/// How long the guest may take to answer a call. Linux may still be starting.
+const PATIENCE: u64 = 15_000_000_000
+/// After the last work, look for more for so long before the thread sleeps. To wake it costs
+/// about as much. An idle VM never gets here.
+const LOOK: u64 = 30_000
+/// macOS reports a full Unix socket as writable only when it is empty again, although it
+/// takes more as soon as something was read. So a stream would stop after each megabyte.
+/// While somebody reads, try again after RETRY, and give up after EAGER without success.
+const RETRY: u64 = 8_000
+const EAGER: u64 = 30_000
+/// Requests taken from the guest before the others get their turn.
+const ROUND: u64 = 256
+/// Linux only frees memory when it hears that packets have left, and each word costs it an
+/// interrupt. So it hears of so many together, or when there is nothing else to do.
+const RECEIPTS: u64 = 64
+/// Buffers of the guest that one connection gets in its turn, 1 MiB.
+const TURN: u64 = 16
+/// Of macOS, for one readv or writev.
+const PIECES: u64 = 1024
+/// Room in each socket, for a stream that shall not stop while the other side is busy.
+const ROOM: i32 = 1_048_576
+
+const DESCRIPTORS: u64 = 2 * MOST + 2048
+
+/// The byte that a caller gets once the guest has taken the call.
+const TAKEN: u8 = 'T'
+
+pub shareable extern service Unix {
+    fn pair(family: i32, kind: i32, protocol: i32, @ptr mut ends: [i32]) -> i32 = "socketpair";
+    fn option(fd: i32, layer: i32, name: i32, @ptr value: [i32], n: u32) -> i32 = "setsockopt";
+    fn control(fd: i32, command: i32, ...arg: i32) -> i32 = "fcntl";
+    fn pipe(@ptr mut ends: [i32]) -> i32 = "pipe";
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
+    fn close(fd: i32) -> i32 = "close";
+    fn read(fd: i32, @ptr mut into: [u8], n: u64) -> i64 fails { std.os.Errno } = "read";
+    fn write(fd: i32, @ptr from: [u8], n: u64) -> i64 fails { std.os.Errno } = "write";
+    fn into_guest(fd: i32, @ptr pieces: [hv.Piece], count: i32) -> i64 fails { std.os.Errno } = "readv";
+    fn out_of_guest(fd: i32, @ptr pieces: [hv.Piece], count: i32) -> i64 fails { std.os.Errno } = "writev";
+    fn limits(kind: i32, @ptr mut soft_hard: [u64]) -> i32 = "getrlimit";
+    fn set_limits(kind: i32, @ptr soft_hard: [u64]) -> i32 = "setrlimit";
+    fn kqueue() -> i32 = "kqueue";
+    fn kevent(kq: i32, @ptr changes: [Notice], n: i32, @ptr mut events: [Notice], most: i32, flags: u32, @ptr wait: Option<[u64]>) -> i32 = "kevent64";
+}
+
+/// struct kevent64_s
+@repr(C) @derive(Copy)
+pub struct Notice { ident: u64 = 0, filter: i16 = 0, flags: u16 = 0, detail: u32 = 0, data: i64 = 0, slot: u64 = 0, more: [u64; 2] = [0; 2] }
+
+const READABLE: i16 = -1
+const WRITABLE: i16 = -2
+const BELL: i16 = -10
+const ADD: u16 = 1
+/// Report a change once, not a state as long as it lasts.
+const ONCE: u16 = 0x20
+const ENDED: u16 = 0x8000
+
+const SHUT_RD: i32 = 0
+
+/// For all other threads: calls a port, or says that the guest did something.
+@derive(Copy)
+pub struct Door { priv bell: i32, priv calls: i32, priv heard: i32 }
+
+/// Data of the guest that comes back to it when the pieces before `end` are passed on.
+@derive(Copy)
+priv struct Owed { ticket: hv.Ticket, end: u64, cost: u64 }
+
+/// Our end of one connection. The slot in the table has the same number.
+priv struct Wire {
+    fd: i32 = -1
+    /// What the descriptor has not taken yet: first the bytes that had to leave the queue,
+    /// then pieces of guest RAM.
+    saved: std.bytes.Bytes = std.bytes.Bytes.new()
+    saved_from: u64 = 0
+    pieces: Vec<hv.Piece> = []
+    from: u64 = 0
+    owed: Vec<Owed> = []
+    owed_from: u64 = 0
+    /// It takes nothing at the moment.
+    full: bool = false
+    /// It has its turn in Device.due.
+    due: bool = false
+    /// It is in Device.eager, and when it last took something.
+    eager: bool = false
+    moved: u64 = 0
+    /// The guest sends no more, or is gone. After the last data the descriptor hears that.
+    mute: bool = false
+    over: bool = false
+    told: bool = false
+    /// The program on the Mac sends no more: announced, and seen by a read.
+    ending: bool = false
+    ended: bool = false
+}
+
+/// For a new connection. The vectors of the last one are empty, and large enough.
+priv fn Wire.begin(mut w: Wire, fd: i32) {
+    w.fd = fd
+    w.full = false
+    w.mute = false
+    w.over = false
+    w.told = false
+    w.ending = false
+    w.ended = false
+}
+
+priv fn Wire.is_empty(w: Wire) -> bool { w.from == w.pieces.len() && w.saved_from == w.saved.len() }
+
+/// Keeps the first `len` bytes of a packet.
+priv fn Wire.keep(mut w: Wire, packet: Vec<hv.Piece>, len: u64, ticket: hv.Ticket, cost: u64) {
+    let left = len
+    for p in packet {
+        let part = p.first(left)
+        if part.len() > 0 { w.pieces.push(part) }
+        left -= part.len()
+    }
+    w.owed.push(Owed { ticket, end: w.pieces.len(), cost })
+}
+
+/// Returns the packets whose data is gone. Answers how many places of the queue they had.
+priv fn Wire.release(mut w: Wire, mut from: hv.Queue) -> u64 needs { hv.Memory } fails { hv.Broken } {
+    let cost: u64 = 0
+    while w.owed_from < w.owed.len() && w.owed[w.owed_from].end <= w.from {
+        from.redeem(w.owed[w.owed_from].ticket, 0)?
+        cost += w.owed[w.owed_from].cost
+        w.owed_from += 1
+    }
+    if w.from == w.pieces.len() {
+        w.forget()
+    } else if w.from >= PIECES {
+        // A stream that never pauses must not grow these for ever.
+        let gone = w.from
+        let left = w.pieces.len() - gone
+        for k in 0..left { w.pieces[k] = w.pieces[gone + k] }
+        w.pieces.truncate(left)
+        let owed = w.owed.len() - w.owed_from
+        for k in 0..owed {
+            let o = w.owed[w.owed_from + k]
+            w.owed[k] = Owed { end: o.end - gone, ..o }
+        }
+        w.owed.truncate(owed)
+        w.from = 0
+        w.owed_from = 0
+    }
+    cost
+}
+
+/// The guest has its RAM back.
+priv fn Wire.forget(mut w: Wire) {
+    w.pieces.clear()
+    w.owed.clear()
+    w.from = 0
+    w.owed_from = 0
+}
+
+/// Takes `n` bytes off the pieces. True if all that one writev() gets went out.
+priv fn Wire.skip(mut w: Wire, n: u64) -> bool {
+    let end = std.num.min(w.from + PIECES, w.pieces.len())
+    let left = n
+    while left > 0 && w.from < end {
+        let p = w.pieces[w.from]
+        if left < p.len() { w.pieces[w.from] = p.after(left); return false }
+        left -= p.len()
+        w.from += 1
+    }
+    w.from == end
+}
+
+/// Copies the data out of guest RAM, behind what is there already.
+priv fn Wire.save(mut w: Wire) needs { hv.Memory } {
+    if w.saved_from > 0 { w.saved.consume(w.saved_from); w.saved_from = 0 }
+    for k in w.from..w.pieces.len() {
+        let at = w.saved.len()
+        let end = at + w.pieces[k].len()
+        w.saved.resize(end, 0)
+        w.pieces[k].read(mut w.saved.slice_mut(at, end))
+    }
+    w.from = w.pieces.len()
+}
+
+/// Nobody will read it.
+priv fn Wire.discard(mut w: Wire) {
+    w.from = w.pieces.len()
+    w.saved = std.bytes.Bytes.new()
+    w.saved_from = 0
+}
+
+/// A free buffer of the guest.
+priv struct Buffer { ticket: hv.Ticket, pieces: Vec<hv.Piece>, size: u64 }
+
+pub struct Device {
+    priv table: Table
+    priv wires: Vec<Wire> = []
+    priv door: Door
+    /// Connections with something for their descriptor.
+    priv due: Vec<u32> = []
+    /// Full ones that somebody reads at this moment, and when they were last tried.
+    priv eager: Vec<u32> = []
+    priv tried: u64 = 0
+    priv buffers: std.VecDeque<Buffer> = std.VecDeque.new()
+    /// Places in the guest's queue that wait for descriptors.
+    priv kept: u64 = 0
+    /// The guest has set up both queues.
+    priv live: bool = false
+    priv shut: bool = false
+    /// macOS had no memory for a socket. Nobody tells us when it has.
+    priv short: bool = false
+    // Used again and again, so that no packet allocates memory.
+    priv request: hv.Request = hv.Request.empty()
+    priv vector: Vec<hv.Piece> = []
+    priv empty: Vec<Vec<hv.Piece>> = []
+    priv notices: Vec<Notice> = Vec.filled(256, Notice {})
+}
+
+/// What the registers have to say about the device.
+pub fn kind() -> hv.Kind {
+    let config = std.bytes.Bytes.new()
+    config.push_u64_le(GUEST)
+    let sizes: Vec<u32> = []
+    for n in QUEUE_SIZES { sizes.push(n) }
+    hv.Kind { id: 19, config: config.into_vec(), queues: sizes }
+}
+
+/// None if this process has no descriptors left.
+pub fn Door.open() -> Option<Door> needs { Unix } {
+    // Two descriptors for each connection. macOS allows 256 unless asked (RLIMIT_NOFILE).
+    let limits: [u64; 2] = [0, 0]
+    if Unix.limits(8, mut limits) == 0 && limits[0] < DESCRIPTORS {
+        limits[0] = std.num.min(limits[1], DESCRIPTORS)
+        let _ = Unix.set_limits(8, limits)
+    }
+    let bell = Unix.kqueue()
+    let ends: [i32; 2] = [0, 0]
+    if bell < 0 || Unix.pipe(mut ends) != 0 { return .None }
+    for fd in [bell, ends[0], ends[1]] { stay_ours(fd) }
+    never_block(ends[0])
+    let none: [Notice; 1] = [Notice {}]
+    let first: [Notice; 2] = [
+        Notice { filter: BELL, flags: ADD | ONCE },
+        Notice { ident: ends[0].to_u64(), filter: READABLE, flags: ADD | ONCE, slot: std.u64.MAX },
+    ]
+    if Unix.kevent(bell, first, 2, mut none, 0, 0, .None) != 0 { return .None }
+    .Some(Door { bell, calls: ends[1], heard: ends[0] })
+}
+
+pub fn Device.new(door: Door) -> Device { Device { table: Table.new(GUEST), door } }
+
+/// No program that we start may keep a connection open.
+priv fn stay_ours(fd: i32) needs { Unix } { let _ = Unix.control(fd, std.os.F_SETFD, 1) }
+
+priv fn never_block(fd: i32) needs { Unix } { let _ = Unix.control(fd, std.os.F_SETFL, std.os.O_NONBLOCK) }
+
+// ---- For other threads ----
+
+/// Wakes the device. For every event of its registers. Costs a CPU of the guest about 1 us,
+/// and only happens when the thread had gone to sleep.
+pub fn Door.ring(d: Door) needs { Unix } {
+    let none: [Notice; 1] = [Notice {}]
+    // NOTE_TRIGGER
+    let _ = Unix.kevent(d.bell, [Notice { filter: BELL, detail: 0x0100_0000 }], 1, mut none, 0, 0, .None)
+}
+
+/// Calls a port of the guest and answers a descriptor for the connection, or -1 if nobody
+/// takes the call. The caller owns it. Waits as long as Linux needs to start.
+pub fn Door.connect(d: Door, port: u32) -> i32 needs { Unix } {
+    let near = d.begin(port)
+    if near < 0 { return -1 }
+    // The device answers in any case, with a byte or by closing its end.
+    let word: [u8; 1] = [0]
+    loop {
+        match try Unix.read(near, mut word, 1) {
+            .Ok(n) => { if n == 1 && word[0] == TAKEN { return near } else { break } },
+            .Err(e) => if e.code != std.os.EINTR { break },
+        }
+    }
+    let _ = Unix.close(near)
+    -1
+}
+
+/// Calls, and does not wait for the answer, which is the first byte: see connect().
+pub fn Door.begin(d: Door, port: u32) -> i32 needs { Unix } {
+    let ends: [i32; 2] = [-1, -1]
+    if Unix.pair(1, 1, 0, mut ends) != 0 { return -1 }
+    let near = ends[0]
+    let far = ends[1]
+    for fd in ends {
+        stay_ours(fd)
+        let _ = Unix.option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [ROOM], 4)
+        let _ = Unix.option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
+    }
+    never_block(far)
+    // From here on the other end belongs to the device. So short a write is never split.
+    let call = std.bytes.Bytes.new()
+    call.push_u32_le(port)
+    call.push_u32_le(far.to_u32())
+    let sent = Unix.write(d.calls, call.view_of(), 8) ?? 0
+    if sent != 8 {
+        let _ = Unix.close(near)
+        let _ = Unix.close(far)
+        return -1
+    }
+    near
+}
+
+/// Ends the thread of the device. The connections stay as they are, until the process ends.
+pub fn Door.close(d: Door) needs { Unix } { let _ = try Unix.write(d.calls, [255, 255, 255, 255, 255, 255, 255, 255], 8) }
+
+// ---- The thread of the device ----
+
+/// Serves the guest until somebody closes the door.
+pub fn Device.serve(mut d: Device, v: hv.Virtio) needs { Unix, hv.Memory, hv.Lines, std.sys.Stdio } {
+    let last: u64 = 0
+    while !d.shut {
+        if d.round(v) { last = std.perf.now_ns(); continue }
+        if std.perf.now_ns() - last < LOOK { continue }
+        if d.may_sleep(v) { let _ = d.listen(true) }
+    }
+    // Whoever calls now gets no connection.
+    let _ = Unix.close(d.door.heard)
+}
+
+/// Does what there is to do, without waiting. False if there was nothing.
+pub fn Device.round(mut d: Device, v: hv.Virtio) -> bool needs { Unix, hv.Memory, hv.Lines, std.sys.Stdio } {
+    let busy = d.listen(false)
+    d.try_again()
+    // Both locks, for all that touches guest RAM: the guest gets it back when it resets the
+    // device, and that waits for these locks.
+    let more = try {
+        v.queue(FROM_GUEST).with { mut from =>
+            v.queue(TO_GUEST).with { mut to =>
+                if !d.meets(mut from, mut to) {
+                    // Calls end also if Linux never starts.
+                    return d.pass_on(mut from)?
+                }
+                let a = d.take_packets(mut from)?
+                let b = d.pass_on(mut from)?
+                if from.unseen() >= RECEIPTS && from.publish()? { v.raise(hv.QUEUES) }
+                let c = d.fill_buffers(v, mut to)?
+                a || b || c
+            }
+        }
+    } catch {
+        hv.Broken { why } => { v.complain(why); true },
+    }
+    busy || more
+}
+
+/// Settles all with the guest and asks it to ring. False if something came in between.
+pub fn Device.may_sleep(d: Device, v: hv.Virtio) -> bool needs { hv.Memory, hv.Lines, std.sys.Stdio } {
+    try {
+        let packets = v.queue(FROM_GUEST).with({ mut q =>
+            if q.publish()? { v.raise(hv.QUEUES) }
+            q.rest()?
+        })
+        // More buffers only matter to someone who waits for one.
+        let buffers = d.table.has_next() && d.buffers.is_empty() && v.queue(TO_GUEST).with({ mut q => q.rest()? })
+        !packets && !buffers
+    } catch { hv.Broken { why } => { v.complain(why); false } }
+}
+
+/// Whether the queues can be used. After the guest has closed or opened them, nothing of what
+/// it lent us before may be touched.
+priv fn Device.meets(mut d: Device, mut from: hv.Queue, mut to: hv.Queue) -> bool needs { Unix, hv.Memory } {
+    let new = from.is_new()
+    if to.is_new() { new = true }
+    let open = from.is_open() && to.is_open()
+    if d.live && (new || !open) { d.forget() }
+    d.live = open
+    open
+}
+
+priv fn Device.forget(mut d: Device) needs { Unix } {
+    d.buffers.clear()
+    d.kept = 0
+    for w in mut d.wires { w.forget() }
+    for slot in d.table.forgotten() { d.hear(slot, .Over) }
+}
+
+/// Learns which descriptors are ready, and takes new calls.
+priv fn Device.listen(mut d: Device, wait: bool) -> bool needs { Unix } {
+    let now = std.perf.now_ns()
+    let limit: [u64; 2] = [0, 0]
+    let end = d.table.deadline()
+    if d.short { end = std.num.min(end, now + 1_000_000) }
+    if wait && end > now && end != NEVER { limit = [(end - now) / 1_000_000_000, (end - now) % 1_000_000_000] }
+    let none: [Notice; 0] = []
+    let most = d.notices.len()
+    let forever = wait && end == NEVER
+    let n = Unix.kevent(d.door.bell, none, 0, mut d.notices.items.slice_mut(0, most), most.to_i32(), 0, if forever { .None } else { .Some(limit[0..2]) })
+    let count = if n > 0 { n.to_u64() } else { 0 }
+    for i in 0..count {
+        let e = d.notices[i]
+        if e.filter == BELL { continue }
+        if e.slot >= d.wires.len() { d.take_calls(); continue }
+        let slot = e.slot.to_u32()
+        // It may be about a connection that was closed a moment ago.
+        if d.wires[e.slot].fd.to_i64() != e.ident.to_i64() { continue }
+        if e.filter == READABLE {
+            if (e.flags & ENDED) != 0 { d.wires[e.slot].ending = true }
+            d.table.readable(slot)
+        } else if (e.flags & ENDED) != 0 && !d.wires[e.slot].told {
+            // The program has closed its descriptor. We may still have to read what it sent.
+            d.nobody_reads(slot)
+        } else {
+            d.wires[e.slot].full = false
+            d.is_due(slot)
+        }
+    }
+    if d.short {
+        d.short = false
+        for i in 0..d.wires.len() {
+            if d.wires[i].fd < 0 { continue }
+            d.wires[i].full = false
+            d.is_due(i.to_u32())
+            d.table.readable(i.to_u32())
+        }
+    }
+    while d.table.expired(now) is .Some(slot) { d.hear(slot, .Over) }
+    count > 0
+}
+
+priv fn Device.take_calls(mut d: Device) needs { Unix } {
+    let words: [u8; 512] = [0; 512]
+    loop {
+        let n = Unix.read(d.door.heard, mut words, 512) catch { std.os.Errno { .. } => return }
+        if n <= 0 { return }
+        for i in 0..n.to_u64() / 8 {
+            let port = number(words, 8 * i, 4).to_u32()
+            let fd = number(words, 8 * i + 4, 4).to_u32().to_i32()
+            if fd < 0 { d.shut = true; continue }
+            let .Some(slot) = d.table.call(port, std.perf.now_ns() + PATIENCE) else { let _ = Unix.close(fd); continue }
+            while d.wires.len() <= slot.to_u64() { d.wires.push(Wire {}) }
+            d.wires[slot.to_u64()].begin(fd)
+        }
+    }
+}
+
+/// See RETRY.
+priv fn Device.try_again(mut d: Device) {
+    if d.eager.is_empty() { return }
+    let now = std.perf.now_ns()
+    if now - d.tried < RETRY { return }
+    d.tried = now
+    let some = std.mem.take(mut d.eager)
+    for slot in some {
+        let i = slot.to_u64()
+        d.wires[i].eager = false
+        if !d.wires[i].full || now - d.wires[i].moved > EAGER { continue }
+        d.wires[i].full = false
+        d.is_due(slot)
+    }
+}
+
+/// It takes no more. Tries again soon if it has just taken something.
+priv fn Device.is_full(mut d: Device, slot: u32, moved: bool) {
+    let i = slot.to_u64()
+    d.wires[i].full = true
+    let now = std.perf.now_ns()
+    if moved { d.wires[i].moved = now }
+    if d.wires[i].eager || now - d.wires[i].moved > EAGER { return }
+    d.wires[i].eager = true
+    d.eager.push(slot)
+}
+
+priv fn Device.is_due(mut d: Device, slot: u32) {
+    let i = slot.to_u64()
+    if d.wires[i].due { return }
+    d.wires[i].due = true
+    d.due.push(slot)
+}
+
+/// What the guest said means for the descriptor.
+priv fn Device.hear(mut d: Device, slot: u32, news: News) needs { Unix } {
+    let i = slot.to_u64()
+    match news {
+        .Taken => {
+            let fd = d.wires[i].fd
+            // The caller may have given up. Then the events say so.
+            let _ = try Unix.write(fd, [TAKEN], 1)
+            let none: [Notice; 1] = [Notice {}]
+            let both: [Notice; 2] = [
+                Notice { ident: fd.to_u64(), filter: READABLE, flags: ADD | ONCE, slot: i },
+                Notice { ident: fd.to_u64(), filter: WRITABLE, flags: ADD | ONCE, slot: i },
+            ]
+            let _ = Unix.kevent(d.door.bell, both, 2, mut none, 0, 0, .None)
+        },
+        .Mute => { d.wires[i].mute = true; d.is_due(slot) },
+        .Deaf => {
+            // From now on macOS throws away what the program writes, so that it never waits.
+            let _ = Unix.shutdown(d.wires[i].fd, SHUT_RD)
+            // There is nothing to read any more, so this direction is over for both.
+            d.wires[i].ended = true
+            d.table.mac_is_mute(slot, std.perf.now_ns())
+        },
+        .Over => { d.wires[i].over = true; d.is_due(slot) },
+        _ => {},
+    }
+}
+
+/// Takes in what the guest has sent.
+priv fn Device.take_packets(mut d: Device, mut from: hv.Queue) -> bool needs { Unix, hv.Memory } fails { hv.Broken } {
+    let some = false
+    for _ in 0..ROUND {
+        if !from.next(mut d.request)? { break }
+        some = true
+        let head: [u8; 44] = [0; 44]
+        let whole = hv.take(mut d.request.sent, mut head) == HEADER
+        let heard = if whole { d.table.receive(Header.from_bytes(head), hv.length(d.request.sent)) } else { Heard {} }
+        let ticket = d.request.ticket()
+        if heard.news is .Data { len } {
+            let cost = from.cost(d.request.sent.len())
+            d.wires[heard.slot.to_u64()].keep(d.request.sent, len.to_u64(), ticket, cost)
+            d.kept += cost
+            d.is_due(heard.slot)
+        } else {
+            from.redeem(ticket, 0)?
+            d.hear(heard.slot, heard.news)
+        }
+    }
+    if 2 * d.kept > from.places() { d.make_room(mut from)? }
+    some
+}
+
+/// Half of the guest's queue waits for descriptors. The longest of those copies its data
+/// away, until it is less, so that others can still send. The credit of a connection
+/// limits how much that can be.
+priv fn Device.make_room(mut d: Device, mut from: hv.Queue) needs { Unix, hv.Memory } fails { hv.Broken } {
+    let _ = d.pass_on(mut from)?
+    while 2 * d.kept > from.places() {
+        let worst: u64 = 0
+        let most: u64 = 0
+        for i in 0..d.wires.len() {
+            let n = d.wires[i].owed.len() - d.wires[i].owed_from
+            if n > most { most = n; worst = i }
+        }
+        if most == 0 { return }
+        d.wires[worst].save()
+        d.kept -= d.wires[worst].release(mut from)?
+    }
+}
+
+/// Writes to every descriptor that has something and takes it.
+priv fn Device.pass_on(mut d: Device, mut from: hv.Queue) -> bool needs { Unix, hv.Memory } fails { hv.Broken } {
+    if d.due.is_empty() { return false }
+    let due = std.mem.take(mut d.due)
+    let some = false
+    for slot in due {
+        d.wires[slot.to_u64()].due = false
+        if d.wires[slot.to_u64()].fd >= 0 && d.pour(slot, mut from)? { some = true }
+    }
+    some
+}
+
+/// True if anything moved.
+priv fn Device.pour(mut d: Device, slot: u32, mut from: hv.Queue) -> bool needs { Unix, hv.Memory } fails { hv.Broken } {
+    let i = slot.to_u64()
+    let some = false
+    while !d.wires[i].full {
+        let fd = d.wires[i].fd
+        let saved = d.wires[i].saved.len() - d.wires[i].saved_from
+        let count = std.num.min(d.wires[i].pieces.len() - d.wires[i].from, PIECES)
+        if saved == 0 && count == 0 { break }
+        let sent = if saved > 0 {
+            try Unix.write(fd, d.wires[i].saved.view_range(d.wires[i].saved_from, d.wires[i].saved.len()), saved)
+        } else {
+            let at = d.wires[i].from
+            try Unix.out_of_guest(fd, d.wires[i].pieces.view_of()[at..at + count], count.to_i32())
+        }
+        match sent {
+            .Ok(n) => {
+                let done = n.to_u64()
+                if done > 0 { some = true }
+                d.table.passed(slot, done)
+                if saved > 0 {
+                    d.wires[i].saved_from += done
+                    if done == saved { d.wires[i].saved = std.bytes.Bytes.new(); d.wires[i].saved_from = 0 } else { d.is_full(slot, true) }
+                } else {
+                    if !d.wires[i].skip(done) { d.is_full(slot, done > 0) }
+                    d.kept -= d.wires[i].release(mut from)?
+                }
+            },
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                if e.code == std.os.EAGAIN { d.is_full(slot, false) } else if e.code == std.os.ENOBUFS { d.wires[i].full = true; d.short = true } else {
+                    d.wires[i].discard()
+                    d.kept -= d.wires[i].release(mut from)?
+                    d.nobody_reads(slot)
+                }
+            },
+        }
+    }
+    if !d.wires[i].is_empty() { return some }
+    if d.wires[i].over || (d.wires[i].mute && d.wires[i].ended) { d.hang_up(slot); return true }
+    if d.wires[i].mute && !d.wires[i].told {
+        d.wires[i].told = true
+        let _ = Unix.shutdown(d.wires[i].fd, std.os.SHUT_WR)
+    }
+    some
+}
+
+/// The program on the Mac is gone. Its last data may still be here. Whatever the guest has
+/// for it, the next write fails and drops.
+priv fn Device.nobody_reads(mut d: Device, slot: u32) needs { Unix } {
+    d.table.mac_is_deaf(slot, std.perf.now_ns())
+    d.wires[slot.to_u64()].full = false
+    d.wires[slot.to_u64()].ending = true
+    d.wires[slot.to_u64()].mute = true
+    d.table.readable(slot)
+    d.is_due(slot)
+}
+
+priv fn Device.hang_up(mut d: Device, slot: u32) needs { Unix } {
+    // This also takes it out of the kqueue.
+    let _ = Unix.close(d.wires[slot.to_u64()].fd)
+    d.wires[slot.to_u64()].fd = -1
+    d.table.closed(slot, std.perf.now_ns())
+}
+
+/// Fills the guest's free buffers with whatever there is for it.
+priv fn Device.fill_buffers(mut d: Device, v: hv.Virtio, mut to: hv.Queue) -> bool needs { Unix, hv.Memory, hv.Lines } fails { hv.Broken } {
+    let some = false
+    for _ in 0..ROUND {
+        if !d.table.has_next() { break }
+        while d.buffers.len() < TURN && to.next(mut d.request)? {
+            let size = hv.length(d.request.room)
+            // Of no use, not even for a header.
+            if size <= HEADER { to.redeem(d.request.ticket(), 0)?; continue }
+            let pieces = if (try d.empty.pop()).ok() is .Some(old) { old } else { [] }
+            std.mem.swap(mut pieces, mut d.request.room)
+            d.buffers.push_back(Buffer { ticket: d.request.ticket(), pieces, size })
+        }
+        if d.buffers.is_empty() { break }
+        match d.table.next() {
+            .Nothing => break,
+            .Word { header } => d.give(mut to, header, 0)?,
+            .Read { slot, most } => d.read_in(slot, most.to_u64(), mut to)?,
+        }
+        some = true
+        // At once, so that the guest works on this while we get the next.
+        if to.publish()? { v.raise(hv.QUEUES) }
+    }
+    some
+}
+
+/// Hands the first free buffer to the guest, with `len` bytes behind the header.
+priv fn Device.give(mut d: Device, mut to: hv.Queue, h: Header, len: u64) needs { hv.Memory } fails { hv.Broken } {
+    let .Some(b) = d.buffers.pop_front() else { return }
+    let _ = hv.fill(b.pieces, h.to_bytes())
+    to.redeem(b.ticket, HEADER + len)?
+    b.pieces.clear()
+    d.empty.push(move b.pieces)
+}
+
+/// Reads from a descriptor straight into the guest's buffers, behind the headers.
+priv fn Device.read_in(mut d: Device, slot: u32, most: u64, mut to: hv.Queue) needs { Unix, hv.Memory } fails { hv.Broken } {
+    let i = slot.to_u64()
+    d.vector.clear()
+    let wanted: u64 = 0
+    for k in 0..std.num.min(d.buffers.len(), TURN) {
+        let .Some(b) = d.buffers.get(k) else { break }
+        if wanted == most || d.vector.len() + b.pieces.len() > PIECES { break }
+        let skip = HEADER
+        for p in b.pieces {
+            let part = p.after(skip).first(most - wanted)
+            skip -= std.num.min(skip, p.len())
+            if part.len() > 0 { d.vector.push(part) }
+            wanted += part.len()
+        }
+    }
+    let got = Unix.into_guest(d.wires[i].fd, d.vector.view_of(), d.vector.len().to_i32()) catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOBUFS { d.short = true }
+            if code == std.os.EINTR || code == std.os.EAGAIN || code == std.os.ENOBUFS { d.table.was_read(slot, code != std.os.EINTR); return }
+            0
+        },
+    }
+    if got <= 0 {
+        d.wires[i].ended = true
+        d.table.mac_is_mute(slot, std.perf.now_ns())
+        d.table.was_read(slot, true)
+        d.is_due(slot)
+        return
+    }
+    let left = got.to_u64()
+    while left > 0 {
+        let .Some(b) = d.buffers.front() else { break }
+        let n = std.num.min(left, b.size - HEADER)
+        let header = d.table.sent(slot, n.to_u32())
+        d.give(mut to, header, n)?
+        left -= n
+    }
+    // Less than there was room for: then it is empty, and macOS reports when more comes. It
+    // does not report the end twice.
+    d.table.was_read(slot, got.to_u64() < wanted && !d.wires[i].ending)
+}

@@ -16,6 +16,8 @@ pub struct Setup {
     pub memory: u64 = 1_073_741_824
     /// vda, vdb and so on.
     pub disks: Vec<Disk> = []
+    /// For VM sockets. Whoever has a copy can call the guest.
+    pub sockets: Option<hv.vsock.Door> = .None
     /// Its cable has to be plugged in before, and unplugged after run() has returned.
     pub network: Option<hv.net.Card> = .None
     /// All that Linux prints goes to this descriptor. If that is a full pipe, Linux waits.
@@ -51,7 +53,7 @@ pub struct Device {
 
 /// Every kind of device has one line here and one in Machine.tell().
 @derive(Copy)
-pub enum Model { Disk { disk: Disk }, Net { card: hv.net.Card } }
+pub enum Model { Disk { disk: Disk }, Sockets { door: hv.vsock.Door }, Net { card: hv.net.Card } }
 
 /// What anyone needs to reach the CPUs from outside.
 priv struct Reach {
@@ -85,9 +87,9 @@ const LOOK: u64 = 5_000_000_000
 
 /// Runs a VM until it ends, and answers why. When this returns, no CPU of it runs any more
 /// and nothing writes to its disks.
-pub fn run(s: Setup) -> Ending needs { Mac, Memory, Lines, Naps, hv.net.Vmnet, std.sys.Threads, std.sys.Stdio } {
+pub fn run(s: Setup) -> Ending needs { Mac, Memory, Lines, Naps, hv.net.Vmnet, hv.vsock.Unix, std.sys.Threads, std.sys.Stdio } {
     let m = Shared.new(prepare(s) catch { Failed { why } => return .Failed(why) })
-    let carriers = Shared.with(m) { m => m.carry() }
+    let helpers = Shared.with(m) { m => m.get_help() }
     let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
     for i in 0..s.cpus {
         match move std.sys.Thread.spawn(Post { m: m.share(), cpu: i }, { move p => serve(move p) }) {
@@ -104,30 +106,37 @@ pub fn run(s: Setup) -> Ending needs { Mac, Memory, Lines, Naps, hv.net.Vmnet, s
     }
     Shared.with(m) { m => m.watch_naps() }
     Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+    if s.sockets is .Some(door) { door.close() }
     if s.network is .Some(card) { card.cable.quiet() }
-    Vec.drain_with(move carriers) { move t => std.sys.Thread.join(move t) }
+    Vec.drain_with(move helpers) { move t => std.sys.Thread.join(move t) }
     let _ = Mac.vm_destroy()
     let ending = Shared.with(m) { m => m.ending.with { mut e => e.clone() } }
     Shared.release_with(move m) { move m => dismantle(move m) }
     ending ?? .Failed("the VM ended without a reason")
 }
 
-/// One direction of a network card.
-priv struct Carrier { virtio: Shared<Virtio>, card: hv.net.Card, to_guest: bool }
+/// What has a thread of its own, so that no CPU of the guest waits for it.
+@derive(Copy)
+priv enum Job { Calls { door: hv.vsock.Door }, PacketsIn { card: hv.net.Card }, PacketsOut { card: hv.net.Card } }
 
-/// Packets have a thread for each direction, so that no CPU waits for them.
-priv fn Machine.carry(m: Machine) -> Vec<std.sys.Thread<()>> needs { Mac, Memory, Lines, hv.net.Vmnet, std.sys.Threads, std.sys.Stdio } {
+priv struct Helper { virtio: Shared<Virtio>, job: Job }
+
+priv fn Machine.get_help(m: Machine) -> Vec<std.sys.Thread<()>> needs { Mac, Memory, Lines, hv.net.Vmnet, hv.vsock.Unix, std.sys.Threads, std.sys.Stdio } {
     let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
     for d in m.devices {
-        let .Net(card) = d.model else { continue }
-        for to_guest in [true, false] {
-            match move std.sys.Thread.spawn(Carrier { virtio: d.virtio.share(), card, to_guest }, { move c => transport(move c) }) {
+        let jobs: Vec<Job> = match d.model {
+            .Disk(_) => [],
+            .Sockets(door) => [.Calls(door)],
+            .Net(card) => [.PacketsIn(card), .PacketsOut(card)],
+        }
+        for job in jobs {
+            match move std.sys.Thread.spawn(Helper { virtio: d.virtio.share(), job }, { move h => help(move h) }) {
                 .Ok(t) => threads.push_linear(move t),
                 .Err(e) => {
                     let std.sys.Thread.SpawnError { arg, error } = move e
-                    let Carrier { virtio, card, to_guest } = move arg
+                    let Helper { virtio, job } = move arg
                     Shared.release_with(move virtio) { move v => v.drop() }
-                    stop(m, .Failed("no thread for the network"))
+                    stop(m, .Failed("no thread for a device"))
                 },
             }
         }
@@ -135,10 +144,17 @@ priv fn Machine.carry(m: Machine) -> Vec<std.sys.Thread<()>> needs { Mac, Memory
     threads
 }
 
-priv fn transport(move c: Carrier) needs { Mac, Memory, Lines, hv.net.Vmnet, std.sys.Stdio } {
+priv fn help(move h: Helper) needs { Mac, Memory, Lines, hv.net.Vmnet, hv.vsock.Unix, std.sys.Stdio } {
     let _ = Mac.set_qos(0x21, 0)
-    let Carrier { virtio, card, to_guest } = move c
-    Shared.with(virtio) { v => if to_guest { card.receive(v) } else { card.send(v) } }
+    let Helper { virtio, job } = move h
+    Shared.with(virtio) { v => match job {
+        .Calls(door) => {
+            let device = hv.vsock.Device.new(door)
+            device.serve(v)
+        },
+        .PacketsIn(card) => card.receive(v),
+        .PacketsOut(card) => card.send(v),
+    } }
     Shared.release_with(move virtio) { move v => v.drop() }
 }
 
@@ -166,10 +182,14 @@ priv fn prepare(s: Setup) -> Machine needs { Mac, Memory } fails { Failed } {
     }
     mark(s.trace, "ram_mapped")
 
+    let models: Vec<Model> = []
+    for d in s.disks { models.push(.Disk(d)) }
+    if s.sockets is .Some(door) { models.push(.Sockets(door)) }
+    if s.network is .Some(card) { models.push(.Net(card)) }
     let seed = Vec.filled<u8>(72, 0)
     Mac.random(mut seed.items.slice_mut(0, 72), 72)
     let tree = Board {
-        cpus: s.cpus, memory: s.memory, distributor, redistributors, redistributors_size, devices: s.disks.len() + (if s.network is .Some(_) { 1 } else { 0 }),
+        cpus: s.cpus, memory: s.memory, distributor, redistributors, redistributors_size, devices: models.len(),
         args: s.args.clone(), ramdisk: files.ramdisk, ramdisk_size: files.ramdisk_size, seed,
     }.tree()
     if tree.len() > TREE_ROOM { fail Failed { why: "the arguments for Linux are too long" } }
@@ -179,8 +199,10 @@ priv fn prepare(s: Setup) -> Machine needs { Mac, Memory } fails { Failed } {
     for i in 0..s.cpus { cpus.push_linear(Cpu { on: Atomic.new(i == 0), inside: Atomic.new(false), entries: std.sync.Channel.new(1) }) }
     let _ = cpus[0].entries.send(Entry { pc: files.kernel, x0: files.tree })
     let devices: Vec<Device> = Vec.new_linear<Device>()
-    for d in s.disks { devices.push_linear(Device { virtio: Shared.new(Virtio.new(ram, d.kind(), FIRST_VIRTIO_SPI + devices.len().to_u32())), model: .Disk(d) }) }
-    if s.network is .Some(card) { devices.push_linear(Device { virtio: Shared.new(Virtio.new(ram, card.kind(), FIRST_VIRTIO_SPI + devices.len().to_u32())), model: .Net(card) }) }
+    for model in models {
+        let kind = match model { .Disk(d) => d.kind(), .Sockets(_) => hv.vsock.kind(), .Net(card) => card.kind() }
+        devices.push_linear(Device { virtio: Shared.new(Virtio.new(ram, move kind, FIRST_VIRTIO_SPI + devices.len().to_u32())), model })
+    }
     Machine {
         ram, cpus, devices, console: s.console, trace: s.trace,
         reach: Mutex.new(Reach { offset: Mac.ticks(), ids: Vec.filled(s.cpus, NONE) }), round: Atomic.new(0), missing: std.sync.Latch.new(s.cpus),
@@ -197,7 +219,7 @@ priv fn dismantle(move m: Machine) needs { Mac } {
     Vec.drain_with(move devices) { move d =>
         let Device { virtio, model } = move d
         Shared.release_with(move virtio) { move v => v.drop() }
-        match model { .Disk(disk) => disk.close(), .Net(_) => {} }
+        match model { .Disk(disk) => disk.close(), .Sockets(_) | .Net(_) => {} }
     }
     let _ = Mutex.into_inner(move reach)
     let _ = Mutex.into_inner(move ending)
@@ -340,7 +362,7 @@ priv fn wait_outside(m: Machine) needs { Mac } {
 }
 
 /// An access to an address that is not RAM. Answers what the guest reads.
-priv fn access(m: Machine, at: u64, n: u64, write: bool, value: u64) -> u64 needs { Mac, Memory, Lines, hv.net.Vmnet, std.sys.Stdio } fails { Failed } {
+priv fn access(m: Machine, at: u64, n: u64, write: bool, value: u64) -> u64 needs { Mac, Memory, Lines, hv.net.Vmnet, hv.vsock.Unix, std.sys.Stdio } fails { Failed } {
     if at >= VIRTIO && at < VIRTIO + VIRTIO_STEP * m.devices.len() {
         let i = (at - VIRTIO) / VIRTIO_STEP
         return Shared.with(m.devices[i].virtio) { v =>
@@ -355,9 +377,10 @@ priv fn access(m: Machine, at: u64, n: u64, write: bool, value: u64) -> u64 need
     fail Failed { why: "Linux ${if write { "wrote to" } else { "read from" }} the address 0x${hex(at)}, where there is nothing" }
 }
 
-priv fn Machine.tell(m: Machine, i: u64, v: Virtio, e: Event) needs { Mac, Memory, Lines, hv.net.Vmnet, std.sys.Stdio } {
+priv fn Machine.tell(m: Machine, i: u64, v: Virtio, e: Event) needs { Mac, Memory, Lines, hv.net.Vmnet, hv.vsock.Unix, std.sys.Stdio } {
     match m.devices[i].model {
         .Disk(disk) => if e is .Ring(queue) { disk.ring(v, queue) },
+        .Sockets(door) => if e != Event.Nothing { door.ring() },
         .Net(card) => card.tell(e),
     }
 }

@@ -1,0 +1,656 @@
+namespace hv.vsock
+
+const LATER: u64 = 1_000_000_000_000
+
+/// A packet from the guest's port of `slot`.
+priv fn from_guest(t: Table, slot: u32, op: u16, len: u32 = 0, flags: u32 = 0, room: u32 = 262144, taken: u32 = 0) -> Header {
+    let c = t.all[slot.to_u64()]
+    Header { from_cid: GUEST, to_cid: MAC, from: c.port, to: c.number, len, op, flags, room, taken }
+}
+
+/// The next packet to the guest, which must be only a header. Its op, or 0 for nothing.
+priv fn word(mut t: Table) -> u16 {
+    match t.next() { .Word(h) => h.op, .Nothing => 0, .Read { .. } => 99 }
+}
+
+priv fn opened(mut t: Table, room: u32 = 262144) -> u32 {
+    let slot = t.call(1024, LATER) ?? 0
+    let _ = t.next()
+    let _ = t.receive(from_guest(t, slot, RESPONSE, 0, 0, room), 0)
+    slot
+}
+
+/// What must hold after anything at all.
+priv fn sound(t: Table) -> bool {
+    let listed: u64 = 0
+    for c in t.all {
+        if c.listed { listed += 1 }
+        if c.received.wrapping_sub(c.passed) > WINDOW { return false }
+        if c.phase is .Free && !c.closed { return false }
+        // Whoever has something to say must have a turn, or it is never said.
+        if (c.owes != 0 || allowance(c) > 0) && !c.listed { return false }
+    }
+    listed == t.turns.len() && t.strays.len() <= STRAYS && t.count() <= t.all.len()
+}
+
+test "a header keeps every field through its 44 bytes" {
+    let h = Header { from_cid: 0x1122334455667788, to_cid: 2, from: 0xDEADBEEF, to: 0x80000001, len: 0xFFFF_FFFF, kind: 0x1234, op: 0xFEDC, flags: 7, room: 0x89ABCDEF, taken: 0xFFFF_FFFE }
+    let b = h.to_bytes()
+    assert Header.from_bytes(b) == h
+    // Where the specification puts them: ports at 16 and 20, length at 24, type at 28, op at 30.
+    assert b[0] == 0x88 && b[8] == 2 && b[16] == 0xEF && b[20] == 1 && b[23] == 0x80
+    assert b[24] == 0xFF && b[28] == 0x34 && b[29] == 0x12 && b[30] == 0xDC && b[31] == 0xFE
+    assert b[32] == 7 && b[36] == 0xEF && b[40] == 0xFE && b[43] == 0xFF
+}
+
+test "a call, data both ways and a close from the Mac" {
+    let t = Table.new(GUEST)
+    let slot = t.call(1024, LATER) ?? 9
+    let .Word(request) = t.next() else { assert false; return }
+    assert request.op == REQUEST && request.to == 1024 && request.to_cid == GUEST && request.from_cid == MAC && request.room == WINDOW
+    assert t.next() is .Nothing
+    assert t.receive(from_guest(t, slot, RESPONSE), 0) == Heard { slot, news: .Taken }
+    assert t.deadline() != NEVER
+
+    // To the guest.
+    t.readable(slot)
+    assert t.next() == Next.Read { slot, most: 262144 }
+    let data = t.sent(slot, 1000)
+    assert data.op == DATA && data.len == 1000 && data.from == request.from
+    t.was_read(slot, true)
+    assert t.next() is .Nothing
+
+    // From the guest.
+    assert t.receive(from_guest(t, slot, DATA, 500, 0, 262144, 1000), 500) == Heard { slot, news: .Data(500) }
+    assert t.all[0].taken == 1000
+    t.passed(slot, 500)
+    assert t.next() is .Nothing // not worth a packet yet
+
+    t.mac_is_mute(slot, 0)
+    t.mac_is_deaf(slot, 0)
+    t.closed(slot, 0)
+    let .Word(bye) = t.next() else { assert false; return }
+    assert bye.op == SHUTDOWN && bye.flags == BOTH && bye.taken == 500
+    assert t.count() == 1
+    assert t.receive(from_guest(t, slot, RESET), 0) == Heard {}
+    assert t.count() == 0 && sound(t)
+}
+
+test "each side can end alone, and the other goes on" {
+    let t = Table.new(GUEST)
+    let slot = opened(mut t)
+    // The Mac is done. The guest still sends.
+    t.mac_is_mute(slot, 0)
+    let .Word(h) = t.next() else { assert false; return }
+    assert h.op == SHUTDOWN && h.flags == MUTE
+    assert t.receive(from_guest(t, slot, DATA, 7), 7).news == .Data(7)
+    assert t.receive(from_guest(t, slot, SHUTDOWN, 0, MUTE), 0).news is .Mute
+    assert t.receive(from_guest(t, slot, SHUTDOWN, 0, MUTE), 0).news is .Nothing
+    t.passed(slot, 7)
+    // Then its program closes.
+    assert t.receive(from_guest(t, slot, SHUTDOWN, 0, BOTH), 0).news is .Over
+    t.closed(slot, 0)
+    assert t.count() == 1 // it is still owed the reset
+    assert word(mut t) == RESET
+    assert t.count() == 0
+
+    let other = opened(mut t)
+    assert t.receive(from_guest(t, other, SHUTDOWN, 0, MUTE), 0).news is .Mute
+    t.readable(other)
+    assert t.next() == Next.Read { slot: other, most: 262144 }
+    let _ = t.sent(other, 10)
+    t.was_read(other, true)
+    assert t.receive(from_guest(t, other, SHUTDOWN, 0, DEAF), 0).news is .Over
+
+    let deaf = opened(mut t)
+    assert t.receive(from_guest(t, deaf, SHUTDOWN, 0, DEAF), 0).news is .Deaf
+    t.readable(deaf)
+    let _ = t.next() // the reset of the one before
+    assert t.next() is .Nothing // no data for one who does not listen
+    assert sound(t)
+}
+
+test "data that comes after the Mac has left is thrown away" {
+    let t = Table.new(GUEST)
+    let slot = opened(mut t)
+    assert t.receive(from_guest(t, slot, DATA, 100), 100).news == .Data(100)
+    t.closed(slot, 0)
+    t.passed(slot, 100) // too late, and must not count twice
+    assert t.receive(from_guest(t, slot, DATA, WINDOW), WINDOW.to_u64()) == Heard { slot, news: .Nothing }
+    assert t.all[0].received == t.all[0].passed
+    assert word(mut t) == SHUTDOWN && sound(t)
+}
+
+test "a refused call, a reset, and nobody at home" {
+    let t = Table.new(GUEST)
+    let slot = t.call(77, 50) ?? 9
+    let _ = t.next()
+    assert t.receive(from_guest(t, slot, RESET), 0) == Heard { slot, news: .Over }
+    t.closed(slot, 0)
+    assert t.count() == 0 && t.next() is .Nothing // nobody answers a reset
+
+    let late = t.call(77, 50) ?? 9
+    let _ = t.next()
+    assert t.deadline() == 50
+    assert t.expired(49) is .None
+    assert t.expired(50) == Option.Some(late)
+    assert t.expired(50) is .None
+    // The answer comes too late, and the reset is on its way already.
+    assert t.receive(from_guest(t, late, RESPONSE), 0) == Heard {}
+    assert t.strays.is_empty()
+    assert word(mut t) == RESET && word(mut t) == 0
+    t.closed(late, 0)
+    assert t.count() == 0 && t.deadline() == NEVER
+}
+
+test "a guest that does not forget a closed connection is told after eight seconds" {
+    let t = Table.new(GUEST)
+    let slot = opened(mut t)
+    t.closed(slot, 1000)
+    assert word(mut t) == SHUTDOWN
+    assert t.expired(1000 + FORGET - 1) is .None && t.count() == 1
+    assert t.expired(1000 + FORGET) is .None // its descriptor is long gone
+    assert word(mut t) == RESET
+    assert t.count() == 0 && sound(t)
+}
+
+test "a reset at every state frees the slot once the descriptor is closed" {
+    for stage in 0u64..8 {
+        let t = Table.new(GUEST)
+        let slot = t.call(5, LATER) ?? 9
+        if stage >= 1 { let _ = t.next() }
+        if stage >= 2 { let _ = t.receive(from_guest(t, slot, RESPONSE), 0) }
+        if stage == 3 { let _ = t.receive(from_guest(t, slot, DATA, 9), 9) }
+        if stage == 4 { t.mac_is_mute(slot, 0) }
+        if stage == 5 { let _ = t.receive(from_guest(t, slot, SHUTDOWN, 0, MUTE), 0) }
+        if stage == 6 { t.mac_is_deaf(slot, 0); let _ = t.next() }
+        if stage == 7 { t.readable(slot) }
+        assert t.receive(from_guest(t, slot, RESET), 0) == Heard { slot, news: .Over }
+        assert t.receive(from_guest(t, slot, RESET), 0) == Heard {}
+        assert t.count() == 1
+        t.closed(slot, 0)
+        assert t.count() == 0
+        assert t.next() is .Nothing // no word to somebody who has gone
+        assert sound(t)
+    }
+}
+
+test "packets for connections that do not exist get one reset, and a reset gets none" {
+    let t = Table.new(GUEST)
+    let h = Header { from_cid: GUEST, to_cid: MAC, from: 1234, to: 22, op: REQUEST }
+    assert t.receive(h, 0) == Heard {}
+    assert t.receive(Header { op: DATA, len: 5, ..h }, 5) == Heard {}
+    let .Word(answer) = t.next() else { assert false; return }
+    assert answer.op == RESET && answer.from == 22 && answer.to == 1234 && answer.to_cid == GUEST
+    assert t.next() is .Nothing
+    assert t.receive(Header { op: RESET, ..h }, 0) == Heard {}
+    assert t.next() is .Nothing
+    // Another type of socket, which the Mac does not have.
+    assert t.receive(Header { kind: 2, ..h }, 0) == Heard {}
+    let .Word(other) = t.next() else { assert false; return }
+    assert other.op == RESET && other.kind == 2
+    // More than anyone waits for.
+    for i in 0u32..1000 { let _ = t.receive(Header { from: i, ..h }, 0) }
+    assert t.strays.len() == STRAYS && sound(t)
+}
+
+test "wrong addresses are not even answered" {
+    let t = Table.new(GUEST)
+    let slot = opened(mut t)
+    let good = from_guest(t, slot, RESET)
+    for h in [Header { from_cid: 4, ..good }, Header { from_cid: 0x1_0000_0003, ..good }, Header { to_cid: 1, ..good }, Header { to_cid: GUEST, ..good }, Header { from_cid: MAC, ..good }] {
+        assert t.receive(h, 0) == Heard {}
+    }
+    assert t.all[0].phase is .Open && !t.has_next()
+}
+
+test "a packet from another port of the guest does not reach the connection" {
+    let t = Table.new(GUEST)
+    let slot = opened(mut t)
+    let good = from_guest(t, slot, DATA, 4)
+    for op in [DATA, SHUTDOWN, RESET, CREDIT_UPDATE] {
+        assert t.receive(Header { from: 1025, op, flags: BOTH, room: 1, ..good }, 4) == Heard {}
+    }
+    assert t.all[0].phase is .Open && t.all[0].received == 0 && t.all[0].room == 262144
+    // That port hears that nobody is there. The connection hears nothing.
+    let .Word(answer) = t.next() else { assert false; return }
+    assert answer.op == RESET && answer.to == 1025
+    assert t.next() is .Nothing && sound(t)
+}
+
+test "a late packet of an old connection does not reach the new one in its slot" {
+    let t = Table.new(GUEST)
+    let old: Vec<Header> = []
+    // Fill the spread, then use each slot again.
+    for round in 0u64..3 {
+        for _ in 0..SPREAD {
+            let slot = opened(mut t)
+            old.push(from_guest(t, slot, DATA, 4))
+            let _ = t.receive(from_guest(t, slot, RESET), 0)
+            t.closed(slot, 0)
+        }
+        assert t.all.len() == SPREAD && t.count() == 0
+    }
+    let live = opened(mut t)
+    for h in old { assert t.receive(h, 4) == Heard {} }
+    assert t.all[live.to_u64()].phase is .Open && t.all[live.to_u64()].received == 0
+}
+
+test "a slot can be used more often than its number has room for" {
+    let t = Table.new(GUEST)
+    let seen: u32 = 0
+    for _ in 0u64..70_000 {
+        let slot = t.call(1, LATER) ?? 9
+        let number = t.all[slot.to_u64()].number
+        assert number >= 65536 && number < 0x8000_0000 && number != seen
+        seen = number
+        t.closed(slot, 0)
+        while t.next() is .Word(_) {}
+    }
+    assert t.count() == 0
+}
+
+test "more connections than anybody needs, and one too many" {
+    let t = Table.new(GUEST)
+    for _ in 0..MOST { assert t.call(1, LATER) is .Some(_) }
+    assert t.call(1, LATER) is .None
+    let n: u64 = 0
+    while t.next() is .Word(h) { assert h.op == REQUEST; n += 1 }
+    assert n == MOST
+    assert t.forgotten().len() == MOST
+    for i in 0..MOST { t.closed(i.to_u32(), 0) }
+    assert t.count() == 0 && t.next() is .Nothing
+    assert t.call(1, LATER) is .Some(_)
+}
+
+test "the guest gets no more than its credit, across the end of the counters" {
+    let t = Table.new(GUEST)
+    let slot = opened(mut t, 100_000)
+    // As after almost 4 GiB in each direction.
+    t.all[0].sent = 0xFFFF_FF00
+    t.all[0].taken = 0xFFFF_FF00
+    t.all[0].asked = 0xFFFF_FF00
+    t.all[0].received = 0xFFFF_FFF0
+    t.all[0].passed = 0xFFFF_FFF0
+    t.all[0].told = 0xFFFF_FFF0
+    let taken: u32 = 0xFFFF_FF00
+    let total: u64 = 0
+    t.readable(slot)
+    for _ in 0u64..100 {
+        match t.next() {
+            .Read { most, .. } => {
+                assert most <= 100_000 - t.all[0].sent.wrapping_sub(taken)
+                let n = std.num.min(most, 65_000)
+                let _ = t.sent(slot, n)
+                t.was_read(slot, false)
+                total += n.to_u64()
+            },
+            .Word(h) => assert h.op == CREDIT_REQUEST || h.op == CREDIT_UPDATE,
+            .Nothing => {
+                // The guest reads all of it.
+                taken = t.all[0].sent
+                assert t.receive(from_guest(t, slot, CREDIT_UPDATE, 0, 0, 100_000, taken), 0) == Heard { slot, news: .Nothing }
+            },
+        }
+        assert sound(t)
+    }
+    assert total > 1_000_000
+    // And the other way.
+    for _ in 0u64..100 {
+        assert t.receive(from_guest(t, slot, DATA, 60_000, 0, 100_000, taken), 60_000).news == .Data(60_000)
+        t.passed(slot, 60_000)
+        assert sound(t)
+    }
+}
+
+test "credit lies neither trap nor win anything" {
+    let t = Table.new(GUEST)
+    let slot = opened(mut t, 1000)
+    t.readable(slot)
+    assert t.next() == Next.Read { slot, most: 1000 }
+    let _ = t.sent(slot, 600)
+    t.was_read(slot, false)
+    // It claims to have taken more than there was, or less than before.
+    for lie in [601u32, 0x7FFF_FFFF, 0xFFFF_FFFF] {
+        let _ = t.receive(from_guest(t, slot, CREDIT_UPDATE, 0, 0, 1000, lie), 0)
+        assert t.all[0].taken == 0
+    }
+    let _ = t.receive(from_guest(t, slot, CREDIT_UPDATE, 0, 0, 1000, 500), 0)
+    let _ = t.receive(from_guest(t, slot, CREDIT_UPDATE, 0, 0, 1000, 499), 0)
+    assert t.all[0].taken == 500 && under_way(t.all[0]) == 100
+    // A buffer that shrinks below what is under way.
+    let _ = t.receive(from_guest(t, slot, CREDIT_UPDATE, 0, 0, 10, 500), 0)
+    assert allowance(t.all[0]) == 0
+    let _ = t.receive(from_guest(t, slot, CREDIT_UPDATE, 0, 0, 0, 500), 0)
+    assert allowance(t.all[0]) == 0
+    t.passed(slot, 0)
+    // The largest one there is.
+    let _ = t.receive(from_guest(t, slot, CREDIT_UPDATE, 0, 0, 0xFFFF_FFFF, 500), 0)
+    assert allowance(t.all[0]) == 0xFFFF_FFFF - 100
+    assert sound(t)
+}
+
+test "data beyond its buffer or beyond the window ends only that connection" {
+    let t = Table.new(GUEST)
+    let good = opened(mut t)
+    let long = opened(mut t)
+    assert t.receive(from_guest(t, long, DATA, 101), 100) == Heard { slot: long, news: .Over }
+    assert word(mut t) == RESET
+    let huge = opened(mut t)
+    assert t.receive(from_guest(t, huge, DATA, 0xFFFF_FFFF), 0xFFFF_FFFF).news is .Over
+    let greedy = opened(mut t)
+    assert t.receive(from_guest(t, greedy, DATA, WINDOW), WINDOW.to_u64()).news == .Data(WINDOW)
+    assert t.receive(from_guest(t, greedy, DATA, 1), 1).news is .Over
+    let early = t.call(9, LATER) ?? 9
+    assert t.receive(from_guest(t, early, DATA, 1), 1).news is .Over
+    let again = opened(mut t)
+    let _ = t.receive(from_guest(t, again, SHUTDOWN, 0, MUTE), 0)
+    assert t.receive(from_guest(t, again, DATA, 1), 1).news is .Over
+    assert t.receive(from_guest(t, good, DATA, 1), 1).news == .Data(1)
+    assert sound(t)
+}
+
+test "the guest hears of its credit in time, and questions pile up to one answer" {
+    let t = Table.new(GUEST)
+    let slot = opened(mut t, 262144)
+    let _ = t.receive(from_guest(t, slot, DATA, 65536), 65536)
+    t.passed(slot, 65535)
+    assert t.next() is .Nothing
+    t.passed(slot, 1)
+    let .Word(h) = t.next() else { assert false; return }
+    assert h.op == CREDIT_UPDATE && h.taken == 65536 && h.room == WINDOW
+    for _ in 0u64..1000 { let _ = t.receive(from_guest(t, slot, CREDIT_REQUEST), 0) }
+    assert word(mut t) == CREDIT_UPDATE && word(mut t) == 0
+    // Data takes the credit along.
+    let _ = t.receive(from_guest(t, slot, DATA, 65536), 65536)
+    t.passed(slot, 65536)
+    t.readable(slot)
+    assert t.next() is .Read { .. }
+    assert t.sent(slot, 1).taken == 131072
+    t.was_read(slot, true)
+    assert t.next() is .Nothing
+}
+
+test "a connection without credit does not hold up the others, and all take turns" {
+    let t = Table.new(GUEST)
+    let stuck = opened(mut t, 4096)
+    t.readable(stuck)
+    let _ = t.next()
+    let _ = t.sent(stuck, 4096)
+    t.was_read(stuck, false)
+    assert word(mut t) == CREDIT_REQUEST
+    let a = opened(mut t, 0x4000_0000)
+    let b = opened(mut t, 0x4000_0000)
+    t.readable(a)
+    t.readable(b)
+    for i in 0u64..20 {
+        let .Read { slot, .. } = t.next() else { assert false; return }
+        assert slot == if i % 2 == 0 { a } else { b }
+        let _ = t.sent(slot, 65536)
+        t.was_read(slot, false)
+    }
+}
+
+test "after a reset of the device nothing of the old guest is left" {
+    let t = Table.new(GUEST)
+    let a = opened(mut t)
+    let b = t.call(3, LATER) ?? 9
+    let gone = opened(mut t)
+    t.closed(gone, 0)
+    let _ = t.receive(Header { from_cid: GUEST, to_cid: MAC, from: 1, to: 1, op: DATA }, 0)
+    assert t.forgotten() == [a, b]
+    assert t.next() is .Nothing
+    t.closed(a, 0)
+    t.closed(b, 0)
+    assert t.count() == 0 && t.deadline() == NEVER || t.expired(LATER * 2) is .None
+    assert sound(t)
+}
+
+test "100,000 random packets from a hostile guest" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let t = Table.new(GUEST)
+    let clock: u64 = 0
+    for step in 0u64..100_000 {
+        if t.count() < 40 { let _ = t.call(r.below(5).to_u32(), clock + r.below(5000)) }
+        let c = t.all[r.below(t.all.len())]
+        // Mostly packets that hit a connection, so that they get past the first checks.
+        let edge = [0u32, 1, 4096, WINDOW, 0x7FFF_FFFF, 0xFFFF_FFFF, r.next().to_u32()]
+        let h = Header {
+            from_cid: if r.below(50) == 0 { r.below(5) } else { GUEST }, to_cid: if r.below(50) == 0 { r.next() } else { MAC },
+            from: if r.below(20) == 0 { r.next().to_u32() } else { c.port }, to: if r.below(20) == 0 { r.next().to_u32() } else { c.number },
+            len: if r.below(3) == 0 { edge[r.below(7)] } else { r.below(70_000).to_u32() }, kind: if r.below(50) == 0 { r.next().to_u16() } else { STREAM },
+            op: if r.below(4) == 0 { r.below(10).to_u16() } else if r.below(2) == 0 { DATA } else { RESPONSE },
+            flags: if r.below(3) == 0 { r.next().to_u32() } else { 0 },
+            room: edge[r.below(7)], taken: if r.below(2) == 0 { c.sent } else { edge[r.below(7)] },
+        }
+        let space = if r.below(4) == 0 { r.below(70_000) } else { h.len.to_u64() }
+        let heard = t.receive(h, space)
+        match heard.news {
+            .Data { len } => { assert len.to_u64() <= space && len <= WINDOW; if r.below(3) != 0 { t.passed(heard.slot, len.to_u64()) } },
+            .Over => t.closed(heard.slot, clock),
+            _ => (),
+        }
+        // The Mac's programs do something too.
+        let slot = r.below(t.all.len())
+        if t.all[slot].phase is .Open {
+            match r.below(12) {
+                0 => t.mac_is_mute(slot.to_u32(), clock),
+                1 => t.mac_is_deaf(slot.to_u32(), clock),
+                2 => t.closed(slot.to_u32(), clock),
+                _ => if (t.all[slot].mac_ended & MUTE) == 0 { t.readable(slot.to_u32()) },
+            }
+        }
+        // Now and then the guest has no free buffers.
+        if r.below(10) != 0 {
+            match t.next() {
+                .Read { slot, most } => {
+                    assert most > 0
+                    let n = 1 + r.below(std.num.min(most.to_u64(), 200_000))
+                    let _ = t.sent(slot, n.to_u32())
+                    t.was_read(slot, r.below(2) == 0)
+                },
+                .Word(h) => assert h.len == 0 && h.to_cid == GUEST,
+                .Nothing => (),
+            }
+        }
+        clock += r.below(3)
+        while t.expired(clock) is .Some(late) { t.closed(late, clock) }
+        if step % 64 == 0 { assert sound(t) }
+        if step % 20_000 == 19_999 { for left in t.forgotten() { t.closed(left, clock) }; assert t.count() == 0 }
+    }
+    assert sound(t)
+}
+
+// ---- Against a guest that does what Linux 6.18 does ----
+
+/// A socket in the guest. Names as in virtio_transport_common.c.
+priv struct Sock {
+    number: u32
+    port: u32
+    open: bool = true
+    room: u32
+    peer_room: u32
+    tx: u32
+    peer_took: u32 = 0
+    took: u32 = 0
+    last_took: u32 = 0
+    unread: Vec<u32> = []
+    peer_ended: u32 = 0
+    ended: u32 = 0
+    /// Not in Linux: what its program still wants to write, and has read.
+    left: u64
+    read: u64 = 0
+    /// Its program is slow.
+    lazy: bool
+}
+
+/// The Mac's end of one connection: a program with something to say, and what it has heard.
+priv struct End {
+    slot: u32
+    left: u64
+    ended: bool = false
+    /// Data of the guest that the descriptor has not taken yet.
+    held: u64 = 0
+    heard: u64 = 0
+    mute: bool = false
+    over: bool = false
+    taken: bool = false
+    closed: bool = false
+    lazy: bool
+}
+
+priv struct World { t: Table, r: std.rand.Rng, out: std.VecDeque<Header> = std.VecDeque.new(), back: std.VecDeque<Header> = std.VecDeque.new(), socks: Vec<Sock> = [], ends: Vec<End> = [], words: u64 = 0, datas: u64 = 0 }
+
+priv fn send(mut w: World, s: u64, op: u16, len: u32 = 0, flags: u32 = 0) {
+    w.socks[s].last_took = w.socks[s].took
+    let k = w.socks[s]
+    w.back.push_back(Header { from_cid: GUEST, to_cid: MAC, from: k.port, to: k.number, len, op, flags, room: k.room, taken: k.took })
+}
+
+/// virtio_transport_recv_pkt()
+priv fn linux_hears(mut w: World, h: Header, start: u32) {
+    if h.op == REQUEST {
+        let room = [262144u32, 2_097_152, 5000][w.r.below(3)]
+        // Counters that are about to start again, on both sides.
+        w.socks.push(Sock { number: h.from, port: h.to, room, peer_room: h.room, tx: start, peer_took: start, took: start, last_took: start, left: w.r.below(6_000_000), lazy: w.r.below(4) == 0 })
+        send(mut w, w.socks.len() - 1, RESPONSE)
+        return
+    }
+    for s in 0..w.socks.len() {
+        if w.socks[s].number != h.from || !w.socks[s].open { continue }
+        w.socks[s].peer_room = h.room
+        w.socks[s].peer_took = h.taken
+        if h.op == DATA {
+            let used: u64 = 0
+            for n in w.socks[s].unread { used += n.to_u64() }
+            // Linux resets a peer that sends more than it may.
+            assert used + h.len.to_u64() <= w.socks[s].room.to_u64()
+            assert (w.socks[s].peer_ended & MUTE) == 0
+            w.socks[s].unread.push(h.len)
+        } else if h.op == CREDIT_REQUEST { send(mut w, s, CREDIT_UPDATE) } else if h.op == RESET { w.socks[s].open = false } else if h.op == SHUTDOWN {
+            w.socks[s].peer_ended |= h.flags
+            if w.socks[s].peer_ended == BOTH && w.socks[s].unread.is_empty() { send(mut w, s, RESET); w.socks[s].open = false }
+        } else { assert h.op == CREDIT_UPDATE }
+        return
+    }
+    if h.op != RESET { w.back.push_back(Header { from_cid: GUEST, to_cid: MAC, from: h.to, to: h.from, op: RESET }) }
+}
+
+/// Its programs write, read and close. The end of a stream comes from the one who has nothing
+/// left to say.
+priv fn linux_runs(mut w: World, s: u64) {
+    if w.socks[s].lazy && w.r.below(20) != 0 { return }
+    let open = w.socks[s].open
+    if !w.socks[s].unread.is_empty() {
+        // virtio_transport_stream_do_dequeue()
+        let n = w.socks[s].unread.remove(0) ?? 0
+        w.socks[s].read += n.to_u64()
+        w.socks[s].took = w.socks[s].took.wrapping_add(n)
+        let news = w.socks[s].took.wrapping_sub(w.socks[s].last_took)
+        if open && news > 0 && (w.socks[s].room < news.saturating_add(65536) || w.socks[s].unread.is_empty()) { send(mut w, s, CREDIT_UPDATE) }
+    }
+    if !open { return }
+    let room = std.num.min(w.socks[s].peer_room, w.socks[s].room)
+    let used = w.socks[s].tx.wrapping_sub(w.socks[s].peer_took)
+    let n = std.num.min(w.socks[s].left, std.num.min(65536, if used < room { (room - used).to_u64() } else { 0 }))
+    if n > 0 {
+        w.socks[s].tx = w.socks[s].tx.wrapping_add(n.to_u32())
+        w.socks[s].left -= n
+        send(mut w, s, DATA, n.to_u32())
+    } else if w.socks[s].left == 0 && (w.socks[s].ended & MUTE) == 0 {
+        w.socks[s].ended = MUTE
+        send(mut w, s, SHUTDOWN, 0, MUTE)
+    } else if w.socks[s].ended == MUTE && (w.socks[s].peer_ended & MUTE) != 0 && w.socks[s].unread.is_empty() {
+        w.socks[s].ended = BOTH
+        send(mut w, s, SHUTDOWN, 0, BOTH)
+    }
+}
+
+/// As the device will: one packet of the guest, and what follows from it.
+priv fn mac_hears(mut w: World, h: Header) {
+    let heard = w.t.receive(h, h.len.to_u64())
+    if heard.news is .Nothing { return }
+    for e in mut w.ends {
+        if e.slot != heard.slot || e.closed { continue }
+        match heard.news { .Data { len } => e.held += len.to_u64(), .Taken => e.taken = true, .Mute => e.mute = true, .Over => e.over = true, _ => assert false }
+    }
+}
+
+priv fn mac_runs(mut w: World, i: u64) {
+    if w.ends[i].closed || (w.ends[i].lazy && w.r.below(20) != 0) { return }
+    let slot = w.ends[i].slot
+    if w.ends[i].held > 0 {
+        let n = 1 + w.r.below(std.num.min(w.ends[i].held, 1_048_576))
+        w.ends[i].held -= n
+        w.ends[i].heard += n
+        w.t.passed(slot, n)
+    } else if w.ends[i].over { w.ends[i].closed = true; w.t.closed(slot, 0); return }
+    if w.ends[i].taken && !w.ends[i].over && !w.ends[i].ended { w.t.readable(slot) }
+}
+
+priv fn mac_sends(mut w: World) {
+    match w.t.next() {
+        .Nothing => (),
+        .Word(h) => { w.words += 1; w.out.push_back(h) },
+        .Read { slot, most } => {
+            for i in 0..w.ends.len() {
+                if w.ends[i].slot != slot || w.ends[i].closed { continue }
+                let n = std.num.min(std.num.min(w.ends[i].left, most.to_u64()), 1 + w.r.below(200_000))
+                w.ends[i].left -= n
+                let at: u64 = 0
+                while at < n {
+                    let part = std.num.min(n - at, 65_172)
+                    w.out.push_back(w.t.sent(slot, part.to_u32()))
+                    w.datas += 1
+                    at += part
+                }
+                if n == 0 { w.ends[i].ended = true; w.t.mac_is_mute(slot, 0) }
+                w.t.was_read(slot, n == 0 || w.r.below(3) == 0)
+            }
+        },
+    }
+}
+
+/// Streams of random length both ways at once, some with slow programs, over a wire with few
+/// buffers. `start` is where the guest's and the Mac's counters begin.
+priv fn check_streams(seed: u64, count: u64, start: u32) {
+    let w = World { t: Table.new(GUEST), r: std.rand.seeded(seed) }
+    let to_guest: Vec<u64> = []
+    for _ in 0..count {
+        let slot = w.t.call(1024, LATER) ?? 0
+        let i = slot.to_u64()
+        w.t.all[i].sent = start
+        w.t.all[i].taken = start
+        w.t.all[i].asked = start
+        w.t.all[i].received = start
+        w.t.all[i].passed = start
+        w.t.all[i].told = start
+        let left = w.r.below(6_000_000)
+        to_guest.push(left)
+        w.ends.push(End { slot, left, lazy: w.r.below(4) == 0 })
+    }
+    let steps: u64 = 0
+    while w.t.count() > 0 {
+        steps += 1
+        // If this ever ends the test, two sides wait for each other.
+        assert steps < 3_000_000
+        if w.out.len() < 32 { mac_sends(mut w) }
+        if w.r.below(2) == 0 { if w.out.pop_front() is .Some(h) { linux_hears(mut w, h, start) } }
+        if w.r.below(2) == 0 { if w.back.pop_front() is .Some(h) { mac_hears(mut w, h) } }
+        if !w.socks.is_empty() && w.back.len() < 64 { linux_runs(mut w, w.r.below(w.socks.len())) }
+        mac_runs(mut w, w.r.below(count))
+        if steps % 1024 == 0 { assert sound(w.t) }
+    }
+    assert w.socks.len() == count && sound(w.t)
+    for i in 0..count {
+        // Nothing lost, nothing twice, in either direction.
+        assert w.socks[i].left == 0 && w.ends[i].left == 0
+        assert w.socks[i].read == to_guest[i]
+        assert w.ends[i].heard == w.t.all[w.ends[i].slot.to_u64()].received.wrapping_sub(start).to_u64()
+        assert w.ends[i].heard == w.socks[i].tx.wrapping_sub(start).to_u64()
+    }
+}
+
+test "streams both ways against Linux's own rules" (seed: u64) { check_streams(seed, 1, 0) }
+
+test "the same with twelve connections at once and counters about to wrap" (seed: u64) { check_streams(seed + 100, 12, 0xFFF0_0000) }
