@@ -88,25 +88,26 @@ b=/opt/boxcrane/busybox
 router=${router%% *}
 "$b" ifconfig "$interface" "$ip" netmask "$subnet" up
 "$b" ip route replace default via "$router" dev "$interface"
-# It is another address after all, because another network came first at the last moment.
-# Connections that began with the old one go on under the new one when they try again.
+# It is another address after all, because another network came first at the last moment. The
+# old one stays for as long as a connection uses it. Those that macOS has answered go on as they
+# are: it would take them for new ones under another address, and end them. All others begin
+# again under the new one when they try the next time.
 if [ -n "$BX_IP" ] && [ ! -e /run/boxcrane/confirmed ] && [ "$BX_IP $BX_ROUTER" != "$ip $router" ]; then
-  # macOS can give the old one to another VM, so nobody else may hear that it is here.
-  quiet=/proc/sys/net/ipv4/conf/$interface/arp_ignore
-  before=$(cat "$quiet") && echo 1 >"$quiet"
+  move() {
+    for kind in '-p tcp --syn' '! -p tcp'; do
+      iptables -w -t nat "$1" OUTPUT -d "$BX_ROUTER" $kind -j DNAT --to-destination "$router"
+      iptables -w -t nat "$1" POSTROUTING -o "$interface" -s "$BX_IP" $kind -j SNAT --to-source "$ip"
+    done
+  }
   "$b" ip address add "$BX_IP/32" dev lo
-  from="OUTPUT -d $BX_ROUTER -j DNAT --to-destination $router"
-  to="POSTROUTING -o $interface -s $BX_IP -j SNAT --to-source $ip"
-  iptables -w -t nat -I $from
-  iptables -w -t nat -I $to
+  move -I
   (
-    # The kernel lists addresses as numbers, with the last byte first.
+    # The kernel lists addresses as numbers, with the last byte first. A server that waits has
+    # no other end (0), and state 06 (TIME_WAIT) is only a memory of a connection.
     old=$(echo "$BX_IP" | "$b" awk -F. '{printf "%02X%02X%02X%02X:", $4, $3, $2, $1}')
-    while sleep 5; grep -q "$old" /proc/net/tcp /proc/net/udp /proc/net/tcp6 /proc/net/udp6; do :; done
-    iptables -w -t nat -D $from
-    iptables -w -t nat -D $to
+    while sleep 2; "$b" awk -v old="$old" 'index($2, old) && $3 !~ /^0+:/ && $4 != "06" {n++} END {exit !n}' /proc/net/tcp /proc/net/udp /proc/net/tcp6 /proc/net/udp6; do :; done
+    move -D
     "$b" ip address del "$BX_IP/32" dev lo
-    echo "$before" >"$quiet"
   ) </dev/null >/dev/null 2>&1 &
 fi
 text=$(for server in $dns; do echo "nameserver $server"; done)
