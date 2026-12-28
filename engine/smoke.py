@@ -6,6 +6,7 @@ import errno
 import fcntl
 import hashlib
 import os
+import plistlib
 import re
 from pathlib import Path
 import platform
@@ -23,6 +24,12 @@ import time
 import unittest
 
 BOX = Path(__file__).resolve().parent / "out" / "boxcrane"
+# Who runs the VMs: BOXCRANE_VM=vz for Apple's framework, hv for our own program and nothing
+# else. Without it Boxcrane chooses, as for its users: our own from macOS 27 on.
+CHOICE = {name: value for name, value in os.environ.items() if name == "BOXCRANE_VM"}
+MACOS = int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.osproductversion"], text=True).split(".")[0])
+USUAL = "hv" if MACOS >= 27 else "vz"
+APPLE = CHOICE.get("BOXCRANE_VM", USUAL) == "vz"
 
 
 def allocated(disk):
@@ -239,7 +246,7 @@ class Linux(unittest.TestCase):
         self.addCleanup(home.cleanup)
         self.home = Path(home.name)
         # No Apple container, Docker, or other helper can be found via PATH.
-        self.env = {"HOME": home.name, "PATH": "/nonexistent"}
+        self.env = {"HOME": home.name, "PATH": "/nonexistent", **CHOICE}
 
     def vm(self, *args, code=0, data=None):
         p = subprocess.run([BOX, "vm", *args], input=data, capture_output=True,
@@ -260,6 +267,111 @@ class Linux(unittest.TestCase):
 
         self.addCleanup(stop)
         return proc
+
+    def engine(self, *args, box=BOX, choice=None, **kw):
+        """Who runs such a VM: hv for our own program, vz for Apple's framework. The console tells."""
+        env = {k: v for k, v in self.env.items() if k != "BOXCRANE_VM"} | ({"BOXCRANE_VM": choice} if choice else {})
+        p = subprocess.run([box, "vm", *args, "--", "sh", "-c", "cat /proc/cmdline; exit 6"], env=env, capture_output=True, timeout=30)
+        self.assertEqual((p.returncode, p.stderr), (6, b""))
+        return "hv" if b"console=ttyAMA0" in p.stdout else "vz" if b"console=hvc0" in p.stdout else p.stdout
+
+    def program(self, name):
+        """Another copy of the program, to be changed."""
+        folder = self.home / name
+        folder.mkdir()
+        for file in ("boxcrane", "boxcrane-vm", "libboxcrane.dylib", "kernel", "ramdisk", "alpine.img"):
+            subprocess.run(["/bin/cp", "-c", BOX.with_name(file), folder], check=True)
+        return folder
+
+    def test_choice_of_engine(self):
+        self.assertEqual(self.engine(), USUAL)
+        self.assertEqual(self.engine(choice="hv"), "hv")
+        self.assertEqual(self.engine(choice="vz"), "vz")
+        self.assertEqual(self.engine("--name", "lab"), USUAL)
+        self.assertEqual(self.engine("--name", "lab", choice="vz"), "vz")
+        # Only Apple's framework can share a folder.
+        project = self.home / "project"
+        project.mkdir()
+        self.assertEqual(self.engine("--share", project), "vz")
+        p = subprocess.run([BOX, "vm", "--share", project, "--", "true"], env={**self.env, "BOXCRANE_VM": "hv"}, capture_output=True, text=True, timeout=10)
+        self.assertEqual((p.returncode, p.stdout), (125, ""))
+        self.assertRegex(p.stderr, "^engine: BOXCRANE_VM=hv .* --share, or unset BOXCRANE_VM\n$")
+        for command in (("vm", "--", "true"), ("machine", "start", "dev")):
+            p = subprocess.run([BOX, *command], env={**self.env, "BOXCRANE_VM": "apple", "BOXCRANE_NO_AUTO_INIT": "1"}, capture_output=True, text=True, timeout=10)
+            self.assertEqual((p.returncode, p.stdout), (125, ""))
+            self.assertRegex(p.stderr, '^engine: BOXCRANE_VM is "apple". Use vz .* or hv .*\n$')
+        # None of this was an emergency.
+        self.assertFalse((self.home / "Library/Application Support/boxcrane/vms/engine.log").exists())
+
+    def test_more_memory_than_the_mac_has(self):
+        ram = int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"])) >> 20
+        if ram >= 65536:
+            self.skipTest("this Mac has all that a VM may get")
+        p = self.vm("--memory", str(ram + 1024), "--", "true", code=125)
+        self.assertEqual(p.stderr, b"engine: invalid VM configuration, check RAM, CPU count and boot files\n")
+
+    @unittest.skipIf(MACOS < 27, "Apple's framework is the usual one")
+    def test_fallback(self):
+        # Whatever keeps our own VM from starting, the user gets one of Apple's.
+        note = self.home / "Library/Application Support/boxcrane/vms/engine.log"
+
+        def falls_back(folder, why, slow=False):
+            note.unlink(missing_ok=True)
+            env = {k: v for k, v in self.env.items() if k != "BOXCRANE_VM"}
+            p = subprocess.run([folder / "boxcrane", "vm", "--", "cat", "/proc/cmdline"], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("console=hvc0", p.stdout)
+            # Nobody has to hear of it, unless it takes long every time.
+            self.assertRegex(p.stderr, f"^boxcrane: .*{why}.* BOXCRANE_VM=vz .*\n$" if slow else r"\A\Z")
+            self.assertRegex(note.read_text(), rf"^20\S+ boxcrane-vm: Apple's framework runs this VM, because our own could not: .*{why}.*\n$")
+            # Whoever wants our own or nothing gets the reason.
+            p = subprocess.run([folder / "boxcrane", "vm", "--", "true"], env={**self.env, "BOXCRANE_VM": "hv"},
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(p.returncode, 125)
+            self.assertRegex(p.stderr, f"^engine: .*{why}.*\n$")
+
+        # A signature without the permission, as of a program that somebody built and signed as before.
+        unsigned = self.program("unsigned")
+        rights = self.home / "rights.plist"
+        rights.write_bytes(plistlib.dumps({"com.apple.security.virtualization": True}))
+        subprocess.run(["/usr/bin/codesign", "--sign", "-", "--force", "--entitlements", rights, unsigned / "boxcrane-vm"],
+                       check=True, capture_output=True)
+        falls_back(unsigned, "no permission to run VMs")
+
+        # A kernel that knows our console by another name says nothing there, and works with Apple's.
+        silent = self.program("silent")
+        kernel = (silent / "kernel").read_bytes()
+        self.assertIn(b"ttyAMA\0", kernel)
+        (silent / "kernel").write_bytes(kernel.replace(b"ttyAMA\0", b"ttyXYZ\0"))
+        falls_back(silent, "timed out waiting for boot", slow=True)
+
+        # A named disk is the same one, and gets what the command writes, once.
+        note.unlink()
+        self.vm("--name", "lab", "--", "sh", "-c", "echo ours >>/root/n")
+        subprocess.run([unsigned / "boxcrane", "vm", "--name", "lab", "--", "sh", "-c", "echo theirs >>/root/n"],
+                       env={k: v for k, v in self.env.items() if k != "BOXCRANE_VM"}, check=True, timeout=30)
+        self.assertTrue(note.exists())
+        self.assertEqual(self.vm("--name", "lab", "--", "cat", "/root/n").stdout, b"ours\ntheirs\n")
+
+    def test_leftover_disks_go(self):
+        # A run that is killed before its VM has the disk leaves it behind. The next one removes it.
+        vms = self.home / "Library/Application Support/boxcrane/vms"
+        vms.mkdir(parents=True)
+        gone = subprocess.Popen(["/usr/bin/true"])
+        gone.wait()
+        (vms / f".session-{gone.pid}").write_bytes(b"left over")
+        (vms / f".session-{os.getpid()}").write_bytes(b"of a run that is not over")
+        self.vm("--", "true")
+        self.assertEqual([f.name for f in vms.glob(".session*")], [f".session-{os.getpid()}"])
+
+    def test_no_second_try(self):
+        # Once Linux has begun, something may have run. Then a failure is a failure.
+        broken = self.program("broken")
+        with open(broken / "alpine.img", "r+b") as disk:
+            disk.write(bytes(1 << 20))
+        p = subprocess.run([broken / "boxcrane", "vm", "--", "true"], env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual((p.returncode, p.stderr), (125, "engine: the VM did not start: guest: mounting the disk\n"))
+        self.assertFalse((self.home / "Library/Application Support/boxcrane/vms/engine.log").exists())
 
     def test_process(self):
         p = self.vm("--cpus", "2", "--memory", "512", "--", "sh", "-c",
@@ -330,6 +442,7 @@ class Linux(unittest.TestCase):
         self.assertTrue(timer.finished.is_set())
 
     def test_read_only(self):
+        self.env.pop("BOXCRANE_VM", None)  # with hv, a shared folder is an error
         project = self.home / "two words"
         project.mkdir()
         (project / "message").write_text("Mac")
@@ -485,6 +598,11 @@ class Linux(unittest.TestCase):
         return sizes
 
     def test_wide_pipe(self):
+        if not APPLE:
+            # The device for VM sockets makes these itself. A few connections get much room.
+            sizes = set(self.pipes(BOX))
+            self.assertTrue(sizes and min(sizes) > 131072 and max(sizes) <= 524288, sizes)
+            return
         # Without libboxcrane.dylib VMs work and nobody is told, so only this notices.
         ours = 524288  # The host's own buffer for output, see buffered() in main.blood.
         self.assertEqual(set(self.pipes(BOX)) - {ours}, {262144}, "libboxcrane.dylib is not in effect")
@@ -833,11 +951,21 @@ class Linux(unittest.TestCase):
             self.assertEqual(hashlib.sha256(got).hexdigest(), expected)
 
         # 16 simultaneous connections (8 idle keepalive + 8 active) must not deadlock.
-        idles = [socket.create_connection(("127.0.0.1", port), timeout=5) for _ in range(8)]
+        # nc takes one caller at a time and has a short queue. When that is full, Linux drops callers,
+        # who hear so a second later. So each one waits until nc has taken it. Then all send at once.
+        def dial():
+            s = socket.create_connection(("127.0.0.1", port), timeout=10)
+            s.sendall(b"?")
+            self.assertEqual(s.recv(1), b"?")
+            return s
+
+        idles = [dial() for _ in range(8)]
         try:
+            actives = [dial() for _ in range(8)]
+
             def active_echo(i):
                 data = bytes([i + 1]) * 131072
-                with socket.create_connection(("127.0.0.1", port), timeout=10) as s:
+                with actives[i] as s:
                     got = bytearray()
                     def rd():
                         while True:
@@ -981,6 +1109,7 @@ class Linux(unittest.TestCase):
         self.assertEqual(seen.replace(b"\r", b""), lines)
         self.assertEqual(p.wait(timeout=5), 8)
 
+    @unittest.skipUnless(APPLE, "stops Apple's process, which our own VMs do not have")
     def test_late_answer(self):
         # Apple's process answers calls to the VM only after we gave up on them (15 s), as it
         # may when the Mac is overloaded. No byte of that may reach another connection.
@@ -1070,7 +1199,7 @@ class Linux(unittest.TestCase):
         return p
 
     def test_guest_reboot(self):
-        # macOS boots the guest again and tells nobody. The host must not wait for ever.
+        # Apple's framework boots the guest again and tells nobody. The host must not wait for ever.
         p = self.crash("--", "sh", "-c", "echo before; busybox reboot -f")
         self.assertEqual(p.stdout, b"before\n")
         self.assertIn(b"Linux restarted", p.stderr)
@@ -1088,9 +1217,9 @@ class Linux(unittest.TestCase):
     def test_console(self):
         # Nothing that a program prints on the console may look like a restart,
         # and more than a pipe holds must not stop the guest.
-        p = self.vm("--", "sh", "-c", "for i in 1 2 3; do echo 'boxcrane: boot' >/dev/hvc0; echo R >/dev/hvc0; done; "
-                    "echo 'Kernel panic - not syncing: joke' >/dev/hvc0; "
-                    "head -c 300000 /dev/zero | tr '\\0' x >/dev/hvc0; echo 'boxcrane: boot' >/dev/hvc0; "
+        p = self.vm("--", "sh", "-c", "for i in 1 2 3; do echo 'boxcrane: boot' >/dev/console; echo R >/dev/console; done; "
+                    "echo 'Kernel panic - not syncing: joke' >/dev/console; "
+                    "head -c 300000 /dev/zero | tr '\\0' x >/dev/console; echo 'boxcrane: boot' >/dev/console; "
                     "sleep .3; echo fine; exit 5", code=5)
         self.assertEqual((p.stdout, p.stderr), (b"fine\n", b""))
 
@@ -1098,7 +1227,7 @@ class Linux(unittest.TestCase):
         # While the console is full, the only CPU spins and cannot answer the host's
         # question whether it is new. So the host must read on. Freezing it fills the pipe.
         p = self.start("--cpus", "1", "--", "sh", "-c",
-                       "echo ready; timeout 2 yes 'boxcrane: boot' >/dev/hvc0; echo fine",
+                       "echo ready; timeout 2 yes 'boxcrane: boot' >/dev/console; echo fine",
                        stdout=subprocess.PIPE)
         self.assertEqual(p.stdout.readline(), b"ready\n")
         for _ in range(30):
@@ -1108,6 +1237,70 @@ class Linux(unittest.TestCase):
             time.sleep(.02)
         self.assertEqual(p.wait(timeout=6), 0)
         self.assertEqual(p.stdout.read(), b"fine\n")
+
+    @unittest.skipUnless(os.environ.get("TEST_NET"), "needs a network interface of macOS")
+    def test_signals_with_network(self):
+        # Our own program first gives macOS its interface back, which takes a moment. It still ends by the
+        # signal, and leaves alone what whoever started it wants to be ignored, as nohup does.
+        def orphans():
+            text = subprocess.check_output(["/sbin/ifconfig", "-a"], text=True)
+            return {b.split(":")[0] for b in re.split(r"\n(?=\S)", text) if b.startswith("vmenet") and "status: inactive" in b}
+
+        before = orphans()
+        for number, ready in ((signal.SIGTERM, True), (signal.SIGINT, True), (signal.SIGHUP, True), (signal.SIGTERM, False)):
+            if APPLE and not ready:
+                continue  # Then macOS keeps the interface for ever, see linger().
+            p = self.start("--net", "--memory", "256", "--", "sh", "-c", "echo ready; sleep 60", stdout=subprocess.PIPE,
+                           preexec_fn=lambda: [signal.signal(s, signal.SIG_DFL) for s in (signal.SIGINT, signal.SIGHUP)])
+            if ready:
+                self.assertEqual(p.stdout.readline(), b"ready\n")
+            else:
+                time.sleep(.04)  # macOS is still making the interface.
+            t0 = time.monotonic()
+            p.send_signal(number)
+            time.sleep(.01)
+            if p.poll() is None:
+                p.send_signal(number)  # An impatient user. That must not cut the way out short.
+            self.assertEqual(p.wait(timeout=5), -number)
+            self.assertLess(time.monotonic() - t0, 1)
+
+        # With a terminal: while Linux starts it is the same. Later the terminal is put back first.
+        for ready in (False, True):
+            if APPLE and not ready:
+                continue
+            master, slave = pty.openpty()
+            terminal = termios.tcgetattr(slave)
+            p = self.start("--net", "--memory", "256", stdin=slave, stdout=slave, stderr=slave)
+            if ready:
+                self.expect(master, b"# ")
+            else:
+                time.sleep(.015)
+            p.send_signal(signal.SIGTERM)
+            if not APPLE:
+                p.send_signal(signal.SIGTERM)
+            # It puts the terminal back only once somebody has read its last words.
+            end = time.monotonic() + 5
+            while p.poll() is None and time.monotonic() < end:
+                if select.select([master], [], [], .05)[0]:
+                    os.read(master, 8192)
+            self.assertIn(p.poll(), (125,) if ready else (125, -signal.SIGTERM))
+            self.assertEqual(terminal, termios.tcgetattr(slave))
+            os.close(master)
+            os.close(slave)
+
+        p = self.start("--net", "--memory", "256", "--", "sh", "-c", "echo ready; sleep .5; echo still here", stdout=subprocess.PIPE,
+                       preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+        self.assertEqual(p.stdout.readline(), b"ready\n")
+        p.send_signal(signal.SIGHUP)
+        self.assertEqual(p.stdout.read(), b"still here\n")
+        self.assertEqual(p.wait(timeout=5), 0)
+        # An interface of another VM can look like this for a moment too, while it comes or goes.
+        for _ in range(30):
+            left = orphans() - before
+            if not left:
+                break
+            time.sleep(.1)
+        self.assertEqual(left, set())
 
     @unittest.skipUnless(os.environ.get("TEST_NET"), "set TEST_NET=1 to contact Alpine")
     def test_packages(self):

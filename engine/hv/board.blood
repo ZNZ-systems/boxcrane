@@ -1,0 +1,134 @@
+/// Where everything is for the guest, and the device tree that says so. We are free to
+/// choose, but Linux wants its RAM to begin at a multiple of 2 MiB. The interrupt controller
+/// and the RAM are where Apple's Virtualization framework puts them.
+namespace hv
+
+pub const GIC: u64 = 0x1000_0000
+pub const UART: u64 = 0x2000_0000
+pub const RTC: u64 = 0x2000_1000
+/// One device after the other.
+pub const VIRTIO: u64 = 0x2001_0000
+pub const VIRTIO_STEP: u64 = 0x200
+pub const RAM: u64 = 0x7000_0000
+
+/// A shared interrupt has the number 32 + this in the interrupt controller.
+pub const FIRST_VIRTIO_SPI: u32 = 2
+
+pub struct Board {
+    pub cpus: u64
+    pub memory: u64
+    /// Sizes, and where the parts of the CPUs begin.
+    pub distributor: u64
+    pub redistributors: u64
+    pub redistributors_size: u64
+    pub devices: u64
+    pub args: str
+    pub ramdisk: u64
+    pub ramdisk_size: u64
+    /// 72 random bytes. The guest must get other ones at every start.
+    pub seed: Vec<u8>
+}
+
+/// The number by which Linux and the interrupt controller know a CPU. One interrupt to
+/// several CPUs can only reach 16 with the same upper part.
+pub fn affinity(cpu: u64) -> u64 { (cpu / 16) << 8 | (cpu % 16) }
+
+const LEVEL: u32 = 4
+
+pub fn Board.tree(b: Board) -> std.bytes.Bytes {
+    let t = Tree.new()
+    t.node("") { t =>
+        t.cells("#address-cells", [2])
+        t.cells("#size-cells", [2])
+        t.cells("interrupt-parent", [1])
+        t.text("compatible", ["linux,dummy-virt"])
+        t.node("chosen") { t =>
+            t.text("bootargs", [b.args.clone()])
+            t.longs("linux,initrd-start", [b.ramdisk])
+            t.longs("linux,initrd-end", [b.ramdisk + b.ramdisk_size])
+            // Linux trusts it fully, so nothing waits for entropy, and puts itself at a random address.
+            t.bytes("rng-seed", b.seed.view_of()[0..64])
+            t.bytes("kaslr-seed", b.seed.view_of()[64..72])
+        }
+        t.node("memory@${hex(RAM)}") { t =>
+            t.text("device_type", ["memory"])
+            t.longs("reg", [RAM, b.memory])
+        }
+        t.node("cpus") { t =>
+            t.cells("#address-cells", [1])
+            t.cells("#size-cells", [0])
+            for i in 0..b.cpus {
+                t.node("cpu@${hex(affinity(i))}") { t =>
+                    t.text("device_type", ["cpu"])
+                    t.text("compatible", ["arm,armv8"])
+                    t.cells("reg", [affinity(i).to_u32()])
+                    t.text("enable-method", ["psci"])
+                }
+            }
+        }
+        // 0.2 has all we need, and Linux asks less of it while it boots than of a newer one.
+        t.node("psci") { t =>
+            t.text("compatible", ["arm,psci-0.2"])
+            t.text("method", ["hvc"])
+        }
+        t.node("timer") { t =>
+            t.text("compatible", ["arm,armv8-timer"])
+            // Secure, physical, virtual, hypervisor. A private interrupt n has the number 16 + n.
+            t.cells("interrupts", [1, 13, LEVEL, 1, 14, LEVEL, 1, 11, LEVEL, 1, 10, LEVEL])
+            t.flag("always-on")
+        }
+        t.node("intc@${hex(GIC)}") { t =>
+            t.text("compatible", ["arm,gic-v3"])
+            t.cells("#interrupt-cells", [3])
+            t.flag("interrupt-controller")
+            t.longs("reg", [GIC, b.distributor, b.redistributors, b.redistributors_size])
+            t.cells("phandle", [1])
+        }
+        // Linux does not touch the next two without a clock.
+        t.node("clock") { t =>
+            t.text("compatible", ["fixed-clock"])
+            t.cells("#clock-cells", [0])
+            t.cells("clock-frequency", [24_000_000])
+            t.cells("phandle", [2])
+        }
+        t.node("serial@${hex(UART)}") { t =>
+            t.text("compatible", ["arm,pl011", "arm,primecell"])
+            t.longs("reg", [UART, 0x1000])
+            t.cells("interrupts", [0, 0, LEVEL])
+            t.cells("clocks", [2, 2])
+            t.text("clock-names", ["uartclk", "apb_pclk"])
+            // Then nobody reads the eight registers that say so.
+            t.cells("arm,primecell-periphid", [0x0004_1011])
+        }
+        t.node("rtc@${hex(RTC)}") { t =>
+            t.text("compatible", ["arm,pl031", "arm,primecell"])
+            t.longs("reg", [RTC, 0x1000])
+            t.cells("clocks", [2])
+            t.text("clock-names", ["apb_pclk"])
+            t.cells("arm,primecell-periphid", [0x0004_1031])
+        }
+        for i in 0..b.devices {
+            let at = VIRTIO + i * VIRTIO_STEP
+            t.node("virtio@${hex(at)}") { t =>
+                t.text("compatible", ["virtio,mmio"])
+                t.longs("reg", [at, VIRTIO_STEP])
+                t.cells("interrupts", [0, FIRST_VIRTIO_SPI + i.to_u32(), LEVEL])
+                t.flag("dma-coherent")
+            }
+        }
+    }
+    t.finish()
+}
+
+pub fn hex(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits: [u8] = "0123456789abcdef"
+    let shift: u64 = 60
+    while shift > 0 && (n >> shift) == 0 { shift -= 4 }
+    loop {
+        out.push_byte(digits[(n >> shift) & 15])
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out.to_str() ?? ""
+}

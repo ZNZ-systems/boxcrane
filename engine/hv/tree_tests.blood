@@ -1,0 +1,122 @@
+namespace hv
+
+priv fn word(b: [u8], at: u64) -> u64 { b[at].to_u64() << 24 | b[at + 1].to_u64() << 16 | b[at + 2].to_u64() << 8 | b[at + 3].to_u64() }
+
+priv fn string(b: [u8], at: u64) -> str {
+    let end = at
+    while b[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(b[at..end])
+}
+
+/// Reads a tree as Linux does and answers one line per property: path, name, value in hex.
+/// Traps on anything that is outside, not aligned, or not closed.
+priv fn flat(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let nodes = word(b, 8)
+    let names = word(b, 12)
+    assert word(b, 0) == 0xD00D_FEED && word(b, 4) == b.len()
+    assert word(b, 16) == 40 && word(b, 20) == 17 && word(b, 24) == 16 && word(b, 28) == 0
+    assert nodes + word(b, 36) == names && names + word(b, 32) == b.len()
+    for i in 40..nodes { assert b[i] == 0 }
+    let at = nodes
+    let path: Vec<str> = []
+    loop {
+        assert at % 4 == 0 && at < names
+        let token = word(b, at)
+        at += 4
+        match token {
+            1 => {
+                let name = string(b, at)
+                at += (name.len() + 4) & ~3
+                path.push(name)
+            },
+            2 => { let _ = try path.pop() },
+            3 => {
+                let n = word(b, at)
+                let value = ""
+                for i in 0..n { value.push(if b[at + 8 + i] < 16 { "0${hex(b[at + 8 + i].to_u64())}" } else { hex(b[at + 8 + i].to_u64()) }) }
+                out.push("${std.text.join(path, "/")} ${string(b, names + word(b, at + 4))}=$value")
+                at += 8 + ((n + 3) & ~3)
+            },
+            9 => break,
+            _ => assert false,
+        }
+    }
+    assert at == names && path.is_empty()
+    out
+}
+
+test "tree: properties of every length, and names only once" {
+    let t = Tree.new()
+    t.node("") { t =>
+        for n in 0..9 { t.bytes("b", Vec.filled<u8>(n, 0xAB).view_of()) }
+        t.node("abc") { t =>
+            t.flag("ab")
+            t.text("b", ["x", "yz"])
+        }
+        t.node("abcd@1") { t => t.longs("ab", [0x1122_3344_5566_7788]) }
+        t.cells("c", [1, 0xFFFF_FFFF])
+    }
+    let done = t.finish()
+    let lines = flat(done.view_of())
+    assert lines.len() == 13
+    assert lines[0] == " b=" && lines[1] == " b=ab" && lines[8] == " b=abababababababab"
+    assert lines[9] == "/abc ab=" && lines[10] == "/abc b=7800797a00"
+    assert lines[11] == "/abcd@1 ab=1122334455667788"
+    assert lines[12] == " c=00000001ffffffff"
+    // b, ab and c.
+    assert word(done.view_of(), 32) == 7
+}
+
+priv fn some_board(cpus: u64, devices: u64) -> Board {
+    Board {
+        cpus, memory: 0x4000_0000, distributor: 0x10000, redistributors: 0x1001_0000, redistributors_size: 0x200_0000,
+        devices, args: "console=ttyAMA0 quiet", ramdisk: 0x7100_0000, ramdisk_size: 0x1234, seed: [for_seed(i) for i in 0..72],
+    }
+}
+
+priv fn for_seed(i: u64) -> u8 { i.to_u8() }
+
+test "tree: the machine that Linux gets" {
+    let lines = flat(some_board(20, 3).tree().view_of())
+    for expected in [
+        " #address-cells=00000002",
+        "/chosen linux,initrd-start=0000000071000000",
+        "/chosen linux,initrd-end=0000000071001234",
+        "/chosen kaslr-seed=4041424344454647",
+        "/memory@70000000 reg=00000000700000000000000040000000",
+        "/cpus/cpu@0 reg=00000000",
+        "/cpus/cpu@f reg=0000000f",
+        "/cpus/cpu@100 reg=00000100",
+        "/cpus/cpu@103 reg=00000103",
+        "/psci method=68766300",
+        "/intc@10000000 reg=0000000010000000000000000001000000000000100100000000000002000000",
+        "/serial@20000000 interrupts=000000000000000000000004",
+        "/rtc@20001000 arm,primecell-periphid=00041031",
+        "/virtio@20010000 interrupts=000000000000000200000004",
+        "/virtio@20010400 reg=00000000200104000000000000000200",
+        "/virtio@20010400 interrupts=000000000000000400000004",
+    ] { assert lines.contains(expected) }
+    let cpus: u64 = 0
+    for line in lines { if line.starts_with("/cpus/cpu@") && line.contains(" reg=") { cpus += 1 } }
+    assert cpus == 20
+}
+
+test "tree: without devices, and with arguments of any length" {
+    for n in [0u64, 1, 2, 3, 4, 2000] {
+        let b = some_board(1, 0)
+        b.args = std.sys.decode_utf8_lossy(Vec.filled<u8>(n, 'a'))
+        let lines = flat(b.tree().view_of())
+        let virtio = false
+        let args = false
+        for line in lines {
+            if line.contains("virtio") { virtio = true }
+            if line.starts_with("/chosen bootargs=") && line.len() == 17 + 2 * n + 2 { args = true }
+        }
+        assert !virtio && args
+    }
+}
+
+test "tree: hex" {
+    assert hex(0) == "0" && hex(15) == "f" && hex(16) == "10" && hex(0x7000_0000) == "70000000" && hex(std.u64.MAX) == "ffffffffffffffff"
+}

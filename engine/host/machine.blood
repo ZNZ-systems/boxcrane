@@ -72,8 +72,8 @@ priv fn settings(dir: str) -> Resources needs { std.sys.Fs } fails { Failure } {
     }
 }
 
-priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>) -> u8
-    needs { std.Unsafe, Mac, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, wire.Sockets, objc.BlockRuntime } fails { Failure } {
+priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>, own: Option<Own>, arrival: Arrival) -> u8
+    needs { std.Unsafe, Mac, hv.Own, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, wire.Sockets, objc.BlockRuntime, std.sys.Env } fails { Failure } {
     let name = args[2].clone()
     let limits = settings(dir)?
     let cpus = limits.cpus
@@ -97,24 +97,22 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>) -> u8
     }
     await_disk(disk)?
     let script = std.sys.Fs.read_text("$folder/ubuntu-start") ?? ""
-    let signals = std.sys.Signals.open([std.sys.Signal.Term]) catch {
-        std.sys.IoError { .. } => fail Failure { message: "cannot monitor signals" }
-    }
-    defer std.sys.Signals.close(move signals) ?? ()
-    let .Some(told) = std.sys.Signals.poll_fd(signals) else { fail Failure { message: "cannot wait for signals" } }
-    let fd = told.raw_fd()
     let born = std.sys.Clock.now()
-    let watcher = Mac.once() { leave_when_told(fd, born) }
-    Mac.submit(Mac.queue(c"boxcrane.end", .None), watcher)
-    objc.once_block_release(move watcher)
+    // One of our own listens already, see begin().
+    if own is .None {
+        let watcher = Mac.once() { end_workspace(.None, -1, born, arrival) }
+        Mac.submit(Mac.queue(c"boxcrane.end", .None), watcher)
+        objc.once_block_release(move watcher)
+    }
     // ext4 replays its journal after an unexpected end of this process.
     let m = Machine {
         kernel: "$folder/kernel", ramdisk: "$folder/ramdisk", disk, ssh: true,
-        network: true, mac: mac_of(dir), save: true, cpus, memory: memory * 1048576,
+        network: true, mac: mac_of(dir), save: true, cpus, memory: memory * 1048576, own, arrival,
     }
     let vm = power_on(m)?
-    let first_write = unshare(m.disk)
-    // All this fits into the time that macOS needs to start the VM.
+    // Only for Apple's VM process. In one of ours, Linux may already run and use the disk.
+    let first_write = if own is .None { unshare(m.disk) } else { -1 }
+    // All this fits into the time that Linux needs to start.
     vm.door = listen_early(0)?
     let key = "$dir/identity"
     if !saved_disk(key)? {
@@ -155,14 +153,6 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>) -> u8
         note("$dir/stopped", "clean") ?? ()
     }
     code
-}
-
-/// give_up() sends this signal, perhaps to a VM that macOS is still starting.
-priv fn leave_when_told(signals: i32, born: u64) needs { Mac, std.sys.Clock, std.sys.Process } {
-    let fds: [u64; 1] = [watch(signals)]
-    if Mac.poll(mut fds, 1, -1) <= 0 || (fds[0] >> 48) != 1 { return }
-    if std.sys.Clock.now() < born + 5_000_000_000 { linger(true) }
-    std.sys.Process.exit(125)
 }
 
 priv fn control_dir() -> str needs { std.sys.Fs } fails { Failure } {
@@ -437,13 +427,33 @@ priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys
         // Without that file they have not changed.
         .Err(std.sys.IoError { kind, .. }) => if !(kind is .NotFound) { fail Failure { message: "$name started, but could not save resource settings" } },
     }
-    for line in (std.sys.Fs.read_text("$dir/boot.log") ?? "").split("\n") {
-        if !line.starts_with("boxcrane: ") { continue }
-        // Then the network cannot come up by itself, as the guest believes.
-        let advice = if line.contains("no network address") { no_interface_left() } else { Option<str>.None }
-        std.sys.Stdio.eprintln(if advice is .Some(text) { "boxcrane: $text Shell, exec and forward work." } else { line.clone() })
-    }
+    let said = std.sys.Fs.read_text("$dir/boot.log") ?? ""
+    // To count the interfaces takes a moment, so only do it if there is a reason.
+    let advice = if said.contains("boxcrane: macOS gave no network ") { no_interface_left() } else { Option<str>.None }
+    for line in news(said, advice) { std.sys.Stdio.eprintln(line) }
     std.sys.Stdio.write_out("$name is ready.\n") ?? ()
+}
+
+/// What the user has to know after a start, from its log. `advice` is for the case that macOS
+/// has no network interface left: then the network cannot come up by itself, as the guest
+/// believes, and another start does not help.
+priv fn news(log: str, advice: Option<str>) -> Vec<str> {
+    // Our own VM stays without a network, see Own.explain_refusal(). If macOS refused the
+    // interface before Linux ran, Apple's framework has taken over, and that is another line.
+    let refused = "boxcrane: $REFUSED"
+    let alone = false
+    for line in log.split("\n") { if line.starts_with(refused) { alone = true } }
+    let out: Vec<str> = []
+    for line in log.split("\n") {
+        if !line.starts_with("boxcrane: ") { continue }
+        let guest = line.contains("no network address")
+        // That is the same story once more.
+        if guest && alone { continue }
+        if advice is .Some(text) && (guest || line.starts_with(refused)) {
+            out.push("boxcrane: $text Shell, exec and forward work.")
+        } else { out.push(line.clone()) }
+    }
+    out
 }
 
 /// A workspace can run without SSH, because `bx start` does not wait for it, see log_in().
@@ -489,8 +499,8 @@ priv fn settle(dir: str, name: str) needs { Mac, std.sys.Fs, std.sys.Process, st
     }
 }
 
-pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>) -> u8
-    needs { std.Unsafe, Mac, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, wire.Sockets, objc.BlockRuntime } fails { Failure } {
+pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>, own: Option<Own>, arrival: Arrival) -> u8
+    needs { std.Unsafe, Mac, hv.Own, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, wire.Sockets, objc.BlockRuntime } fails { Failure } {
     if root.contains("\n") || root.contains("\r") { fail Failure { message: "invalid HOME for SSH configuration" } }
     std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => fail Failure { message: "cannot create $root" } }
     let json = args.len() == 3 && args[2] == "--json"
@@ -524,7 +534,7 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>) -> u8
     if args[0] == "--serve" {
         reserve(dir, true)?
         // Nobody waits for this process, so after any failure it can stay a moment.
-        return run_machine(dir, folder, args, env) catch { Failure { message, .. } => fail Failure { message, early: true } }
+        return run_machine(dir, folder, args, env, own, arrival) catch { Failure { message, early, .. } => fail Failure { message, early: early || own is .None } }
     }
     limit_files()
     if args[1] == "start" { std.sys.Fs.create_dir_mode(dir, 448) ?? () }

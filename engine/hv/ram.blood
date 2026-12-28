@@ -1,0 +1,240 @@
+/// The RAM of the guest. All others only get a Piece of it that was checked here.
+///
+/// The guest is hostile: every address and length from it goes through Ram.host(), which
+/// refuses all that is not RAM. Other CPUs of the guest may change the RAM at any moment,
+/// so take a value out once and check that copy. Never look at the RAM a second time.
+namespace hv
+
+pub shareable extern service Memory {
+    fn map(at: u64, n: u64, access: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap";
+    fn unmap(at: u64, n: u64) -> i32 = "munmap";
+    fn advise(at: u64, n: u64, advice: i32) -> i32 = "madvise";
+    fn residency(at: u64, n: u64, @ptr mut state: [u8]) -> i32 = "mincore";
+    fn myself() -> u32 = "task_self_trap";
+    fn remap(task: u32, @ptr mut to: [u64], n: u64, mask: u64, flags: i32, source: u32, from: u64, copy: i32, @ptr mut access: [i32], @ptr mut most: [i32], inherit: i32) -> i32 = "mach_vm_remap";
+    // Blood keeps its own atomics for std. These are the ones that macOS has for C compilers.
+    fn load16(at: u64, order: i32) -> u16 = "__atomic_load_2";
+    fn load32(at: u64, order: i32) -> u32 = "__atomic_load_4";
+    fn load64(at: u64, order: i32) -> u64 = "__atomic_load_8";
+    fn store16(at: u64, value: u16, order: i32) = "__atomic_store_2";
+    fn store32(at: u64, value: u32, order: i32) = "__atomic_store_4";
+    fn store64(at: u64, value: u64, order: i32) = "__atomic_store_8";
+    fn copy_in(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy";
+    fn copy_out(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy";
+    fn file_to_guest(fd: i32, @ptr pieces: [Piece], count: i32, offset: i64) -> i64 fails { std.os.Errno } = "preadv";
+    fn guest_to_file(fd: i32, @ptr pieces: [Piece], count: i32, offset: i64) -> i64 fails { std.os.Errno } = "pwritev";
+}
+
+/// What the guest finds at its addresses.
+pub shareable service Stage {
+    /// Our `n` bytes at `host` become its RAM at `at`.
+    fn set(host: u64, at: u64, n: u64) -> bool;
+    fn clear(at: u64, n: u64);
+}
+
+const MADV_FREE: i32 = 5
+/// The smallest block that Linux gives back, see REPORTING in engine/host/memory.blood.
+const CRUMB: u64 = 65536
+/// RAM starts in parts of this size, or in 512 parts if it is larger than 4 GiB. Each costs
+/// about a microsecond.
+const PART: u64 = 8_388_608
+// macOS joins neighbours into one piece unless their tags differ (VM_MAKE_TAG(240) to 243).
+const EVEN_PART: i32 = -268_435_456
+const ODD_PART: i32 = -251_658_240
+const EVEN_CRUMB: i32 = -234_881_024
+const ODD_CRUMB: i32 = -218_103_808
+const ACQUIRE: i32 = 2
+const RELEASE: i32 = 3
+/// Of macOS on Apple silicon, and of what the framework maps.
+pub const PAGE: u64 = 16384
+
+/// It stays mapped until the process ends, so a copy of this is always good.
+@derive(Copy)
+pub struct Ram {
+    priv at: u64
+    /// Where it begins for the guest.
+    pub base: u64
+    pub size: u64
+}
+
+/// The guest did something that a right one never does.
+pub struct Broken { pub why: str }
+
+@cold
+priv fn stray(at: u64, n: u64) -> Broken { Broken { why: "$n bytes at address $at are not RAM, or not aligned" } }
+
+/// macOS hands out the pages when they are first used, and they are empty.
+pub fn Ram.reserve(base: u64, size: u64) -> Option<Ram> needs { Memory } {
+    // PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE.
+    let at = Memory.map(0, size, 3, 0x1002, -1, 0)
+    if at == std.u64.MAX || base > std.u64.MAX - size { return .None }
+    let r = Ram { at, base, size }
+    // If this fails, all of it is one part, which works too.
+    cut(r, at, size, r.part()) { from, n, odd => let _ = Memory.map(from, n, 3, 0x1012, if odd { ODD_PART } else { EVEN_PART }, 0) }
+    .Some(r)
+}
+
+/// How large the parts are in which macOS has the RAM. The hypervisor wants one call for each.
+pub fn Ram.part(r: Ram) -> u64 { std.num.max(PART, (r.size + 512 * PART - 1) / (512 * PART) * PART) }
+
+/// Cuts our addresses into pieces of `step`, counted from the start of the RAM.
+priv fn cut(r: Ram, at: u64, n: u64, step: u64, f: (u64, u64, bool) -> ()) {
+    let from = at
+    while from < at + n {
+        let i = (from - r.at) / step
+        let to = std.num.min(at + n, r.at + (i + 1) * step)
+        f(from, to - from, i % 2 == 1)
+        from = to
+    }
+}
+
+/// For another thread of this process, which makes the same Ram of them with of().
+pub fn Ram.words(r: Ram) -> [u64; 3] { [r.at, r.base, r.size] }
+
+pub fn Ram.of(words: [u64; 3]) -> Ram { Ram { at: words[0], base: words[1], size: words[2] } }
+
+/// Where `n` bytes of the guest are for us.
+pub fn Ram.host(r: Ram, at: u64, n: u64) -> u64 fails { Broken } {
+    if at < r.base || n > r.size || at - r.base > r.size - n { fail stray(at, n) }
+    r.at + (at - r.base)
+}
+
+/// An access that is not aligned is not atomic, and can end our process.
+priv fn Ram.word(r: Ram, at: u64, n: u64) -> u64 fails { Broken } {
+    if at % n != 0 { fail stray(at, n) }
+    r.host(at, n)?
+}
+
+/// These see all that the guest wrote before it wrote this value.
+pub fn Ram.load16(r: Ram, at: u64) -> u16 needs { Memory } fails { Broken } { Memory.load16(r.word(at, 2)?, ACQUIRE) }
+pub fn Ram.load32(r: Ram, at: u64) -> u32 needs { Memory } fails { Broken } { Memory.load32(r.word(at, 4)?, ACQUIRE) }
+pub fn Ram.load64(r: Ram, at: u64) -> u64 needs { Memory } fails { Broken } { Memory.load64(r.word(at, 8)?, ACQUIRE) }
+
+/// Who sees one of these values also sees all that we wrote before.
+pub fn Ram.store16(r: Ram, at: u64, value: u16) needs { Memory } fails { Broken } { Memory.store16(r.word(at, 2)?, value, RELEASE) }
+pub fn Ram.store32(r: Ram, at: u64, value: u32) needs { Memory } fails { Broken } { Memory.store32(r.word(at, 4)?, value, RELEASE) }
+pub fn Ram.store64(r: Ram, at: u64, value: u64) needs { Memory } fails { Broken } { Memory.store64(r.word(at, 8)?, value, RELEASE) }
+
+/// Between a store and a load of something else, when the guest does the reverse: "I have
+/// published, do you want a signal?" Acquire and release do not order these two.
+pub fn full_fence() { std.sync.fence(std.sync.Ordering.SeqCst) }
+
+pub fn Ram.read(r: Ram, at: u64, mut into: [u8]) needs { Memory } fails { Broken } {
+    let from = r.host(at, into.len())?
+    let _ = Memory.copy_in(mut into, from, into.len())
+}
+
+pub fn Ram.write(r: Ram, at: u64, from: [u8]) needs { Memory } fails { Broken } {
+    let _ = Memory.copy_out(r.host(at, from.len())?, from, from.len())
+}
+
+/// Puts a file into the RAM without reading it. The guest may write there, which changes
+/// its own copy of a page and never the file. Do this before the VM learns of the RAM.
+pub fn Ram.place(r: Ram, at: u64, fd: i32, n: u64) -> bool needs { Memory } fails { Broken } {
+    if at % PAGE != 0 { fail stray(at, n) }
+    // Behind the end of the file, its last page is empty.
+    let to = r.host(at, n)?
+    // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED.
+    Memory.map(to, n, 3, 0x12, fd, 0) == to
+}
+
+/// Checked RAM of the guest, laid out as the `struct iovec` that system calls take. Only
+/// Ram.piece() makes one.
+@repr(C) @derive(Copy)
+pub struct Piece { priv at: u64, priv n: u64 }
+
+pub fn Ram.piece(r: Ram, at: u64, n: u64) -> Piece fails { Broken } { Piece { at: r.host(at, n)?, n } }
+
+pub fn Piece.len(p: Piece) -> u64 { p.n }
+
+/// For a system call. Whatever is there can change at any moment.
+pub fn Piece.host(p: Piece) -> u64 { p.at }
+
+/// Its first `n` bytes, and what is behind them.
+pub fn Piece.first(p: Piece, n: u64) -> Piece { Piece { at: p.at, n: std.num.min(p.n, n) } }
+pub fn Piece.after(p: Piece, n: u64) -> Piece { let m = std.num.min(p.n, n); Piece { at: p.at + m, n: p.n - m } }
+
+/// Copies as much of it as fits.
+pub fn Piece.read(p: Piece, mut into: [u8]) needs { Memory } { let _ = Memory.copy_in(mut into, p.at, std.num.min(p.n, into.len())) }
+
+/// Gives macOS the pages of which all is in this piece, and puts empty ones in their place.
+/// They cost nothing until somebody uses them. False if the guest has lost that RAM for good.
+///
+/// Until this returns, a CPU that touches them comes out and tries again, see Core.answer().
+/// For us and for system calls there is always something there, either the old or the new.
+pub fn Ram.give_back(r: Ram, p: Piece) -> bool needs { Memory, Stage } {
+    // Never more than the guest has named: what is beside it may be in use.
+    let from = (p.at + PAGE - 1) / PAGE * PAGE
+    let to = (p.at + p.n) / PAGE * PAGE
+    if from >= to { return true }
+    let n = to - from
+    let at = r.base + (from - r.at)
+    // The hypervisor holds on to the memory that it was given, so it has to let go first.
+    Stage.clear(at, n)
+    disown(from, n)
+    let whole = true
+    cut(r, from, n, CRUMB) { from, n, odd =>
+        // PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED. If macOS cannot do that,
+        // the old pages are still there, and the guest gets them back.
+        let _ = Memory.map(from, n, 3, 0x1012, if odd { ODD_CRUMB } else { EVEN_CRUMB }, 0)
+        if !Stage.set(from, r.base + (from - r.at), n) { whole = false }
+    }
+    whole
+}
+
+/// Tells macOS that it may take these pages whenever it needs memory, and that nobody needs
+/// what is in them.
+///
+/// Replacing them is not enough. macOS frees the old pages only once all that was mapped in one
+/// piece with them is replaced too. Meanwhile it counts them nowhere, but would have to
+/// compress them. This spares it that.
+///
+/// The pieces are small, so that most pages are free at once. A piece that Linux has given back
+/// before is replaced as a whole, so old pages do not add up: at most those are left that the
+/// RAM had at the start.
+///
+/// One page at a time: for more, XNU leaves out pages that only the guest has written to.
+priv fn disown(at: u64, n: u64) needs { Memory } {
+    for i in 0..n / PAGE { let _ = Memory.advise(at + i * PAGE, PAGE, MADV_FREE) }
+}
+
+pub fn length(pieces: [Piece]) -> u64 {
+    let n: u64 = 0
+    for p in pieces { n += p.n }
+    n
+}
+
+/// Moves the first bytes into `into` and takes them off the pieces, which may leave empty
+/// ones. Answers how many there were.
+pub fn take(mut pieces: Vec<Piece>, mut into: [u8]) -> u64 needs { Memory } {
+    let done: u64 = 0
+    for p in mut pieces {
+        let n = std.num.min(p.n, into.len() - done)
+        let _ = Memory.copy_in(mut into[done..done + n], p.at, n)
+        p = Piece { at: p.at + n, n: p.n - n }
+        done += n
+    }
+    done
+}
+
+/// Fills the pieces from their start. Answers how much fitted.
+pub fn fill(pieces: [Piece], from: [u8]) -> u64 needs { Memory } {
+    let done: u64 = 0
+    for p in pieces {
+        let n = std.num.min(p.n, from.len() - done)
+        let _ = Memory.copy_out(p.at, from[done..done + n], n)
+        done += n
+    }
+    done
+}
+
+/// Takes the last byte off the pieces, where some devices put their verdict.
+pub fn last_byte(mut pieces: Vec<Piece>) -> Option<Piece> {
+    while pieces.len() > 0 {
+        let end = pieces.len() - 1
+        let p = pieces[end]
+        if p.n > 1 { pieces[end] = Piece { at: p.at, n: p.n - 1 } } else { pieces.truncate(end) }
+        if p.n > 0 { return .Some(Piece { at: p.at + p.n - 1, n: 1 }) }
+    }
+    .None
+}

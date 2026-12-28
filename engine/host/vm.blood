@@ -1,4 +1,4 @@
-/// One Linux VM, by way of Apple's Virtualization framework.
+/// One Linux VM: of our own, see own.blood, or by way of Apple's Virtualization framework.
 namespace engine
 
 /// Any Objective-C object. A VM lives as long as this process, so these are never
@@ -121,6 +121,7 @@ pub shareable extern service Mac {
     fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync";
     fn volume(path: std.ffi.CStr, @ptr mut result: [u64]) -> i32 = "statfs";
     fn lock(fd: i32, flags: i32) -> i32 = "flock";
+    fn place(which: i32, @ptr mut path: [u8], n: u64) -> u64 = "confstr";
     fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open";
     fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
     fn submit(q: Obj, b: objc.OnceBlock<fn() -> ()>) = "dispatch_async";
@@ -149,11 +150,17 @@ pub shareable extern service Mac {
     fn write_words(fd: i32, @ptr from: [u64], n: u64) -> i64 = "write";
     fn close(fd: i32) -> i32 = "close";
     fn limits(kind: i32, @ptr mut soft_hard: [u64]) -> i32 = "getrlimit";
+    fn hold_signals(how: i32, @ptr set: [u32], old: u64) -> i32 = "pthread_sigmask";
+    fn wait_signal(@ptr set: [u32], @ptr mut which: [i32]) -> i32 = "sigwait";
+    fn look_at_signal(number: i32, new: u64, @ptr mut now: [u64]) -> i32 = "sigaction";
+    fn fact(name: std.ffi.CStr, @ptr mut into: [u64], @ptr mut size: [u64], new: u64, new_size: u64) -> i32 = "sysctlbyname";
+    fn fact_text(name: std.ffi.CStr, @ptr mut into: [u8], @ptr mut size: [u64], new: u64, new_size: u64) -> i32 = "sysctlbyname";
     fn set_limits(kind: i32, @ptr soft_hard: [u64]) -> i32 = "setrlimit";
 }
 
-/// early: macOS may still be making a network interface for the VM. See linger().
-pub struct Failure { pub message: str, pub early: bool = false }
+/// early: Apple's framework may still be making a network interface for its VM. See leave().
+/// told: a signal ended the session, and this process still has to end.
+pub struct Failure { pub message: str, pub early: bool = false, pub told: bool = false }
 
 priv fn ns(text: str) -> Obj needs { Mac } {
     provide { std.mem.Arena } { Mac.string(Mac.c_string(), std.ffi.CStr.from_str(text) ?? c"") }
@@ -177,35 +184,52 @@ pub struct Machine {
     pub save: bool = false
     pub cpus: u64 = 4
     pub memory: u64 = 1_073_741_824
+    /// Runs the VM, if it is not for Apple's framework.
+    pub own: Option<Own> = .None
+    /// Where to note that Apple's framework had to do it. Empty: with the other messages.
+    pub log: str = ""
+    /// For the network interface of Apple's framework. One of ours has a gate of its own.
+    pub arrival: Arrival = Arrival {}
 }
 
 const PORT: u32 = 1024
 
 /// The socket to the program inside a VM, and where to read what Linux said if
-/// it hung up because it restarted. credit is -1 if the guest does not know it.
-pub struct Line { pub fd: i32, pub credit: i32, pub story: i32 }
+/// it hung up because it ended: one line about why, then the console.
+/// credit is -1 if the guest does not know it.
+pub struct Line { pub vm: Vm, pub fd: i32, pub credit: i32, pub story: i32 }
 
-/// A VM that macOS is starting, which takes 70 ms. Time for other work.
+/// A VM that runs. Whoever holds it can connect to the programs in it. One of Apple's may
+/// only be touched on its own queue.
+@derive(Copy)
+pub enum Vm { Apple { vm: Obj, queue: Obj }, Own { own: Own } }
+
+/// A VM that is starting. Apple's framework takes 70 ms for that. Time for other work.
 pub struct Booting {
-    priv vm: Obj
-    priv queue: Obj
+    priv vm: Vm
     priv console: i32
     priv memory: Memory
     /// Where clients of the published port are already waiting, see listen_early().
     pub door: i32 = -1
 }
 
-pub fn power_on(m: Machine) -> Booting needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
+const UNFIT: str = "invalid VM configuration, check RAM, CPU count and boot files"
+
+pub fn power_on(m: Machine) -> Booting needs { Mac, objc.BlockRuntime, std.sys.Stdio, hv.net.Vmnet, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
     // Keep detached workspaces at interactive priority so macOS does not demote vCPUs.
     let _ = Mac.set_qos(0x21, 0)
     let _ = Mac.begin_activity(Mac.proc_info(Mac.c_proc_info()), 0x0000_00FF_00EF_FFFF, ns("boxcrane vm"))
+    let .Some(own) = m.own else { return power_on_apple(m)? }
+    // Linux fills all RAM with files in time, which the Mac would then have to swap.
+    if m.memory > ram() { fail Failure { message: UNFIT } }
+    own.start(m)
+    Booting { vm: .Own(own), console: own.console, memory: own.memory }
+}
+
+priv fn power_on_apple(m: Machine) -> Booting needs { Mac, objc.BlockRuntime, std.sys.Stdio, hv.net.Vmnet, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
     let loader = Mac.loader(Mac.alloc(Mac.c_loader()), Mac.url(Mac.c_url(), ns(m.kernel)))
     Mac.set_ramdisk(loader, Mac.url(Mac.c_url(), ns(m.ramdisk)))
-    // Linux starts with one CPU, and wake_cpus() or ubuntu/start adds the rest. Several
-    // steps of its boot stop all CPUs at once. With 12 on a busy Mac that took 80 ms.
-    // swiotlb: Linux keeps memory for devices that cannot reach all of RAM, 64 MB of it from
-    // 2.25 GB of RAM on, and fills it with zeros. Ours reach everything and never use it.
-    Mac.set_command_line(loader, ns("console=hvc0 quiet loglevel=1 panic=-1 rdinit=/init audit=0 selinux=0 rcupdate.rcu_expedited=1 maxcpus=1 swiotlb=noforce $REPORTING"))
+    Mac.set_command_line(loader, ns(arguments("hvc0")))
 
     // The console: the guest writes one letter there once it listens.
     let ends: [i32; 2] = [0, 0]
@@ -247,47 +271,131 @@ pub fn power_on(m: Machine) -> Booting needs { Mac, objc.BlockRuntime, std.sys.S
         Mac.set_attachment(net, Mac.new(Mac.c_nat()))
         if Mac.mac(Mac.alloc(Mac.c_mac()), ns(m.mac)) is .Some(mac) { Mac.set_mac(net, mac) }
         Mac.set_network(config, list(net))
+        m.arrival.begin(m.ssh)
     }
-    if !Mac.validate(config, .None) { fail Failure { message: "invalid VM configuration, check RAM, CPU count and boot files" } }
+    if !Mac.validate(config, .None) { fail Failure { message: UNFIT } }
     let queue = Mac.queue(c"boxcrane.vm", .Some(Mac.queue_attr_qos(.None, 0x21, 0)))
     let vm = Mac.vm(Mac.alloc(Mac.c_vm()), config, queue)
     let console = ends[1]
     let go = Mac.once() { start_on_queue(vm, console) }
     Mac.sync(queue, go)
     objc.once_block_release(move go)
-    Booting { vm, queue, console: ends[0], memory }
+    Booting { vm: .Apple { vm, queue }, console: ends[0], memory }
+}
+
+/// How long one of our own VMs may take until its first process speaks, in tenths of a second.
+/// It takes 15 ms.
+const BIRTH: u64 = 50
+/// After this, in nanoseconds, the user has noticed that something took longer.
+const NOTICED: u64 = 1_000_000_000
+
+/// Waits until Linux is up, and answers its VM, its console and its memory.
+///
+/// If one of ours does not get as far as BORN, or macOS refuses it a network by then, Apple's
+/// framework starts the VM. Until then no command has run, and ours has let go of the disk. From
+/// then on something may have run, so never do it again.
+priv fn await_linux(b: Booting, m: Machine) -> (Vm, i32, Memory) needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { Failure } {
+    let vm = b.vm
+    let console = b.console
+    let memory = b.memory
+    let said = ""
+    let born = false
+    let begun = std.sys.Clock.now()
+    // Why one of ours did not start, once Apple's framework had to take over, and whether that
+    // took long.
+    let ours = ""
+    let slow = false
+    loop {
+        let letter: [u8; 1] = [0]
+        // Until the first process speaks, macOS may also say that there is no network.
+        let heard = if vm is .Own(own) && !born { own.hears(BIRTH) } else { speaks(console, 150) }
+        let trouble = if said.len() > 4096 {
+            "unexpected boot output"
+        } else if heard is .None {
+            "timed out waiting for boot"
+        } else if heard is .Some(why) && !why.is_empty() {
+            why.clone()
+        } else if Mac.read(console, mut letter, 1) <= 0 {
+            match vm {
+                .Apple { .. } => "the VM ended before it was ready: ${said.trim()}",
+                .Own(own) => "the VM did not start: ${own.farewell(said)}${if_full(m.disk)}",
+            }
+        } else if letter[0] == '!' {
+            "the VM did not start: ${said.trim()}${if_full(m.disk)}"
+        } else { "" }
+        if !trouble.is_empty() {
+            if vm is .Own(own) { own.heed() }
+            if vm is .Own(own) && !born && !own.only {
+                if !own.end() { fail Failure { message: "$trouble, and the VM does not end" } }
+                slow = std.sys.Clock.now() - begun > NOTICED
+                own.taken_over()
+                // A signal that came just before that has not seen it, and ends this process now.
+                own.heed()
+                ours = trouble
+                let second = power_on_apple(m) catch { Failure { message, early, .. } => fail Failure { message: both(message, ours), early } }
+                vm = second.vm
+                console = second.console
+                memory = second.memory
+                said = ""
+                continue
+            }
+            fail Failure { message: both(trouble, ours), early: m.network && vm is .Apple { .. } }
+        }
+        if letter[0] == 'R' && born { return (vm, console, memory) }
+        said.push(std.sys.decode_utf8_lossy([letter[0]]))
+        if said.ends_with(wire.BORN) {
+            if born { fail Failure { message: "the VM did not start: ${verdict(said)}", early: m.network && vm is .Apple { .. } } }
+            born = true
+            said = ""
+            // Not before: Apple's framework can fail too.
+            if !ours.is_empty() { note_apple(m, ours, slow) }
+        }
+    }
+}
+
+/// Apple's framework often says little about why it failed, but ours has failed before that.
+priv fn both(why: str, ours: str) -> str { if ours.is_empty() { why.clone() } else { "$why. Before that, Boxcrane's own VM did not start: $ours" } }
+
+/// As Own.hears(), but only for the console.
+priv fn speaks(console: i32, steps: u64) -> Option<str> needs { Mac } {
+    for _ in 0..steps {
+        let fds: [u64; 1] = [watch(console)]
+        if Mac.poll(mut fds, 1, 100) > 0 { return .Some("") }
+    }
+    .None
+}
+
+/// Nobody has to know, but whoever wonders can find it. Without a file, with the other messages.
+pub fn note_down(log: str, what: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if log.is_empty() { std.sys.Stdio.eprintln("boxcrane-vm: $what") } else { std.sys.write_text(log, "${std.time.format_rfc3339(std.sys.Clock.wall())} boxcrane-vm: $what\n") ?? () }
+}
+
+/// If it took long, say so: it will do that every time. `bx start` shows lines that begin with "boxcrane: ".
+priv fn note_apple(m: Machine, why: str, slow: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    note_down(m.log, "Apple's framework runs this VM, because our own could not: $why")
+    if slow { std.sys.Stdio.eprintln("boxcrane: Boxcrane's own VM did not start ($why), so Apple's framework runs this one. BOXCRANE_VM=vz saves that wait.") }
 }
 
 /// Waits until Linux is up, and calls it.
-pub fn call(b: Booting, m: Machine) -> Line needs { std.Unsafe, wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
-    let vm = b.vm
-    let queue = b.queue
-    let hear = b.console
-    let said = ""
-    let born = false
-    loop {
-        if said.len() > 4096 { fail Failure { message: "unexpected boot output" } }
-        wait_for(hear, "boot")?
-        let letter: [u8; 1] = [0]
-        if Mac.read(hear, mut letter, 1) <= 0 { fail Failure { message: "the VM ended before it was ready: ${said.trim()}" } }
-        if letter[0] == 'R' { break }
-        if letter[0] == '!' { fail Failure { message: "the VM did not start: ${said.trim()}${if_full(m.disk)}" } }
-        said.push(std.sys.decode_utf8_lossy([letter[0]]))
-        if said.ends_with(wire.BORN) {
-            if born { fail Failure { message: "the VM did not start: ${verdict(said)}" } }
-            born = true
-            said = ""
-        }
-    }
+pub fn call(b: Booting, m: Machine) -> Line needs { std.Unsafe, wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { Failure } {
+    let (vm, console, memory) = await_linux(b, m)?
+    try { dial(vm, console, memory, b.door, m)? } catch { Failure { message, .. } => fail Failure { message, early: m.network && vm is .Apple { .. } } }
+}
 
-    let fd = connect_port(vm, queue, PORT)?
-    let credit = connect_port(vm, queue, wire.CREDIT) ?? -1
-    let slots = open_slots(b.memory, m.memory)
+priv fn dial(vm: Vm, console: i32, memory: Memory, door: i32, m: Machine) -> Line needs { std.Unsafe, wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { Failure } {
+    let fd = connect_port(vm, PORT) catch { Failure { message, .. } => fail Failure { message: reason(vm, console) ?? message } }
+    let credit = connect_port(vm, wire.CREDIT) ?? -1
+    let slots = open_slots(memory, m.memory)
     // The door is the SSH port.
-    if b.door >= 0 { publish(vm, queue, b.door, wire.PLAIN, slots)? } else if m.publish > 0 { publish(vm, queue, listen_early(m.publish)?, wire.WIDE, slots)? }
-    if m.ssh { serve_forwards(vm, queue, std.path.parent(m.disk) ?? "", slots) }
+    if door >= 0 { publish(vm, door, wire.PLAIN, slots)? } else if m.publish > 0 { publish(vm, listen_early(m.publish)?, wire.WIDE, slots)? }
+    if m.ssh { serve_forwards(vm, std.path.parent(m.disk) ?? "", slots) }
+    if vm is .Own(own) && own.network {
+        let waiter = Mac.once() { own.explain_refusal() }
+        Mac.submit(Mac.queue(c"boxcrane.refusal", .None), waiter)
+        objc.once_block_release(move waiter)
+    }
     let _ = Mac.option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
-    // For boot.log: 262144 with libboxcrane.dylib in effect, 8192 without.
+    // For boot.log. In a VM of Apple's: 262144 with libboxcrane.dylib in effect, 8192 without.
     let room: [i32; 1] = [0]
     let size: [u32; 1] = [4]
     if m.ssh && Mac.option_of(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, mut room, mut size) == 0 {
@@ -296,20 +404,29 @@ pub fn call(b: Booting, m: Machine) -> Line needs { std.Unsafe, wire.Sockets, Ma
     let story: [i32; 2] = [0, 0]
     if Mac.pipe(mut story) != 0 { fail Failure { message: "no pipe for the console" } }
     let tell = story[1]
-    let watcher = Mac.once() { lookout(vm, queue, hear, fd, tell) }
+    let watcher = Mac.once() { lookout(vm, console, fd, tell) }
     Mac.submit(Mac.queue(c"boxcrane.console", .Some(Mac.queue_attr_qos(.None, 0x21, 0))), watcher)
     objc.once_block_release(move watcher)
-    Line { fd, credit, story: story[0] }
+    Line { vm, fd, credit, story: story[0] }
 }
 
-pub fn connect_port(vm: Obj, queue: Obj, port: u32) -> i32 needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
+/// A connection to a port of the VM, as a descriptor of ours.
+pub fn connect_port(vm: Vm, port: u32) -> i32 needs { Mac, hv.vsock.Unix, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
+    let (machine, queue) = match vm {
+        .Apple { vm: machine, queue } => (machine, queue),
+        .Own(own) => {
+            let fd = own.door.connect(port)
+            if fd < 0 { fail Failure { message: "the VM did not answer" } }
+            return fd
+        },
+    }
     let answer: [i32; 2] = [0, 0]
     if Mac.pipe(mut answer) != 0 { fail Failure { message: "no pipe for the connection" } }
     defer { let _ = Mac.close(answer[0]) }
     // The answer can come after we gave up. So its end of the pipe belongs to the call:
     // by then our number for it could be that of another connection.
     let tell = answer[1]
-    let call = Mac.once() { connect_on_queue(vm, tell, port) }
+    let call = Mac.once() { connect_on_queue(machine, tell, port) }
     Mac.sync(queue, call)
     objc.once_block_release(move call)
     let number: [u8; 4] = [0, 0, 0, 0]
@@ -326,20 +443,28 @@ pub fn connect_port(vm: Obj, queue: Obj, port: u32) -> i32 needs { Mac, objc.Blo
 /// that early has to stay for a moment. It mostly takes 10 ms, but 464 have been
 /// seen, and more if many VMs start at once. To stop the VM first does not help.
 /// The VM lives as long as this process, so nobody else can wait. But all others
-/// go on: the reason is written, clients are cut off, and the workspace is free.
-/// Only its disk stays locked, for which the next start waits.
-pub fn linger(workspace: bool) needs { Mac } {
-    let limits: [u64; 2] = [0, 0]
-    let _ = Mac.limits(RLIMIT_NOFILE, mut limits)
-    for i in 3..std.num.min(limits[0], 10240) {
-        let fd = i.to_i32()
+/// go on, see leave(). Only the disk stays locked, for which the next start waits.
+pub fn linger() needs { Mac } {
+    let none: [u64; 1] = [0]
+    let _ = Mac.poll(mut none, 0, 2000)
+}
+
+/// Gives up the locks of a workspace, and then cuts off all clients. In this order, because a
+/// client that hears of the end may start the workspace again at once.
+///
+/// The two in `keep` stay locked: our network interface may just be coming or going, see
+/// hv.net.Gate.
+pub fn let_go(workspace: bool, keep: [i32; 2]) needs { Mac, std.sys.Process } {
+    // PROC_PIDLISTFDS: the number of each open descriptor, and what it is.
+    let open = Vec.filled<u64>(10240, 0)
+    let size = Mac.process_info(std.sys.Process.pid().to_i32(), 1, 0, mut open.items.slice_mut(0, 10240), 81920)
+    let fds = [(open[i] & 0xFFFF_FFFF).to_i32() for i in 0..std.num.max(size, 0).to_u64() / 8 if (open[i] & 0xFFFF_FFFF) > 2]
+    if workspace { for fd in fds { if fd != keep[0] && fd != keep[1] { let _ = Mac.lock(fd, LET_GO) } } }
+    for fd in fds {
         // A listener cannot be shut down, only closed. That also ends its queue,
         // where the first login of a start waits.
         if Mac.shutdown(fd, 2) != 0 && Mac.option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4) == 0 { let _ = Mac.close(fd) }
-        if workspace { let _ = Mac.lock(fd, LET_GO) }
     }
-    let none: [u64; 1] = [0]
-    let _ = Mac.poll(mut none, 0, 2000)
 }
 
 /// What to do when a VM got no network because macOS has no interface left.

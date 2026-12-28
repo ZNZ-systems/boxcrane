@@ -10,12 +10,15 @@ priv fn write_all(fd: i32, data: [u8]) -> bool needs { Mac } {
     true
 }
 
+/// What to say when the VM is gone and nobody knows more.
+const HUNG_UP: str = "the VM hung up"
+
 priv fn send(fd: i32, kind: str, data: str) needs { Mac } fails { Failure } {
     let frame = std.bytes.Bytes.new()
     frame.push_str(kind)
     frame.push_u32_le(data.len().to_u32())
     frame.push_str(data)
-    if !write_all(fd, frame.view_of()) { fail Failure { message: "the VM hung up" } }
+    if !write_all(fd, frame.view_of()) { fail Failure { message: HUNG_UP } }
 }
 
 priv fn read_exactly(fd: i32, n: u64) -> Vec<u8> needs { Mac } fails { Failure } {
@@ -23,7 +26,7 @@ priv fn read_exactly(fd: i32, n: u64) -> Vec<u8> needs { Mac } fails { Failure }
     let at: u64 = 0
     while at < n {
         let got = Mac.read(fd, mut out.items.slice_mut(at, n), n - at)
-        if got <= 0 { fail Failure { message: "the VM hung up" } }
+        if got <= 0 { fail Failure { message: HUNG_UP } }
         at += got.to_u64()
     }
     out
@@ -80,7 +83,8 @@ priv struct Outcome {
 /// its disk is saved. If this only fills the log of a workspace, that is not even an error.
 priv fn follow(line: Line, input: bool, m: Machine, stop: i32 = -1) -> Outcome needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
     let guest = line.fd
-    let fd = buffered(guest)?
+    // In our own VMs no connection has to wait for another.
+    let fd = if line.vm is .Own(_) { guest } else { buffered(guest)? }
     let owed: u64 = 0
     let out: i32 = 0
     let err: i32 = 0
@@ -93,7 +97,7 @@ priv fn follow(line: Line, input: bool, m: Machine, stop: i32 = -1) -> Outcome n
         if stop >= 0 {
             let fds: [u64; 2] = [watch(fd), watch(stop)]
             if Mac.poll(mut fds, 2, -1) < 0 || fds[1] >> 48 != 0 {
-                fail Failure { message: "session interrupted" }
+                fail Failure { message: "session interrupted", told: true }
             }
         }
         let head = read_exactly(fd, 5)?
@@ -122,6 +126,7 @@ priv fn follow(line: Line, input: bool, m: Machine, stop: i32 = -1) -> Outcome n
                 if code > 255 { fail Failure { message: "invalid exit status" } }
                 break Outcome { code: code.to_u8(), lost: if out != 0 { out } else { err } }
             },
+            'N' => { m.arrival.there(); continue },
             _ => fail Failure { message: "the VM said something unknown" },
         }
         owed += 5 + len
@@ -141,29 +146,35 @@ priv fn payload_of(m: Machine, request: wire.Request, window: u64 = wire.OUTPUT_
     payload
 }
 
-priv fn execute_vm(m: Machine, request: wire.Request) -> Outcome needs { std.Unsafe, wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Tty, std.sys.Signals } fails { Failure } {
+priv fn execute_vm(m: Machine, request: wire.Request) -> Outcome needs { std.Unsafe, wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Tty, std.sys.Signals, std.sys.Env } fails { Failure } {
     let payload = payload_of(m, request)?
     attend(m, power_on(m)?, request, payload)?
 }
 
-pub fn attend(m: Machine, vm: Booting, request: wire.Request, payload: str) -> Outcome needs { std.Unsafe, wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Tty, std.sys.Signals } fails { Failure } {
-    let line = call(vm, m) catch { Failure { message, .. } => fail Failure { message, early: m.network } }
-    // VZ has the file open. Even SIGKILL now leaves no throwaway disk.
+pub fn attend(m: Machine, vm: Booting, request: wire.Request, payload: str) -> Outcome needs { std.Unsafe, wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Tty, std.sys.Signals, std.sys.Env } fails { Failure } {
+    let line = call(vm, m)?
+    // The VM has the file open. Even SIGKILL now leaves no throwaway disk.
     if !m.save { std.sys.Fs.remove(m.disk) ?? () }
     let text = if line.credit < 0 { payload_of(m, request, 0)? } else { payload.clone() }
     session(line, request, text, m) catch {
-        Failure { message, .. } => {
+        Failure { message, told, .. } => {
+            if told { fail Failure { message, told } }
+            let early = m.network && line.vm is .Apple { .. }
             let fds: [u64; 1] = [watch(line.story)]
-            if Mac.poll(mut fds, 1, 0) <= 0 {
+            // When Linux restarts, it first lets go of its devices, and with them of us. One of
+            // our own VMs ends a moment later, and then says why.
+            if Mac.poll(mut fds, 1, if message == HUNG_UP && line.vm is .Own(_) { 2000 } else { 0 }) <= 0 {
                 if m.network && !m.ssh && no_interface_left() is .Some(advice) { std.sys.Stdio.eprintln("engine: $advice") }
                 fail Failure { message }
             }
-            let bytes = Vec.filled<u8>(2 * LAST_WORDS, 0)
+            let bytes = Vec.filled<u8>(3 * LAST_WORDS, 0)
             let n = gulp(line.story, mut bytes.items.slice_mut(0, bytes.len()))
             let story = printable(bytes.view_of()[0..n])
+            let end = story.find("\n") ?? story.len()
+            let console: view str = story[end..story.len()]
             // A workspace has a log to fill. Elsewhere this goes to a terminal.
-            if m.ssh && !story.trim().is_empty() { std.sys.Stdio.eprintln("The last console output:\n${story.trim()}") }
-            fail Failure { message: verdict(story), early: m.network }
+            if m.ssh && !console.trim().is_empty() { std.sys.Stdio.eprintln("The last console output:\n${console.trim()}") }
+            fail Failure { message: "${story[0..end]}", early }
         },
     }
 }
@@ -173,6 +184,12 @@ priv fn session(line: Line, request: wire.Request, payload: str, m: Machine) -> 
     if !request.tty { return follow(line, request.input, m)? }
     let stdin = std.os.from_raw(0)
     defer { let _ = std.os.into_raw(move stdin) }
+    if line.vm is .Own(own) {
+        own.minds_signals()
+        let saved = std.sys.Tty.raw_mode(stdin) catch { std.sys.IoError { .. } => fail Failure { message: "cannot enter raw mode" } }
+        defer std.sys.Tty.restore(stdin, saved) ?? ()
+        return follow(line, true, m, own.told)?
+    }
     let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch {
         std.sys.IoError { .. } => fail Failure { message: "cannot monitor terminal signals" }
     }
@@ -183,21 +200,21 @@ priv fn session(line: Line, request: wire.Request, payload: str, m: Machine) -> 
     follow(line, true, m, stop.raw_fd())?
 }
 
-pub fn execute(m: Machine, request: wire.Request) -> u8 needs { std.Unsafe, wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Tty, std.sys.Signals } fails { Failure } {
+pub fn execute(m: Machine, request: wire.Request) -> u8 needs { std.Unsafe, wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Tty, std.sys.Signals, std.sys.Env } fails { Failure } {
     let res = execute_vm(m, request)?
     if m.save { secure(m.disk, FOR_GOOD)? }
     if res.lost != 0 { fail Failure { message: unwritten(res.lost) } }
     res.code
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.Unsafe, wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Tty, std.sys.Signals } fails { Failure } {
+priv fn run(args: Vec<str>, own: Option<Own>, arrival: Arrival) -> u8 needs { std.Unsafe, wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Tty, std.sys.Signals } fails { Failure } {
     let env: Vec<str> = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color"]
     if args.len() == 4 && args[0] == "--provision" {
-        return execute(Machine { kernel: args[1].clone(), ramdisk: args[2].clone(), disk: args[3].clone(), save: true, network: true, memory: 4_294_967_296 },
+        return execute(Machine { kernel: args[1].clone(), ramdisk: args[2].clone(), disk: args[3].clone(), save: true, network: true, mac: mac_of(std.path.parent(args[3]) ?? ""), memory: 4_294_967_296, own, arrival },
             wire.Request { args: ["/opt/boxcrane/provision"], env: env.clone(), save: true, network: true })?
     }
     if args.len() == 4 && args[0] == "--install" {
-        return execute(Machine { kernel: args[1].clone(), ramdisk: args[2].clone(), disk: args[3].clone(), save: true },
+        return execute(Machine { kernel: args[1].clone(), ramdisk: args[2].clone(), disk: args[3].clone(), save: true, own },
             wire.Request { args: ["/bin/true"], env: env.clone(), save: true })?
     }
     let folder = std.path.parent(std.sys.Process.self_path() ?? "") ?? ""
@@ -207,7 +224,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.Unsafe, wire.Sockets, Mac, objc.Bl
     let home = std.sys.Env.var("HOME") ?? ""
     if !home.starts_with("/") { fail Failure { message: "HOME must be an absolute path" } }
     if !args.is_empty() && (args[0] == "--machine" || args[0] == "--serve") {
-        return machine(args, folder, "$home/Library/Application Support/boxcrane/machines", env)?
+        return machine(args, folder, "$home/Library/Application Support/boxcrane/machines", env, own, arrival)?
     }
     let root = "$home/Library/Application Support/boxcrane/vms"
     let host_port: u16 = 0
@@ -287,9 +304,10 @@ priv fn run(args: Vec<str>) -> u8 needs { std.Unsafe, wire.Sockets, Mac, objc.Bl
         // A dead host can leave only this uncommitted, private clone.
         std.sys.Fs.remove(disk) ?? ()
     }
+    if !request.save { sweep(root) }
     clone_disk(base, disk)?
     defer std.sys.Fs.remove(disk) ?? ()
-    let res = execute_vm(Machine { kernel, ramdisk, disk: disk.clone(), folder: share, publish: host_port, network, mac, save: request.save, cpus, memory: memory * 1048576 }, request)?
+    let res = execute_vm(Machine { kernel, ramdisk, disk: disk.clone(), folder: share, publish: host_port, network, mac, save: request.save, cpus, memory: memory * 1048576, own, log: engine_log(home), arrival }, request)?
     if request.save && !res.broken_pipe {
         std.sys.Fs.rename(disk, target) catch { std.sys.IoError { .. } => fail Failure { message: "could not commit $target${if_full(root)}" } }
         // Before the command ends. Otherwise the disk of the run before can come back.
@@ -299,6 +317,16 @@ priv fn run(args: Vec<str>) -> u8 needs { std.Unsafe, wire.Sockets, Mac, objc.Bl
     res.code
 }
 
+/// Removes the working disks of runs that were killed before their VM had opened them.
+priv fn sweep(root: str) needs { Mac, std.sys.Fs } {
+    let files = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return }
+    for f in files {
+        if !f.name.starts_with(".session-") { continue }
+        let pid = (std.num.parse_u64(f.name[9..f.name.len()]) ?? 0).to_i32()
+        if pid > 0 && began(pid).is_empty() { std.sys.Fs.remove("$root/${f.name}") ?? () }
+    }
+}
+
 /// Messages name the long form of a command. Whoever typed `bx` reads `bx`.
 pub fn spoken(message: str) -> str needs { std.sys.Env } {
     if (std.sys.Env.var("BOXCRANE_BX") ?? "") != "1" { return message.clone() }
@@ -306,7 +334,7 @@ pub fn spoken(message: str) -> str needs { std.sys.Env } {
 }
 
 pub fn main() -> u8 {
-    provide { wire.Sockets, std.Unsafe, std.sys.Host, std.sys.ProcSys, Mac, objc.BlockSys, objc.DarwinBlockRuntime } {
+    provide { wire.Sockets, std.Unsafe, std.sys.Host, std.sys.ProcSys, Mac, hv.Own, objc.BlockSys, objc.DarwinBlockRuntime } {
         // Whoever starts this may have closed 0, 1 or 2. The next file to be opened would get
         // that number, perhaps the disk of a VM, and messages would be written into it.
         loop {
@@ -316,15 +344,24 @@ pub fn main() -> u8 {
         // Detached VM servers run with SIG_DFL from spawn_io(reset_sigpipe: true);
         // ignore SIGPIPE process-wide so a reset client socket cannot kill the VM.
         let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
-        try { run(std.os.args())? } catch {
-            Failure { message, early } => {
+        let args = std.os.args()
+        let own: Option<Own> = .None
+        let still = false
+        let arrival = open_arrival(wants_network(args))
+        let code: u8 = try {
+            // The VM starts while we look at what it is for.
+            own = choose(args, arrival)?
+            run(args, own, arrival)?
+        } catch {
+            Failure { message, early, .. } => {
+                if own is .Some(o) { o.heed() }
                 std.sys.Stdio.eprintln("engine: ${spoken(message)}")
-                if early {
-                    let _ = std.sys.ProcSys.signal(std.os.SIGTERM, std.os.SIG_IGN)
-                    linger(std.os.args()[0] == "--serve")
-                }
+                if early { let _ = std.sys.ProcSys.signal(std.os.SIGTERM, std.os.SIG_IGN) }
+                still = early
                 125
             },
         }
+        leave(own, still, !args.is_empty() && args[0] == "--serve", arrival)
+        code
     }
 }

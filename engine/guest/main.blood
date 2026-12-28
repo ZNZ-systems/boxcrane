@@ -231,7 +231,7 @@ priv fn serve(fd: i32, calls: i32, clients: i32) needs { std.Unsafe, wire.Socket
     // A workspace asks for its address in ubuntu/start, while its SSH server starts.
     // Provisioning a new disk publishes nothing and cannot do without one.
     if ubuntu {
-        if request.network && request.publish == 0 { setup("/opt/boxcrane/network", [])? }
+        if request.network && request.publish == 0 { setup("/opt/boxcrane/network", [])?; send(fd, "N", [])? }
     } else if request.network {
         setup("/sbin/ip", ["link", "set", "lo", "up"])?
     }
@@ -243,6 +243,7 @@ priv fn serve(fd: i32, calls: i32, clients: i32) needs { std.Unsafe, wire.Socket
     if request.network && !ubuntu {
         setup("/sbin/ip", ["link", "set", "eth0", "up"])?
         setup("/sbin/udhcpc", ["-n", "-q", "-t", "4", "-T", "2", "-i", "eth0"])?
+        send(fd, "N", [])?
     }
     let code = run(fd, mut credit, request) catch {
         std.sys.IoError { kind, .. } => {
@@ -442,7 +443,8 @@ priv fn run(fd: i32, mut credit: Credit, request: wire.Request) -> i64 needs { w
         let _ = Pty.close(err_pipe.read)
         fail std.sys.io_of(rc, request.args[0])
     }
-    let failed = try pass_on(fd, mut credit, out_pipe.read, err_pipe.read)
+    // A workspace asks for its address itself. All others have one by now.
+    let failed = try pass_on(fd, mut credit, out_pipe.read, err_pipe.read, if request.network && request.publish > 0 { LISTENS } else { 0 })
     let _ = Pty.close(out_pipe.read)
     let _ = Pty.close(err_pipe.read)
     if failed is .Err(e) {
@@ -457,18 +459,41 @@ priv fn run(fd: i32, mut credit: Credit, request: wire.Request) -> i64 needs { w
     if signal != 0 { 128 + signal.to_i64() } else { ((status[0] >> 8) & 255).to_i64() }
 }
 
-/// Without credit it leaves the pipes full, so the command waits as in any pipe.
-priv fn pass_on(fd: i32, mut credit: Credit, out_fd: i32, err_fd: i32) needs { Linux, Pty } fails { Broken } {
+/// How often to look whether the network answers while nothing else happens, and after how many
+/// milliseconds each time.
+const LISTENS: u64 = 1000
+const LISTEN: i32 = 10
+
+/// Whether the network card has received anything. Then macOS has made its interface, whether or
+/// not there is an address.
+priv fn hears_network() -> bool needs { Linux, Pty } {
+    let fd = Linux.open(c"/sys/class/net/eth0/statistics/rx_packets", 0x80000)
+    if fd < 0 { return false }
+    let text: [u8; 24] = [0; 24]
+    let n = Linux.read(fd, mut text, 24)
+    let _ = Pty.close(fd)
+    n > 0 && text[0] > '0' && text[0] <= '9'
+}
+
+/// Without credit it leaves the pipes full, so the command waits as in any pipe. Tells the host
+/// once when the network answers, if that happens in the first `listens` looks.
+priv fn pass_on(fd: i32, mut credit: Credit, out_fd: i32, err_fd: i32, listens: u64) needs { Linux, Pty } fails { Broken } {
     let buffer = Vec.filled<u8>(wire.OUTPUT_CHUNK, 0)
     let out_open = true
     let err_open = true
+    let looks = listens
     while out_open || err_open {
         let room = enough(credit)
         let fds: [u64; 3] = [
             watch(out_fd, if out_open && room { 1 } else { 0 }),
             watch(err_fd, if err_open && room { 1 } else { 0 }), watch(credit.fd, 1),
         ]
-        if Pty.poll(mut fds, 3, -1) < 0 { continue }
+        let ready = Pty.poll(mut fds, 3, if looks > 0 { LISTEN } else { -1 })
+        if looks > 0 {
+            if ready == 0 { looks -= 1 }
+            if hears_network() { send(fd, "N", [])?; looks = 0 }
+        }
+        if ready <= 0 { continue }
         if (fds[2] >> 48) != 0 { top_up(mut credit)? }
         if (fds[0] >> 48) != 0 {
             let n = Linux.read(out_fd, mut buffer.items.slice_mut(0, wire.OUTPUT_CHUNK), wire.OUTPUT_CHUNK)

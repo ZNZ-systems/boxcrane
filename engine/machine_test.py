@@ -22,7 +22,7 @@ import time
 import unittest
 import urllib.request
 
-from smoke import add_dead_blocks, allocated, bad_drive, copy_disk, fill_up, full_disk, read_slowly
+from smoke import APPLE, CHOICE, add_dead_blocks, allocated, bad_drive, copy_disk, fill_up, full_disk, read_slowly
 
 BOX = Path(__file__).resolve().parent / "out" / "boxcrane"
 PANIC = """echo 2 >/proc/sys/vm/panic_on_oom
@@ -53,7 +53,7 @@ class Workspace(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix="agent test ", dir="/tmp")
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
-        self.env = {"HOME": temp.name, "PATH": "/usr/bin:/bin", "TERM": "xterm-256color"}
+        self.env = {"HOME": temp.name, "PATH": "/usr/bin:/bin", "TERM": "xterm-256color", **CHOICE}
         self.addCleanup(self.shutdown)
 
     def machine(self, *args, data=None, code=0):
@@ -81,7 +81,11 @@ class Workspace(unittest.TestCase):
         m("start", "dev", "--cpus", "2", "--memory", "3072")
         m("start", "dev", code=125)
         log = Path(m("config", "dev").decode().strip()).with_name("boot.log").read_text()
-        self.assertIn("PIPE 262144\n", log, "libboxcrane.dylib is not in effect")
+        if APPLE:
+            self.assertIn("PIPE 262144\n", log, "libboxcrane.dylib is not in effect")
+        else:
+            self.assertGreater(int(re.search(r"PIPE (\d+)\n", log)[1]), 262144, "a narrow connection to the VM")
+            self.assertNotIn("Apple's framework", log)
         m("rm", "dev", "--yes", code=125)
         self.assertEqual(self.guest("id", "-un"), b"agent\n")
         self.assertEqual(self.guest("uname", "-m"), b"aarch64\n")
@@ -170,6 +174,7 @@ class Workspace(unittest.TestCase):
             time.sleep(.1)
         self.assertEqual(address("dev"), first)
 
+    @unittest.skipUnless(APPLE, "Linux in our own VMs is up before that write could be done, and its reads would wait for it")
     def test_fork_mounts_quickly(self):
         """macOS needs 30 ms for the first write to a cloned disk. Linux must not be the one that waits for it."""
         m = self.machine
@@ -501,7 +506,7 @@ socketserver.ThreadingTCPServer(("127.0.0.1", 7004), Handler).serve_forever()
             works(good)
 
     def test_forward_guest_panic(self):
-        """The process of a crashed VM stays for two seconds, see linger(). Its forwards must not."""
+        """The process of a crashed VM stays for a moment, see leave(). Its forwards must not."""
         self.machine("start", "dev", "--cpus", "1", "--memory", "512")
         self.guest("tmux", "new", "-d", "python3 -m http.server 8888 --bind 127.0.0.1")
         self.guest("sh", "-c", "until grep -q ':22B8 ' /proc/net/tcp; do sleep .05; done")
@@ -522,7 +527,8 @@ socketserver.ThreadingTCPServer(("127.0.0.1", 7004), Handler).serve_forever()
             with socket.socket() as sock:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 sock.bind(("127.0.0.1", port))
-            os.kill(host, 0)  # That was during the two seconds.
+            if APPLE:
+                os.kill(host, 0)  # That was during its two seconds.
 
     def exec_until_up(self, script, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE):
         """Starts a command and returns its client once the command runs."""
@@ -1541,7 +1547,7 @@ except OSError as e: print(e.strerror)"""
         self.assertEqual(self.guest("echo", "recovered"), b"recovered\n")
 
     def test_guest_panic(self):
-        # macOS restarts a guest that panicked and tells nobody. Everyone must notice.
+        # Apple's framework restarts a guest that panicked and tells nobody. Everyone must notice.
         m = self.machine
         m("start", "dev", "--cpus", "1", "--memory", "512")
         self.guest("sh", "-c", "echo saved > work; sync")
@@ -1554,7 +1560,7 @@ except OSError as e: print(e.strerror)"""
             self.addCleanup(p.stderr.close)
         self.addCleanup(typing.stdin.close)
         # Output on the console, even our own announcement, is not a crash.
-        self.guest("sudo", "sh", "-c", "echo 'boxcrane: boot' >/dev/hvc0; head -c 300000 /dev/zero | tr '\\0' R >/dev/hvc0")
+        self.guest("sudo", "sh", "-c", "echo 'boxcrane: boot' >/dev/console; head -c 300000 /dev/zero | tr '\\0' R >/dev/console")
         time.sleep(.3)
         self.assertIsNone(waiting.poll())
         t0 = time.monotonic()
@@ -1578,9 +1584,38 @@ except OSError as e: print(e.strerror)"""
         self.assertEqual(self.guest("cat", "work"), b"saved\n")
         m("stop", "dev")
 
+    def test_host_told_to_end(self):
+        """macOS ends the process of a workspace with SIGTERM when the user logs out. Clients hear of it, the next start does not have to wait, and what was flushed is there."""
+        m = self.machine
+        for young in (True, False):  # a VM that has just started may first have to wait for macOS, see leave()
+            with self.subTest(young=young):
+                m("start", "dev", "--cpus", "1", "--memory", "512")
+                self.guest("sh", "-c", "echo saved >>work; sync")
+                # Not by its name: another test beside this one may have a dev too.
+                log = Path(m("config", "dev").decode().strip()).with_name("boot.log")
+                (host,) = (int(pid) for pid in subprocess.check_output(["/usr/sbin/lsof", "-t", "-c", "boxcrane-vm", "-a", "--", str(log)]).split())
+                waiting = self.exec_until_up("sleep 60")
+                if not young:
+                    time.sleep(6)
+                os.kill(host, signal.SIGTERM)
+                self.assertEqual(waiting.wait(timeout=5), 255)
+                t0 = time.monotonic()
+                m("start", "dev")
+                self.assertLess(time.monotonic() - t0, 5)
+                self.assertEqual(self.guest("tail", "-n", "1", "work"), b"saved\n")
+                m("stop", "dev")
+                for _ in range(100):  # our own may still be giving its network interface back
+                    try:
+                        os.kill(host, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(.05)
+                else:
+                    self.fail("the process of the first VM is still there")
+
     def test_failed_start_reports_first(self):
-        # The VM of a failed start stays for two seconds, or macOS would never remove
-        # its network interface. Nobody has to wait for that.
+        # One of Apple's VMs stays for two seconds after a failed start, or macOS would never
+        # remove its network interface. Nobody has to wait for that. Ours gives it back itself.
         folder = self.home / "Library/Application Support/boxcrane/machines/broken"
         folder.mkdir(parents=True, mode=0o700)
         disk = folder / "root.img"
@@ -1604,6 +1639,9 @@ except OSError as e: print(e.strerror)"""
             self.machine("start", "broken", "--cpus", "1", "--memory", "512", code=125)
             self.assertLess(time.monotonic() - t0, 1.5)
             self.assertIn(b"broken  stopped", self.machine("list"))
+            if not APPLE:
+                self.assertFalse(in_use(), "the VM still runs")
+                continue
             for _ in range(50):
                 if in_use():
                     break
@@ -1634,7 +1672,7 @@ except OSError as e: print(e.strerror)"""
             if b"dev  stopped" in m("list"):
                 break
             time.sleep(.02)
-        # The host stays for two seconds. Another VM that is just ending goes away.
+        # The host stays for a moment. Another VM that is just ending goes away.
         time.sleep(3)
         after = orphans()
         time.sleep(1)
@@ -1652,6 +1690,10 @@ except OSError as e: print(e.strerror)"""
 
         def held():
             """MB that macOS would have to compress or swap to get back from the VM."""
+            if not APPLE:
+                # vmmap does not count the memory that only Linux has touched, but this does.
+                out = subprocess.run(["/usr/bin/footprint", *(x for pid in pids for x in ("-p", pid))], capture_output=True, text=True).stdout
+                return sum(float(n) * {"KB": 1 / 1024, "MB": 1, "GB": 1024}[unit] for n, unit in re.findall(r"phys_footprint: ([\d.]+) (KB|MB|GB)", out))
             most = 0
             for pid in pids:
                 out = subprocess.run(["vmmap", "-summary", pid], capture_output=True, text=True).stdout
