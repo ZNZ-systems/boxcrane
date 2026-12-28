@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import resource
 import re
+import select
 import signal
 import socket
 import statistics
@@ -659,6 +660,25 @@ socketserver.ThreadingTCPServer(("127.0.0.1", 7004), Handler).serve_forever()
                 self.assertEqual((out.returncode, len(out.stdout), out.stdout == data), (0, size, True))
                 self.assertEqual(self.guest("cat", data=data), data)
             crowd.kill()
+
+        with self.subTest("a flood on one output does not hold back the other, however slowly it is read"):
+            for loud, quiet, word in (("stdout", "stderr", "echo late >&2"), ("stderr", "stdout", "echo late")) * 2:
+                flood = f"import os\nwhile True: os.write({1 if loud == 'stdout' else 2}, bytes(1 << 20))"
+                reader, writer = os.pipe()
+                self.addCleanup(os.close, reader)
+                p = subprocess.Popen([BOX, "machine", "exec", "dev", "--", "sh", "-c", f'python3 -c "$0" & sleep .2; {word}; wait', flood],
+                                     env=self.env, stdin=subprocess.DEVNULL, **{loud: writer, quiet: subprocess.PIPE})
+                os.close(writer)
+                pipe = getattr(p, quiet)
+                for clean in (pipe.close, p.wait, p.kill):
+                    self.addCleanup(clean)
+                # About 2 MB are on their way at any time. The word comes after those, not after all.
+                taken = 0
+                while not select.select([pipe], [], [], .02)[0]:
+                    taken += len(os.read(reader, 40000))
+                    self.assertLess(taken, 6 << 20, f"{quiet} waits behind {loud}")
+                self.assertEqual(os.read(pipe.fileno(), 100), b"late\n")
+                p.kill()
 
         with self.subTest("a program may write a lot before it reads the first answer"):
             p = subprocess.Popen([BOX, "machine", "exec", "dev", "--", "cat"], env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
