@@ -119,6 +119,47 @@ pub fn await_disk(disk: str) needs { Mac, std.sys.Clock } fails { Failure } {
     }
 }
 
+/// How to give a file to the drive. fsync() alone leaves out where to find a block that is new in
+/// the file, and in a clone every block is new when it is first written. The same goes for a new
+/// name. macOS writes that by itself up to 30 s later. If it dies before, that is lost.
+///
+/// F_FULLFSYNC, 4 ms: it also survives a power cut.
+pub const FOR_GOOD: i32 = 51
+/// F_BARRIERFSYNC, 0.3 ms: it survives the death of macOS. After a power cut it can be missing,
+/// but then all that was written later is missing too.
+pub const IN_ORDER: i32 = 85
+
+/// Gives a file, its name and all that was written before to the drive. It does not matter who has
+/// written it: Apple's VM process may still have it open.
+pub fn secure(path: str, how: i32) needs { Mac } fails { Failure } {
+    provide { std.mem.Arena } {
+        let fd = Mac.open(std.ffi.CStr.from_str(path) ?? c"", CLOSE_ON_EXEC)
+        // A few external drives know only fsync().
+        let done = fd >= 0 && ((Mac.fcntl(fd, how, 0) ?? -1) >= 0 || Mac.fsync(fd) == 0)
+        let _ = Mac.close(fd)
+        if !done { fail Failure { message: "macOS could not write $path to its drive${if_full(path)}" } }
+    }
+}
+
+/// Makes a copy of a disk under a new name. The name appears only once the copy is whole and on
+/// the drive. So if this ends early, nobody takes what is left for a disk of that name.
+pub fn copy_as(source: str, root: str, name: str) needs { Mac, std.sys.Fs, std.sys.Clock } fails { Failure } {
+    // Not a valid name, so no command sees it.
+    let fresh = "$root/.copy-$name"
+    reserve(fresh, true)?
+    std.sys.Fs.remove("$fresh/root.img") ?? ()
+    clone_disk(source, "$fresh/root.img")?
+    secure("$fresh/root.img", IN_ORDER)?
+    // An empty folder of that name may be there, for example after an rm.
+    std.sys.Fs.rename(fresh, "$root/$name") catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.remove_tree(fresh) ?? ()
+            fail Failure { message: "cannot make $root/$name${if_full(root)}. If it holds files but no disk, remove $name first" }
+        },
+    }
+    secure("$root/$name/root.img", FOR_GOOD)?
+}
+
 /// KiB that a sparse disk occupies, or too many if that is unknown.
 pub fn stored(path: str) -> u64 needs { Mac } {
     provide { std.mem.Arena } {
@@ -211,14 +252,14 @@ pub fn manage(root: str, args: Vec<str>) -> u8 needs { Mac, std.sys.Fs, std.sys.
     let dir = "$root/${args[1]}"
     reserve(dir, false, if copy { READ } else { OWN })?
     let source = "$dir/root.img"
-    if !saved_disk(source)? { fail Failure { message: "no saved disk for ${args[1]}" } }
+    let there = saved_disk(source)?
+    // A start that failed can leave files but no disk. Those can be removed too.
+    if !there && (copy || (std.sys.Fs.list(dir) ?? []).is_empty()) { fail Failure { message: "no saved disk for ${args[1]}" } }
     if copy {
-        let dest = "$root/${args[2]}"
-        reserve(dest, true)?
-        if saved_disk("$dest/root.img")? { fail Failure { message: "${args[2]} already exists" } }
-        clone_disk(source, "$dest/root.img")?
+        if saved_disk("$root/${args[2]}/root.img")? { fail Failure { message: "${args[2]} already exists" } }
+        copy_as(source, root, args[2])?
     } else {
-        std.sys.Fs.remove(source) catch { std.sys.IoError { .. } => fail Failure { message: "cannot remove $source" } }
+        if there { std.sys.Fs.remove(source) catch { std.sys.IoError { .. } => fail Failure { message: "cannot remove $source" } } }
         std.sys.Fs.remove("$dir/.session") ?? ()
     }
     0

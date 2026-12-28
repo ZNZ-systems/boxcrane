@@ -1179,6 +1179,35 @@ except OSError as e: print(e.strerror)"""
                 self.assertRegex(line, "hung up|refused|reset|Broken pipe|No such device|unreachable", lines)
         self.assertEqual(self.guest("echo", "hi"), b"hi\n")
 
+    def test_no_empty_workspace_in_place_of_a_lost_one(self):
+        """Neither for a disk that is gone, nor for a copy that was never finished."""
+        m, root = self.machine, self.home / "Library/Application Support/boxcrane/machines"
+        def says(text, *args):
+            p = subprocess.run([BOX, "machine", *args], capture_output=True, text=True, env=self.env, timeout=60)
+            self.assertEqual(p.returncode, 125, p.stderr)
+            self.assertIn(text, p.stderr)
+        (root / "dev").mkdir(parents=True, mode=0o700)
+        (root / "dev/settings.json").write_text('{"cpus":1,"memory":512,"docker":false}')
+        (root / "dev/start-1.log").touch()
+        says("the disk of dev is missing", "start", "dev")
+        self.assertEqual(sorted(f.name for f in (root / "dev").iterdir()), ["settings.json", "start-1.log"])
+        m("rm", "dev", "--yes")
+        self.assertEqual(list((root / "dev").iterdir()), [])
+        says("no saved disk for dev", "rm", "dev", "--yes")
+        # Some bytes are enough to copy. An empty folder is no obstacle, one with files is.
+        (root / "dev/root.img").write_bytes(b"disk")
+        for name in ("empty", "full"):
+            (root / name).mkdir()
+        (root / "full/stopped").touch()
+        (root / ".copy-new").mkdir()
+        (root / ".copy-new/root.img").write_bytes(b"left by a dead Mac")
+        self.assertEqual([line.split()[0] for line in m("list").decode().splitlines()], ["dev"])
+        for name in ("new", "empty"):
+            m("fork", "dev", name)
+            self.assertEqual((root / name / "root.img").read_bytes(), b"disk")
+        says("If it holds files but no disk, remove full first", "fork", "dev", "full")
+        self.assertEqual(sorted(f.name for f in root.iterdir()), ["dev", "empty", "full", "new"])
+
     def test_waits_for_others_to_let_go(self):
         m = self.machine
         folder = self.home / "Library/Application Support/boxcrane/machines/dev"

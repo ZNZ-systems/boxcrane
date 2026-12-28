@@ -121,6 +121,66 @@ def fill_up(folder, left):
         os.fsync(f.fileno())
 
 
+class MortalMac:
+    """A volume for the files of a Mac, and what is left of them if macOS dies at a moment.
+
+    The volume is in a disk image, and that image in RAM. die() empties the cache of the image's
+    device, which no file system takes part in, and clones the image. So the clone holds what
+    macOS had given to its drive by then, and nothing that it only had in mind."""
+
+    def __init__(self):
+        self.devices, self.deaths = [], 0
+        self.temp = tempfile.TemporaryDirectory(dir="/tmp")
+        self.home, self.name = Path(self.temp.name, "home"), "mortal" + str(os.getpid())
+        self.home.mkdir()
+        self.ram = Path("/Volumes", self.name)
+
+    def tool(self, *args):
+        return subprocess.run(args, check=True, capture_output=True, text=True, timeout=60).stdout
+
+    def attach(self, *args):
+        self.devices.append(self.tool("/usr/bin/hdiutil", "attach", *args).split()[0])
+        return self.devices[-1]
+
+    def detach(self, device):
+        subprocess.run(["/usr/bin/hdiutil", "detach", "-quiet", "-force", device], timeout=60)
+        self.devices.remove(device)
+
+    def __enter__(self):
+        try:
+            ram = self.attach("-nomount", "ram://3000000")  # 1.5 GB, but only what is written takes memory
+            self.tool("/usr/sbin/diskutil", "quiet", "eraseVolume", "APFS", self.name, ram)
+            self.tool("/usr/bin/hdiutil", "create", "-quiet", "-size", "700m", "-fs", "APFS", "-volname", "mac", "-type", "UDIF", str(self.ram / "0.dmg"))
+            self.device = self.attach("-nobrowse", "-noverify", "-mountpoint", str(self.home), str(self.ram / "0.dmg"))
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
+
+    def __exit__(self, *_):
+        for device in self.devices[::-1]:
+            self.detach(device)
+        self.temp.cleanup()
+
+    def die(self):
+        with open(self.device.replace("/dev/disk", "/dev/rdisk"), "rb", buffering=0) as f:
+            fcntl.ioctl(f, 0x20006416)  # DKIOCSYNCHRONIZECACHE
+        self.deaths += 1
+        left = self.ram / f"{self.deaths}.dmg"
+        if ctypes.CDLL(None).clonefile(bytes(self.ram / "0.dmg"), bytes(left), 0):
+            raise OSError("clonefile")
+        return left
+
+    @contextlib.contextmanager
+    def after(self, left):
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            device = self.attach("-nobrowse", "-noverify", "-mountpoint", folder, str(left))
+            try:
+                yield Path(folder)
+            finally:
+                self.detach(device)
+
+
 def send_buffers(pid):
     """The sizes that macOS gives the send buffers of a process's Unix stream sockets."""
     lib, fds, info = ctypes.CDLL(None), (ctypes.c_int32 * 2048)(), ctypes.create_string_buffer(792)
@@ -633,6 +693,34 @@ class Linux(unittest.TestCase):
         echo(20_000_001, True)
         # Two if the end of one was still under way.
         self.assertIn(lent(), (state(1), state(2)))
+
+    def test_saved_files_survive_dead_macos(self):
+        """Once Linux was told that they are on the disk, and once a command has ended with 0."""
+        disks = "Library/Application Support/boxcrane/vms/lab"
+        look = 'seq 1 200000 | cmp - /root/seq && cat /root/state'
+        with MortalMac() as mac:
+            self.env["HOME"] = str(mac.home)
+            (mac.home / disks).mkdir(parents=True)
+            copy_disk(BOX.with_name("alpine.img"), mac.home / disks / "root.img")
+            self.vm("--name", "lab", "--", "sh", "-c", "echo old >/root/state")
+            with open(mac.home / disks / "root.img") as f:
+                fcntl.fcntl(f, 51)  # F_FULLFSYNC, so that at least this disk is there
+            p = self.start("--name", "lab", "-i", "--", "sh", "-c", "seq 1 200000 >/root/seq; echo new >/root/state; sync; echo synced; read x",
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.assertEqual(p.stdout.readline(), b"synced\n")
+            running = mac.die()
+            p.communicate(b"\n", timeout=20)
+            self.assertEqual(p.returncode, 0)
+            ended = mac.die()
+            self.vm("clone", "lab", "copy")
+            copied = mac.die()
+            for when, name, left in (("while it runs", "lab", running), ("after it has ended", "lab", ended), ("after it was copied", "copy", copied)):
+                with self.subTest(when), mac.after(left) as home:
+                    if left == running:
+                        os.replace(home / disks / ".session", home / disks / "root.img")
+                    self.env["HOME"] = str(home)
+                    self.assertIn(name.encode(), self.vm("list").stdout.split())
+                    self.assertEqual(self.vm("--name", name, "--", "sh", "-c", look).stdout, b"new\n")
 
     def test_publish_resilience(self):
         with socket.socket() as reserved:
