@@ -711,3 +711,56 @@ test "net: an end that nobody waits for takes an interface back that comes very 
         }
     }
 }
+
+test "net: once a cable is unplugged, an answer writes to nobody" {
+    provide { hv.Memory, Vmnet, hv.vsock.Unix, objc.BlockSys, objc.DarwinBlockRuntime } {
+        let .Some(c) = lay_cable() else { assert false; return }
+        let tell: [i32; 2] = [-1, -1]
+        assert hv.vsock.Unix.pair(1, 1, 0, mut tell) == 0
+        hv.Memory.store64(c.board + ASKED, 1, 3)
+        be_patient(c, tell[1], -1)
+        // Without quiet(): so it is if the VM could not even begin.
+        assert c.unplug(SOON)
+        let _ = hv.vsock.Unix.close(tell[1])
+        // The next descriptor gets the same number.
+        let theirs: [i32; 2] = [-1, -1]
+        assert hv.vsock.Unix.pair(1, 1, 0, mut theirs) == 0 && theirs[0] == tell[1]
+        hears(c, 0, FAILURE, 0, tell[1], -1)
+        assert hv.Memory.load64(c.board + ANSWER, 2) == FAILURE && !has_come(theirs[1])
+        for fd in [tell[0], theirs[0], theirs[1]] { let _ = hv.vsock.Unix.close(fd) }
+    }
+}
+
+test "net: an end does not wait for what will not come" {
+    provide { hv.Memory, Vmnet, hv.vsock.Unix, objc.BlockSys, objc.DarwinBlockRuntime } {
+        // LIMIT is over 0.1 s after the end, and macOS still silent. Only who has the time waits on,
+        // here until the answer comes after 0.4 s.
+        for (limit, answers) in [(SOON, false), (LATER, true)] {
+            let .Some(c) = lay_cable() else { assert false; return }
+            hv.Memory.store64(c.board + ASKED, 1, 3)
+            hv.Memory.store64(c.board + ARRIVING, 1, 3)
+            c.quiet()
+            let enough = Vmnet.once() { be_patient(c, -1, -1) }
+            Vmnet.later(Vmnet.time(NOW, 100_000_000), c.queue, enough)
+            objc.once_block_release(move enough)
+            let answer = Vmnet.once() { hears(c, 0, FAILURE, 0, -1, -1) }
+            Vmnet.later(Vmnet.time(NOW, 400_000_000), c.queue, answer)
+            objc.once_block_release(move answer)
+            let begun = std.perf.now_ns()
+            assert c.unplug(limit)
+            assert (hv.Memory.load64(c.board + ANSWER, 2) != 0) == answers && std.perf.now_ns() - begun < 2_000_000_000
+        }
+
+        // The first interface has come after LIMIT, the second never does.
+        let .Some(c) = lay_cable() else { assert false; return }
+        hv.Memory.store64(c.board + ASKED, 2, 3)
+        be_patient(c, -1, -1)
+        hears(c, 0, SUCCESS, 1500, -1, -1)
+        c.quiet()
+        // As if macOS had already taken it back: there is no real one here.
+        let _ = Vmnet.ring(c.ended)
+        let begun = std.perf.now_ns()
+        assert c.unplug()
+        assert std.perf.now_ns() - begun < 2_000_000_000
+    }
+}

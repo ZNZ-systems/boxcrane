@@ -89,6 +89,11 @@ const ARRIVING: u64 = 56
 const CALLS: u64 = 64
 const PORTS: u64 = 80
 const SAID: u64 = 96
+/// Whether somebody may write to `tell`, see say().
+const TONGUE: u64 = 112
+const LOOSE: u64 = 0
+const BUSY: u64 = 1
+const TIED: u64 = 2
 const PACKETS_AVAILABLE: u32 = 1
 /// Any library that is loaded (RTLD_DEFAULT).
 const ANYWHERE: i64 = -2
@@ -167,7 +172,7 @@ pub fn Cable.plug(tell: i32 = -1, settled: i32 = -1, gate: Gate = Gate { fd: -1 
     // For unplug(), which may come before that.
     hv.Memory.store64(c.board + ASKED, 1, 3)
     let soon = Vmnet.once() {
-        if !gate.arrive() && tell >= 0 { let _ = Vmnet.say(tell, HELD, HELD.len()) }
+        if !gate.arrive() { c.say(tell, HELD) }
         // If the VM is over already, nobody misses a network.
         if c.word(OVER) != 0 { hears(c, 0, FAILURE, 0, -1, settled) } else if !c.arrive(want, tell, settled) { hears(c, 0, FAILURE, 0, tell, settled) }
     }
@@ -182,7 +187,7 @@ priv fn Cable.arrive(c: Cable, want: Handle, tell: i32, settled: i32) -> bool ne
     // Both run on the queue on which macOS answers, so none of this happens at the same time.
     let again = Vmnet.once() {
         if c.waits() {
-            if tell >= 0 { let _ = Vmnet.say(tell, SECOND, SECOND.len()) }
+            c.say(tell, SECOND)
             if !c.ask(want, 1) { hears(c, 1, FAILURE, 0, tell, settled) }
         }
     }
@@ -199,9 +204,28 @@ priv fn be_patient(c: Cable, tell: i32, settled: i32) needs { Vmnet, hv.Memory }
     let newest = c.word(ASKED) - 1
     if c.word(SAID + 8 * newest) != 0 { return }
     if !c.waits() { hears(c, newest, SILENCE, 0, tell, settled); return }
-    if tell >= 0 { let _ = Vmnet.say(tell, SILENT, SILENT.len()) }
+    c.say(tell, SILENT)
     c.arrived_all()
+    // unplug() may wait for this. It looks again.
+    let _ = Vmnet.ring(c.answered)
     if settled >= 0 { let _ = Vmnet.say(settled, "!", 1) }
+}
+
+/// Tells `tell` something, unless unplug() has begun: whoever called that closes `tell` soon, and
+/// then the number may belong to somebody else.
+priv fn Cable.say(c: Cable, tell: i32, what: str) needs { Vmnet, hv.Memory } {
+    let before = c.takes_tongue()
+    if before == LOOSE && tell >= 0 { let _ = Vmnet.say(tell, what, what.len()) }
+    hv.Memory.store64(c.board + TONGUE, before, 3)
+}
+
+/// Waits until nobody writes. The next one waits until TONGUE is something else again.
+priv fn Cable.takes_tongue(c: Cable) -> u64 needs { Vmnet } {
+    loop {
+        let before = Vmnet.swap(c.board + TONGUE, BUSY, 4)
+        if before != BUSY { return before }
+        let _ = Vmnet.sleep(20)
+    }
 }
 
 /// Others may leave again. Only once: unplug() uses the gate after this.
@@ -230,11 +254,8 @@ priv fn hears(c: Cable, i: u64, status: u64, longest: u64, tell: i32, settled: i
         hv.Memory.store64(c.board + ANSWER, status, 3)
         for bell in [c.answered, c.arrived, c.leaving] { let _ = Vmnet.ring(bell) }
         // Nobody holds the gate for this one any more: LIMIT is over.
-        if c.word(ARRIVING) == 0 && tell >= 0 { let _ = Vmnet.say(tell, LATE, LATE.len()) }
-        if status != SUCCESS && tell >= 0 {
-            let why = "status $status"
-            let _ = Vmnet.say(tell, why, why.len())
-        }
+        if c.word(ARRIVING) == 0 { c.say(tell, LATE) }
+        if status != SUCCESS { c.say(tell, "status $status") }
     }
     let spare = status == SUCCESS && !(c.works() && c.word(CHOSEN) == i)
     let port = if spare { not_needed(c, i) } else { 0 }
@@ -306,13 +327,18 @@ pub fn Cable.quiet(c: Cable) needs { Vmnet, hv.Memory } {
 /// to wait. After quiet(), and when the threads of the card have ended. False if somebody held the
 /// gate for longer than `limit`.
 pub fn Cable.unplug(c: Cable, limit: u64 = LATER) -> bool needs { Vmnet, hv.Memory } {
+    let _ = c.takes_tongue()
+    hv.Memory.store64(c.board + TONGUE, TIED, 3)
     // Once LIMIT is over, only if no user waits for this. macOS then loses one that comes later.
-    if c.waits() && (limit == LATER || c.word(ARRIVING) != 0) {
-        let _ = Vmnet.wait(c.answered, Vmnet.time(NOW, if limit == LATER { LAST } else { LIMIT + 1_000_000_000 }))
+    let latest = Vmnet.time(NOW, if limit == LATER { LAST } else { LIMIT + 1_000_000_000 })
+    while c.waits() && (limit == LATER || c.word(ARRIVING) != 0) {
+        if Vmnet.wait(c.answered, latest) != 0 { break }
     }
-    // Another one may still be on its way, see hears(). A last packet may have suspended the
-    // queue after quiet(), and then its answer would never come.
-    for _ in 0..4000 {
+    // Another one may still be on its way, see hears(). After LIMIT it comes right behind the
+    // first one or never, so half a second is enough. A last packet may have suspended the queue
+    // after quiet(), and then its answer would never come.
+    let naps: u64 = if c.word(ARRIVING) != 0 { 4000 } else { 300 }
+    for _ in 0..naps {
         if c.waits() || c.word(SAID + 8 * (c.word(ASKED) - 1)) != 0 { break }
         c.listen()
         let _ = Vmnet.sleep(1000)
