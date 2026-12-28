@@ -100,41 +100,49 @@ pub fn offered() -> bool needs { Vmnet } {
 /// internet. That is what isolation means here, and it also gets us onto their bridge.
 pub fn Cable.plug() -> Option<Cable> needs { Vmnet, hv.Memory, objc.BlockRuntime } {
     if !offered() { return .None }
-    let board = hv.Memory.map(0, hv.PAGE + 2 * SHELF, 3, 0x1002, -1, 0)
-    if board == std.u64.MAX { return .None }
+    let .Some(c) = lay_cable() else { return .None }
     let want = Vmnet.dictionary(0, 0, 0)
     Vmnet.set_number(want, setting(c"vmnet_operation_mode_key"), SHARED)
     for name in [c"vmnet_enable_tso_key", c"vmnet_enable_virtio_header_key", c"vmnet_enable_isolation_key"] { Vmnet.set_flag(want, setting(name), true) }
     let longest = setting(c"vmnet_max_packet_size_key")
 
-    let queue = Vmnet.queue(c"boxcrane.network", .Some(Vmnet.quality(.None, QUALITY, 0)))
-    let answered = Vmnet.bell(0)
-    let arrived = Vmnet.bell(0)
-    let leaving = Vmnet.bell(0)
     let done = Vmnet.on_answer() { status, got =>
-        if got is .Some(facts) { hv.Memory.store64(board + LONGEST_FRAME, Vmnet.number(facts, longest), 0) }
-        hv.Memory.store64(board + ANSWER, status.to_u64(), 3)
-        for bell in [answered, arrived, leaving] { let _ = Vmnet.ring(bell) }
+        if got is .Some(facts) { hv.Memory.store64(c.board + LONGEST_FRAME, Vmnet.number(facts, longest), 0) }
+        hv.Memory.store64(c.board + ANSWER, status.to_u64(), 3)
+        for bell in [c.answered, c.arrived, c.leaving] { let _ = Vmnet.ring(bell) }
     }
-    let ended = Vmnet.bell(0)
-    // vmnet says so again and again for as long as packets are there. The one that reads them
-    // is another thread, so vmnet has to be quiet until it has. That saves a quarter of a CPU.
-    let arrival = Vmnet.on_answer() { _, _ =>
-        if hv.Memory.load64(board + OVER, 2) == 0 {
-            Vmnet.suspend(queue)
-            hv.Memory.store64(board + SUSPENDED, 1, 3)
-        }
-        let _ = Vmnet.ring(arrived)
+    let port = Vmnet.start(want, c.queue, done)
+    objc.block_release(move done)
+    let .Some(port) = port else { return .None }
+    .Some(Cable { port, ..c })
+}
+
+/// All of a cable but the interface.
+priv fn lay_cable() -> Option<Cable> needs { Vmnet, hv.Memory, objc.BlockRuntime } {
+    let board = hv.Memory.map(0, hv.PAGE + 2 * SHELF, 3, 0x1002, -1, 0)
+    if board == std.u64.MAX { return .None }
+    let c = Cable {
+        port: Handle { raw: 0 }, queue: Vmnet.queue(c"boxcrane.network", .Some(Vmnet.quality(.None, QUALITY, 0))), board,
+        answered: Vmnet.bell(0), arrived: Vmnet.bell(0), leaving: Vmnet.bell(0), ended: Vmnet.bell(0), on_arrival: 0, on_end: 0,
     }
-    let end = Vmnet.on_answer() { _, _ => let _ = Vmnet.ring(ended) }
+    let arrival = Vmnet.on_answer() { _, _ => hush(c) }
+    let end = Vmnet.on_answer() { _, _ => let _ = Vmnet.ring(c.ended) }
     let on_arrival = Vmnet.keep(arrival)
     let on_end = Vmnet.keep(end)
     objc.block_release(move arrival)
     objc.block_release(move end)
-    let port = Vmnet.start(want, queue, done)
-    objc.block_release(move done)
-    let .Some(port) = port else { return .None }
-    .Some(Cable { port, queue, board, answered, arrived, leaving, ended, on_arrival, on_end })
+    .Some(Cable { on_arrival, on_end, ..c })
+}
+
+/// vmnet says that packets are there, on its own queue. It would say so again and again until
+/// somebody has read them, and that is another thread. So its queue stands still until then,
+/// which saves a quarter of a CPU.
+priv fn hush(c: Cable) needs { Vmnet, hv.Memory } {
+    if c.word(OVER) == 0 {
+        Vmnet.suspend(c.queue)
+        hv.Memory.store64(c.board + SUSPENDED, 1, 3)
+    }
+    let _ = Vmnet.ring(c.arrived)
 }
 
 /// Whether macOS has answered, and with an interface.
@@ -187,35 +195,23 @@ pub fn Cable.receive(c: Cable, mut d: Desk) -> u64 needs { Vmnet, hv.Memory } {
     if status != SUCCESS || count[0] < 0 { 0 } else { count[0].to_u64() }
 }
 
-/// Sends what is on the desk. If macOS has no room for it, this waits a little, then drops
-/// packets, as a cable does.
-pub fn Cable.send(c: Cable, mut d: Desk) needs { Vmnet, hv.Memory } {
-    if !c.works() { return }
-    place(d)
+/// Sends the packets on the desk, beginning with number `from`. Answers how many of them are
+/// done with, which is not all if macOS has no room for more at the moment.
+pub fn Cable.send(c: Cable, mut d: Desk, from: u64) -> u64 needs { Vmnet, hv.Memory } {
     let n = d.packets.len()
-    let from: u64 = 0
-    let tries: u64 = 0
-    while from < n {
-        let count: [i32; 1] = [(n - from).to_i32()]
-        let status = Vmnet.write(c.port, mut d.packets.items.slice_mut(from, n), mut count)
-        if count[0] > 0 && status == SUCCESS {
-            from += std.num.min(count[0].to_u64(), n - from)
-            tries = 0
-            continue
-        }
+    if !c.works() { return n - from }
+    place(d)
+    let at = from
+    while at < n {
+        let count: [i32; 1] = [(n - at).to_i32()]
+        let status = Vmnet.write(c.port, mut d.packets.items.slice_mut(at, n), mut count)
+        if status == SUCCESS && count[0] > 0 { at += std.num.min(count[0].to_u64(), n - at); continue }
+        if status == SUCCESS || status == EXHAUSTED { break }
         // Not for lack of room: then the first packet is one that vmnet refuses.
-        if status != SUCCESS && status != EXHAUSTED {
-            c.count_refused(1)
-            from += 1
-            continue
-        }
-        if tries == 100 {
-            c.count_refused(n - from)
-            return
-        }
-        tries += 1
-        let _ = Vmnet.sleep(50)
+        c.count_refused(1)
+        at += 1
     }
+    at - from
 }
 
 priv fn place(d: Desk) needs { Vmnet } {
@@ -229,22 +225,32 @@ priv fn Cable.begin(c: Cable, queue: u64) -> Handle needs { Vmnet, hv.Memory } {
     bell
 }
 
+/// Whether vmnet has to be quiet.
+priv fn is_hushed(c: Cable) -> bool needs { hv.Memory } { c.word(SUSPENDED) == 1 }
+
 /// vmnet may say again that packets are there. To resume a queue twice would end the process,
 /// so only one thread can take the note that it is suspended.
 priv fn Cable.listen(c: Cable) needs { Vmnet } {
     if Vmnet.swap(c.board + SUSPENDED, 0, 4) == 1 { Vmnet.resume(c.queue) }
 }
 
-/// Runs `step` whenever the bell rings, and again until it says to wait. Ends with quiet().
+/// Runs `step` until there is nothing to do. One round is enough for all that rang before it.
+priv fn work_off(c: Cable, bell: Handle, step: () -> Step from { step }) needs { Vmnet, hv.Memory } {
+    while Vmnet.wait(bell, NOW) == 0 {}
+    let last = step()
+    while (last.again || last.full) && c.word(OVER) == 0 {
+        if last.full { let _ = Vmnet.sleep(50) }
+        last = step()
+    }
+    // If more came after this look, vmnet says so now. If the guest has no room, or has not
+    // opened its queue, vmnet stays quiet until the guest rings, or this would never rest.
+    if last.empty { c.listen() }
+}
+
+/// A round whenever the bell rings. Ends with quiet().
 priv fn Cable.serve(c: Cable, bell: Handle, step: () -> Step from { step }) needs { Vmnet, hv.Memory } {
     while c.word(OVER) == 0 {
-        // One round is enough for all that rang before it.
-        while Vmnet.wait(bell, NOW) == 0 {}
-        let last = step()
-        while last.again && c.word(OVER) == 0 { last = step() }
-        // If more came after this look, vmnet says so now. If the guest has no room, it stays
-        // quiet until the guest has rung.
-        if last.empty { c.listen() }
+        work_off(c, bell, step)
         let _ = Vmnet.wait(bell, FOREVER)
     }
 }
@@ -289,8 +295,9 @@ pub fn Card.send(c: Card, v: hv.Virtio) needs { Vmnet, hv.Memory, hv.Lines, std.
     let sender = Sender.new(c.cable.longest(), shelf + HEADERS, shelf)
     c.cable.serve(bell) { =>
         let s = try {
-            v.queue(FROM_GUEST).with { mut q => sender.step(mut q) { mut d => c.cable.send(mut d) }? }
+            v.queue(FROM_GUEST).with { mut q => sender.step(mut q) { mut d, from => c.cable.send(mut d, from) }? }
         } catch { hv.Broken { why } => { v.complain("packets from the guest: $why"); Step {} } }
+        if s.lost > 0 { c.cable.count_refused(s.lost) }
         if s.wake { v.raise(hv.QUEUES) }
         s
     }

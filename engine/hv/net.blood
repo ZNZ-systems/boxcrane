@@ -78,6 +78,10 @@ pub struct Step {
     pub again: bool = false
     /// vmnet has no more packets for the guest. Not so if only the guest has no more room.
     pub empty: bool = false
+    /// vmnet has no room for packets of the guest. Go on in a moment.
+    pub full: bool = false
+    /// Packets that were dropped because that took too long.
+    pub lost: u64 = 0
 }
 
 /// What the guest reads as configuration: its MAC address, that the cable is plugged in, which
@@ -252,9 +256,17 @@ priv fn Receiver.keep(mut r: Receiver, i: u64, mut kept: u64) {
     kept += 1
 }
 
+/// How often to try before packets are dropped, as a cable does.
+const TRIES: u64 = 100
+
 /// Packets from the guest.
 pub struct Sender {
     priv held: Vec<hv.Request>
+    /// Requests whose packets are on the desk. The guest gets them back together.
+    priv count: u64 = 0
+    /// Packets on the desk that are done with, and how often vmnet then had no room for one more.
+    priv sent: u64 = 0
+    priv tries: u64 = 0
     priv most: u64
     /// Packets that no right driver sends.
     pub dropped: u64 = 0
@@ -267,22 +279,37 @@ pub fn Sender.new(most: u64, table: u64, headers: u64) -> Sender {
     Sender { held, most, desk: Desk { table, headers } }
 }
 
-/// One call. `write` sends what is on the desk. After that, the buffers belong to the guest
-/// again. Wait for a bell of the guest unless `again`.
-pub fn Sender.step(mut s: Sender, mut q: hv.Queue, write: (mut Desk) -> () from { write }) -> Step needs { hv.Memory } fails { hv.Broken } {
+/// One call. `write` sends packets of the desk, beginning with the one it is told, and answers
+/// how many of them are done with. Wait for a bell of the guest unless `again` or `full`.
+///
+/// This never waits for room, because its caller holds the lock of the queue, and a CPU that
+/// resets the card would wait too.
+pub fn Sender.step(mut s: Sender, mut q: hv.Queue, write: (mut Desk, u64) -> u64 from { write }) -> Step needs { hv.Memory } fails { hv.Broken } {
+    // As for the receiver: what the guest had lent before a reset is no longer ours.
+    if q.is_new() || !q.is_open() { s.count = 0 }
     if !q.is_open() { return Step {} }
     errdefer q.close()
-    s.desk.clear()
-    let n: u64 = 0
-    // One packet has at most LONGEST spans and one for its header.
-    while n < s.held.len() && s.desk.spans.len() + LONGEST < SPANS && q.next(mut s.held[n])? {
-        if !s.lay_out(n) { s.dropped = s.dropped.wrapping_add(1) }
-        n += 1
+    if s.count == 0 {
+        s.desk.clear()
+        s.sent = 0
+        s.tries = 0
+        // One packet has at most LONGEST spans and one for its header.
+        while s.count < s.held.len() && s.desk.spans.len() + LONGEST < SPANS && q.next(mut s.held[s.count])? {
+            if !s.lay_out(s.count) { s.dropped = s.dropped.wrapping_add(1) }
+            s.count += 1
+        }
+        if s.count == 0 { return Step { again: q.rest()? } }
     }
-    if n == 0 { return Step { again: q.rest()? } }
-    if !s.desk.packets.is_empty() { write(mut s.desk) }
-    for i in 0..n { q.hand_back(s.held[i], 0)? }
-    Step { wake: q.publish()?, again: true }
+    let all = s.desk.packets.len()
+    if s.sent < all {
+        let n = std.num.min(write(mut s.desk, s.sent), all - s.sent)
+        s.sent += n
+        s.tries = if n > 0 { 0 } else { s.tries + 1 }
+        if s.sent < all && s.tries < TRIES { return Step { full: true } }
+    }
+    for i in 0..s.count { q.hand_back(s.held[i], 0)? }
+    s.count = 0
+    Step { wake: q.publish()?, again: true, lost: all - s.sent }
 }
 
 /// Puts the packet of request `i` on the desk, or answers false if it is none.
