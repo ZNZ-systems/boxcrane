@@ -851,6 +851,38 @@ class Linux(unittest.TestCase):
         # Two if the end of one was still under way.
         self.assertIn(lent(), (state(1), state(2)))
 
+    @unittest.skipIf(int(platform.mac_ver()[0].split(".")[0]) < 27, "macOS 27 lets a program see the memory of its VM")
+    def test_long_stream_steps_ahead(self):
+        """macOS keeps the relay of a long stream on a fast core only if it has a higher priority than all others.
+        Threads of macOS's own pool cannot get one, and only the speed would show that."""
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            port = reserved.getsockname()[1]
+        p = self.start("--publish", f"{port}:8000", "--", "sh", "-c",
+                       "nc -lk -p 8000 -e cat & until grep -q ':1F40 ' /proc/net/tcp*; do sleep .02; done; echo ready; wait",
+                       stdout=subprocess.PIPE)
+        self.assertEqual(p.stdout.readline(), b"ready\n")
+
+        def highest():
+            time.sleep(.5)  # a thread that has just worked hard stands lower for a moment
+            threads = subprocess.run(["ps", "-M", "-p", str(p.pid)], capture_output=True, text=True, check=True).stdout
+            return max(map(int, re.findall(r" (\d+)[A-Z] +\d+:\d\d\.\d\d", threads)))
+
+        def echo(s, size):
+            sender = threading.Thread(target=s.sendall, args=(bytes(size),))
+            sender.start()
+            while size:
+                size -= len(s.recv(min(size, 1 << 20))) or self.fail("the stream ended")
+            sender.join()
+
+        usual = highest()
+        with socket.create_connection(("127.0.0.1", port), timeout=20) as s:
+            echo(s, 1000)
+            self.assertEqual(highest(), usual)
+            echo(s, 50_000_000)
+            self.assertEqual(highest(), usual + 2)
+        self.assertEqual(highest(), usual)
+
     def test_failed_flush_is_no_success(self):
         """Nobody may read that something is saved if macOS could not write it to the drive."""
         root, good = self.home / "Library/Application Support/boxcrane/vms", dict(self.env)
