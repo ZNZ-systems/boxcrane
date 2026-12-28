@@ -805,6 +805,20 @@ except ChildProcessError: print("no child")"""
                 os.close(writer)
                 self.guest("sh", "-c", "sleep .2; sudo rm part; test ! -e all")
 
+        with self.subTest("a named pipe ends with its last writer, however late that comes"):
+            fifo = self.home / "fifo"
+            os.mkfifo(fifo)
+            reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)  # or this would wait for the writer
+            p = call(reader, "cat")
+            os.close(reader)
+            time.sleep(.3)
+            # Fails if nobody reads the pipe any more, where a normal open would wait for ever.
+            with open(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK), "wb", buffering=0) as writer:
+                for text in (b"one ", b"two "):
+                    time.sleep(.3)
+                    writer.write(text)
+            self.assertEqual(result(p), (b"one two ", b"", 0))
+
         with self.subTest("what ignores SIGTERM ends with its input, long before SIGKILL"):
             for sudo in ((), ("sudo",)):
                 line, writer = os.pipe()
