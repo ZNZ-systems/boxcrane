@@ -178,8 +178,9 @@ class Workspace(unittest.TestCase):
         for _ in range(3):
             m("fork", "dev", "copy")
             m("start", "copy", "--cpus", "2", "--memory", "512")
-            # What Linux has spent on writes to its disk since it booted, in milliseconds.
-            waits.append(int(self.guest("awk", '$3 == "vda" {print $11}', "/proc/diskstats", name="copy")))
+            # What Linux has spent on writes to its disk since it booted, in milliseconds. Without the
+            # flushes, which it counts there too: a copy of a running disk needs four, 5 ms each.
+            waits.append(int(self.guest("awk", '$3 == "vda" {print $11 - $20}', "/proc/diskstats", name="copy")))
             m("stop", "copy")
             m("rm", "copy", "--yes")
         self.assertLess(min(waits), 15, waits)
