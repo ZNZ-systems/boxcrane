@@ -1579,6 +1579,8 @@ except OSError as e: print(e.strerror)"""
                 self.assertEqual(code, 0, said)
                 self.assertRegex(said, r"boxcrane: This Mac has only 15\d\d MB of free disk space")
                 self.guest("sh", "-c", "seq 1 300000 >old; sha256sum old >sum; sync")
+                # Until the stop all goes over SSH. After the next start nothing does.
+                image.with_name("forward.sock").rename(image.with_name("away"))
                 fill_up(disk, 100 << 20)
                 # The image holds some hundred MB that Linux does not use. Those can be filled.
                 self.guest("sh", "-c", "head -c 1200M /dev/urandom >big; sync")
@@ -1598,9 +1600,9 @@ except OSError as e: print(e.strerror)"""
                 self.assertEqual(bx("start", "dev")[0], 0)
                 self.assertEqual(self.guest("sh", "-c", "sha256sum -c sum && echo new >new"), b"old: OK\n")
                 with self.subTest("a healthy disk, but the home belongs to root"):
-                    self.guest("sudo", "chown", "root:root", ".")
+                    self.guest("sudo", "chown", "root:root", "/home/agent")
                     self.assertEqual(bx("fork", "dev", "healthy"), (0, ""))
-                    self.guest("sudo", "chown", "agent:agent", ".")
+                    self.guest("sudo", "chown", "agent:agent", "/home/agent")
                 self.assertEqual(bx("stop", "dev"), (0, ""))
                 # A start ends early, as with Ctrl-C, but its VM already runs. The log of the run before says SAVED.
                 self.assertTrue(image.with_name("boot.log").read_text().endswith("\nSAVED\n"))

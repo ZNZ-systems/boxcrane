@@ -422,18 +422,29 @@ priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys
     std.sys.Stdio.write_out("$name is ready.\n") ?? ()
 }
 
-/// Runs a command of Boxcrane itself in Linux, without SSH if possible.
-priv fn inside(dir: str, name: str, line: str) needs { Mac, std.sys.Process } fails { Failure } {
-    let .Some(code) = run_quietly(dir, line) else { return checked("/usr/bin/ssh", ["-F", "$dir/ssh_config", name.clone(), line.clone()])? }
-    if code != 0 { fail Failure { message: "Linux could not run: $line" } }
-}
-
 /// A workspace can run without SSH, because `bx start` does not wait for it, see log_in().
 /// Then say so at once. The user may have repaired it, so try again first.
 priv fn ask_ssh(dir: str, name: str) needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
     let .Some(why) = share_ssh(dir, name, "5")? else { return }
     // Otherwise the call itself will say it.
     if std.sys.Fs.exists("$dir/ssh-failed") ?? false { fail Failure { message: "SSH does not work in $name, only exec and run do. $why" } }
+}
+
+/// Writes out what a running workspace holds. Its exit code is 1 if not all of that is on the disk.
+///
+/// Only the last sync can say so. It does not know of a journal that ended earlier, unless
+/// something has needed the journal since. touch does. That it fails is no reason to refuse:
+/// the home may belong to somebody else.
+const WRITE_OUT: str = "sync; touch -a ~ || sudo -n touch -a /; sync -f /"
+
+/// The exit code of a command over SSH, 0 or 1. Everything else is a failure of ssh or Linux.
+priv fn over_ssh(dir: str, name: str, line: str) -> u8 needs { std.sys.Process } fails { Failure } {
+    let cmd = std.sys.command("/usr/bin/ssh")
+    cmd.args = ["-F", "$dir/ssh_config", name.clone(), line.clone()]
+    let r = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail Failure { message: "cannot start ssh" } }
+    if r.status is .Code { code: 0 } { return 0 }
+    if r.status is .Code { code: 1 } { return 1 }
+    fail Failure { message: "ssh failed: ${r.stderr.trim()}" }
 }
 
 /// Makes a disk fit to copy: a stopped one stays stopped, a running one writes out
@@ -443,17 +454,14 @@ priv fn settle(dir: str, name: str) needs { Mac, std.sys.Fs, std.sys.Process, st
     let end = std.sys.Clock.now() + 15_000_000_000
     loop {
         if (try reserve(dir, false, READ)) is .Ok(_) { return }
-        // Only the last one says whether all is on the disk, and only for this disk. It does not
-        // know of a journal that ended earlier, unless something has needed the journal since.
-        // touch does. That it fails is no reason to refuse: the home may belong to somebody else.
-        let answer = run_quietly(dir, "sync; touch -a ~ || sudo -n touch -a /; sync -f /")
-        if answer is .Some(0) { return }
-        if answer is .Some(1) { fail Failure { message: "$UNSAVED, so a copy would lack what was written last${if_full(dir)}. Stop and start $name first" } }
-        let synced = try inside(dir, name, "sync")
-        if synced is .Err(err) {
-            if std.sys.Clock.now() > end { fail err.clone() }
-            std.sys.Clock.sleep(std.time.millis(20))
-        } else { return }
+        let answer = try { if run_quietly(dir, WRITE_OUT) is .Some(code) { code } else { over_ssh(dir, name, WRITE_OUT)? } }
+        if answer is .Ok(0) { return }
+        if answer is .Ok(1) { fail Failure { message: "$UNSAVED, so a copy would lack what was written last${if_full(dir)}. Stop and start $name first" } }
+        if std.sys.Clock.now() > end {
+            if answer is .Err(err) { fail err.clone() }
+            fail Failure { message: "Linux could not run: $WRITE_OUT" }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
     }
 }
 
