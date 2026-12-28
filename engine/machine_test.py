@@ -1541,6 +1541,25 @@ except OSError as e: print(e.strerror)"""
         self.assertEqual(p.returncode, 125)
         self.assertRegex(p.stderr, r"unclean shutdown\. macOS could not write .*/dev/root\.img to its drive: Input/output error\. See ")
 
+    def test_fork_takes_over_the_address(self):
+        """macOS has 253 addresses for VMs and lends one for an hour to each MAC. That comes from the inode of the folder."""
+        root = self.home / "Library/Application Support/boxcrane/machines"
+        (root / "dev").mkdir(parents=True)
+        (root / "dev/root.img").write_bytes(b"disk")
+        self.machine("fork", "dev", "other")
+        folders = set()
+        for _ in range(3):
+            self.machine("fork", "dev", "copy")
+            self.assertEqual((root / "copy/root.img").read_bytes(), b"disk")
+            folders.add((root / "copy").stat().st_ino)
+            self.machine("rm", "copy", "--yes")
+            self.assertEqual([line.split()[0] for line in self.machine("list").decode().splitlines()], ["dev", "other"])
+        self.assertEqual(len(folders), 1)
+        self.machine("fork", "dev", "copy")
+        shutil.copytree(root / "copy", root / "by-hand")
+        self.assertEqual(len({f.stat().st_ino for f in root.iterdir()}), 4)
+        self.assertEqual({(root / name).stat().st_ino for name in ("dev", "other", "by-hand")} & folders, set())
+
     def test_unfinished_copies_go(self):
         """Those that nobody has locked, but only after a minute: their owner may be about to."""
         root = self.home / "Library/Application Support/boxcrane/machines"
