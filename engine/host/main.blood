@@ -100,7 +100,7 @@ priv fn follow(line: Line, input: bool, log: bool, stop: i32 = -1) -> Outcome ne
         if stop >= 0 {
             let fds: [u64; 2] = [watch(fd), watch(stop)]
             if Mac.poll(mut fds, 2, -1) < 0 || fds[1] >> 48 != 0 {
-                fail Failure { message: "session interrupted" }
+                fail Failure { message: "session interrupted", told: true }
             }
         }
         let head = read_exactly(fd, 5)?
@@ -150,32 +150,7 @@ priv fn payload_of(m: Machine, request: wire.Request, window: u64 = wire.OUTPUT_
 
 priv fn execute_vm(m: Machine, request: wire.Request) -> Outcome needs { wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Tty, std.sys.Signals } fails { Failure } {
     let payload = payload_of(m, request)?
-    if m.own is .Some(own) && m.network && !request.tty {
-        let watcher = Mac.once() { leave_on_signal(own) }
-        Mac.submit(Mac.queue(c"boxcrane.end", .None), watcher)
-        objc.once_block_release(move watcher)
-    }
     attend(m, power_on(m)?, request, payload)?
-}
-
-/// With a network, a signal must not end this process on the spot, see leave(). It does so a
-/// moment later. Signals that whoever started us wants to be ignored stay ignored.
-priv fn leave_on_signal(own: Own) needs { Mac, std.sys.Process, std.sys.ProcSys, std.sys.Signals } {
-    let ends: Vec<std.sys.Signal> = []
-    for signal in [std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup] {
-        let before = std.sys.ProcSys.signal(signal.number(), std.os.SIG_IGN)
-        if before == std.os.SIG_IGN { continue }
-        let _ = std.sys.ProcSys.signal(signal.number(), before)
-        ends.push(signal)
-    }
-    if ends.is_empty() { return }
-    let signals = std.sys.Signals.open(ends) catch { std.sys.IoError { .. } => return }
-    let which = std.sys.Signals.wait(signals, .None) ?? .None
-    std.sys.Signals.close(move signals) ?? ()
-    let .Some(signal) = which else { return }
-    own.told_to_leave()
-    leave(.Some(own), false, false)
-    let _ = std.sys.ProcSys.kill(std.sys.Process.pid().to_i32(), signal.number())
 }
 
 pub fn attend(m: Machine, vm: Booting, request: wire.Request, payload: str) -> Outcome needs { wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Tty, std.sys.Signals } fails { Failure } {
@@ -184,7 +159,8 @@ pub fn attend(m: Machine, vm: Booting, request: wire.Request, payload: str) -> O
     if !m.save { std.sys.Fs.remove(m.disk) ?? () }
     let text = if line.credit < 0 { payload_of(m, request, 0)? } else { payload.clone() }
     session(line, request, text, m.ssh) catch {
-        Failure { message, .. } => {
+        Failure { message, told, .. } => {
+            if told { fail Failure { message, told } }
             let early = m.network && line.vm is .Apple { .. }
             let fds: [u64; 1] = [watch(line.story)]
             // When Linux restarts, it first lets go of its devices, and with them of us. One of
@@ -210,6 +186,13 @@ priv fn session(line: Line, request: wire.Request, payload: str, log: bool) -> O
     if !request.tty { return follow(line, request.input, log)? }
     let stdin = std.os.from_raw(0)
     defer { let _ = std.os.into_raw(move stdin) }
+    if line.vm is .Own(own) {
+        // From here on a signal is for us, see leave_on_signal(). Or one has just come.
+        if !own.takes_turn() { own.heed() }
+        let saved = std.sys.Tty.raw_mode(stdin) catch { std.sys.IoError { .. } => fail Failure { message: "cannot enter raw mode" } }
+        defer std.sys.Tty.restore(stdin, saved) ?? ()
+        return follow(line, true, log, own.told)?
+    }
     let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch {
         std.sys.IoError { .. } => fail Failure { message: "cannot monitor terminal signals" }
     }
@@ -323,6 +306,7 @@ priv fn run(args: Vec<str>, own: Option<Own>) -> u8 needs { wire.Sockets, Mac, h
         // A dead host can leave only this uncommitted, private clone.
         std.sys.Fs.remove(disk) ?? ()
     }
+    if !request.save { sweep(root) }
     clone_disk(base, disk)?
     defer std.sys.Fs.remove(disk) ?? ()
     let res = execute_vm(Machine { kernel, ramdisk, disk: disk.clone(), folder: share, publish: host_port, network, mac, save: request.save, cpus, memory: memory * 1048576, own, log: "$root/engine.log" }, request)?
@@ -331,6 +315,16 @@ priv fn run(args: Vec<str>, own: Option<Own>) -> u8 needs { wire.Sockets, Mac, h
     }
     if res.lost != 0 { fail Failure { message: unwritten(res.lost) } }
     res.code
+}
+
+/// Removes the working disks of runs that were killed before their VM had opened them.
+priv fn sweep(root: str) needs { Mac, std.sys.Fs } {
+    let files = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return }
+    for f in files {
+        if !f.name.starts_with(".session-") { continue }
+        let pid = (std.num.parse_u64(f.name[9..f.name.len()]) ?? 0).to_i32()
+        if pid > 0 && began(pid).is_empty() { std.sys.Fs.remove("$root/${f.name}") ?? () }
+    }
 }
 
 /// Messages name the long form of a command. Whoever typed `bx` reads `bx`.
@@ -351,12 +345,15 @@ pub fn main() -> u8 {
         // ignore SIGPIPE process-wide so a reset client socket cannot kill the VM.
         let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
         let args = std.os.args()
-        // The VM starts while we look at what it is for.
-        let own = choose(args)
+        let own: Option<Own> = .None
         let still = false
-        let code: u8 = try { run(args, own)? } catch {
-            Failure { message, early } => {
-                if own is .Some(o) { o.heed() }
+        let code: u8 = try {
+            // The VM starts while we look at what it is for.
+            own = choose(args)?
+            run(args, own)?
+        } catch {
+            Failure { message, early, told } => {
+                if own is .Some(o) && !told { o.heed() }
                 std.sys.Stdio.eprintln("engine: ${spoken(message)}")
                 if early { let _ = std.sys.ProcSys.signal(std.os.SIGTERM, std.os.SIG_IGN) }
                 still = early
