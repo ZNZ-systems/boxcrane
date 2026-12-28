@@ -50,8 +50,9 @@ const SHARED: u64 = 1001
 const SUCCESS: u64 = 1000
 const FAILURE: u64 = 1001
 const EXHAUSTED: u64 = 1007
-/// Not an answer of macOS: there was none.
+/// Not answers of macOS: there was none, and the interface came too late, so nobody needs it.
 const SILENCE: u64 = 1
+const SPARE: u64 = 2
 /// When the last VM leaves, macOS shuts down its network for VMs. An interface that somebody
 /// asks for at that moment belongs to no network. macOS makes it, but never says so. Its log
 /// then has "failed to find mis_client". So ask once more after this, in nanoseconds, and take
@@ -69,7 +70,8 @@ const ASKS: u64 = 2
 /// Words of the board: what macOS has answered, 0 until then. The longest frame, as it says.
 /// Whether the VM is over. Packets that macOS did not take. Whether the queue of vmnet is
 /// suspended. Which interface we use, and for how many we have asked. Then for each of them:
-/// what macOS calls when it is there, the interface, and what macOS said about it.
+/// what macOS calls when it is there, the interface or 0 once it went back early, and what
+/// macOS said about it.
 const ANSWER: u64 = 0
 const LONGEST_FRAME: u64 = 8
 const OVER: u64 = 16
@@ -159,12 +161,12 @@ priv fn Cable.ask(c: Cable, want: Handle, i: u64) -> bool needs { Vmnet, hv.Memo
 }
 
 /// macOS has answered about interface `i`. The first that is there becomes ours, and stays it.
-/// If one fails, wait for the one that was asked for after it.
+/// If one fails, wait for the one that was asked for after it. One that comes too late goes back
+/// at once, or a VM would hold two of the 250 for as long as it runs.
 ///
 /// `settled` hears of it once the newest has an answer. Then none is still being made: macOS
 /// makes them one after the other, so an older one without an answer never gets one.
 priv fn hears(c: Cable, i: u64, status: u64, longest: u64, tell: i32, settled: i32) needs { Vmnet, hv.Memory } {
-    hv.Memory.store64(c.board + SAID + 8 * i, status, 3)
     let newest = i + 1 == c.word(ASKED)
     if c.waits() && (status == SUCCESS || newest) {
         hv.Memory.store64(c.board + LONGEST_FRAME, longest, 0)
@@ -176,6 +178,14 @@ priv fn hears(c: Cable, i: u64, status: u64, longest: u64, tell: i32, settled: i
             let _ = Vmnet.say(tell, why, why.len())
         }
     }
+    let spare = status == SUCCESS && !(c.works() && c.word(CHOSEN) == i)
+    if spare {
+        let port = c.word(PORTS + 8 * i)
+        // If macOS does not take it now, unplug() tries again.
+        if port != 0 && Vmnet.stop(Handle { raw: port }, c.queue, c.on_end) == SUCCESS { hv.Memory.store64(c.board + PORTS + 8 * i, 0, 3) }
+    }
+    // Last, because unplug() goes on once it sees this.
+    hv.Memory.store64(c.board + SAID + 8 * i, if spare { SPARE } else { status }, 3)
     if newest && settled >= 0 { let _ = Vmnet.say(settled, "!", 1) }
 }
 
@@ -242,12 +252,16 @@ pub fn Cable.unplug(c: Cable) needs { Vmnet, hv.Memory } {
         if c.word(SAID + 8 * (c.word(ASKED) - 1)) != 0 { break }
         let _ = Vmnet.sleep(1000)
     }
-    for i in 0..ASKS { if c.word(SAID + 8 * i) == SUCCESS { c.give_back(Handle { raw: c.word(PORTS + 8 * i) }) } }
+    for i in 0..ASKS {
+        let said = c.word(SAID + 8 * i)
+        if said == SUCCESS || said == SPARE { c.give_back(c.word(PORTS + 8 * i)) }
+    }
 }
 
-priv fn Cable.give_back(c: Cable, port: Handle) needs { Vmnet, hv.Memory } {
+/// Waits until one more interface has ended. `port` is 0 if macOS was already asked to end it.
+priv fn Cable.give_back(c: Cable, port: u64) needs { Vmnet, hv.Memory } {
     c.listen()
-    if Vmnet.stop(port, c.queue, c.on_end) != SUCCESS { return }
+    if port != 0 && Vmnet.stop(Handle { raw: port }, c.queue, c.on_end) != SUCCESS { return }
     // The answer comes on the queue of vmnet. A last packet may have suspended that just now.
     for _ in 0..100 {
         if Vmnet.wait(c.ended, Vmnet.time(NOW, 50_000_000)) == 0 { return }
