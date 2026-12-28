@@ -71,6 +71,8 @@ On an M6 running macOS 27.2 with Boxcrane's 16 KB-page Linux 6.18.71 kernel (`en
 
 `hv/` runs Linux with Apple's Hypervisor.framework instead of Virtualization.framework, which starts it much sooner. It is not used by any command yet. `hv.boot` is a program for tests that boots the same kernel, ramdisk and disk and prints how long each step took. Sign it with the entitlement `com.apple.security.hypervisor`.
 
+**Free memory goes back at once.** Linux names the blocks that it has freed, and `ram.blood` puts empty pages in their place before Linux may use them again. The RAM of the VM belongs to our process alone, so macOS has those pages back right away, and Activity Monitor shows it. Start Linux with `page_reporting.page_reporting_order=2`, or it names only blocks of 32 MB.
+
 **This moves work into our process.** Apple emulates the devices of a VM in a sandboxed process of its own. Here they run in the process that started the VM, with the rights of your user. So everything that Linux says to a device counts as hostile: `ram.blood` is the only file that touches the memory of the guest, and it refuses every address that is not part of it.
 
 ## Scope
