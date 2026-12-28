@@ -935,8 +935,13 @@ class Linux(unittest.TestCase):
         p.send_signal(signal.SIGHUP)
         self.assertEqual(p.stdout.read(), b"still here\n")
         self.assertEqual(p.wait(timeout=5), 0)
-        time.sleep(.5)
-        self.assertEqual(orphans() - before, set())
+        # An interface of another VM can look like this for a moment too, while it comes or goes.
+        for _ in range(30):
+            left = orphans() - before
+            if not left:
+                break
+            time.sleep(.1)
+        self.assertEqual(left, set())
 
     @unittest.skipUnless(os.environ.get("TEST_NET"), "set TEST_NET=1 to contact Alpine")
     def test_packages(self):
