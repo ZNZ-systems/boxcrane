@@ -2,6 +2,8 @@
 
 # boxcrane
 
+[![BloodPkg](https://bloodpkg.org/badge/znz-systems/boxcrane.svg)](https://bloodpkg.org/pkg/znz-systems/boxcrane/)
+
 **Native Linux workspaces and VMs for Apple silicon Macs, written 100% in [Blood](https://github.com/anomalyco/blood).**
 
 Zero external container CLI · Zero Docker Desktop · Zero background daemons
