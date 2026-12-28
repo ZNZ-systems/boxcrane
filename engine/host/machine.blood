@@ -95,10 +95,6 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>, own: O
         if !saved_disk("$folder/ubuntu.img")? { fail Failure { message: "run engine/agents.sh once to prepare Ubuntu" } }
         clone_disk("$folder/ubuntu.img", disk)?
     }
-    let mac = mac_of(dir)
-    // Before macOS can have made the network of a VM of our own, which would look like one that
-    // is in the way. To wait for the disk can take longer than that.
-    let known: Vec<str> = if own is .Some(o) && o.first { sure_addresses(mac) } else { [] }
     await_disk(disk)?
     let script = std.sys.Fs.read_text("$folder/ubuntu-start") ?? ""
     let born = std.sys.Clock.now()
@@ -108,14 +104,11 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>, own: O
         Mac.submit(Mac.queue(c"boxcrane.end", .None), watcher)
         objc.once_block_release(move watcher)
     }
-    // Asked before a VM of Apple's gets a network itself.
-    let first = if own is .Some(o) { o.first } else { first_on_the_mac() }
-    if first && own is .None { known = sure_addresses(mac) }
     // Persistent machines sync guest barriers via fsync. ext4 replays its
     // journal after an unexpected host exit.
     let m = Machine {
         kernel: "$folder/kernel", ramdisk: "$folder/ramdisk", disk, ssh: true,
-        network: true, mac: mac.clone(), save: true, cpus, memory: memory * 1048576, own,
+        network: true, mac: mac_of(dir), save: true, cpus, memory: memory * 1048576, own,
     }
     let vm = power_on(m)?
     // Only for Apple's VM process. In one of ours, Linux may already run and use the disk.
@@ -129,7 +122,6 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>, own: O
     // Not an argument, because every program in the guest can read those.
     let vars = env.clone()
     vars.push("BX_HOST_KEY=${host_key(dir)?.trim()}")
-    if first { vars.push("BX_ADDRESSES=${std.text.join(known, " ")}") }
     let request = wire.Request {
         args: ["/usr/bin/tini", "-s", "--", "/bin/bash", "-c", script, "boxcrane", name, public.trim().clone(), if docker { "docker" } else { "off" }],
         env: vars, network: true, publish: 22, save: true,
@@ -141,23 +133,15 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>, own: O
     } else { save("$dir/pending", wanted)? }
     let payload = payload_of(m, request)?
     // No program of the guest may run before that write is done. It is by now.
-    let done: [u8; 1] = [0]
-    if first_write >= 0 { let _ = Mac.read(first_write, mut done, 1); let _ = Mac.close(first_write) }
-    let end = attend(m, vm, request, payload)?
-    if end.code == 0 {
+    let end: [u8; 1] = [0]
+    if first_write >= 0 { let _ = Mac.read(first_write, mut end, 1); let _ = Mac.close(first_write) }
+    let code = attend(m, vm, request, payload)?.code
+    if code == 0 {
         // On a full disk macOS makes no new file, but this still fits into the log.
         std.sys.Stdio.write_out("$SAVED\n") ?? ()
         save("$dir/stopped", "clean") ?? ()
     }
-    // A start can return before macOS has made the interface. If the stop comes just as
-    // early, a VM of Apple's must outlive that moment, see linger(). Ours waits in leave().
-    // Where Apple's framework had to take over, its VM is younger than this process.
-    let young = if own is .Some(o) { o.apple_is_young() } else { is_young(born) }
-    if first && !end.connected && young {
-        let_go(true)
-        linger()
-    }
-    end.code
+    code
 }
 
 priv fn control_dir() -> str needs { std.sys.Fs } fails { Failure } {
@@ -324,11 +308,11 @@ priv fn is_ready(mut child: std.sys.IoChild, dir: str, log: str) -> bool needs {
     false
 }
 
-/// What went wrong, without the lines that every start writes.
+/// What went wrong, without the three lines that every start writes.
 priv fn complaint(log: str) -> str needs { std.sys.Fs } {
     let kept: Vec<str> = []
     for line in (std.sys.Fs.read_text(log) ?? "").split("\n") {
-        if !line.starts_with("PORT ") && !line.starts_with("ssh-ed25519 ") && !line.starts_with("PIPE ") && line != "NETWORK" { kept.push(line.clone()) }
+        if !line.starts_with("PORT ") && !line.starts_with("ssh-ed25519 ") && !line.starts_with("PIPE ") { kept.push(line.clone()) }
     }
     std.text.join(kept, "\n").trim().clone()
 }
