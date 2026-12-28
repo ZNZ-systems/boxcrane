@@ -6,6 +6,7 @@ import errno
 import fcntl
 import hashlib
 import os
+import plistlib
 import re
 from pathlib import Path
 import platform
@@ -80,18 +81,75 @@ def read_slowly(command, stream, **kw):
         return p.wait(timeout=10), data
 
 
+HANGS = 20  # seconds. A disk image is normally there after one or two.
+
+
+def hdiutil(*args, limit=5):
+    """Calls hdiutil. If that hangs, it ends hdiutil's own processes, and nothing else."""
+    with subprocess.Popen(["/usr/bin/hdiutil", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as p:
+        try:
+            out = p.communicate(timeout=limit)[0]
+        except BaseException:
+            # Mostly it is newfs that hangs. Without it macOS clears up by itself.
+            for name in ("newfs_", ""):
+                rows = subprocess.run(["/bin/ps", "-axo", "pid=,ppid=,ucomm="], capture_output=True, text=True).stdout.splitlines()
+                family = [p.pid]
+                for parent in family:
+                    family += [int(row.split()[0]) for row in rows if int(row.split()[1]) == parent]
+                for row in rows:
+                    pid, _, program = row.split(None, 2)
+                    if int(pid) in family and program.startswith(name):
+                        with contextlib.suppress(OSError):
+                            os.kill(int(pid), signal.SIGKILL)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    p.communicate(timeout=3)
+                    break
+            raise
+    if p.returncode and args[0] != "detach":
+        raise subprocess.CalledProcessError(p.returncode, p.args)
+    return out
+
+
+def drop_image(image):
+    """Detaches a disk image if it is there. If macOS does not let go of it, its helper has to end."""
+    for last in (False, False, True):
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            mine = [i for i in plistlib.loads(hdiutil("info", "-plist"))["images"] if os.path.realpath(i.get("image-path", "/")) == os.path.realpath(image)]
+            if not mine:
+                return
+            if last and mine[0].get("hdid-pid"):
+                with contextlib.suppress(OSError):
+                    os.kill(mine[0]["hdid-pid"], signal.SIGKILL)
+            for disk in {re.match(r"/dev/disk\d+", part["dev-entry"])[0] for part in mine[0]["system-entities"]}:
+                hdiutil("detach", "-force", disk)
+        time.sleep(.2)
+
+
 @contextlib.contextmanager
 def full_disk(size="2m", kind="HFS+", place=None):
-    """A folder on a disk of its own, by default with room for less than 2 MB."""
+    """A folder on a disk of its own, by default with room for less than 2 MB.
+
+    Now and then macOS hangs while it makes such a disk, and then nobody on this Mac gets
+    another one. So there is a time limit and a second try, and the disk always goes away."""
+    # Otherwise SIGTERM would end Python without the `finally`. Now it is an exception, as Ctrl-C is.
+    before = signal.signal(signal.SIGTERM, signal.default_int_handler)
     with tempfile.TemporaryDirectory(dir=place) as folder:
-        image, disk = folder + "/image.dmg", folder + "/disk"
+        disk, images = folder + "/disk", (folder + "/first.dmg", folder + "/second.dmg")
         os.mkdir(disk)
-        subprocess.run(["/usr/bin/hdiutil", "create", "-quiet", "-size", size, "-fs", kind, "-volname", "full", image], check=True)
-        subprocess.run(["/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", disk, image], check=True)
         try:
+            for image in images:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    hdiutil("create", "-quiet", "-size", size, "-fs", kind, "-volname", "full", image, limit=HANGS)
+                    hdiutil("attach", "-quiet", "-nobrowse", "-mountpoint", disk, image, limit=HANGS)
+                    break
+                drop_image(image)
+            else:
+                raise RuntimeError("macOS hangs while it makes a disk image")
             yield disk
         finally:
-            subprocess.run(["/usr/bin/hdiutil", "detach", "-quiet", "-force", disk], check=True)
+            for image in images:
+                drop_image(image)
+            signal.signal(signal.SIGTERM, before)
 
 
 def copy_disk(image, to):
@@ -189,7 +247,7 @@ class MortalMac:
         try:
             ram = self.attach("-nomount", "ram://3000000")  # 1.5 GB, but only what is written takes memory
             self.tool("/usr/sbin/diskutil", "quiet", "eraseVolume", "APFS", self.name, ram)
-            self.tool("/usr/bin/hdiutil", "create", "-quiet", "-size", "700m", "-fs", "APFS", "-volname", "mac", "-type", "UDIF", str(self.ram / "0.dmg"))
+            hdiutil("create", "-quiet", "-size", "700m", "-fs", "APFS", "-volname", "mac", "-type", "UDIF", str(self.ram / "0.dmg"), limit=HANGS)
             self.device = self.attach("-nobrowse", "-noverify", "-mountpoint", str(self.home), str(self.ram / "0.dmg"))
         except BaseException:
             self.__exit__()
