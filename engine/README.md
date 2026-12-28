@@ -72,15 +72,15 @@ On an M6 running macOS 27.2 with Boxcrane's 16 KB-page Linux 6.18.71 kernel (`en
 
 `boxcrane-vm` has a VM program of its own, in `hv/`. It uses Apple's public Hypervisor.framework, which only gives us CPUs and an interrupt controller. The rest is ours: the devices, the firmware calls and the boot of Linux. Virtualization.framework does all of that itself, but takes about 70 ms before Linux runs its first instruction.
 
-| | Our own | Apple's Virtualization.framework |
+| | Usually | With `BOXCRANE_VM=hv` |
 |---|---|---|
-| `boxcrane vm`, also with `--name`, `--publish` | yes | |
-| `--net` and workspaces | from macOS 26 on | before |
-| `--share` | | yes, a folder needs its virtio-fs |
+| macOS 27 and later | our own | our own |
+| macOS 15 and 26 | Apple's Virtualization.framework, because ours was never tested there | our own. On macOS 15 only without a network, which macOS gives there to root alone |
+| `--share`, on any macOS | Apple's, a folder needs its virtio-fs | Apple's |
 
-If our own VM does not get as far as the first process in Linux, Apple's framework starts the VM with the same disk. Nothing has touched the disk by then. Later failures are never tried again, because the command may have run. After such a fallback a line in `boot.log` says why, for `boxcrane vm` in `~/Library/Application Support/boxcrane/vms/engine.log`.
+If our own VM does not get as far as the first process in Linux, or macOS refuses it a network by then, Apple's framework starts the VM with the same disk. Nothing has touched the disk by then. Later failures are never tried again, because the command may have run. After such a fallback a line in `boot.log` says why, for `boxcrane vm` in `~/Library/Application Support/boxcrane/vms/engine.log`. If it took more than a second, the command says so too.
 
-`BOXCRANE_VM=vz` always takes Apple's framework. `BOXCRANE_VM=hv` takes our own wherever it can do the job, and fails if that does not start. Use them to find out whether a problem comes from one of the two.
+`BOXCRANE_VM=vz` always takes Apple's framework. `BOXCRANE_VM=hv` takes our own wherever it can do the job, and fails if that does not start. Use them to find out whether a problem comes from one of the two. Any other value is an error. A workspace does not remember it, and `bx --host` does not pass it on.
 
 **The price: less separation.** Apple emulates the devices of a VM in a sandboxed process of its own. A program in Linux that breaks out of its VM is then still locked in there. Ours run in `boxcrane-vm`, with the rights of your user, so a mistake in our devices could reach your files. Therefore everything that Linux says to a device counts as hostile. `hv/ram.blood` is the only file that touches the memory of the guest, and it refuses every address that is not part of it. Blood also checks every index into our own memory. If you run code that you do not trust at all, `BOXCRANE_VM=vz` gives you Apple's sandbox.
 

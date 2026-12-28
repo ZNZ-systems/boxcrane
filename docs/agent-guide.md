@@ -1,6 +1,6 @@
 # boxcrane for agents
 
-Native Linux VMs on Apple silicon, written in Blood directly on Apple Virtualization.framework (zero external container CLI).
+Native Linux VMs on Apple silicon, written in Blood directly on Apple's Hypervisor.framework and Virtualization.framework (zero external container CLI).
 Add --json to any command for structured output.
 
 ## Persistent Ubuntu workspaces (`bx` / `boxcrane machine`)
@@ -26,6 +26,13 @@ Several commands in the same VM:
 - Sandboxes delete themselves after --ttl (default 1h).
 - sandbox write NAME PATH and sandbox read NAME PATH move single files.
 - Sandbox commands refuse to touch any workspace that is not a sandbox.
+
+## What keeps it apart from your Mac
+
+Each VM is a full one, with a Linux kernel of its own. It sees no files of the Mac
+unless you share them. From macOS 27 on, its devices run in Boxcrane's own process,
+with the rights of your user. BOXCRANE_VM=vz gives a VM Apple's devices instead,
+which run in a sandbox. Take that for code that you do not trust.
 
 ## Inspect live VMs
 
