@@ -176,10 +176,13 @@ const PORT: u32 = 1024
 /// it hung up because it restarted. credit is -1 if the guest does not know it.
 pub struct Line { pub fd: i32, pub credit: i32, pub story: i32 }
 
+/// A VM that runs. Whoever holds it can connect to the programs in it.
+@derive(Copy)
+pub struct Vm { priv vm: Obj, priv queue: Obj }
+
 /// A VM that macOS is starting, which takes 70 ms. Time for other work.
 pub struct Booting {
-    priv vm: Obj
-    priv queue: Obj
+    priv vm: Vm
     priv console: i32
     /// Where clients of the published port are already waiting, see listen_early().
     pub door: i32 = -1
@@ -240,13 +243,12 @@ pub fn power_on(m: Machine) -> Booting needs { Mac, objc.BlockRuntime, std.sys.S
     let go = Mac.once() { start_on_queue(vm, console) }
     Mac.sync(queue, go)
     objc.once_block_release(move go)
-    Booting { vm, queue, console: ends[0] }
+    Booting { vm: Vm { vm, queue }, console: ends[0] }
 }
 
 /// Waits until Linux is up, and calls it.
 pub fn call(b: Booting, m: Machine) -> Line needs { wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
     let vm = b.vm
-    let queue = b.queue
     let hear = b.console
     let said = ""
     let born = false
@@ -265,11 +267,11 @@ pub fn call(b: Booting, m: Machine) -> Line needs { wire.Sockets, Mac, objc.Bloc
         }
     }
 
-    let fd = connect_port(vm, queue, PORT)?
-    let credit = connect_port(vm, queue, wire.CREDIT) ?? -1
+    let fd = connect_port(vm, PORT)?
+    let credit = connect_port(vm, wire.CREDIT) ?? -1
     // The door is the SSH port.
-    if b.door >= 0 { publish(vm, queue, b.door, wire.PLAIN)? } else if m.publish > 0 { publish(vm, queue, listen_early(m.publish)?, wire.WIDE)? }
-    if m.ssh { serve_forwards(vm, queue, std.path.parent(m.disk) ?? "") }
+    if b.door >= 0 { publish(vm, b.door, wire.PLAIN)? } else if m.publish > 0 { publish(vm, listen_early(m.publish)?, wire.WIDE)? }
+    if m.ssh { serve_forwards(vm, std.path.parent(m.disk) ?? "") }
     let _ = Mac.option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
     // For boot.log: 262144 with libboxcrane.dylib in effect, 8192 without.
     let room: [i32; 1] = [0]
@@ -280,21 +282,23 @@ pub fn call(b: Booting, m: Machine) -> Line needs { wire.Sockets, Mac, objc.Bloc
     let story: [i32; 2] = [0, 0]
     if Mac.pipe(mut story) != 0 { fail Failure { message: "no pipe for the console" } }
     let tell = story[1]
-    let watcher = Mac.once() { lookout(vm, queue, hear, fd, tell) }
+    let watcher = Mac.once() { lookout(vm, hear, fd, tell) }
     Mac.submit(Mac.queue(c"boxcrane.console", .Some(Mac.queue_attr_qos(.None, 0x21, 0))), watcher)
     objc.once_block_release(move watcher)
     Line { fd, credit, story: story[0] }
 }
 
-pub fn connect_port(vm: Obj, queue: Obj, port: u32) -> i32 needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
+/// A connection to a port of the VM, as a descriptor of ours.
+pub fn connect_port(vm: Vm, port: u32) -> i32 needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
     let answer: [i32; 2] = [0, 0]
     if Mac.pipe(mut answer) != 0 { fail Failure { message: "no pipe for the connection" } }
     defer { let _ = Mac.close(answer[0]) }
     // The answer can come after we gave up. So its end of the pipe belongs to the call:
     // by then our number for it could be that of another connection.
     let tell = answer[1]
-    let call = Mac.once() { connect_on_queue(vm, tell, port) }
-    Mac.sync(queue, call)
+    let machine = vm.vm
+    let call = Mac.once() { connect_on_queue(machine, tell, port) }
+    Mac.sync(vm.queue, call)
     objc.once_block_release(move call)
     let number: [u8; 4] = [0, 0, 0, 0]
     wait_for(answer[0], "guest connection")?
@@ -302,6 +306,15 @@ pub fn connect_port(vm: Obj, queue: Obj, port: u32) -> i32 needs { Mac, objc.Blo
     let fd = (number[0].to_u32() | (number[1].to_u32() << 8) | (number[2].to_u32() << 16) | (number[3].to_u32() << 24)).to_i64()
     if fd == 0xFFFF_FFFF { fail Failure { message: "the VM did not answer" } }
     fd.to_i32()
+}
+
+/// Asks for a connection and does not wait. `tell` gets its number, or four times 255 if
+/// nobody listens, and is closed. After a restart of Linux there may be no answer.
+pub fn ask_port(vm: Vm, tell: i32, port: u32) needs { Mac, objc.BlockRuntime, std.sys.Stdio } {
+    let machine = vm.vm
+    let call = Mac.once() { connect_on_queue(machine, tell, port) }
+    Mac.submit(vm.queue, call)
+    objc.once_block_release(move call)
 }
 
 /// macOS makes a network interface for a VM when it starts, and one more when its
