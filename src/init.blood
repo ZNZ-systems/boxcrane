@@ -74,18 +74,24 @@ pub fn parse_sha256sums(text: str) -> Map<str, str> {
     out
 }
 
-priv fn write_private_file(path: str, content: str) needs { std.sys.Fs } fails { Failure } {
+priv fn write_private_file(path: str, content: [u8]) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
     let dir = std.path.parent(path) ?? ""
     if !dir.is_empty() {
         std.sys.Fs.make_dir_all(dir) catch {
             std.sys.IoError { .. } => fail failed("cannot create $dir")
         }
     }
-    let next = "$path.new"
+    // A name of its own, because two `bx` commands can be here at the same time.
+    let next = "$path.new-${std.sys.Process.pid()}"
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(next), .Truncate, 0o600) catch {
         std.sys.IoError { .. } => fail failed("cannot write $next")
     }
-    let wrote = try std.sys.Fs.write_all(fd, content)
+    // On the drive before the rename. Otherwise, if macOS dies, a file of the user such as
+    // ~/.ssh/config can come back empty.
+    let wrote = try {
+        std.sys.Fs.write_all(fd, content)?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
     std.sys.Fs.close_quiet(move fd)
     if wrote is .Err(_) {
         std.sys.Fs.remove(next) ?? ()
@@ -159,22 +165,38 @@ pub fn render_ssh_config_d(home: str) -> str needs { std.sys.Fs } {
 }
 
 /// Writes `~/.ssh/config.d/boxcrane` (`0600`) and ensures `~/.ssh/config`
-/// includes it at the top (with `0700` dirs and `0600` files).
-pub fn sync_ssh_config(home: str) -> str needs { std.sys.Fs } fails { Failure } {
+/// includes it at the top (with `0700` dirs and `0600` files). That second file is
+/// the user's. What it holds stays as it is, byte by byte, and if it cannot be read,
+/// nothing is written to it.
+pub fn sync_ssh_config(home: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Failure } {
     let ssh_dir = "$home/.ssh"
     let conf_d = "$ssh_dir/config.d"
     std.sys.Fs.create_dir_mode(ssh_dir, 448) ?? ()
     std.sys.Fs.create_dir_mode(conf_d, 448) ?? ()
     let target = "$conf_d/boxcrane"
-    write_private_file(target, render_ssh_config_d(home))?
+    // After every start and stop. It rarely changes, and to write it means to wait for the drive.
+    let wanted = render_ssh_config_d(home)
+    if (std.sys.Fs.read_text(target) ?? "") != wanted { write_private_file(target, wanted)? }
 
-    let main_cfg = "$ssh_dir/config"
-    let existing = std.sys.Fs.read_text(main_cfg) ?? ""
-    let (updated, changed) = ensure_ssh_include_text(existing)
+    let named = "$ssh_dir/config"
+    // It can be a link into a folder of dotfiles. The link stays, and what it points to changes.
+    let main_cfg = std.sys.Fs.resolve(named) catch { std.sys.IoError { .. } => fail unreadable(named) }
+    let existing = std.sys.Fs.read(main_cfg) catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { Vec<u8>.new() } else { fail unreadable(named) },
+    }
+    // Only to look for the line. A letter that is not UTF-8 would not survive this.
+    let text = std.sys.decode_utf8_lossy(existing.clone())
+    let (updated, changed) = ensure_ssh_include_text(text)
     if changed {
-        write_private_file(main_cfg, updated)?
+        let bytes = std.bytes.of_str(updated[0..updated.len() - if text.trim().is_empty() { 0 } else { text.len() }])
+        if !text.trim().is_empty() { for b in existing { bytes.push(b) } }
+        write_private_file(main_cfg, bytes.view_of())?
     }
     target
+}
+
+priv fn unreadable(path: str) -> Failure {
+    Failure { code: "failed", message: "cannot read $path, so nothing in it was changed", hint: "Put this line at its top yourself: Include config.d/boxcrane" }
 }
 
 priv fn load_skill_source(bin_dir: str) -> str needs { std.sys.Fs } {
@@ -255,6 +277,15 @@ priv fn sha256_file(path: str) -> str needs { std.sys.Process } fails { Failure 
     let sp = out.find(" ") ?? 0
     if sp != 64 { fail failed("unexpected shasum output for $path") }
     out[0..64].lower()
+}
+
+/// Waits until a new file survives the death of macOS. Without that, a part of it can be
+/// missing afterwards, although it has its name and its size.
+priv fn put_on_drive(path: str) needs { std.sys.Fs } fails { Failure } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => fail failed("cannot read $path") }
+    let done = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close_quiet(move fd)
+    if done is .Err(_) { fail failed("cannot write $path to the drive") }
 }
 
 priv fn copy_runtime_binaries(bin_dir: str, rt_dir: str) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
@@ -343,6 +374,8 @@ priv fn fetch_runtime_images(bin_dir: str, home: str, target_dir: str, release_u
         Failure { message, .. } => fail Failure { code: "failed", message: "failed to decompress ubuntu.img.zst ($message)", hint: "Install zstd (brew install zstd) or run engine/agents.sh to build locally" }
     }
     let _ = run_cmd("/bin/chmod", ["600", k_path.clone(), img_path.clone()])?
+    // Every workspace starts as a clone of this disk, and nobody checks it again.
+    for path in [k_path.clone(), img_path.clone()] { put_on_drive(path)? }
     std.sys.Fs.rename(k_path, "$dest/kernel") catch {
         std.sys.IoError { .. } => fail failed("cannot install $dest/kernel")
     }
