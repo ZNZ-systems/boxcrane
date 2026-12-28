@@ -1041,22 +1041,27 @@ while True:
         """It ends one process after the other. No command may take the end of the first for that of its input."""
         m = self.machine
         m("start", "dev", "--cpus", "4", "--memory", "1024")
-        uploads = []
-        for i in range(40):  # half of them below sudo, and half of each kind ignore SIGTERM
-            swap = "import signal; signal.signal(15, signal.SIG_IGN)\n" * (i // 2 % 2) + SWAP
-            p = subprocess.Popen([BOX, "machine", "exec", "dev", "--", *["sudo"][:i % 2], "sh", "-c", 'mkdir "$0"; cd "$0"; exec python3 -c "$1"', f"up{i}", swap],
-                                 env=self.env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            for clean in (p.stdin.close, p.wait, p.kill):
-                self.addCleanup(clean)
-            p.stdin.write(b"half")
-            p.stdin.flush()
-            uploads.append(p)
-        self.guest("sh", "-c", "for i in $(seq 900); do test $(find up* -name part -size +0 | wc -l) = 40 && exit; sleep .01; done; exit 1")
-        m("stop", "dev")
-        for p in uploads:
-            self.assertEqual(p.wait(timeout=10), 255)
-        m("start", "dev")
-        self.assertEqual(self.guest("sh", "-c", "ls -d up*/all up*/part 2>/dev/null | cut -d/ -f2 | sort | uniq -c").split(), [b"40", b"part"])
+        for way in ("directly", "through SSH"):
+            with self.subTest(way):
+                if way == "through SSH":
+                    self.guest("sh", "-c", "sudo rm -r up*; mkdir -p .ssh; echo true >.ssh/rc")
+                    self.assertFalse(self.has_server())
+                uploads = []
+                for i in range(40):  # half of them below sudo, and half of each kind ignore SIGTERM
+                    swap = "import signal; signal.signal(15, signal.SIG_IGN)\n" * (i // 2 % 2) + SWAP
+                    p = subprocess.Popen([BOX, "machine", "exec", "dev", "--", *["sudo"][:i % 2], "sh", "-c", 'mkdir "$0"; cd "$0"; exec python3 -c "$1"', f"up{i}", swap],
+                                         env=self.env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    for clean in (p.stdin.close, p.wait, p.kill):
+                        self.addCleanup(clean)
+                    p.stdin.write(b"half")
+                    p.stdin.flush()
+                    uploads.append(p)
+                self.guest("sh", "-c", "for i in $(seq 900); do test $(find up* -name part -size +0 | wc -l) = 40 && exit; sleep .01; done; exit 1")
+                m("stop", "dev")
+                for p in uploads:
+                    self.assertEqual(p.wait(timeout=10), 255)
+                m("start", "dev")
+                self.assertEqual(self.guest("sh", "-c", "ls -d up*/all up*/part 2>/dev/null | cut -d/ -f2 | sort | uniq -c").split(), [b"40", b"part"])
 
     def test_stop_finds_the_orphans(self):
         """A process whose parent ends while the stop looks at them all is still there."""

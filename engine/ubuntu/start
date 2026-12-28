@@ -350,17 +350,17 @@ kill -KILL "$commands" 2>/dev/null || true
 others() {
   local file pid line up i
   local -a part last=()
-  local -A parent=() holds=()
-  found=() busy=
+  local -A parent=() holds=() terminal=()
+  found=() new=() windows=() busy=
   for file in /proc/[1-9]*/stat; do
     pid=${file//[!0-9]/} line=
     # PID (NAME) STATE PARENT ... The name can hold anything.
     { read -r -d '' line <"$file"; } 2>/dev/null || true
     part=(${line##*) })
-    # State, parent, and later the number of threads. If only the main thread of a process
-    # has ended, it is a zombie (Z) too, but it still runs.
+    # State, parent, terminal, and later the number of threads. If only the main thread of a
+    # process has ended, it is a zombie (Z) too, but it still runs.
     [[ -n $line && ( ${part[0]} != Z || ${part[17]} -gt 1 ) ]] || continue
-    parent[$pid]=${part[1]}
+    parent[$pid]=${part[1]} terminal[$pid]=${part[4]}
     [[ $line != *'(boxcrane-exec) '* ]] || holds[$pid]=ours
     [[ $line != *'(sshd'* ]] || holds[$pid]=sshd
   done
@@ -375,24 +375,29 @@ others() {
       [[ $up != "$PPID" && $up != 0 ]] || break
     done
     [[ $up == "$PPID" ]] || continue
-    if [[ -n ${holds[$pid]-} ]]; then last+=("$pid"); else found+=("$pid"); fi
-    [[ ${holds[$pid]-} == ours ]] || busy=1
+    if [[ -n ${holds[$pid]-} ]]; then last+=("$pid"); else found+=("$pid") busy=1; fi
+    # sshd is not told. It would end, and with it the input of its commands.
+    [[ ${holds[$pid]-} != sshd && -z ${told[$pid]-} ]] || continue
+    told[$pid]=1 new+=("$pid")
+    [[ ${terminal[$pid]} == 0 ]] || windows+=("$pid")
   done
   found+=("${last[@]}")
   ((${#found[@]}))
 }
-# Give them time to finish writing.
-if others; then
-  kill -TERM "${found[@]}" 2>/dev/null || true
-  for _ in {1..30}; do
-    # Ours ignore SIGTERM. Once the commands are gone, there is nothing left to wait for.
-    others && [[ -n $busy ]] || break
-    sleep .01
-  done
-  # In this order, before the loop below ends all that agent has at once. That would leave a
-  # command below sudo running without the process that holds its input.
-  kill -KILL "${found[@]}" 2>/dev/null || true
-fi
+# Each gets SIGTERM once, also one that begins only now, and then time to finish writing. A
+# shell in a terminal ignores that and wants SIGHUP. What only holds the input of commands is
+# not waited for: ours ignore SIGTERM, and sshd was not told.
+declare -A told=()
+for i in {0..30}; do
+  others && [[ -n $busy ]] || break
+  [[ -z ${new[*]} ]] || kill -TERM "${new[@]}" 2>/dev/null || true
+  [[ -z ${windows[*]} ]] || kill -HUP "${windows[@]}" 2>/dev/null || true
+  # Most have ended by the time of the next look.
+  ((i == 0)) || sleep .01
+done
+# In this order, before the loop below ends all that agent has at once. That would leave a
+# command below sudo running without the process that holds its input.
+kill -KILL "${found[@]}" 2>/dev/null || true
 for _ in {1..100}; do
   # All that agent has, in one step: a program that starts itself again and again can get
   # away between a look and a kill.
