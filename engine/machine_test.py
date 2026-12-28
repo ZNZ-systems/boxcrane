@@ -54,10 +54,11 @@ class Workspace(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
         self.env = {"HOME": temp.name, "PATH": "/usr/bin:/bin", "TERM": "xterm-256color", **CHOICE}
+        self.box = BOX
         self.addCleanup(self.shutdown)
 
     def machine(self, *args, data=None, code=0):
-        p = subprocess.run([BOX, "machine", *args], input=data, capture_output=True,
+        p = subprocess.run([self.box, "machine", *args], input=data, capture_output=True,
                            env=self.env, timeout=90)
         if code is None:
             self.assertNotEqual(p.returncode, 0, p.stdout)
@@ -210,6 +211,243 @@ class Workspace(unittest.TestCase):
             self.assertTrue(says("--help")[1].startswith(f"Usage: {called} "))
             self.assertEqual(says("strat", "dev"), (2, f'boxcrane: unknown command "strat"\nDid you mean: {called} start\n'))
             self.assertEqual(says("exec", "dev", "--", "true"), (125, f"engine: dev is stopped. Run {called} start dev\n"))
+
+    def begin_like_the_first(self, *options):
+        """Makes the workspace dev. From here on it starts as if it had the first network on the Mac, which takes macOS
+        a while: with the address that it notes, before DHCP has answered. The Mac says so only if no other VM has a
+        network, and a test must not depend on that. So this uses a copy of the engine whose start script does not ask.
+        It also runs /etc/before, which can change what this start meets, and the functions in /etc/instead."""
+        # macOS gives a VM no network if it starts in the moment in which the last other one leaves. So one stays.
+        for _ in range(3):
+            self.machine("start", "other", "--cpus", "1", "--memory", "512")
+            if b" inet " in self.guest("ip", "-4", "address", "show", "dev", "eth0", name="other"):
+                break
+            self.machine("stop", "other")
+        else:
+            self.fail("macOS gives no network")
+        self.machine("start", "dev", "--cpus", "2", "--memory", "1024", *options)
+        self.guest("sudo", "bash", "-ec", """cd /opt/boxcrane; mv busybox busybox.real; echo 0 >/etc/dhcp-takes; touch /etc/before /etc/instead
+            printf '#!/bin/sh\\ntest "$1" != udhcpc || sleep "$(cat /etc/dhcp-takes)"\\nexec /opt/boxcrane/busybox.real "$@"\\n' >busybox; chmod 755 busybox""")
+        self.machine("stop", "dev")
+        folder = self.home / "engine"
+        folder.mkdir()
+        for file in ("boxcrane", "boxcrane-vm", "libboxcrane.dylib", "kernel", "ramdisk"):
+            shutil.copy2(BOX.with_name(file), folder)
+        (folder / "ubuntu.img").symlink_to(BOX.with_name("ubuntu.img"))
+        script = BOX.with_name("ubuntu-start").read_text()
+        for line, after in (("unset BX_HOST_KEY BX_ADDRESSES", "first=yes addresses=$(cut -d' ' -f2 /var/lib/boxcrane/address || true)\n. /etc/before"), ("exec {early_word}<> <(:)", ". /etc/instead")):
+            self.assertEqual(script.count(f"\n{line}\n"), 1)
+            script = script.replace(f"\n{line}\n", f"\n{line}\n{after}\n")
+        (folder / "ubuntu-start").write_text(script)
+        self.box = folder / "boxcrane"
+        self.machine("start", "dev")  # notes the address
+        self.dhcp_has_answered()
+        self.machine("stop", "dev")
+
+    def dhcp_has_answered(self):
+        self.guest("sh", "-c", "for i in $(seq 150); do test -e /run/boxcrane/confirmed && exit; sleep .1; done; cat /run/dhcp.log >&2; ip address >&2; exit 1")
+
+    @unittest.skipUnless(os.environ.get("TEST_NET"), "needs the internet")
+    def test_names_after_the_start(self):
+        """macOS's DNS server drops all questions in the first seconds of a new network. glibc then waits 5 s, and musl gives up."""
+        m = self.machine
+        self.begin_like_the_first("--docker")
+        m("start", "dev")
+        self.guest("sh", "-c", "docker pull -q alpine:3.22 && docker network create own")
+        self.guest("sudo", "sh", "-c", """echo 'iptables -w -t raw -I PREROUTING -p udp --sport 53 -j DROP
+            (sleep 2.2; iptables -w -t raw -D PREROUTING -p udp --sport 53 -j DROP) </dev/null >/dev/null 2>&1 &' >/etc/before""")
+        web = ("wget", "-q", "-T", "20", "-O", "/dev/null", "http://example.com")
+        for who, command in {
+            "glibc": ("curl", "-sS", "-m", "20", "-o", "/dev/null", "http://example.com"),
+            "musl": ("sudo", "/opt/boxcrane/busybox", *web),
+            "musl in a container": ("docker", "run", "--rm", "alpine:3.22", *web),
+            "musl behind Docker's own DNS server": ("docker", "run", "--rm", "--network", "own", "alpine:3.22", *web),
+        }.items():
+            with self.subTest(who):
+                self.machine("stop", "dev")
+                m("start", "dev")
+                began = time.monotonic()
+                self.guest(*command)
+                self.assertLess(time.monotonic() - began, 4.5)
+        # Nothing of that stays.
+        self.guest("sh", "-c", "for i in $(seq 60); do ip rule | grep -q 'dport 53' || exit 0; sleep .1; done; exit 1")
+        self.assertNotIn(b"options", self.guest("cat", "/etc/resolv.conf"))
+
+    @unittest.skipUnless(os.environ.get("TEST_NET"), "needs the internet")
+    def test_network_follows_the_start(self):
+        """The first network on the Mac takes macOS a while. The start does not wait for it, but the first command that needs it does."""
+        m = self.machine
+
+        def seconds(call, *args, **kw):
+            began = time.monotonic()
+            call(*args, **kw)
+            return time.monotonic() - began
+
+        web = ("curl", "-sS", "-m", "20", "-o", "/dev/null")
+        self.begin_like_the_first()
+
+        # A stop that comes before the network must not leave the disk to a VM that waits for it.
+        for _ in range(2):
+            m("start", "dev")
+            m("stop", "dev")
+            self.assertLess(seconds(m, "start", "dev"), 1.5)
+            self.machine("stop", "dev")
+
+        m("start", "dev")
+        self.guest("sudo", "sh", "-c", "echo 2 >/etc/dhcp-takes")
+        for url in ("https://example.com", "https://1.1.1.1"):  # with and without DNS
+            self.machine("stop", "dev")
+            self.assertLess(seconds(m, "start", "dev"), 1.5)
+            self.guest(*web, url)
+        # Once DHCP has answered, Linux asks for its neighbours as usual.
+        self.guest("sh", "-c", "for i in $(seq 100); do grep -qx 0 /proc/sys/net/ipv4/neigh/eth0/app_solicit && exit; sleep .1; done; exit 1")
+
+        # If only DHCP is silent, the network works, also after the 5 s that a start waits otherwise.
+        self.guest("sudo", "sh", "-c", "echo 60 >/etc/dhcp-takes")
+        self.machine("stop", "dev")
+        self.assertLess(seconds(m, "start", "dev"), 1.5)
+        self.guest(*web, "https://1.1.1.1")
+        time.sleep(6)
+        self.guest(*web, "https://1.1.1.1")
+
+        # If the gateway is not there either, programs hear so after those 5 s, and the user too, once.
+        self.guest("sudo", "sed", "-i", r"s/ \([0-9.]*\)\.1 / \1.250 /", "/var/lib/boxcrane/address")
+        self.guest("mkdir", "project")  # where `run` goes
+
+        def said(*args):
+            return subprocess.run([self.box, "machine", *args], capture_output=True, env=self.env, timeout=30, stdin=subprocess.DEVNULL).stderr.decode()
+
+        line = "boxcrane: macOS gave no network address. Shell, exec and forward work. The network comes up by itself once an address is free.\n"
+        note = self.home / "Library/Application Support/boxcrane/machines/dev/no-network"
+        for look in (("exec", "dev", "--", "true"), ("run", "dev", "--", "sudo", "true"), ("status",)):
+            self.machine("stop", "dev")
+            began = time.monotonic()
+            self.assertEqual(said("start", "dev"), "")
+            self.assertLess(time.monotonic() - began, 1.5)
+            if look[0] == "exec":
+                self.assertIn(line, said("exec", "dev", "--", *web, "https://1.1.1.1"))
+                self.assertLess(time.monotonic() - began, 10)
+            else:
+                for _ in range(100):
+                    if note.exists():
+                        break
+                    time.sleep(.1)
+                self.assertEqual(said(*look), line.replace(": ", ": dev: ", 1) if look[0] == "status" else line)
+            self.assertEqual(said(*look), "")
+
+        # Nobody hears it any more once the network is there.
+        self.guest("sudo", "sh", "-c", "echo 6 >/etc/dhcp-takes")
+        self.machine("stop", "dev")
+        m("start", "dev")
+        for there in (True, False):
+            for _ in range(150):
+                if note.exists() == there:
+                    break
+                time.sleep(.1)
+            self.assertEqual(note.exists(), there)
+        self.assertEqual(said("exec", "dev", "--", *web, "https://1.1.1.1"), "")
+
+        # An address that macOS does not keep for this workspace is never used.
+        self.guest("sudo", "sh", "-c", "echo 2 >/etc/dhcp-takes; echo addresses=192.0.2.1 >/etc/before")
+        self.machine("stop", "dev")
+        self.assertGreater(seconds(m, "start", "dev"), 2)
+
+    @unittest.skipUnless(os.environ.get("TEST_NET"), "needs a network of macOS")
+    def test_changes_before_dhcp_stay(self):
+        """Commands run before DHCP has answered. The answer must not undo what they have changed."""
+        self.begin_like_the_first()
+        self.machine("start", "dev")
+        self.guest("sudo", "sh", "-c", "echo 1 >/etc/dhcp-takes")
+        look = ("sh", "-c", "cat /etc/resolv.conf; ip -4 route show default; ip -4 -o address show dev eth0 | grep -c inet; cat /proc/sys/net/ipv4/neigh/eth0/mcast_solicit")
+        for change in ("true", """printf 'nameserver 9.9.9.9\\noptions edns0\\n' >/etc/resolv.conf; ip address add 10.9.8.7/24 dev eth0
+                ip route replace default via 10.9.8.1 dev eth0; echo 7 >/proc/sys/net/ipv4/neigh/eth0/mcast_solicit"""):
+            self.machine("stop", "dev")
+            self.machine("start", "dev")
+            self.guest("sudo", "sh", "-ec", "test ! -e /run/boxcrane/confirmed; " + change)
+            before = self.guest(*look)
+            self.dhcp_has_answered()
+            time.sleep(3)  # what the start has changed for a while is back by then
+            after = self.guest(*look)
+            if change == "true":
+                self.assertEqual(before.replace(b"100000", b"3"), after)
+            else:
+                self.assertEqual(after, b"nameserver 9.9.9.9\noptions edns0\ndefault via 10.9.8.1 dev eth0 \n2\n7\n")
+                self.assertEqual(before, after)
+
+    @unittest.skipUnless(os.environ.get("TEST_NET"), "needs the internet")
+    def test_dhcp_names_another_address(self):
+        """What has begun with the noted address goes on, and nobody is without a way to the network for a moment."""
+        self.begin_like_the_first()
+        self.machine("start", "dev")
+        self.dhcp_has_answered()  # it writes the note that is changed below
+        _, own, _, router, _ = self.guest("cat", "/var/lib/boxcrane/address").decode().split()
+        # One that nobody uses. macOS keeps those of old VMs on its list, with the time when they ended.
+        leases = re.findall(r"ip_address=(\S+).*?lease=0x(\w+)", Path("/var/db/dhcpd_leases").read_text(), re.S)
+        taken = {ip for ip, end in leases if int(end, 16) > time.time() - 60}
+        wrong = next(ip for ip in (f"{router.rsplit('.', 1)[0]}.{n}" for n in range(254, 1, -1)) if ip not in taken and ip != own)
+
+        # A server on the Mac, for this workspace only. It answers each byte.
+        def serve(c, address):
+            with c, contextlib.suppress(OSError):
+                while address[0] in (own, wrong) and c.recv(1):
+                    c.sendall(b"y" * 1000)
+
+        def accept():
+            with contextlib.suppress(OSError):
+                while True:
+                    threading.Thread(target=serve, args=server.accept(), daemon=True).start()
+
+        server = socket.create_server(("", 0), backlog=64)
+        self.addCleanup(server.close)
+        threading.Thread(target=accept, daemon=True).start()
+        # Linux does not wait for the gateway here, so that connections begin before DHCP answers.
+        self.guest("sudo", "sh", "-c", f"echo 1 >/etc/dhcp-takes; echo 'hold_packets() {{ :; }}' >/etc/instead; sed -i 's/ {own} / {wrong} /' /var/lib/boxcrane/address")
+        self.machine("stop", "dev")
+        self.machine("start", "dev")
+        said = json.loads(self.guest("python3", "-c", """
+import json, socket, sys, threading, time
+to = sys.argv[1], int(sys.argv[2])
+def call(times):
+    n = 0
+    with socket.create_connection(to, timeout=10) as s:
+        try:
+            for i in range(times):
+                if i: time.sleep(.1)  # the next word is ours
+                s.sendall(b"x")
+                while n < 1000 * (i + 1):
+                    if not (d := s.recv(4096)): return s.getsockname()[0], n
+                    n += len(d)
+        except OSError as e: return str(e), n
+        return s.getsockname()[0], n
+long = []; t = threading.Thread(target=lambda: long.extend(call(40))); t.start()
+short, lost, end = [], [], time.monotonic() + 3
+while time.monotonic() < end:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u: u.sendto(b"x", ("192.0.2.9", 9))
+        short.append(call(1))
+        time.sleep(.01)  # after 9,900 calls in two seconds the Mac does not answer any more
+    except OSError as e: lost.append(str(e))
+t.join(); print(json.dumps([long, short, lost]))""", router, str(server.getsockname()[1])))
+        long, short, lost = said
+        self.assertEqual((long, lost), ([wrong, 40000], []))
+        self.assertEqual({n for _, n in short}, {1000})
+        self.assertEqual({ip for ip, _ in short}, {own, wrong})
+        self.guest("sh", "-c", "for i in $(seq 80); do ip -4 address show dev eth0 | grep -q ' %s/' || exit 0; sleep .1; done; exit 1" % wrong)
+        self.assertEqual(self.guest("sh", "-c", "ip -4 route get 1.1.1.1 | grep -o 'src [0-9.]*'; sudo iptables -t nat -S | grep -c -e --syn -e -j.SNAT; true"), f"src {own}\n0\n".encode())
+
+        # In another range nothing gets out before DHCP answers. What has begun by then must arrive too.
+        self.guest("sudo", "sh", "-c", "echo >/etc/instead; read -r mac _ mask _ </var/lib/boxcrane/address; echo $mac 192.168.99.7 $mask 192.168.99.1 192.168.99.1 >/var/lib/boxcrane/address")
+        self.machine("stop", "dev")
+        self.machine("start", "dev")
+        self.assertIn(b" 192.168.99.7/", self.guest("ip", "-4", "address", "show", "dev", "eth0"))
+        self.guest("curl", "-sS", "-m", "20", "-o", "/dev/null", "https://1.1.1.1")
+
+        # A program with musl asks the old gateway for a name, once more after 2.5 s, and then gives up.
+        self.dhcp_has_answered()
+        self.guest("sudo", "sh", "-c", "echo .2 >/etc/dhcp-takes; read -r mac _ mask _ </var/lib/boxcrane/address; echo $mac 192.168.99.7 $mask 192.168.99.1 192.168.99.1 >/var/lib/boxcrane/address")
+        self.machine("stop", "dev")
+        self.machine("start", "dev")
+        self.guest("sudo", "/opt/boxcrane/busybox", "wget", "-q", "-T", "20", "-O", "/dev/null", "http://example.com")
 
     def test_agent_roundtrip(self):
         m = self.machine
@@ -510,7 +748,9 @@ socketserver.ThreadingTCPServer(("127.0.0.1", 7004), Handler).serve_forever()
         self.machine("start", "dev", "--cpus", "1", "--memory", "512")
         self.guest("tmux", "new", "-d", "python3 -m http.server 8888 --bind 127.0.0.1")
         self.guest("sh", "-c", "until grep -q ':22B8 ' /proc/net/tcp; do sleep .05; done")
-        host = int(subprocess.check_output(["pgrep", "-f", f"^{BOX}-vm --serve start dev"]).split()[0])
+        # Its environment tells it from the process of a test that runs beside this one, or has just crashed too.
+        hosts = subprocess.check_output(["pgrep", "-f", f"^{BOX}-vm --serve start dev"], text=True).split()
+        host, = (int(pid) for pid in hosts if self.env["HOME"] in subprocess.run(["ps", "-wwE", "-o", "command=", "-p", pid], capture_output=True, text=True).stdout)
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
@@ -1146,9 +1386,10 @@ while True: time.sleep(1)"""
         m = self.machine
         m("start", "dev", "--cpus", "2", "--memory", "512")
         folder = Path(m("config", "dev").decode().strip()).parent
-        # Keeps the server for commands away, and Linux from ending at once.
+        # Keeps the server for commands away, and Linux from ending at once. It counts from the
+        # line "ready", because that one waits for DHCP, which may have to ask twice.
         self.guest("sudo", "bash", "-c", """cd /usr/bin; cp -p su su.real
-            printf '#!/bin/sh\\ntrap "" TERM; sleep 1.5; exec /usr/bin/su.real "$@"\\n' >su.new; chmod 755 su.new; mv su.new su""")
+            printf '#!/bin/sh\\ntrap "" TERM; until test -e /run/boxcrane/init.pid; do sleep .05; done; sleep 1.5; exec /usr/bin/su.real "$@"\\n' >su.new; chmod 755 su.new; mv su.new su""")
         m("stop", "dev")
         with subprocess.Popen([BOX, "machine", "start", "dev"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as start:
             for _ in range(2000):

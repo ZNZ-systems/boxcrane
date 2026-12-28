@@ -30,7 +30,10 @@ printf '%s\n' "$2" > /run/boxcrane/authorized_keys
 umask 077
 echo "$BX_HOST_KEY" >/run/boxcrane/host
 umask 022
-unset BX_HOST_KEY
+# Only set if no other VM on the Mac has a network: the addresses that macOS keeps for this
+# workspace and gives to nobody else. See engine/host/address.blood.
+first=${BX_ADDRESSES+yes} addresses=${BX_ADDRESSES:-}
+unset BX_HOST_KEY BX_ADDRESSES
 # Each `bx exec` is a session on one shared connection. Past MaxSessions it logs in
 # by itself, which costs ten times the memory. More than 250 do not fit into the
 # ssh process on the Mac, see limit_files(). MaxStartups counts logins under way and
@@ -62,15 +65,235 @@ sshd=$!
 (exec -a boxcrane-commands /proc/1/exe commands) </dev/null >/dev/null 2>/run/boxcrane/commands.log &
 commands=$!
 disown "$commands" # or Bash reports its end in the log
+# The first network on the Mac takes macOS a while. If this workspace had its address under
+# the same conditions last time, and macOS still keeps it, nobody has to wait for that: the
+# address and the route are there at once. What programs send waits in the kernel until the
+# gateway has shown itself, or DHCP has answered. A wrong gateway never shows itself.
+known=/var/lib/boxcrane/address ip= mask= router= dns=
+read -r mac </sys/class/net/eth0/address || mac=
+if [[ -n $addresses && -r $known ]]; then
+  read -r owner ip mask router dns <$known || true
+  [[ $owner == "$mac" && " $addresses " == *" $ip "* && -n $dns ]] || ip=
+fi
+# A workspace may have its own way into the network. Only the usual one is safe to overtake.
+mapfile -t usual </opt/boxcrane/network || true
+[[ ${#usual[@]} -eq 6 && ${usual[5]} == 'exec "$b" udhcpc -i eth0 -s /opt/boxcrane/lease -n -t 5 -T 2 </dev/null >/run/dhcp.log 2>&1' ]] || ip= first=
+# udhcpc calls this when it has an address, and join_network when it knows one already. Programs
+# run before DHCP has answered, so it must not undo what they have changed since. It notes what it
+# has set itself, in files that begin with $ours, and changes only what is still like that.
+ours=/run/boxcrane/ours
+cat /etc/resolv.conf >$ours.dns 2>/dev/null || true
+cat >/run/boxcrane/lease <<'LEASE'
+#!/bin/sh
+case "$1" in bound|renew) ;; *) exit 0 ;; esac
+b=/opt/boxcrane/busybox ours=/run/boxcrane/ours
+router=${router%% *}
+was= wasmask= wasrouter=
+[ ! -r $ours.address ] || read -r was wasmask wasrouter <$ours.address
+addresses() { "$b" ip -4 address show dev "$interface"; }
+way() { "$b" ip -4 route show default; }
+# There is another address after all if another network came first at the last moment. The new one
+# is there before the old one goes, so there is a way at any time.
+drop_old() {
+  # Without this Linux takes all other addresses of the same range away too.
+  promote=/proc/sys/net/ipv4/conf/$interface/promote_secondaries
+  before=$(cat $promote)
+  echo 1 >$promote
+  "$b" ip address del "$was/$wasmask" dev "$interface"
+  echo "$before" >$promote
+}
+# Connections that macOS has answered go on as they are: it would take them for new ones under
+# another address, and end them. All others begin again under the new one when they try next.
+move() {
+  for kind in '-p tcp --syn' '! -p tcp'; do
+    iptables -w -t nat "$1" OUTPUT -d "$wasrouter" $kind -j DNAT --to-destination "$router"
+    iptables -w -t nat "$1" POSTROUTING -o "$interface" -s "$was" $kind -j SNAT --to-source "$ip"
+  done
+}
+"$b" ip link set "$interface" up
+if [ -n "$was" ]; then mine=$(addresses | grep " inet $was/"); else mine=$(addresses | grep -q ' inet ' || echo none); fi
+if [ "$ip $subnet $router" != "$was $wasmask $wasrouter" ] && [ -n "$mine" ]; then
+  [ "$ip/$subnet" = "$was/$wasmask" ] || "$b" ip address add "$ip/$subnet" broadcast + dev "$interface"
+  # Somebody may have added another way, a VPN for example. Only the line of this script counts.
+  if [ -s $ours.route ]; then route=$(way | grep -xF "$(cat $ours.route)"); else route=$(way | grep -q . || echo none); fi
+  if [ -n "$route" ]; then
+    "$b" ip route replace default via "$router" dev "$interface" ${was:+src "$ip"}
+    way | grep -E "via $router dev $interface( |$)" | grep -v metric >$ours.route
+  fi
+  if [ -n "$wasrouter" ] && [ "$router" != "$wasrouter" ]; then
+    # Linux may still keep packets for the old gateway. TCP does not send one again as long as it is
+    # there. So let them go, to nobody. To forget the gateway alone would be an error for programs.
+    ip neigh replace "$wasrouter" lladdr 02:00:00:00:00:00 dev "$interface" nud reachable && ip neigh del "$wasrouter" dev "$interface"
+  fi
+  if [ -n "$was" ] && [ "$ip/$subnet" != "$was/$wasmask" ]; then
+    # In the same range Linux would go on to use the old address for its neighbours. The new entry
+    # looks like its own, so that it does not make a second one later.
+    near() { "$b" ip -4 route show dev "$interface" | "$b" awk -v from="src $1" '$1 != "default" && index($0 " ", from " ") {print $1; exit}'; }
+    [ -n "$(near "$ip")" ] || "$b" ip route replace "$(near "$was")" dev "$interface" protocol kernel scope link src "$ip"
+    if [ -e /run/boxcrane/confirmed ]; then drop_old
+    else
+      move -I
+      (
+        # Who has just asked the old gateway for a name asks there again, musl after 2.5 s and glibc
+        # after 5 s. Nothing shows that, so everything stays for at least that long.
+        sleep 4
+        # The kernel lists addresses as numbers, with the last byte first. A server that waits has
+        # no other end (0), and state 06 (TIME_WAIT) is only a memory of a connection.
+        old=$(echo "$was" | "$b" awk -F. '{printf "%02X%02X%02X%02X:", $4, $3, $2, $1}')
+        while sleep 2; "$b" awk -v old="$old" 'index($2, old) && $3 !~ /^0+:/ && $4 != "06" {n++} END {exit !n}' /proc/net/tcp /proc/net/udp /proc/net/tcp6 /proc/net/udp6; do :; done
+        move -D
+        drop_old
+      ) </dev/null >/dev/null 2>&1 &
+    fi
+  fi
+  echo "$ip $subnet $router" >$ours.address
+fi
+text=$(for server in $dns; do echo "nameserver $server"; done)
+now=$(cat /etc/resolv.conf 2>/dev/null)
+if [ "$now" = "$(cat $ours.dns)" ]; then
+  # The script on the disk empties the file before it writes it again. Programs would notice.
+  if [ "$text" = "$now" ]; then :
+  elif [ -L /etc/resolv.conf ]; then echo "$text" >/etc/resolv.conf
+  else echo "$text" >/etc/.resolv.conf.new && mv -f /etc/.resolv.conf.new /etc/resolv.conf; fi
+  echo "$text" >$ours.dns
+fi
+[ -z "$BX_EARLY" ] || exit 0
+: >/run/boxcrane/confirmed
+line="$BX_MAC $ip $subnet $router $dns"
+[ "$line" = "$(cat "$BX_KNOWN" 2>/dev/null)" ] || { mkdir -p "${BX_KNOWN%/*}" && echo "$line" >"$BX_KNOWN"; }
+# The Mac waits for this word before it lets go of a VM that is stopped at once, and takes
+# back its note that there is no network.
+[ "$1" = renew ] || echo NETWORK >"$BX_CONSOLE"
+LEASE
+# Takes back the address that nobody has confirmed. Somebody may have set another one meanwhile.
+forget_address() {
+  local b=/opt/boxcrane/busybox was= mask= gateway=
+  read -r was mask gateway <$ours.address || return 0
+  ! "$b" ip -4 route show default | grep -qxF "$(<$ours.route)" || "$b" ip route del default via "$gateway" dev eth0 || true
+  "$b" ip address del "$was/$mask" dev eth0 || true
+  rm -f $ours.address $ours.route
+}
+# Settings of the kernel for a while. Whoever changes one of them meanwhile keeps that.
+neighbours=/proc/sys/net/ipv4/neigh/eth0
+declare -A before=() lent=()
+lend() {
+  local now
+  now=$(<$neighbours/$1)
+  if [[ -z ${before[$1]:-} ]]; then before[$1]=$now; elif [[ $now != "${lent[$1]}" ]]; then return 0; fi
+  echo "$2" >$neighbours/$1
+  lent[$1]=$(<$neighbours/$1) # the kernel may round it
+}
+put_back() { [[ -z ${before[$1]:-} || $(<$neighbours/$1) != "${lent[$1]}" ]] || echo "${before[$1]}" >$neighbours/$1; }
+# While app_solicit is set, Linux asks nobody for the hardware address of a neighbour. It
+# keeps the packets for that neighbour and looks again every 10 ms. If the neighbour says
+# something by itself, as macOS does when its side is ready, they leave at once.
+hold_packets() {
+  lend retrans_time_ms 10
+  lend mcast_solicit 100000
+  lend app_solicit 100000
+}
+# macOS's DNS server begins one to three seconds after its network. Until then it drops every
+# question. glibc asks again only after 5 s. musl does so after 2.5 s, and if that is too early
+# too, it gives up. So the questions wait in the kernel as well: they are sent by way of a
+# neighbour that does not exist, until the server has answered a question of this script.
+# That one goes past the others because of its user. 192.0.2.0/24 is never in use.
+hold_questions() {
+  [[ $dns == "$router" ]] || return 0
+  ip -batch - <<RULES
+rule add pref 52 uidrange 65053-65053 lookup main
+route replace $dns via 192.0.2.53 dev eth0 onlink table 53
+rule add pref 53 to $dns ipproto udp dport 53 lookup 53
+RULES
+} 2>/dev/null
+let_questions_go() {
+  local gateway=
+  read -r _ _ _ gateway _ < <(grep "^$dns .* 0x2 " /proc/net/arp) || true
+  ip -force -batch - <<RULES
+${gateway:+neigh replace 192.0.2.53 lladdr $gateway dev eth0 nud reachable}
+rule del pref 53 to $dns ipproto udp dport 53 lookup 53
+rule del pref 52 uidrange 65053-65053 lookup main
+route del $dns via 192.0.2.53 dev eth0 onlink table 53
+RULES
+} 2>/dev/null
+# The network is there. Now Linux asks for its neighbours as usual, but goes on asking for the
+# one that does not exist until the DNS server is there too.
+begin_network() {
+  lend retrans_time_ms 50
+  lend mcast_solicit 100000
+  put_back app_solicit
+  (
+    # The address of localhost, which macOS knows itself. After 5 s the others may try it.
+    setpriv --reuid 65053 --clear-groups bash -c '
+      exec 3<>"/dev/udp/$1/53"
+      for i in {1..100}; do
+        printf "bx\1\0\0\1\0\0\0\0\0\0\11localhost\0\0\1\0\1" >&3
+        read -r -t .05 -n 1 -u 3 && exit
+        (( $? > 128 )) || sleep .05  # an error comes at once, silence takes its time
+      done' questions "$dns"
+    let_questions_go
+    put_back mcast_solicit
+    put_back retrans_time_ms
+  ) </dev/null >/dev/null 2>&1 &
+}
+no_address() {
+  echo 'boxcrane: macOS gave no network address. Shell, exec and forward work. The network comes up by itself once an address is free.' >&2
+  # The Mac shall know it before the first program fails for that reason, see tell_network().
+  [[ -z $ip ]] || sleep .1
+}
 # SSH and forwarded ports use the VM socket, so a workspace is of use without an
 # address. Wait as long as three requests take, then leave the search to the
 # background. All of it is here because the scripts on older disks never change.
 join_network() {
-  timeout 5 /opt/boxcrane/network </dev/null >/dev/null 2>&1 && return
-  /opt/boxcrane/busybox ip link set eth0 up || true
-  /opt/boxcrane/busybox udhcpc -f -i eth0 -s /opt/boxcrane/lease -t 3 -T 2 -A 5 </dev/null >>/run/dhcp.log 2>&1 &
-  echo 'boxcrane: macOS gave no network address. Shell, exec and forward work. The network comes up by itself once an address is free.' >&2
+  local b=/opt/boxcrane/busybox script=/opt/boxcrane/lease early=$ip server=
+  if [[ -n $first ]]; then
+    script=/run/boxcrane/lease
+    chmod 755 $script
+    export BX_KNOWN=$known BX_MAC=$mac BX_EARLY= BX_CONSOLE=/proc/$$/fd/1
+    if [[ -n $ip ]]; then
+      hold_packets || true
+      BX_EARLY=1 interface=eth0 ip=$ip subnet=$mask router=$router dns=$dns $script bound || true
+      hold_questions || true
+      echo >&"$early_word"
+    else "$b" ip link set eth0 up || true; fi
+    if timeout 5 "$b" udhcpc -i eth0 -s $script -n -t 5 -T 2 </dev/null >/run/dhcp.log 2>&1; then
+      read -r _ _ _ router server <$known || true
+      if [[ -z $early || $server != "$dns" ]]; then
+        [[ -z $early ]] || let_questions_go || true
+        dns=$server
+        hold_questions || true
+      fi
+      begin_network || true
+      return
+    fi
+    if [[ -n $ip ]]; then
+      put_back app_solicit || true
+      { echo >/dev/udp/$router/9; sleep .1; } 2>/dev/null || true
+      if grep -q "^$router .* 0x2 " /proc/net/arp; then
+        # The network works, only DHCP is silent. macOS keeps the address for us for another
+        # minute at least, so do not cut anybody off before that.
+        echo NETWORK
+        begin_network || true
+        "$b" udhcpc -f -i eth0 -s $script -t 3 -T 2 -A 5 </dev/null >>/run/dhcp.log 2>&1 &
+        (sleep 45; [[ -e /run/boxcrane/confirmed ]] || { no_address; forget_address; }) </dev/null &
+        return
+      fi
+      no_address
+      # Programs shall hear at once that there is no network. Linux gives the waiting packets
+      # back as errors when it stops asking, but only while the address is still there.
+      put_back mcast_solicit || true
+      sleep .05
+      let_questions_go || true
+      put_back retrans_time_ms || true
+      forget_address || true
+    fi
+  else
+    timeout 5 /opt/boxcrane/network </dev/null >/dev/null 2>&1 && { echo NETWORK; return; }
+  fi
+  "$b" ip link set eth0 up || true
+  "$b" udhcpc -f -i eth0 -s $script -t 3 -T 2 -A 5 </dev/null >>/run/dhcp.log 2>&1 &
+  [[ -n $early ]] || no_address
 }
+exec {early_word}<> <(:)
 join_network &
 network=$!
 # The kernel starts with one CPU because it boots faster that way. Add the others before
@@ -131,7 +354,9 @@ if [[ $3 == docker ]]; then
   start_docker
   set -e
 fi
-wait "$network" || true
+# With a known address, everything but the network itself is in place after a moment.
+[[ -n $ip ]] && read -r -t 2 -u "$early_word" || wait "$network" || true
+exec {early_word}>&-
 # Both make these once they are there. Bash has no sleep of its own, but it can wait for
 # a pipe on which nobody ever writes.
 exec {never}<> <(:)
@@ -339,6 +564,14 @@ if [[ $3 == docker || -e /run/docker.pid ]]; then
 fi
 # From here on, nobody may log agent in again.
 kill -KILL "$commands" 2>/dev/null || true
+# If the stop comes so early that macOS is still building the network, let it finish. Otherwise
+# this VM has to wait on the Mac, with its disk, see linger() in engine/host/vm.blood.
+if [[ -n $ip ]]; then
+  for i in {1..150}; do
+    kill -0 "$network" 2>/dev/null || break
+    sleep .005
+  done
+fi
 # Everything else has to end too, whoever owns it, or the disk cannot be made read-only: what
 # runs below sudo, servers of other users, SSH logins that are not complete. All of it is
 # below tini, which adopts every process whose parent has ended. The other children of the
