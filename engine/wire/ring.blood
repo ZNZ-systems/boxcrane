@@ -1,0 +1,514 @@
+/// Streams that move a lot, or that ask and answer quickly, go through memory of the VM.
+///
+/// Both sides see one huge page of Linux, a slot. It holds a ring for each direction. The guest
+/// reads from its server's socket straight into the ring, and the Mac writes from there straight
+/// into the socket of its client, or the other way round. So each byte is copied four times
+/// instead of seven, and Apple's VM process has no part in it.
+///
+/// The VM socket stays. Every stream starts on it and ends on it, it carries what is small or
+/// rare, and it wakes a side that sleeps. A stream moves in these steps, as short frames:
+///
+///     Mac    ASK slot     the guest shall lend this slot
+///     guest  LEND page    its address in Linux's memory, or NO
+///     Mac    GO           all that follows to the guest is in the ring, or NO
+///     guest  GO           all that follows to the Mac is in the ring
+///     guest  LEFT         at the end: it does not touch the slot any more
+///
+/// The Mac trusts nothing that it finds in the slot. It keeps its own indexes, reads each of the
+/// guest's once, and ends the stream if that one is impossible.
+namespace wire
+
+/// A slot: a page of indexes, the ring to the guest, the ring to the Mac.
+pub const SLOT: u64 = 2097152
+const UP_AT: u64 = 16384
+const UP_SIZE: u64 = 524288
+const DOWN_AT: u64 = 540672
+const DOWN_SIZE: u64 = 1556480
+
+/// The flag beside WIDE or PORT at the start: this stream may move. An older guest hangs up.
+pub const RINGS: u8 = 16
+
+// What a frame says, in the bits from 24. The rest is its value.
+const BELL: u64 = 0
+const ASK: u64 = 1
+const LEND: u64 = 2
+const NO: u64 = 3
+const GO: u64 = 4
+const LEFT: u64 = 5
+
+// Where a stream stands with a slot.
+const OUTSIDE: u8 = 0
+/// The other side has to answer.
+const WAITING: u8 = 1
+const INSIDE: u8 = 2
+/// The Mac could not map the slot, and the guest gives it back.
+const UNUSED: u8 = 3
+
+// What a side that sleeps waits for.
+const DATA: u64 = 1
+const ROOM: u64 = 2
+
+/// A stream moves after this many bytes, or after this many quick changes of direction. A client
+/// that never reads still takes about 1 MB, into its own buffer and ours. It must not get a slot for that.
+const MANY: u64 = 2097152
+const TURNS: u64 = 48
+const QUICK: u64 = 1_000_000
+/// The Mac asks again after a NO, but not for ever: Linux may have no free huge page.
+const TRIES: u64 = 5
+
+/// The most in one write to a socket.
+const PIECE_OUT: u64 = 1048576
+/// A side reads from its socket only once this much of the ring is free, and then no more than that.
+/// The Mac waits until its ring is empty. If it takes what comes at once, in small pieces, the
+/// TCP of macOS gives a quarter less.
+const UP_PIECE: u64 = UP_SIZE
+const DOWN_PIECE: u64 = 262144
+/// How long to look again before going to sleep, how often to try the TCP socket meanwhile, and
+/// how often to look at the VM socket while busy. That finds a side that has gone and a forward that was
+/// stopped, which can wait: on macOS one poll() on sockets in full use costs as much as a piece of
+/// data. The end of a stream is seen at once, because by then this side sleeps. All in nanoseconds.
+pub const SPIN: u64 = 50_000
+const TRY: u64 = 5_000
+/// The same after a small message. The answer may be there any moment.
+const TRY_SMALL: u64 = 1_000
+const LOOK: u64 = 1_000_000
+/// After so many waits in a row in which nothing came while a side looked, it sleeps at once in the
+/// next waits. In a conversation with pauses, looking would only cost CPU time.
+const MISSES: u64 = 4
+const NO_LOOKS: u64 = 100
+/// How long a side naps, and what is too long for it, see nap(). A nap takes about twice what was
+/// asked for. The Mac has just the 20 us in which the guest empties the ring: with twice that,
+/// uploads have half the speed. The ring to the Mac holds 115 us of data.
+const NAP_MAC: u64 = 10_000
+const LATE_MAC: u64 = 30_000
+const NAP_GUEST: u64 = 25_000
+const LATE_GUEST: u64 = 80_000
+/// After a nap that was too long, this many waits go without one.
+const NO_NAPS: u64 = 100
+
+/// One ring from one side. `mine` and `theirs` are the addresses of the two indexes, which only grow.
+priv struct Way {
+    on: bool = false
+    data: u64 = 0
+    size: u64 = 0
+    mine: u64 = 0
+    theirs: u64 = 0
+    /// How far this side is, and where that is in the ring.
+    done: u64 = 0
+    at: u64 = 0
+    /// How far the other side was when we last looked.
+    seen: u64 = 0
+    /// How much room it takes to go on.
+    piece: u64 = 0
+}
+
+/// Whether a piece fits when the other side has got this far.
+priv fn has_room(w: Way, seen: u64) -> bool { w.size - (w.done - seen) >= w.piece }
+
+priv fn advance(mut w: Way, n: u64) needs { std.Unsafe, Sockets } {
+    w.done += n
+    w.at += n
+    if w.at >= w.size { w.at -= w.size }
+    put(w.mine, w.done)
+}
+
+priv struct Slot {
+    may: bool = false
+    mac: bool = false
+    stage: u8 = OUTSIDE
+    rx: Way = Way {}
+    tx: Way = Way {}
+    /// The addresses of what this side and the other one wait for while they sleep.
+    sleeps: u64 = 0
+    theirs: u64 = 0
+    /// The guest: the slot the Mac has asked for. The Mac: the page that it got.
+    asked: Option<u64> = .None
+    /// The socket takes no more, or has no more, as far as we know.
+    full: bool = false
+    dry: bool = false
+    /// The last read from the socket was a large one.
+    fast: bool = false
+    busy: bool = false
+    no_naps: u64 = 0
+    /// Whether this side may look in the present wait, how often that was in vain, and see NO_LOOKS.
+    looks: bool = true
+    misses: u64 = 0
+    no_looks: u64 = 0
+    steps: u64 = 0
+    calm: bool = false
+    /// The guest: /proc/loadavg, and how many tasks may run at once for it to count as calm.
+    load: i32 = -1
+    few: u64 = 0
+    spin: u64 = 0
+    quiet: u64 = 0
+    tried: u64 = 0
+    looked: u64 = 0
+    moved: u64 = 0
+    turns: u64 = 0
+    turned: u64 = 0
+    down: bool = false
+    tries: u64 = 0
+}
+
+/// An index in the slot. One aligned word is read in one piece on arm64. The fence keeps what follows
+/// behind it, and keeps the compiler from reading the word a second time after it was checked.
+priv fn word(at: u64) -> u64 needs { std.Unsafe } {
+    let v = std.ffi.MutPtr.from_raw<u64>(at).read()
+    std.sync.fence(.Acquire)
+    v
+}
+
+/// All that was written before is visible to whoever sees this.
+priv fn put(at: u64, v: u64) needs { std.Unsafe } {
+    std.sync.fence(.Release)
+    std.ffi.MutPtr.from_raw<u64>(at).write(v)
+}
+
+/// The six words are on cache lines of their own, which have 128 bytes.
+priv fn settle_in(mut s: Slot, at: u64) {
+    let down = Way { data: at + DOWN_AT, size: DOWN_SIZE, piece: DOWN_PIECE }
+    let up = Way { data: at + UP_AT, size: UP_SIZE, piece: UP_PIECE }
+    let head = at
+    let tail = at + 128
+    if s.mac {
+        s.rx = Way { mine: tail, theirs: head, ..down }
+        s.tx = Way { mine: at + 256, theirs: at + 384, ..up }
+        s.sleeps = at + 640
+        s.theirs = at + 512
+    } else {
+        s.tx = Way { mine: head, theirs: tail, ..down }
+        s.rx = Way { mine: at + 384, theirs: at + 256, ..up }
+        s.sleeps = at + 512
+        s.theirs = at + 640
+    }
+}
+
+priv fn say(mut st: Stream, what: u64, value: u64 = 0) -> bool needs { Sockets } {
+    if !peer_out_push_hdr(mut st.peer_out, HDR_RING | ((what << 24) | value).to_u32()) { return false }
+    flush_peer(mut st.peer_out, st.peer)
+}
+
+/// What speaks for a slot: a lot of data that a socket has taken, or many short questions and answers.
+priv fn count(mut st: Stream, n: u64, down: bool) needs { std.sys.Clock } {
+    if !st.slot.may || !st.slot.mac || st.slot.stage != OUTSIDE { return }
+    st.slot.moved += n
+    if st.slot.down == down { return }
+    st.slot.down = down
+    let now = std.sys.Clock.now()
+    if now - st.slot.turned > QUICK { st.slot.turns = 0 }
+    st.slot.turned = now
+    st.slot.turns += 1
+}
+
+priv fn wants_slot(st: Stream) -> bool {
+    st.slot.may && st.slot.mac && st.slot.stage == OUTSIDE && !(st.up_eof_sent && st.down_eof_recv) && (st.slot.moved >= MANY || st.slot.turns >= TURNS)
+}
+
+/// The Mac has this slot for the stream.
+pub fn ask(mut st: Stream, slot: u64) -> bool needs { Sockets } {
+    st.slot.stage = WAITING
+    say(mut st, ASK, slot)
+}
+
+/// There is no slot for now.
+pub fn stay(mut st: Stream) -> bool needs { Sockets } {
+    st.slot.moved = 0
+    st.slot.turns = 0
+    st.slot.mac || say(mut st, NO)
+}
+
+/// The guest has the slot at this address, and Linux in this huge page of its memory. `load` is
+/// /proc/loadavg, and `few` the number of tasks with which Linux still has CPUs to spare.
+pub fn lend(mut st: Stream, at: u64, page: u64, spin: u64, load: i32 = -1, few: u64 = 0) -> bool needs { std.Unsafe, Sockets } {
+    st.slot.load = load
+    st.slot.few = few
+    for i in 0..6 { put(at + i * 128, 0) }
+    settle_in(mut st.slot, at)
+    st.slot.spin = spin
+    st.slot.stage = WAITING
+    say(mut st, LEND, page)
+}
+
+/// The Mac sees the slot at this address, or cannot (0).
+pub fn enter(mut st: Stream, at: u64, spin: u64) -> bool needs { Sockets } {
+    if at == 0 {
+        st.slot.may = false
+        st.slot.stage = UNUSED
+        return say(mut st, NO)
+    }
+    settle_in(mut st.slot, at)
+    st.slot.spin = spin
+    st.slot.stage = INSIDE
+    st.slot.tx.on = true
+    say(mut st, GO)
+}
+
+/// The guest has let go of the slot.
+pub fn left(mut st: Stream) -> bool needs { Sockets } {
+    st.slot.stage = OUTSIDE
+    st.slot.rx.on = false
+    st.slot.tx.on = false
+    say(mut st, LEFT)
+}
+
+/// A frame about the slot. False if it makes no sense.
+priv fn heard(mut st: Stream, said: u64) -> bool needs { Sockets } {
+    if !st.slot.may && st.slot.stage != UNUSED { return false }
+    let value = said & 0xFF_FFFF
+    let stage = st.slot.stage
+    match said >> 24 {
+        // It has done its work by arriving.
+        BELL => true,
+        ASK => {
+            if st.slot.mac || stage != OUTSIDE || st.slot.asked is .Some(_) { return false }
+            st.slot.asked = .Some(value)
+            true
+        },
+        LEND => {
+            if !st.slot.mac || stage != WAITING || st.slot.asked is .Some(_) { return false }
+            st.slot.asked = .Some(value)
+            true
+        },
+        NO => {
+            if stage != WAITING { return false }
+            if !st.slot.mac { st.slot.stage = UNUSED; return true }
+            st.slot.stage = OUTSIDE
+            st.slot.tries += 1
+            if st.slot.tries == TRIES { st.slot.may = false; st.slot.stage = OUTSIDE }
+            stay(mut st)
+        },
+        GO => {
+            if st.slot.mac {
+                if stage != INSIDE || st.slot.rx.on { return false }
+                st.slot.rx.on = true
+                return true
+            }
+            if stage != WAITING { return false }
+            st.slot.stage = INSIDE
+            st.slot.rx.on = true
+            // What was read before is on its way in front of this.
+            st.slot.tx.on = true
+            say(mut st, GO)
+        },
+        LEFT => {
+            if !st.slot.mac || (stage != UNUSED && !(stage == INSIDE && all_passed(st))) { return false }
+            st.slot.may = false
+            st.slot.stage = OUTSIDE
+            st.slot.rx.on = false
+            st.slot.tx.on = false
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Nothing of the ring is left to pass on. Only final once the other side has said that it has no more.
+priv fn ring_empty(st: Stream) -> bool needs { std.Unsafe, Sockets } { !st.slot.rx.on || word(st.slot.rx.theirs) == st.slot.rx.done }
+
+/// Wakes the other side if it sleeps and waits for this. The index is written, now the flag is read,
+/// and the full fence keeps the two in this order. The other side writes its flag and then reads
+/// the index. So one of the two always sees what the other has done.
+priv fn wake(mut st: Stream, why: u64) -> bool needs { std.Unsafe, Sockets } {
+    std.sync.fence(.SeqCst)
+    if word(st.slot.theirs) & why == 0 { return true }
+    put(st.slot.theirs, 0)
+    // Whatever is still on its way out wakes it as well.
+    peer_out_len(st.peer_out) > 0 || say(mut st, BELL)
+}
+
+/// Says what this side waits for. False if that has come meanwhile, see wake().
+priv fn may_sleep(mut st: Stream) -> bool needs { std.Unsafe, Sockets } {
+    let s = st.slot
+    // While older data still waits for the socket, the ring has to wait too.
+    let data = s.rx.on && st.down.len == 0 && !st.down_eof_acked && s.rx.seen == s.rx.done
+    let room = s.tx.on && !st.up_eof_sent && !has_room(s.tx, s.tx.seen)
+    put(s.sleeps, (if data { DATA } else { 0 }) | (if room { ROOM } else { 0 }))
+    std.sync.fence(.SeqCst)
+    !((data && word(s.rx.theirs) != s.rx.seen) || (room && has_room(s.tx, std.num.max(std.num.min(word(s.tx.theirs), s.tx.done), s.tx.seen))))
+}
+
+priv fn awake(st: Stream) needs { std.Unsafe, Sockets } { put(st.slot.sleeps, 0) }
+
+/// In a fast stream each side waits half of the time until the other one has made room. It sleeps for
+/// a part of that instead of looking all the time, which saves a tenth of all CPU time. Where
+/// the clock is too coarse for such short naps, it soon stops. Small exchanges never nap, it would
+/// only delay them.
+priv fn nap(mut st: Stream) needs { std.sys.Clock } {
+    let w = st.slot.tx
+    if !st.slot.fast || st.slot.spin == 0 || !w.on || st.up_eof_sent || has_room(w, w.seen) { return }
+    if st.slot.no_naps > 0 { st.slot.no_naps -= 1; return }
+    let before = std.sys.Clock.now()
+    std.sys.Clock.sleep(std.time.nanos(if st.slot.mac { NAP_MAC } else { NAP_GUEST }))
+    let took = std.sys.Clock.now() - before
+    if took > if st.slot.mac { LATE_MAC } else { LATE_GUEST } { st.slot.no_naps = NO_NAPS }
+}
+
+priv fn begin_wait(mut s: Slot) {
+    s.looks = s.no_looks == 0
+    if !s.looks { s.no_looks -= 1 }
+}
+
+/// Nothing came while this side looked. A wait can get here more than once, and only counts once.
+priv fn missed(mut s: Slot) {
+    if !s.looks { return }
+    s.looks = false
+    s.misses += 1
+    if s.misses == MISSES { s.misses = 0; s.no_looks = NO_LOOKS }
+}
+
+@derive(Copy, Eq)
+priv enum Turn { Broken, Again, Look, Sleep }
+
+/// Moves what it can through both rings. Then: go on at once, look at the VM socket, or sleep.
+priv fn turn(mut st: Stream) -> Turn needs { std.Unsafe, Sockets, std.sys.Clock } {
+    let moved = false
+    if st.slot.rx.on && st.down.len == 0 && !st.down_eof_acked {
+        if !st.slot.full && !empty_ring(mut st, mut moved) { return .Broken }
+        if st.down_eof_recv && !maybe_credit(mut st) { return .Broken }
+    }
+    if st.slot.tx.on && !st.up_eof_sent && !fill_ring(mut st, mut moved) { return .Broken }
+    // The first round without work after one with some.
+    if !moved && st.slot.busy {
+        begin_wait(mut st.slot)
+        if st.slot.looks {
+            nap(mut st)
+            // A nap alone can take as long as the whole SPIN. It must not count as a look in vain.
+            st.slot.quiet = std.sys.Clock.now()
+        }
+    }
+    if moved && !st.slot.busy && st.slot.looks { st.slot.misses = 0 }
+    st.slot.busy = moved
+    let now = std.sys.Clock.now()
+    let look = now - st.slot.looked >= LOOK
+    if moved { st.slot.quiet = now } else {
+        if !st.slot.looks || now - st.slot.quiet >= st.slot.spin {
+            missed(mut st.slot)
+            return .Sleep
+        }
+        if now - st.slot.tried >= if st.slot.fast { TRY } else { TRY_SMALL } {
+            st.slot.tried = now
+            st.slot.dry = false
+            st.slot.full = false
+        }
+    }
+    if look { .Look } else { .Again }
+}
+
+/// A small message wakes the server, which then answers at once. Linux would start it on another CPU,
+/// because this one stays busy looking for the answer, and to wake that CPU takes longer than
+/// all the rest. But a CPU that only runs tasks of the class SCHED_IDLE (5) counts as free. So the
+/// guest's forwarder is one for the moment of the send, and the server starts right here.
+const SMALL: u64 = 16384
+/// On a busy CPU that would be a trap: a task of this class weighs so little that others can keep
+/// it waiting for 400 ms. So the forwarder only does it while at most half of the CPUs have work, and
+/// looks at that again after so many messages, about once per millisecond.
+const CHECK_LOAD: u64 = 32
+/// Linux only leaves the server where it is if that is where the forwarder is too. So the
+/// forwarder goes to the CPU of the server early in a conversation, and looks again now and then.
+const FIRST_MOVE: u64 = 4
+const NEXT_MOVE: u64 = 256
+
+/// "0.10 0.05 0.01 2/123 456": the fourth number says how many tasks run or want to, this one included.
+priv fn is_calm(s: Slot) -> bool needs { Sockets } {
+    let text: [u8; 64] = [0; 64]
+    let n = Sockets.read_at(s.load, mut text, 64, 0)
+    let spaces: u64 = 0
+    let running: u64 = 0
+    for i in 0..if n > 0 { n.to_u64() } else { 0 } {
+        if text[i] == ' ' { spaces += 1 } else if spaces == 3 {
+            if text[i] == '/' { return running <= s.few }
+            running = running * 10 + (text[i] - '0').to_u64()
+        }
+    }
+    false
+}
+
+/// Moves this process to the CPU on which the server sent its last answer. It may leave again.
+priv fn follow(st: Stream) needs { Sockets } {
+    if std.os.target() is .Linux {
+        let cpu: [i32; 1] = [-1]
+        let size: [u32; 1] = [4]
+        // SO_INCOMING_CPU. 122 is sched_setaffinity.
+        if Sockets.option_of(st.tcp, std.os.SOL_SOCKET, 49, mut cpu, mut size) != 0 || cpu[0] < 0 || cpu[0] > 63 { return }
+        let _ = Sockets.own_cpus(122, 0, 8, [1u64 << cpu[0].to_u64()])
+        let _ = Sockets.own_cpus(122, 0, 8, [std.u64.MAX])
+    }
+}
+
+/// Writes from the ring to the socket, see SMALL.
+priv fn hand_over(mut st: Stream, n: u64) -> Result<i64, std.os.Errno> needs { Sockets } {
+    let from = st.slot.rx.data + st.slot.rx.at
+    if std.os.target() is .Linux {
+        if !st.slot.mac && st.slot.spin > 0 && n <= SMALL {
+            if st.slot.steps % CHECK_LOAD == 0 { st.slot.calm = is_calm(st.slot) }
+            st.slot.steps += 1
+            if st.slot.calm {
+                if st.slot.steps % NEXT_MOVE == FIRST_MOVE { follow(st) }
+                // sched_setscheduler. The function of that name in musl does nothing.
+                let _ = Sockets.scheduler(119, 0, 5, [0])
+                let result = try Sockets.send_from(st.tcp, from, n, std.os.MSG_NOSIGNAL)
+                let _ = Sockets.scheduler(119, 0, 0, [0])
+                return result
+            }
+        }
+    }
+    try Sockets.send_from(st.tcp, from, n, std.os.MSG_NOSIGNAL)
+}
+
+/// From the ring to the socket.
+priv fn empty_ring(mut st: Stream, mut moved: bool) -> bool needs { std.Unsafe, Sockets } {
+    let head = word(st.slot.rx.theirs)
+    if head < st.slot.rx.seen || head - st.slot.rx.done > st.slot.rx.size { return false }
+    st.slot.rx.seen = head
+    let n = std.num.min(std.num.min(head - st.slot.rx.done, st.slot.rx.size - st.slot.rx.at), PIECE_OUT)
+    if n == 0 { return true }
+    match hand_over(mut st, n) {
+        .Ok(sent) => {
+            if sent <= 0 { return false }
+            let u = sent.to_u64()
+            advance(mut st.slot.rx, u)
+            st.slot.full = u < n
+            moved = true
+            // Not before the other side can go on.
+            head - st.slot.rx.done > st.slot.rx.size - st.slot.rx.piece || wake(mut st, ROOM)
+        },
+        .Err(e) => {
+            st.slot.full = e.code == std.os.EAGAIN
+            moved = e.code == std.os.EINTR
+            st.slot.full || moved
+        },
+    }
+}
+
+/// From the socket to the ring.
+priv fn fill_ring(mut st: Stream, mut moved: bool) -> bool needs { std.Unsafe, Sockets } {
+    let tail = word(st.slot.tx.theirs)
+    if tail < st.slot.tx.seen || tail > st.slot.tx.done { return false }
+    // Also if there is nothing to read: may_sleep() compares with this.
+    st.slot.tx.seen = tail
+    if st.slot.dry || !has_room(st.slot.tx, tail) { return true }
+    // Two parts where the ring ends and starts again.
+    let n = st.slot.tx.piece
+    let first = std.num.min(n, st.slot.tx.size - st.slot.tx.at)
+    let parts: [u64; 4] = [st.slot.tx.data + st.slot.tx.at, first, st.slot.tx.data, n - first]
+    match try Sockets.read_parts(st.tcp, parts, if first < n { 2 } else { 1 }) {
+        .Ok(got) => {
+            moved = true
+            if got <= 0 {
+                // The frame comes after the last index, so whoever reads it finds all data.
+                st.up_eof_sent = true
+                return peer_out_push_hdr(mut st.peer_out, 0) && flush_peer(mut st.peer_out, st.peer)
+            }
+            let u = got.to_u64()
+            advance(mut st.slot.tx, u)
+            st.slot.dry = u < n
+            st.slot.fast = u >= n / 8
+            wake(mut st, DATA)
+        },
+        .Err(e) => {
+            st.slot.dry = e.code == std.os.EAGAIN
+            if e.code == std.os.EINTR { moved = true }
+            st.slot.dry || moved
+        },
+    }
+}

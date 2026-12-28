@@ -8,7 +8,8 @@
 ///                    followed by raw stdin bytes when requested
 ///     to the Mac     O  bytes of its standard output
 ///                    E  bytes of its standard error
-///                    F  guest failure, discard the working disk
+///                    F  guest failure, discard the working disk. With data: not all that
+///                       was written is on the disk. See gap() for the number in it.
 ///                    Q  how it ended: its exit code, as text
 ///
 /// O and E stop when `window` bytes of them are on their way, until the Mac says on
@@ -40,9 +41,21 @@ pub extern service Linux {
     fn chdir(path: std.ffi.CStr) -> i32 = "chdir";
     fn dup2(fd: i32, to: i32) -> i32 = "dup2";
     fn sync() = "sync";
+    fn sync_disk(fd: i32) -> i32 = "syncfs";
+    fn own(fd: i32, user: i32, group: i32) -> i32 = "fchown";
+    fn remount(source: std.ffi.CStr, target: std.ffi.CStr, kind: std.ffi.CStr, flags: u64, data: Option<std.ffi.CStr>) -> i32 fails { std.os.Errno } = "mount";
+    fn kernel_log(action: i32, @ptr mut into: [u8], n: i32) -> i32 = "klogctl";
     fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open";
     fn trim(fd: i32, command: u32, @ptr mut range: [u64]) -> i32 = "ioctl";
     fn statfs(path: std.ffi.CStr, @ptr mut result: [u64]) -> i32 = "statfs";
+    fn memory_file(name: std.ffi.CStr, flags: u32) -> i32 = "memfd_create";
+    fn resize(fd: i32, size: i64) -> i32 = "ftruncate";
+    fn lock(fd: i32, cmd: i32, @ptr mut range: [u64]) -> i32 = "fcntl";
+    fn map(at: u64, n: u64, access: i32, flags: i32, fd: i32, from: i64) -> u64 = "mmap";
+    fn unmap(at: u64, n: u64) -> i32 = "munmap";
+    fn read_at(fd: i32, @ptr mut into: [u8], n: u64, from: i64) -> i64 = "pread";
+    fn setting(name: i32) -> i64 = "sysconf";
+    fn own_setting(name: i32, value: u64, a: u64, b: u64, c: u64) -> i32 = "prctl";
 }
 
 /// Something that must work for the VM to be of any use.
@@ -62,7 +75,10 @@ priv fn settle() needs { Linux, std.sys.Fs, std.sys.Process } fails { Broken } {
     // noauto_da_alloc empties files saved by rename or rewritten without fsync.
     // Without nodioread_nolock a commit does not wait for new data, so files that
     // are being replaced at that moment can return full of zeros.
-    if Linux.mount(c"/dev/vda", c"/disk", c"ext4", 1024, .Some(c"commit=60,data=ordered,nodioread_nolock")) < 0 {
+    // data_err=abort: when the Mac's disk is full, Linux cannot write. By default it then goes
+    // on, and the file has a name and a size but not its data. Now it stops at the last
+    // commit, so that files are old or new here too, and every program is told: read-only.
+    if Linux.mount(c"/dev/vda", c"/disk", c"ext4", 1024, .Some(c"commit=60,data=ordered,nodioread_nolock,data_err=abort")) < 0 {
         must(Linux.mount(c"/dev/vda", c"/disk", c"ext4", 0, .None), "mounting the disk")?
     }
     if std.sys.Fs.exists("/rootfs.tar.gz") ?? false {
@@ -187,7 +203,7 @@ pub fn print(fd: i32, mut c: Credit, kind: str, data: [u8]) needs { Linux } fail
 /// the descriptor -1, so a mask of 0 is for no answer at all, not even POLLHUP.
 pub fn watch(fd: i32, mask: u64) -> u64 { if mask != 0 && fd >= 0 { fd.to_u64() | (mask << 32) } else { 0xFFFF_FFFF } }
 
-priv fn serve(fd: i32, calls: i32, clients: i32) needs { wire.Sockets, std.sys.Fs, Linux, std.sys.ProcSys, Pty, std.sys.Process, std.sys.Clock } fails { Broken } {
+priv fn serve(fd: i32, calls: i32, clients: i32) needs { std.Unsafe, wire.Sockets, std.sys.Fs, Linux, std.sys.ProcSys, Pty, std.sys.Process, std.sys.Clock } fails { Broken } {
     let head = read_exactly(fd, 5)?
     let len = head[1].to_u64() | (head[2].to_u64() << 8) | (head[3].to_u64() << 16) | (head[4].to_u64() << 24)
     if head[0] != 'R' || len > 1_048_576 { fail Broken { what: "invalid request frame" } }
@@ -200,6 +216,9 @@ priv fn serve(fd: i32, calls: i32, clients: i32) needs { wire.Sockets, std.sys.F
         must(credit.fd, "answering")?
     }
     let _ = Pty.close(calls)
+    // Open before the command runs, for keep().
+    let root = Linux.open(c"/", 0x80000)
+    must(root, "opening /")?
     let before = space()
     if request.share {
         std.sys.Fs.make_dir_all("/workspace") ?? ()
@@ -234,20 +253,74 @@ priv fn serve(fd: i32, calls: i32, clients: i32) needs { wire.Sockets, std.sys.F
         Broken { what } => fail Broken { what },
     }
     if request.save {
-        Linux.sync()
-        // Flush and close the journal before the host commits this disk. Linux lets go of it
-        // only a moment after some processes have ended, within 90 ms after dockerd. A process
-        // that still runs and writes will not let go at all.
-        let saved: i32 = -1
-        for _ in 0..200 {
-            saved = Linux.mount(c"/dev/vda", c"/", c"ext4", 33, .None)
-            if saved == 0 { break }
-            std.sys.Clock.sleep(std.time.millis(10))
+        if !keep(root)? {
+            send(fd, "F", "${gap()}")?
+            return
         }
-        must(saved, "making disk read-only")?
         give_back(request.stored, before.used)
     }
     send(fd, "Q", "$code")?
+}
+
+/// Flushes the disk and closes its journal before the host commits it. False if some of what
+/// was written since `root` was opened is not on the disk.
+///
+/// sync() cannot say that, and Linux tells only programs that call fsync(). syncfs() knows of
+/// every write of file data that failed since its descriptor was opened. But of the journal,
+/// which has all names, sizes and folders, it knows only whether the newest commit failed.
+priv fn keep(root: i32) -> bool needs { Linux, std.sys.Fs, std.sys.Clock } fails { Broken } {
+    // First for file systems inside files of this one.
+    Linux.sync()
+    // Sets no owner, but needs the journal. If that has ended, ext4 notices it now, and
+    // syncfs() fails from here on, whatever the kernel log still says.
+    let _ = Linux.own(root, -1, -1)
+    if Linux.sync_disk(root) != 0 { return false }
+    // Ask for the journal before the remount. That copies what is in the journal to its place,
+    // and if only this fails, the next mount does it.
+    if journal_ended() is .Some(_) { return false }
+    // Linux lets go of the disk only a moment after some processes have ended, within 90 ms
+    // after dockerd. A process that still runs and writes will not let go at all.
+    let error: i32 = 0
+    for _ in 0..200 {
+        error = 0
+        let _ = Linux.remount(c"/dev/vda", c"/", c"ext4", 33, .None) catch { std.os.Errno { code } => { error = code; -1i32 } }
+        if error != std.os.EBUSY { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    // Last, for what the remount itself wrote. On a read-only disk this writes nothing.
+    if Linux.sync_disk(root) != 0 { return false }
+    must(-error, "making disk read-only")?
+    true
+}
+
+/// When Linux gave up the journal of the disk, in seconds since its boot. Only its log says so.
+priv fn journal_ended() -> Option<u64> needs { Linux } {
+    let size: u64 = 262144
+    let bytes = Vec.filled<u8>(size, 0)
+    // SYSLOG_ACTION_READ_ALL. A line is "<3>[  123.456789] Aborting journal on device vda-8."
+    let n = Linux.kernel_log(3, mut bytes.items.slice_mut(0, size), size.to_i32())
+    if n <= 0 { return .None }
+    bytes.truncate(n.to_u64())
+    // Anyone with root can write other bytes than text there.
+    let log = std.sys.decode_utf8_lossy(bytes)
+    let end = std.text.rfind(log, "] Aborting journal on device vda") catch { NotFound => return .None }
+    let start = std.text.rfind(log[0..end], "[") catch { NotFound => return .None }
+    .Some(seconds(log[start + 1..end]))
+}
+
+/// The whole seconds at the start of a text like " 123.45".
+priv fn seconds(text: str) -> u64 { std.num.parse_u64(text.split(".")[0].trim()) ?? 0 }
+
+/// For how many minutes before now the disk may lack what was written, or 0 if unknown.
+///
+/// Linux writes to the disk no more after the first write that failed. What it had not yet
+/// saved by then was at most 135 s old: 75 s until it starts to write (see ubuntu/start), and
+/// 60 s until the commit.
+priv fn gap() -> u64 needs { Linux, std.sys.Fs } {
+    let .Some(ended) = journal_ended() else { return 0 }
+    let now = seconds(std.sys.Fs.read_text("/proc/uptime") ?? "")
+    if now < ended { return 0 }
+    (now - ended + 59) / 60 + 3
 }
 
 /// KiB on the disk.
@@ -409,7 +482,7 @@ priv fn pass_on(fd: i32, mut credit: Credit, out_fd: i32, err_fd: i32) needs { L
 }
 
 pub fn main() -> u8 {
-    provide { wire.Sockets, std.sys.Host, std.sys.ProcSys, Linux, Pty, Daemon, Session } {
+    provide { wire.Sockets, std.Unsafe, std.sys.Host, std.sys.ProcSys, Linux, Pty, Daemon, Session } {
         // The start script runs this program again for `bx exec` and for Docker's socket.
         if std.sys.Process.pid() != 1 {
             let args = std.os.args()

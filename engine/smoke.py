@@ -8,6 +8,7 @@ import os
 import plistlib
 import re
 from pathlib import Path
+import platform
 import pty
 import select
 import signal
@@ -86,17 +87,45 @@ def read_slowly(command, stream, **kw):
 
 
 @contextlib.contextmanager
-def full_disk():
-    """A folder on a disk of its own with room for less than 2 MB."""
-    with tempfile.TemporaryDirectory() as folder:
+def full_disk(size="2m", kind="HFS+", place=None):
+    """A folder on a disk of its own, by default with room for less than 2 MB."""
+    with tempfile.TemporaryDirectory(dir=place) as folder:
         image, disk = folder + "/image.dmg", folder + "/disk"
         os.mkdir(disk)
-        subprocess.run(["/usr/bin/hdiutil", "create", "-quiet", "-size", "2m", "-fs", "HFS+", "-volname", "full", image], check=True)
+        subprocess.run(["/usr/bin/hdiutil", "create", "-quiet", "-size", size, "-fs", kind, "-volname", "full", image], check=True)
         subprocess.run(["/usr/bin/hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", disk, image], check=True)
         try:
             yield disk
         finally:
             subprocess.run(["/usr/bin/hdiutil", "detach", "-quiet", "-force", disk], check=True)
+
+
+def copy_disk(image, to):
+    """Copies a sparse disk to another volume, without its holes."""
+    seek_hole, seek_data = 3, 4  # Darwin. Python 3.9 does not name them here.
+    with open(image, "rb") as a, open(to, "wb") as b:
+        end, at = os.path.getsize(image), 0
+        b.truncate(end)
+        while at < end:
+            try:
+                at = os.lseek(a.fileno(), at, seek_data)
+            except OSError:  # no data after this hole
+                break
+            hole = os.lseek(a.fileno(), at, seek_hole)
+            while at < hole:
+                at += os.pwrite(b.fileno(), os.pread(a.fileno(), min(hole - at, 1 << 20), at), at)
+
+
+def fill_up(folder, left):
+    """Fills the volume of a folder with a file that has no holes, until `left` bytes are free."""
+    with open(folder + "/ballast", "ab", buffering=0) as f:
+        most = 1 << 23
+        while most >= 4096 and (room := os.statvfs(folder).f_bavail * os.statvfs(folder).f_frsize - left) > 0:
+            try:
+                f.write(os.urandom(min(room, most)))
+            except OSError:  # smaller pieces may still fit
+                most //= 2
+        os.fsync(f.fileno())
 
 
 def send_buffers(pid):
@@ -619,6 +648,105 @@ class Linux(unittest.TestCase):
                 self.assertEqual(p.returncode, 125)
                 self.assertEqual(self.vm("--name", "lab", "--", "cat", "/root/n").stdout, b"%s\nend\n" % stream.encode())
         self.vm("rm", "lab", "--yes")
+
+    def test_full_mac_disk(self):
+        """What does not fit on the Mac must not replace the saved disk, and the user is told."""
+        write = "echo new >/root/state; dd if=/dev/urandom of=/root/big bs=1M count=200 2>/dev/null; "
+        names = "mkdir /root/d; cd /root/d; seq 1000 | xargs touch; sync; sync; "
+        for when, left, script in (
+            ("in the middle", 80 << 20, write + "sync"),
+            ("in the final sync", 80 << 20, write),
+            ("for a moment", 80 << 20, write + "sync; echo full; read x; echo more >/root/more; sync"),
+            # Names are in the journal. That it failed is known only until somebody asks.
+            ("for a moment, and only names are lost", 0, names + "echo full; read x"),
+            ("for a moment, and the kernel log is empty", 0, names + "dmesg -c >/dev/null; echo full; read x"),
+            ("for a moment, and the kernel log is no text", 0, names + "printf '\\377\\n' >/dev/kmsg; echo full; read x"),
+        ):
+            with self.subTest(when), full_disk("500m", "APFS") as disk:
+                self.env["HOME"] = disk
+                saved = Path(disk, "Library/Application Support/boxcrane/vms/lab/root.img")
+                saved.parent.mkdir(parents=True)
+                copy_disk(BOX.with_name("alpine.img"), saved)
+                self.vm("--name", "lab", "--", "sh", "-c", "echo old >/root/state")
+                before = saved.stat()
+                p = self.start("--name", "lab", "-i", "--", "sh", "-c", "echo up; read x; " + script, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                self.assertEqual(p.stdout.readline(), b"up\n")
+                fill_up(disk, left)
+                p.stdin.write(b"\n")
+                p.stdin.flush()
+                if "for a moment" in when:
+                    self.assertEqual(p.stdout.readline(), b"full\n")
+                    os.unlink(disk + "/ballast")
+                error = p.communicate(b"\n", timeout=30)[1].decode()
+                self.assertEqual(p.returncode, 125, error)
+                self.assertIn("engine: Linux could not write everything to its disk", error)
+                self.assertIn("Nothing that this run wrote was saved. What was saved before is still there", error)
+                if "for a moment" not in when:
+                    self.assertRegex(error, r"because this Mac's disk is full: only \d+ MB are free")
+                    os.unlink(disk + "/ballast")
+                after = saved.stat()
+                self.assertEqual((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns))
+                self.assertEqual(self.vm("--name", "lab", "--", "sh", "-c", "cat /root/state; ls /root").stdout, b"old\nstate\n")
+
+    @unittest.skipIf(int(platform.mac_ver()[0].split(".")[0]) < 27, "macOS 27 lets a program see the memory of its VM")
+    def test_publish_through_memory(self):
+        self.streams_through_memory(0)
+
+    @unittest.skipIf(int(platform.mac_ver()[0].split(".")[0]) < 27, "macOS 27 lets a program see the memory of its VM")
+    def test_publish_through_memory_spares_huge_pages(self):
+        # What the user sets aside for a program of their own stays free.
+        self.streams_through_memory(3)
+
+    def streams_through_memory(self, aside):
+        # Long streams leave the VM socket for a huge page that Linux lends, see wire/ring.blood.
+        # If that fails they stay where they are, only slower, so nothing else would notice.
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            port = reserved.getsockname()[1]
+        pages = "/sys/kernel/mm/hugepages/hugepages-2048kB/"
+        p = self.start("--publish", f"{port}:8000", "--", "sh", "-c",
+                       f"echo 'read what; [ $what = echo ] && exec cat; cat {pages}nr_hugepages {pages}nr_overcommit_hugepages {pages}free_hugepages' >/tmp/s; "
+                       f"echo {aside} >{pages}nr_hugepages; "
+                       "nc -lk -p 8000 -e /bin/sh /tmp/s & "
+                       "until grep -q ':1F40 ' /proc/net/tcp*; do sleep .02; done; echo ready; wait",
+                       stdout=subprocess.PIPE)
+        self.assertEqual(p.stdout.readline(), b"ready\n")
+
+        def state(lent):
+            return b"%d\n0\n%d\n" % (aside + lent, aside)
+
+        def lent():
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s, s.makefile("rb") as answer:
+                s.sendall(b"pages\n")
+                return answer.read()
+
+        def echo(size, close_first):
+            data = os.urandom(1 << 20) * (size >> 20) + os.urandom(size & 0xFFFFF)
+            with socket.create_connection(("127.0.0.1", port), timeout=20) as s:
+                def send():
+                    s.sendall(b"echo\n" + data)
+                    if close_first:
+                        s.shutdown(socket.SHUT_WR)
+                sender = threading.Thread(target=send)
+                sender.start()
+                got = bytearray()
+                while len(got) < size:
+                    got += s.recv(1 << 20) or self.fail(f"the stream ended after {len(got)} of {size} bytes")
+                sender.join()
+                self.assertTrue(got == data, "the data changed on the way")
+                if close_first:
+                    self.assertEqual(s.recv(1), b"")
+
+        echo(1000, True)
+        # Linux must not offer such pages to anybody else, so the limit is back at 0.
+        self.assertEqual(lent(), state(0))
+        echo(50_000_003, True)
+        self.assertEqual(lent(), state(1))
+        # One stream after another uses the same page.
+        echo(20_000_001, False)
+        echo(20_000_001, True)
+        # Two if the end of one was still under way.
+        self.assertIn(lent(), (state(1), state(2)))
 
     def test_publish_resilience(self):
         with socket.socket() as reserved:

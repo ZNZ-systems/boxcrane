@@ -19,20 +19,22 @@ priv fn checked(program: str, args: Vec<str>) needs { std.sys.Process } fails { 
     if !(r.status is .Code { code: 0 }) { fail Failure { message: "$program failed: ${r.stderr.trim()}" } }
 }
 
-priv fn save(path: str, text: str) needs { std.sys.Fs } fails { Failure } {
-    std.sys.write_text(path, text) catch { std.sys.IoError { .. } => fail Failure { message: "cannot write $path" } }
+priv fn unwritable(path: str) -> Failure needs { Mac } { Failure { message: "cannot write $path${if_full(std.path.parent(path) ?? "")}" } }
+
+priv fn save(path: str, text: str) needs { Mac, std.sys.Fs } fails { Failure } {
+    std.sys.write_text(path, text) catch { std.sys.IoError { .. } => fail unwritable(path) }
 }
 
 /// Like save(), for a file that the next boot writes again. It does not wait for the
 /// drive, which takes several milliseconds per file.
-priv fn note(path: str, text: str) needs { std.sys.Fs } fails { Failure } {
+priv fn note(path: str, text: str) needs { Mac, std.sys.Fs } fails { Failure } {
     let fresh = "$path.new"
-    let fd = std.sys.Fs.open(fresh, .Truncate) catch { std.sys.IoError { .. } => fail Failure { message: "cannot write $path" } }
+    let fd = std.sys.Fs.open(fresh, .Truncate) catch { std.sys.IoError { .. } => fail unwritable(path) }
     // ssh refuses files that others may write.
     let _ = try std.sys.set_file_mode(fd, 0o600)
     let wrote = try std.sys.Fs.write_all(fd, text)
     std.sys.Fs.close_quiet(move fd)
-    if wrote is .Err(_) || (try std.sys.Fs.rename(fresh, path)) is .Err(_) { fail Failure { message: "cannot write $path" } }
+    if wrote is .Err(_) || (try std.sys.Fs.rename(fresh, path)) is .Err(_) { fail unwritable(path) }
 }
 
 priv fn make_key(path: str) needs { std.sys.Process } fails { Failure } {
@@ -71,7 +73,7 @@ priv fn settings(dir: str) -> Resources needs { std.sys.Fs } fails { Failure } {
 }
 
 priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>, own: Option<Own>) -> u8
-    needs { Mac, hv.Own, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, wire.Sockets, objc.BlockRuntime } fails { Failure } {
+    needs { std.Unsafe, Mac, hv.Own, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, wire.Sockets, objc.BlockRuntime } fails { Failure } {
     let name = args[2].clone()
     let limits = settings(dir)?
     let cpus = limits.cpus
@@ -142,7 +144,11 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>, own: O
     let done: [u8; 1] = [0]
     if first_write >= 0 { let _ = Mac.read(first_write, mut done, 1); let _ = Mac.close(first_write) }
     let end = attend(m, vm, request, payload)?
-    if end.code == 0 { save("$dir/stopped", "clean")? }
+    if end.code == 0 {
+        // On a full disk macOS makes no new file, but this still fits into the log.
+        std.sys.Stdio.write_out("$SAVED\n") ?? ()
+        save("$dir/stopped", "clean") ?? ()
+    }
     // A start can return before macOS has made the interface. If the stop comes just as
     // early, a VM of Apple's must outlive that moment, see linger(). Ours waits in leave().
     // Where Apple's framework had to take over, its VM is younger than this process.
@@ -181,6 +187,9 @@ priv fn control_dir() -> str needs { std.sys.Fs } fails { Failure } {
     std.sys.Fs.close_quiet(move fd)
     path
 }
+
+/// The last line of the log if all data is on the disk.
+const SAVED: str = "SAVED"
 
 /// What `stopped` says from a start until someone stops the workspace.
 const RUNS: str = "not stopped yet"
@@ -257,9 +266,23 @@ priv fn close_control(config: str, name: str) needs { std.sys.Process } {
     let _ = try std.sys.Process.run_status(cmd)
 }
 
+/// The log of the last run. It gets its name from the start, unless that was interrupted.
+priv fn log_of(dir: str) -> str needs { std.sys.Fs } {
+    let found = "$dir/boot.log"
+    if std.sys.Fs.exists(found) ?? false { return found }
+    let newest: i64 = 0
+    let .Ok(files) = try std.sys.Fs.list(dir) else { return found }
+    for f in files {
+        if !f.name.starts_with("start-") || !f.name.ends_with(".log") { continue }
+        let .Ok(info) = try std.sys.Fs.stat("$dir/${f.name}") else { continue }
+        if info.modified.ns > newest { newest = info.modified.ns; found = "$dir/${f.name}" }
+    }
+    found
+}
+
 /// Why a workspace that nobody stopped has ended, if its host still could say so.
 priv fn last_words(dir: str) -> str needs { std.sys.Fs } {
-    for line in (std.sys.Fs.read_text("$dir/boot.log") ?? "").split("\n") {
+    for line in (std.sys.Fs.read_text(log_of(dir)) ?? "").split("\n") {
         if line.starts_with("engine: Linux ") { return "${line[8..line.len()]}. " }
     }
     ""
@@ -267,7 +290,7 @@ priv fn last_words(dir: str) -> str needs { std.sys.Fs } {
 
 /// Read only the port allocated by the Mac and the public half of the host key that
 /// goes to the guest over our private VM channel. Never use an unauthenticated key scan.
-priv fn configure(dir: str, name: str, log: str) -> bool needs { std.sys.Fs } fails { Failure } {
+priv fn configure(dir: str, name: str, log: str) -> bool needs { Mac, std.sys.Fs } fails { Failure } {
     let port: u64 = 0
     let key = ""
     for line in log.split("\n") {
@@ -330,9 +353,12 @@ priv fn give_up(move child: std.sys.IoChild, dir: str, log: str) needs { Mac, st
 
 priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { Failure } {
     if active(dir) { fail Failure { message: "$name is already running" } }
+    if if_low(dir) is .Some(text) { std.sys.Stdio.eprintln("boxcrane: $text") }
     forget_forwards(dir)
     for file in ["ssh-failed", "ssh_shared"] { std.sys.Fs.remove("$dir/$file") ?? () }
     note("$dir/stopped", RUNS)?
+    // It is about the run before. If this start is interrupted, nobody puts a new one there.
+    std.sys.Fs.remove("$dir/boot.log") ?? ()
     let log = "$dir/start-${std.sys.Process.pid()}.log"
     let cmd = std.sys.command(std.sys.Process.self_path() ?? "")
     cmd.args = args.clone()
@@ -340,7 +366,7 @@ priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null, stdout: .File { path: log.clone(), append: false }, stderr: .MergeStdout,
         own_group: false, reset_sigpipe: true, detached: true,
-    }) catch { std.sys.IoError { .. } => fail Failure { message: "cannot launch the VM host" } }
+    }) catch { std.sys.IoError { .. } => fail Failure { message: "cannot launch the VM host${if_full(dir)}" } }
     let ready = false
     for _ in 0..12000 {
         std.sys.Clock.sleep(std.time.millis(5))
@@ -363,7 +389,9 @@ priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys
     }
     if !ready {
         give_up(move child, dir, log)
-        fail Failure { message: "could not start $name. ${complaint(log)} See $log" }
+        // The log is empty if the disk is so full that nobody could write it.
+        let said = complaint(log)
+        fail Failure { message: "could not start $name${if said.is_empty() { if_full(dir) } else { ". $said" }}. See $log" }
     }
     if probe is .Err(err) {
         // `bx stop` takes that file away. Then this is why nobody can log in.
@@ -420,18 +448,29 @@ priv fn news(log: str, advice: Option<str>) -> Vec<str> {
     out
 }
 
-/// Runs a command of Boxcrane itself in Linux, without SSH if possible.
-priv fn inside(dir: str, name: str, line: str) needs { Mac, std.sys.Process } fails { Failure } {
-    let .Some(code) = run_quietly(dir, line) else { return checked("/usr/bin/ssh", ["-F", "$dir/ssh_config", name.clone(), line.clone()])? }
-    if code != 0 { fail Failure { message: "Linux could not run: $line" } }
-}
-
 /// A workspace can run without SSH, because `bx start` does not wait for it, see log_in().
 /// Then say so at once. The user may have repaired it, so try again first.
 priv fn ask_ssh(dir: str, name: str) needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
     let .Some(why) = share_ssh(dir, name, "5")? else { return }
     // Otherwise the call itself will say it.
     if std.sys.Fs.exists("$dir/ssh-failed") ?? false { fail Failure { message: "SSH does not work in $name, only exec and run do. $why" } }
+}
+
+/// Writes out what a running workspace holds. Its exit code is 1 if not all of that is on the disk.
+///
+/// Only the last sync can say so. It does not know of a journal that ended earlier, unless
+/// something has needed the journal since. touch does. That it fails is no reason to refuse:
+/// the home may belong to somebody else.
+const WRITE_OUT: str = "sync; touch -a ~ || sudo -n touch -a /; sync -f /"
+
+/// The exit code of a command over SSH, 0 or 1. Everything else is a failure of ssh or Linux.
+priv fn over_ssh(dir: str, name: str, line: str) -> u8 needs { std.sys.Process } fails { Failure } {
+    let cmd = std.sys.command("/usr/bin/ssh")
+    cmd.args = ["-F", "$dir/ssh_config", name.clone(), line.clone()]
+    let r = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail Failure { message: "cannot start ssh" } }
+    if r.status is .Code { code: 0 } { return 0 }
+    if r.status is .Code { code: 1 } { return 1 }
+    fail Failure { message: "ssh failed: ${r.stderr.trim()}" }
 }
 
 /// Makes a disk fit to copy: a stopped one stays stopped, a running one writes out
@@ -441,16 +480,19 @@ priv fn settle(dir: str, name: str) needs { Mac, std.sys.Fs, std.sys.Process, st
     let end = std.sys.Clock.now() + 15_000_000_000
     loop {
         if (try reserve(dir, false, READ)) is .Ok(_) { return }
-        let synced = try inside(dir, name, "sync")
-        if synced is .Err(err) {
-            if std.sys.Clock.now() > end { fail err.clone() }
-            std.sys.Clock.sleep(std.time.millis(20))
-        } else { return }
+        let answer = try { if run_quietly(dir, WRITE_OUT) is .Some(code) { code } else { over_ssh(dir, name, WRITE_OUT)? } }
+        if answer is .Ok(0) { return }
+        if answer is .Ok(1) { fail Failure { message: "$UNSAVED, so a copy would lack what was written last${if_full(dir)}. Stop and start $name first" } }
+        if std.sys.Clock.now() > end {
+            if answer is .Err(err) { fail err.clone() }
+            fail Failure { message: "Linux could not run: $WRITE_OUT" }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
     }
 }
 
 pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>, own: Option<Own>) -> u8
-    needs { Mac, hv.Own, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, wire.Sockets, objc.BlockRuntime } fails { Failure } {
+    needs { std.Unsafe, Mac, hv.Own, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, wire.Sockets, objc.BlockRuntime } fails { Failure } {
     if root.contains("\n") || root.contains("\r") { fail Failure { message: "invalid HOME for SSH configuration" } }
     std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => fail Failure { message: "cannot create $root" } }
     let json = args.len() == 3 && args[2] == "--json"
@@ -540,10 +582,17 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>, own: Optio
     for _ in 0..limit {
         std.sys.Clock.sleep(std.time.millis(5))
         if !active(dir) {
-            if !saved_disk("$dir/stopped")? { fail Failure { message: "unclean shutdown. See $dir/boot.log" } }
+            // A host of an older version makes only the file.
+            if !saved_disk("$dir/stopped")? && !(std.sys.Fs.read_text(log_of(dir)) ?? "").ends_with("\n$SAVED\n") {
+                let why = last_words(dir)
+                if why.starts_with(UNSAVED) { fail Failure { message: "$name has stopped, but data is lost. ${why}See ${log_of(dir)}" } }
+                // The log says nothing if the disk is so full that nobody could write it.
+                let hint = if why.is_empty() { if_full(dir) } else { "" }
+                fail Failure { message: "unclean shutdown$hint. ${why}See ${log_of(dir)}" }
+            }
             return 0
         }
     }
     if stop_res is .Err(err) { fail err.clone() }
-    fail Failure { message: "shutdown timed out. See $dir/boot.log" }
+    fail Failure { message: "shutdown timed out. See ${log_of(dir)}" }
 }

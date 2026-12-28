@@ -82,8 +82,8 @@ priv struct Outcome {
 
 /// Passes on what the command prints until it ends, and answers its exit code. When output
 /// cannot be written, the rest of it is dropped, but the command still runs to its end and
-/// its disk is saved. If this only fills the `log` of a workspace, that is not even an error.
-priv fn follow(line: Line, input: bool, log: bool, stop: i32 = -1) -> Outcome needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
+/// its disk is saved. If this only fills the log of a workspace, that is not even an error.
+priv fn follow(line: Line, input: bool, m: Machine, stop: i32 = -1) -> Outcome needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
     let guest = line.fd
     // In our own VMs no connection has to wait for another.
     let fd = if line.vm is .Own(_) { guest } else { buffered(guest)? }
@@ -114,16 +114,19 @@ priv fn follow(line: Line, input: bool, log: bool, stop: i32 = -1) -> Outcome ne
                     let _ = Mac.close(fd)
                     break Outcome { code: 141, broken_pipe: true }
                 }
-                if log {
+                if m.ssh {
                     out = 0
                     if "\n${std.sys.decode_utf8_lossy(data)}".contains("\nNETWORK\n") { connected = true }
                 }
             },
             'E' => if err == 0 {
                 err = put(2, data)
-                if log || err == std.os.EPIPE { err = 0 }
+                if m.ssh || err == std.os.EPIPE { err = 0 }
             },
-            'F' => fail Failure { message: "guest setup or disk flush failed" },
+            'F' => {
+                if data.is_empty() { fail Failure { message: "guest setup or disk flush failed" } }
+                fail Failure { message: unsaved(m.disk, m.ssh, std.num.parse_u64(std.sys.decode_utf8_lossy(data)) ?? 0) }
+            },
             'Q' => {
                 let code = std.num.parse_u64(std.sys.decode_utf8_lossy(data)) ?? 256
                 if code > 255 { fail Failure { message: "invalid exit status" } }
@@ -148,17 +151,17 @@ priv fn payload_of(m: Machine, request: wire.Request, window: u64 = wire.OUTPUT_
     payload
 }
 
-priv fn execute_vm(m: Machine, request: wire.Request) -> Outcome needs { wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Tty, std.sys.Signals } fails { Failure } {
+priv fn execute_vm(m: Machine, request: wire.Request) -> Outcome needs { std.Unsafe, wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Tty, std.sys.Signals } fails { Failure } {
     let payload = payload_of(m, request)?
     attend(m, power_on(m)?, request, payload)?
 }
 
-pub fn attend(m: Machine, vm: Booting, request: wire.Request, payload: str) -> Outcome needs { wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Tty, std.sys.Signals } fails { Failure } {
+pub fn attend(m: Machine, vm: Booting, request: wire.Request, payload: str) -> Outcome needs { std.Unsafe, wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Tty, std.sys.Signals } fails { Failure } {
     let line = call(vm, m)?
     // The VM has the file open. Even SIGKILL now leaves no throwaway disk.
     if !m.save { std.sys.Fs.remove(m.disk) ?? () }
     let text = if line.credit < 0 { payload_of(m, request, 0)? } else { payload.clone() }
-    session(line, request, text, m.ssh) catch {
+    session(line, request, text, m) catch {
         Failure { message, told, .. } => {
             if told { fail Failure { message, told } }
             let early = m.network && line.vm is .Apple { .. }
@@ -181,16 +184,16 @@ pub fn attend(m: Machine, vm: Booting, request: wire.Request, payload: str) -> O
     }
 }
 
-priv fn session(line: Line, request: wire.Request, payload: str, log: bool) -> Outcome needs { Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Tty, std.sys.Signals } fails { Failure } {
+priv fn session(line: Line, request: wire.Request, payload: str, m: Machine) -> Outcome needs { Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Tty, std.sys.Signals } fails { Failure } {
     send(line.fd, "R", payload)?
-    if !request.tty { return follow(line, request.input, log)? }
+    if !request.tty { return follow(line, request.input, m)? }
     let stdin = std.os.from_raw(0)
     defer { let _ = std.os.into_raw(move stdin) }
     if line.vm is .Own(own) {
         own.minds_signals()
         let saved = std.sys.Tty.raw_mode(stdin) catch { std.sys.IoError { .. } => fail Failure { message: "cannot enter raw mode" } }
         defer std.sys.Tty.restore(stdin, saved) ?? ()
-        return follow(line, true, log, own.told)?
+        return follow(line, true, m, own.told)?
     }
     let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch {
         std.sys.IoError { .. } => fail Failure { message: "cannot monitor terminal signals" }
@@ -199,16 +202,16 @@ priv fn session(line: Line, request: wire.Request, payload: str, log: bool) -> O
     let .Some(stop) = std.sys.Signals.poll_fd(signals) else { fail Failure { message: "cannot wait for terminal signals" } }
     let saved = std.sys.Tty.raw_mode(stdin) catch { std.sys.IoError { .. } => fail Failure { message: "cannot enter raw mode" } }
     defer std.sys.Tty.restore(stdin, saved) ?? ()
-    follow(line, true, log, stop.raw_fd())?
+    follow(line, true, m, stop.raw_fd())?
 }
 
-pub fn execute(m: Machine, request: wire.Request) -> u8 needs { wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Tty, std.sys.Signals } fails { Failure } {
+pub fn execute(m: Machine, request: wire.Request) -> u8 needs { std.Unsafe, wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.ProcSys, std.sys.Tty, std.sys.Signals } fails { Failure } {
     let res = execute_vm(m, request)?
     if res.lost != 0 { fail Failure { message: unwritten(res.lost) } }
     res.code
 }
 
-priv fn run(args: Vec<str>, own: Option<Own>) -> u8 needs { wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Tty, std.sys.Signals } fails { Failure } {
+priv fn run(args: Vec<str>, own: Option<Own>) -> u8 needs { std.Unsafe, wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Env, std.sys.Tty, std.sys.Signals } fails { Failure } {
     let env: Vec<str> = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/root", "TERM=xterm-256color"]
     if args.len() == 4 && args[0] == "--provision" {
         return execute(Machine { kernel: args[1].clone(), ramdisk: args[2].clone(), disk: args[3].clone(), save: true, network: true, mac: mac_of(std.path.parent(args[3]) ?? ""), memory: 4_294_967_296, own },
@@ -310,7 +313,7 @@ priv fn run(args: Vec<str>, own: Option<Own>) -> u8 needs { wire.Sockets, Mac, h
     defer std.sys.Fs.remove(disk) ?? ()
     let res = execute_vm(Machine { kernel, ramdisk, disk: disk.clone(), folder: share, publish: host_port, network, mac, save: request.save, cpus, memory: memory * 1048576, own, log: "$root/engine.log" }, request)?
     if request.save && !res.broken_pipe {
-        std.sys.Fs.rename(disk, target) catch { std.sys.IoError { .. } => fail Failure { message: "could not commit $target" } }
+        std.sys.Fs.rename(disk, target) catch { std.sys.IoError { .. } => fail Failure { message: "could not commit $target${if_full(root)}" } }
     }
     if res.lost != 0 { fail Failure { message: unwritten(res.lost) } }
     res.code
@@ -333,7 +336,7 @@ pub fn spoken(message: str) -> str needs { std.sys.Env } {
 }
 
 pub fn main() -> u8 {
-    provide { wire.Sockets, std.sys.Host, std.sys.ProcSys, Mac, hv.Own, objc.BlockSys, objc.DarwinBlockRuntime } {
+    provide { wire.Sockets, std.Unsafe, std.sys.Host, std.sys.ProcSys, Mac, hv.Own, objc.BlockSys, objc.DarwinBlockRuntime } {
         // Whoever starts this may have closed 0, 1 or 2. The next file to be opened would get
         // that number, perhaps the disk of a VM, and messages would be written into it.
         loop {

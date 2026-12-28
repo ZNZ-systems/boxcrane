@@ -444,11 +444,15 @@ kill -KILL "$commands" 2>/dev/null || true
 # runs below sudo, servers of other users, SSH logins that are not complete. All of it is
 # below tini, which adopts every process whose parent has ended. The other children of the
 # first process are its own, and it still needs them.
+#
+# The processes that hold the input of a command come last: ours for `bx exec`, and those of
+# sshd. If one of them ended first, the command would take the part of its input that it has
+# for all of it, and put half a file in place.
 others() {
   local file pid line up i
-  local -a part
-  local -A parent=()
-  found=()
+  local -a part last=()
+  local -A parent=() holds=()
+  found=() busy=
   for file in /proc/[1-9]*/stat; do
     pid=${file//[!0-9]/} line=
     # PID (NAME) STATE PARENT ... The name can hold anything.
@@ -458,6 +462,8 @@ others() {
     # has ended, it is a zombie (Z) too, but it still runs.
     [[ -n $line && ( ${part[0]} != Z || ${part[17]} -gt 1 ) ]] || continue
     parent[$pid]=${part[1]}
+    [[ $line != *'(boxcrane-exec) '* ]] || holds[$pid]=ours
+    [[ $line != *'(sshd'* ]] || holds[$pid]=sshd
   done
   for pid in "${!parent[@]}"; do
     [[ $pid != "$$" && $pid != "$PPID" ]] || continue
@@ -466,17 +472,24 @@ others() {
       up=${parent[$up]:-0}
       [[ $up != "$PPID" && $up != 0 ]] || break
     done
-    [[ $up != "$PPID" ]] || found+=("$pid")
+    [[ $up == "$PPID" ]] || continue
+    if [[ -n ${holds[$pid]-} ]]; then last+=("$pid"); else found+=("$pid"); fi
+    [[ ${holds[$pid]-} == ours ]] || busy=1
   done
+  found+=("${last[@]}")
   ((${#found[@]}))
 }
 # Give them time to finish writing.
 if others; then
   kill -TERM "${found[@]}" 2>/dev/null || true
   for _ in {1..30}; do
-    others || break
+    # Ours ignore SIGTERM. Once the commands are gone, there is nothing left to wait for.
+    others && [[ -n $busy ]] || break
     sleep .01
   done
+  # In this order, before the loop below ends all that agent has at once. That would leave a
+  # command below sudo running without the process that holds its input.
+  kill -KILL "${found[@]}" 2>/dev/null || true
 fi
 for _ in {1..100}; do
   # All that agent has, in one step: a program that starts itself again and again can get
