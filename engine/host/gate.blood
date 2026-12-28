@@ -21,23 +21,36 @@ priv fn gate_at(folder: str) -> hv.net.Gate needs { Mac, std.sys.Fs } {
     }
 }
 
-/// The arrival of a network interface that Apple's framework makes. It never says when that is
-/// there, so it counts as arriving from its start until Linux is up.
+/// The network interface of a VM of Apple's: it holds the gate while macOS makes that, and leave()
+/// ends it. One for each process, and nothing without a network or in one of our own VMs.
+///
+/// Apple's framework never says when the interface is there, and asks macOS for it only when Linux
+/// starts its network card. That can be long after Linux said that it is up. Whoever waits to leave
+/// goes at the moment in which this gives the gate back, so to do that too early is worse than
+/// chance. Linux says when its card has received something: then the interface is there.
 @derive(Copy)
 pub struct Arrival {
-    priv gate: hv.net.Gate = hv.net.Gate { fd: -1 }
-    /// A pipe that ends when Linux is up.
+    /// For let_go(), which must not give this one up.
+    pub gate: hv.net.Gate = hv.net.Gate { fd: -1 }
+    /// Both ends of a pipe that gets a byte once the gate can be given back.
     priv coming: i32 = -1
-    priv up: i32 = -1
+    priv tell: i32 = -1
+    priv limit: i32 = NEVER
 }
 
-pub fn open_arrival(network: bool = true) -> Arrival needs { Mac, std.sys.Fs } { arrival_at(open_gate(network)) }
+const THERE: str = "t"
+const OVER: str = "o"
+/// How long to wait for that, in milliseconds. A network without an answer is one without a use.
+const NEVER: i32 = 5000
+const NO_ANSWER: str = "Linux has heard nothing from its network for 5 s. If another VM leaves now, macOS may lose the network interface of this one."
+
+pub fn open_arrival(network: bool) -> Arrival needs { Mac, std.sys.Fs } { arrival_at(open_gate(network)) }
 
 priv fn arrival_at(gate: hv.net.Gate) -> Arrival needs { Mac } {
     let ends: [i32; 2] = [-1, -1]
     if gate.fd < 0 || Mac.pipe(mut ends) != 0 { return Arrival {} }
     for fd in ends { let _ = Mac.fcntl(fd, 2, 1) ?? 0 } // F_SETFD, FD_CLOEXEC
-    Arrival { gate, coming: ends[0], up: ends[1] }
+    Arrival { gate, coming: ends[0], tell: ends[1] }
 }
 
 /// Before the VM starts, which never waits for this. Often somebody has just stopped a VM, and that
@@ -54,9 +67,13 @@ pub fn Arrival.begin(a: Arrival, workspace: bool) needs { Mac, hv.net.Vmnet, obj
 priv fn hold(a: Arrival, inside: bool, workspace: bool) needs { Mac, hv.net.Vmnet, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if !inside && !a.gate.arrive() { remark(workspace, IN_THE_WAY) }
     let fds: [u64; 1] = [watch(a.coming)]
-    while Mac.poll(mut fds, 1, -1) <= 0 {}
+    if Mac.poll(mut fds, 1, a.limit) == 0 { remark(workspace, NO_ANSWER) }
     a.gate.done()
 }
 
-/// Linux is up, or will never be. Only once.
-pub fn Arrival.end(a: Arrival) needs { Mac } { if a.up >= 0 { let _ = Mac.close(a.up) } }
+/// Linux has received something.
+pub fn Arrival.there(a: Arrival) needs { Mac } { if a.tell >= 0 { let _ = Mac.write(a.tell, THERE, 1) } }
+
+/// The VM is about to end, and its interface is there or will never be. Any thread may say so, and
+/// again.
+pub fn Arrival.over(a: Arrival) needs { Mac } { if a.tell >= 0 { let _ = Mac.write(a.tell, OVER, 1) } }

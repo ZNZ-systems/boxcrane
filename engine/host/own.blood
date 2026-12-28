@@ -35,6 +35,8 @@ pub struct Own {
     priv workspace: bool
     /// Of its network interface, and for leave(). Whoever gives up all locks must not give up this one.
     priv gate: hv.net.Gate
+    /// If Apple's framework has to take over.
+    priv arrival: Arrival
     /// Rather fail than let Apple's framework do it.
     pub only: bool
 }
@@ -59,12 +61,12 @@ const TESTED: u64 = 27
 /// for a network interface, longer than Linux to start.
 ///
 /// BOXCRANE_VM=vz always takes Apple's. hv takes ours or fails, and never falls back.
-pub fn choose(args: Vec<str>) -> Option<Own> needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Fs } fails { Failure } {
+pub fn choose(args: Vec<str>, arrival: Arrival) -> Option<Own> needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Fs } fails { Failure } {
     let wish = std.sys.Env.var("BOXCRANE_VM") ?? ""
     let .Some(network) = suits(args, wish, macos(), hv.net.offered())? else { return .None }
     // With a terminal, a signal has to put that back before it ends this process.
     let watched = network || std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
-    let own = begin(network, wish == "hv", watched, args[0] == "--serve")
+    let own = begin(network, wish == "hv", watched, args[0] == "--serve", arrival)
     if own is .None && wish == "hv" {
         fail Failure { message: "Boxcrane's own VM needs more open files than this process may have. Raise the hard limit (ulimit -Hn) to 2048 or more" }
     }
@@ -128,7 +130,7 @@ pub fn ram() -> u64 needs { Mac } {
 
 /// Everything that has to be there before the order comes. None if this process has no
 /// descriptors left.
-priv fn begin(network: bool, only: bool, watched: bool, workspace: bool) -> Option<Own> needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+priv fn begin(network: bool, only: bool, watched: bool, workspace: bool, arrival: Arrival) -> Option<Own> needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     // This also allows more descriptors than macOS usually does.
     // Clients are cut off once the reason is written down, see leave(). So the VM must not do it.
     let .Some(door) = hv.vsock.Door.open(false) else { return .None }
@@ -160,7 +162,7 @@ priv fn begin(network: bool, only: bool, watched: bool, workspace: bool) -> Opti
     for fd in [console, turn, refused] { if !set_nonblock(fd) { return .None } }
     let _ = Mac.write(give_turn, [0], 1)
     let gate = open_gate(network)
-    let own = Own { leash, console, door, memory: .Own { ram, back: tell_ram }, ending, over, gone, told, tell, turn, mine, make_mine, refused, settled, young, make_young, network, workspace, gate, only }
+    let own = Own { leash, console, door, memory: .Own { ram, back: tell_ram }, ending, over, gone, told, tell, turn, mine, make_mine, refused, settled, young, make_young, network, workspace, gate, arrival, only }
     if watched && !workspace {
         // For this thread and all that come after it. The only way that never loses one.
         let set = signals_to_catch()
@@ -170,7 +172,7 @@ priv fn begin(network: bool, only: bool, watched: bool, workspace: bool) -> Opti
         Mac.submit(Mac.queue(c"boxcrane.end", .None), watcher)
         objc.once_block_release(move watcher)
     } else if watched {
-        let watcher = Mac.once() { end_workspace(.Some(own), arm, 0) }
+        let watcher = Mac.once() { end_workspace(.Some(own), arm, 0, own.arrival) }
         Mac.submit(Mac.queue(c"boxcrane.end", .None), watcher)
         objc.once_block_release(move watcher)
     }
@@ -406,7 +408,7 @@ priv fn end_by_signal(own: Own, set: u32) needs { Mac, std.sys.Clock, std.sys.Pr
     if set == 0 || Mac.wait_signal([set], mut which) != 0 { return }
     let _ = Mac.write(own.tell, [0], 1)
     if !own.takes_turn() { return }
-    leave(.Some(own), own.apple_is_young(), false, own.network)
+    leave(.Some(own), own.apple_is_young(), false, own.arrival)
     let _ = Mac.hold_signals(2, [set], 0)
     let _ = std.sys.ProcSys.kill(std.sys.Process.pid().to_i32(), which[0])
 }
@@ -417,7 +419,7 @@ priv fn is_young(since: u64) -> bool needs { std.sys.Clock } { std.sys.Clock.now
 /// perhaps to a VM of Apple's that is still starting and has been there since `born`. It also
 /// starts other programs, for which nothing may be held back. Whoever waits for `arm` may go on
 /// once the signal is caught.
-pub fn end_workspace(own: Option<Own>, arm: i32, born: u64) needs { Mac, std.sys.Clock, std.sys.Process, std.sys.Signals, hv.net.Vmnet, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+pub fn end_workspace(own: Option<Own>, arm: i32, born: u64, arrival: Arrival) needs { Mac, std.sys.Clock, std.sys.Process, std.sys.Signals, hv.net.Vmnet, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let watcher = try std.sys.Signals.open([std.sys.Signal.Term])
     if arm >= 0 { let _ = Mac.write(arm, [0], 1) }
     let .Ok(signals) = move watcher else { return }
@@ -430,7 +432,7 @@ pub fn end_workspace(own: Option<Own>, arm: i32, born: u64) needs { Mac, std.sys
             let _ = Mac.write(o.tell, [0], 1)
             young = o.apple_is_young()
         }
-        leave(own, young, true, true)
+        leave(own, young, true, arrival)
         std.sys.Process.exit(125)
     }
     std.sys.Signals.close(move signals) ?? ()
@@ -453,11 +455,11 @@ const BACK_LIMIT: i32 = 25000
 /// process is gone.
 ///
 /// early: Apple's framework runs the VM and may still be making an interface.
-pub fn leave(own: Option<Own>, early: bool, workspace: bool, network: bool) needs { Mac, hv.net.Vmnet, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+pub fn leave(own: Option<Own>, early: bool, workspace: bool, arrival: Arrival) needs { Mac, hv.net.Vmnet, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
     let ours = own is .Some(o) && o.network
     // After a signal, two threads can be here. With a gate each, one would keep the other out, and
     // chance would decide with which code this process ends.
-    let gate = if own is .Some(o) { o.gate } else { open_gate(network) }
+    let gate = if own is .Some(o) { o.gate } else { open_gate(arrival.gate.fd >= 0) }
     if !workspace && !early {
         // The VM ends with this process. If it has ended by itself, its interface is on its way
         // back already.
@@ -465,17 +467,19 @@ pub fn leave(own: Option<Own>, early: bool, workspace: bool, network: bool) need
             let fds: [u64; 1] = [watch(if o.is_over() { o.gone } else { o.settled })]
             let _ = Mac.poll(mut fds, 1, BACK_LIMIT)
         }
+        arrival.over()
         if !gate.leave() { remark(workspace, IN_THE_WAY) }
         return
     }
     // If it does not end, nobody may have its disk before this process is gone. So go at once.
     // Apple's VM is another process, which has a lock of its own on the disk.
     if own is .Some(o) && !o.end() { return }
-    let_go(workspace, if own is .Some(o) { o.gate.fd } else { -1 })
+    let_go(workspace, [if own is .Some(o) { o.gate.fd } else { -1 }, arrival.gate.fd])
     if early { linger() }
     if ours && own is .Some(o) {
         let fds: [u64; 1] = [watch(o.gone)]
         let _ = Mac.poll(mut fds, 1, BACK_LIMIT)
     }
+    arrival.over()
     if !gate.leave() { remark(workspace, IN_THE_WAY) }
 }
