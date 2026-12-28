@@ -275,8 +275,11 @@ priv struct Store {
     /// Only what is pushed out fails, and takes so much longer.
     stuck: bool = false
     push_pause: u64 = 0
-    /// What ended, in this order: the block of a write, or 1000 for a flush.
+    /// What ended, in this order: the block of a write, 1000 for a flush, 2000 for a read.
     order: Vec<u64> = []
+    /// Pushes that ran while a flush did.
+    flushing: bool = false
+    overlaps: u64 = 0
     /// Where it was asked to read ahead.
     expected: Vec<u64> = []
 }
@@ -288,6 +291,7 @@ layer Images.Pretended(move store: Shared<Mutex<Store>>): Images needs { Memory 
     fn read(i: Image, pieces: Vec<Piece>, at: u64) -> bool {
         begin(store)
         let _ = fill(pieces, Vec.filled<u8>(length(pieces), 0x55))
+        store.with_mutex { mut s => s.order.push(2000) }
         finished(store)
     }
 
@@ -305,10 +309,14 @@ layer Images.Pretended(move store: Shared<Mutex<Store>>): Images needs { Memory 
 
     fn flush(i: Image) -> bool {
         // What comes from now on is not safe, whenever this ends.
-        let written = store.with_mutex { mut s => s.now.clone() }
+        let written = store.with_mutex { mut s =>
+            s.flushing = true
+            s.now.clone()
+        }
         begin(store)
         store.with_mutex { mut s =>
             s.order.push(1000)
+            s.flushing = false
             if !s.broken { for k in 0..64 { s.safe[k] = std.num.max(s.safe[k], written[k]) } }
         }
         finished(store)
@@ -317,6 +325,7 @@ layer Images.Pretended(move store: Shared<Mutex<Store>>): Images needs { Memory 
     // Nothing is safe by this: only a flush counts.
     fn push(i: Image, at: u64, n: u64) -> bool {
         begin(store)
+        store.with_mutex { mut s => if s.flushing { s.overlaps += 1 } }
         rest_for(store.with_mutex { mut s => s.push_pause })
         finished(store) && !store.with_mutex { mut s => s.stuck }
     }
@@ -742,8 +751,11 @@ test "block: large writes and flushes without a pause all get their answer" (see
             Vec.drain_with(move threads) { move t => got.push(std.sys.Thread.join(move t)) }
         }
     }
+    let overlaps = store.with_mutex { mut s => s.overlaps }
     Shared.release_mutex(move store)
     assert got == [4000u64, 4000]
+    // When a flush begins its fsync, nobody pushes any more.
+    assert overlaps == 0
 }
 
 test "block: a flush waits for a push that began before it, and fails if that fails" {
