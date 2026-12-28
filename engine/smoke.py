@@ -224,6 +224,13 @@ class Linux(unittest.TestCase):
         self.assertEqual(self.vm("-i", "--", "cat", data=data).stdout, data)
         self.assertEqual(self.vm(data=b"echo hello\nexit 4\n", code=4).stdout, b"hello\n")
 
+    def test_no_bounce_buffer(self):
+        """Linux would keep up to 64 MB for devices that cannot reach all of its memory. We have none."""
+        for size in ("512", "3072"):
+            log = self.vm("--memory", size, "--", "dmesg").stdout
+            self.assertIn(b"Memory: ", log)
+            self.assertNotIn(b"software IO TLB: mapped", log)
+
     def test_disks(self):
         self.vm("--name", "lab", "--", "sh", "-c", "echo saved >/root/n; exit 3", code=3)
         self.assertEqual(self.vm("list").stdout, b"lab\n")
