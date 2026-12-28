@@ -19,20 +19,22 @@ priv fn checked(program: str, args: Vec<str>) needs { std.sys.Process } fails { 
     if !(r.status is .Code { code: 0 }) { fail Failure { message: "$program failed: ${r.stderr.trim()}" } }
 }
 
-priv fn save(path: str, text: str) needs { std.sys.Fs } fails { Failure } {
-    std.sys.write_text(path, text) catch { std.sys.IoError { .. } => fail Failure { message: "cannot write $path" } }
+priv fn unwritable(path: str) -> Failure needs { Mac } { Failure { message: "cannot write $path${if_full(std.path.parent(path) ?? "")}" } }
+
+priv fn save(path: str, text: str) needs { Mac, std.sys.Fs } fails { Failure } {
+    std.sys.write_text(path, text) catch { std.sys.IoError { .. } => fail unwritable(path) }
 }
 
 /// Like save(), for a file that the next boot writes again. It does not wait for the
 /// drive, which takes several milliseconds per file.
-priv fn note(path: str, text: str) needs { std.sys.Fs } fails { Failure } {
+priv fn note(path: str, text: str) needs { Mac, std.sys.Fs } fails { Failure } {
     let fresh = "$path.new"
-    let fd = std.sys.Fs.open(fresh, .Truncate) catch { std.sys.IoError { .. } => fail Failure { message: "cannot write $path" } }
+    let fd = std.sys.Fs.open(fresh, .Truncate) catch { std.sys.IoError { .. } => fail unwritable(path) }
     // ssh refuses files that others may write.
     let _ = try std.sys.set_file_mode(fd, 0o600)
     let wrote = try std.sys.Fs.write_all(fd, text)
     std.sys.Fs.close_quiet(move fd)
-    if wrote is .Err(_) || (try std.sys.Fs.rename(fresh, path)) is .Err(_) { fail Failure { message: "cannot write $path" } }
+    if wrote is .Err(_) || (try std.sys.Fs.rename(fresh, path)) is .Err(_) { fail unwritable(path) }
 }
 
 priv fn make_key(path: str) needs { std.sys.Process } fails { Failure } {
@@ -136,7 +138,11 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>) -> u8
     let end: [u8; 1] = [0]
     if first_write >= 0 { let _ = Mac.read(first_write, mut end, 1); let _ = Mac.close(first_write) }
     let code = attend(m, vm, request, payload)?.code
-    if code == 0 { save("$dir/stopped", "clean")? }
+    if code == 0 {
+        // On a full disk macOS makes no new file, but this still fits into the log.
+        std.sys.Stdio.write_out("$SAVED\n") ?? ()
+        save("$dir/stopped", "clean") ?? ()
+    }
     code
 }
 
@@ -175,6 +181,9 @@ priv fn control_dir() -> str needs { std.sys.Fs } fails { Failure } {
     std.sys.Fs.close_quiet(move fd)
     path
 }
+
+/// The last line of the log if all data is on the disk.
+const SAVED: str = "SAVED"
 
 /// What `stopped` says from a start until someone stops the workspace.
 const RUNS: str = "not stopped yet"
@@ -261,7 +270,7 @@ priv fn last_words(dir: str) -> str needs { std.sys.Fs } {
 
 /// Read only the port allocated by the Mac and the public half of the host key that
 /// goes to the guest over our private VM channel. Never use an unauthenticated key scan.
-priv fn configure(dir: str, name: str, log: str) -> bool needs { std.sys.Fs } fails { Failure } {
+priv fn configure(dir: str, name: str, log: str) -> bool needs { Mac, std.sys.Fs } fails { Failure } {
     let port: u64 = 0
     let key = ""
     for line in log.split("\n") {
@@ -324,6 +333,7 @@ priv fn give_up(move child: std.sys.IoChild, dir: str, log: str) needs { Mac, st
 
 priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { Failure } {
     if active(dir) { fail Failure { message: "$name is already running" } }
+    if if_low(dir) is .Some(text) { std.sys.Stdio.eprintln("boxcrane: $text") }
     forget_forwards(dir)
     for file in ["ssh-failed", "ssh_shared"] { std.sys.Fs.remove("$dir/$file") ?? () }
     note("$dir/stopped", RUNS)?
@@ -334,7 +344,7 @@ priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Null, stdout: .File { path: log.clone(), append: false }, stderr: .MergeStdout,
         own_group: false, reset_sigpipe: true, detached: true,
-    }) catch { std.sys.IoError { .. } => fail Failure { message: "cannot launch the VM host" } }
+    }) catch { std.sys.IoError { .. } => fail Failure { message: "cannot launch the VM host${if_full(dir)}" } }
     let ready = false
     for _ in 0..12000 {
         std.sys.Clock.sleep(std.time.millis(5))
@@ -357,7 +367,9 @@ priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys
     }
     if !ready {
         give_up(move child, dir, log)
-        fail Failure { message: "could not start $name. ${complaint(log)} See $log" }
+        // The log is empty if the disk is so full that nobody could write it.
+        let said = complaint(log)
+        fail Failure { message: "could not start $name${if said.is_empty() { if_full(dir) } else { ". $said" }}. See $log" }
     }
     if probe is .Err(err) {
         // `bx stop` takes that file away. Then this is why nobody can log in.
@@ -415,6 +427,10 @@ priv fn settle(dir: str, name: str) needs { Mac, std.sys.Fs, std.sys.Process, st
     let end = std.sys.Clock.now() + 15_000_000_000
     loop {
         if (try reserve(dir, false, READ)) is .Ok(_) { return }
+        // Only the second one says whether all is on the disk, and only for this disk.
+        let answer = run_quietly(dir, "sync; sync -f /")
+        if answer is .Some(0) { return }
+        if answer is .Some(1) { fail Failure { message: "$UNSAVED, so a copy would lack what was written last${if_full(dir)}. Stop and start $name first" } }
         let synced = try inside(dir, name, "sync")
         if synced is .Err(err) {
             if std.sys.Clock.now() > end { fail err.clone() }
@@ -514,7 +530,14 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>) -> u8
     for _ in 0..limit {
         std.sys.Clock.sleep(std.time.millis(5))
         if !active(dir) {
-            if !saved_disk("$dir/stopped")? { fail Failure { message: "unclean shutdown. See $dir/boot.log" } }
+            // A host of an older version makes only the file.
+            if !saved_disk("$dir/stopped")? && !(std.sys.Fs.read_text("$dir/boot.log") ?? "").ends_with("\n$SAVED\n") {
+                let why = last_words(dir)
+                if why.starts_with(UNSAVED) { fail Failure { message: "$name has stopped, but data is lost. ${why}See $dir/boot.log" } }
+                // The log says nothing if the disk is so full that nobody could write it.
+                let hint = if why.is_empty() { if_full(dir) } else { "" }
+                fail Failure { message: "unclean shutdown$hint. ${why}See $dir/boot.log" }
+            }
             return 0
         }
     }

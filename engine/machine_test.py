@@ -20,7 +20,7 @@ import time
 import unittest
 import urllib.request
 
-from smoke import add_dead_blocks, allocated, full_disk, read_slowly
+from smoke import add_dead_blocks, allocated, copy_disk, fill_up, full_disk, read_slowly
 
 BOX = Path(__file__).resolve().parent / "out" / "boxcrane"
 PANIC = """echo 2 >/proc/sys/vm/panic_on_oom
@@ -1560,6 +1560,47 @@ except OSError as e: print(e.strerror)"""
         self.assertLess(allocated(disk), before - (1400 << 20))
         m("start", "dev")
         self.guest("sha256sum", "-c", "sum")
+
+    def test_full_mac_disk(self):
+        """There is no older disk to go back to. So Linux stops writing before it damages a file,
+        and whoever stops or copies the workspace hears that data is missing, and why."""
+        def bx(*args):
+            p = subprocess.run([BOX, "machine", *args], capture_output=True, text=True, env=self.env, timeout=60)
+            return p.returncode, p.stderr
+
+        with full_disk("4g", "APFS", "/tmp") as disk:
+            home, self.env["HOME"] = self.env["HOME"], disk
+            image = Path(disk, "Library/Application Support/boxcrane/machines/dev/root.img")
+            image.parent.mkdir(parents=True)
+            copy_disk(BOX.with_name("ubuntu.img"), image)
+            fill_up(disk, 1500 << 20)
+            try:
+                code, said = bx("start", "dev", "--cpus", "2", "--memory", "1024")
+                self.assertEqual(code, 0, said)
+                self.assertRegex(said, r"boxcrane: This Mac has only 15\d\d MB of free disk space")
+                self.guest("sh", "-c", "seq 1 300000 >old; sha256sum old >sum; sync")
+                fill_up(disk, 100 << 20)
+                # The image holds some hundred MB that Linux does not use. Those can be filled.
+                self.guest("sh", "-c", "head -c 1200M /dev/urandom >big; sync")
+                code, said = bx("exec", "dev", "--", "sh", "-c", "echo new >old")
+                self.assertNotEqual(code, 0)
+                self.assertIn("Read-only file system", said)
+                lost = "Linux could not write everything to its disk"
+                code, said = bx("fork", "dev", "copy")
+                self.assertEqual(code, 125)
+                self.assertIn(lost + ", so a copy would lack what was written last", said)
+                code, said = bx("stop", "dev")
+                self.assertEqual(code, 125)
+                self.assertRegex(said, r"dev has stopped, but data is lost\. " + lost + r", because this Mac's disk is full: only \d+ MB are free")
+                self.assertRegex(said, r"What was written in the last [34] minutes before it ended may be missing, older files are complete")
+                self.assertIn("dev is stopped. " + lost, bx("exec", "dev", "--", "true")[1])
+                os.unlink(disk + "/ballast")
+                self.assertEqual(bx("start", "dev")[0], 0)
+                self.assertEqual(self.guest("sh", "-c", "sha256sum -c sum && echo new >new"), b"old: OK\n")
+                self.assertEqual(bx("stop", "dev"), (0, ""))
+            finally:
+                self.shutdown()
+                self.env["HOME"] = home
 
     def test_limits_for_large_projects(self):
         self.machine("start", "dev", "--cpus", "2", "--memory", "1024", "--docker")
