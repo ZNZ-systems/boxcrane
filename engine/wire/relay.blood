@@ -377,6 +377,9 @@ pub enum Step {
     Asked { slot: u64 }
     /// The guest can take the slot back: left().
     Done
+    /// The Mac: as many bytes as enter() was told have gone through the slot, and the buffers are empty. Once.
+    /// It may never come: if the stream ends before, or as long as its client does not read.
+    Settled
 }
 
 /// Owns tcp. Uses a sliding credit window of the size named at the start over
@@ -429,6 +432,39 @@ priv fn expects_more(st: Stream) -> bool {
     !st.down_eof_recv || !st.up_eof_acked || st.slot.stage == WAITING || (st.slot.mac && st.slot.stage != OUTSIDE)
 }
 
+priv fn buffers_empty(st: Stream) -> bool { st.down.len == 0 && peer_out_len(st.peer_out) == 0 }
+
+/// All of a stream but its buffers: plain numbers, which can go to another thread. Whoever has a new field
+/// for Stream has to add it here, in numbers_of() and in stream_of().
+@derive(Copy)
+pub struct Numbers {
+    tcp: i32, peer: i32, stop: i32, leaving: i32, told: bool, peer_flags: i32, slot: Slot, window: u64, chunk: u64,
+    hdr: [u8; 4], hdr_got: u64, frame_rem: u64, send_credit: u64, down_credits: u64,
+    up_eof_sent: bool, up_eof_acked: bool, down_eof_recv: bool, down_eof_acked: bool,
+}
+
+/// None while its buffers hold something. After this only one of the two may be used, the stream or what
+/// stream_of() makes of its numbers.
+pub fn numbers_of(st: Stream) -> Option<Numbers> {
+    if !buffers_empty(st) { return .None }
+    .Some(Numbers {
+        tcp: st.tcp, peer: st.peer, stop: st.stop, leaving: st.leaving, told: st.told, peer_flags: st.peer_flags, slot: st.slot, window: st.window, chunk: st.chunk,
+        hdr: st.hdr, hdr_got: st.hdr_got, frame_rem: st.frame_rem, send_credit: st.send_credit, down_credits: st.down_credits,
+        up_eof_sent: st.up_eof_sent, up_eof_acked: st.up_eof_acked, down_eof_recv: st.down_eof_recv, down_eof_acked: st.down_eof_acked,
+    })
+}
+
+pub fn stream_of(n: Numbers) -> Stream {
+    let rx = std.bytes.Bytes.with_capacity(n.chunk + 4)
+    rx.resize(n.chunk + 4, 0)
+    Stream {
+        tcp: n.tcp, peer: n.peer, stop: n.stop, leaving: n.leaving, told: n.told, peer_flags: n.peer_flags, slot: n.slot, window: n.window, chunk: n.chunk,
+        peer_out: peer_out_new(n.chunk), rx,
+        hdr: n.hdr, hdr_got: n.hdr_got, frame_rem: n.frame_rem, send_credit: n.send_credit, down_credits: n.down_credits,
+        up_eof_sent: n.up_eof_sent, up_eof_acked: n.up_eof_acked, down_eof_recv: n.down_eof_recv, down_eof_acked: n.down_eof_acked,
+    }
+}
+
 /// Runs the stream until it needs something, see Step.
 pub fn go_on(mut st: Stream) -> Step needs { std.Unsafe, Sockets, std.sys.Clock } {
     loop {
@@ -439,6 +475,10 @@ pub fn go_on(mut st: Stream) -> Step needs { std.Unsafe, Sockets, std.sys.Clock 
         if !st.slot.mac && (st.slot.stage == UNUSED || (st.slot.stage == INSIDE && all_passed(st))) { return .Done }
         if all_passed(st) && !expects_more(st) { return .Ended { drained: true } }
         if wants_slot(st) { return .Wants { long: st.slot.moved >= MANY } }
+        if st.slot.settles > 0 && st.slot.rx.on && st.slot.rx.done + st.slot.tx.done >= st.slot.settles && buffers_empty(st) {
+            st.slot.settles = 0
+            return .Settled
+        }
 
         let rings = st.slot.rx.on || st.slot.tx.on
         let wait: i32 = -1

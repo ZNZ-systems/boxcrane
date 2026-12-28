@@ -893,12 +893,14 @@ class Linux(unittest.TestCase):
         with socket.create_connection(("127.0.0.1", port), timeout=20) as s:
             echo(s, 1000)
             self.assertEqual(highest(), usual)
-            echo(s, 50_000_000)
+            echo(s, 5_000_000)
+            self.assertEqual(highest(), usual)  # too short to be worth it, see SETTLED in host/slots.blood
+            echo(s, 100_000_000)
             self.assertEqual(highest(), usual + 2)
         self.assertEqual(highest(), usual)
 
-    def test_client_without_a_thread(self):
-        """If macOS has no thread for a client, it is cut off, and later ones find their place free."""
+    def test_ports_without_new_threads(self):
+        """A long stream gets a thread of its own. If macOS has none, it stays where it is, and short ones never need one."""
         library, stop = self.home / "threads.dylib", self.home / "no-threads"
         subprocess.run(["/usr/bin/clang", "-dynamiclib", "-x", "c", "-", "-o", library], input=NO_THREADS.encode(), check=True)
         self.env = self.env | {"DYLD_INSERT_LIBRARIES": str(library), "NO_THREADS": str(stop)}
@@ -910,21 +912,25 @@ class Linux(unittest.TestCase):
                        stdout=subprocess.PIPE)
         self.assertEqual(p.stdout.readline(), b"ready\n")
 
-        def answer():
+        def echo(data):
             with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
-                try:
-                    s.sendall(b"hello")
-                    return s.recv(5)
-                except ConnectionError:
-                    return b""
+                sender = threading.Thread(target=s.sendall, args=(data,))
+                sender.start()
+                got = bytearray()
+                while len(got) < len(data):
+                    got += s.recv(1 << 20) or self.fail(f"the stream ended after {len(got)} of {len(data)} bytes")
+                sender.join()
+                self.assertTrue(got == data, "the data changed on the way")
 
-        self.assertEqual(answer(), b"hello")
+        long = os.urandom(1 << 20) * 100
+        echo(long)
         stop.touch()
         # More than there are places for clients, see WORKERS in wire/relay.blood.
         for _ in range(70):
-            self.assertIn(answer(), (b"", b"hello"))
+            echo(b"hello")
+        echo(long)
         stop.unlink()
-        self.assertEqual(answer(), b"hello")
+        echo(long)
 
     def test_failed_flush_is_no_success(self):
         """Nobody may read that something is saved if macOS could not write it to the drive."""

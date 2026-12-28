@@ -111,8 +111,8 @@ priv fn patience(slot: u64) -> u64 { if slot < 4 { wire.SPIN } else { 0 } }
 /// The price: beside such a stream 64 bytes and back take 0.18 instead of 0.14 ms, most of it in the network
 /// of macOS. With the stream held at 11 GB/s it is 0.14 again, also with this priority.
 ///
-/// It still shares its time, and whatever has a higher priority goes first. The thread must be one of our own, see
-/// relays.blood, and what it has here ends with it. If macOS refuses, all stays as it is.
+/// It still shares its time, and whatever has a higher priority goes first. What the thread has here ends with
+/// it, see go_ahead(). If macOS refuses, all stays as it is.
 priv fn step_ahead() needs { Mac } {
     // With a priority of its own, a thread also follows `nice`: under `nice -n 10` this would be 23, not 33.
     if Mac.nice_of(0, 0) != 0 { return }
@@ -130,25 +130,74 @@ priv fn own_priority() -> i32 needs { Mac } {
     (info[5] & 0xFFFF_FFFF).to_u32().to_i32()
 }
 
+/// A stream goes ahead only after so many bytes. Up to 64 MB it is no faster for it, and on a busy Mac the
+/// new thread has to wait for a CPU: downloads of 3 to 8 MB took up to 1.5 ms longer.
+const SETTLED: u64 = 33_554_432
+
+/// Runs the rest of a long stream on a thread that has stepped ahead, and waits for it. Threads of macOS's
+/// pool, like this one, may not change their priority. Blood starts the thread, because it cleans up only
+/// after its own. Each takes a megabyte while it lives, so clients do not get one from the start.
+///
+/// A closure for a thread may not touch raw memory. A block may, and dispatch_sync() runs it on the very
+/// thread that asks. Both only take numbers along. If macOS has no thread for this now, this one runs the
+/// block, with the priority that it has.
+priv fn go_ahead(numbers: wire.Numbers, slot: u64, client: i32, slots: Slots) -> bool needs { std.Unsafe, Mac, objc.BlockRuntime, wire.Sockets, std.sys.Clock, std.sys.Threads } {
+    // A block has no answer of its own. Without a pipe the answer is no, and the VM socket is not used again.
+    let ends: [i32; 2] = [-1, -1]
+    let _ = Mac.pipe(mut ends)
+    let tell = ends[1]
+    let work = Mac.once() {
+        step_ahead()
+        let drained = pass_on(wire.stream_of(numbers), .Some(slot), client, slots)
+        let _ = Mac.write(tell, [if drained { 1 } else { 0 }], 1)
+    }
+    let block = Mac.hold_block(work)
+    objc.once_block_release(move work)
+    match move std.sys.Thread.spawn(block, { move b => run_block(b) }) {
+        .Ok(t) => std.sys.Thread.join(move t),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            run_block(arg)
+        },
+    }
+    let answer: [u8; 1] = [0]
+    let _ = Mac.read(ends[0], mut answer, 1)
+    for fd in ends { if fd >= 0 { let _ = Mac.close(fd) } }
+    answer[0] == 1
+}
+
+priv fn run_block(block: u64) needs { Mac } {
+    Mac.run_here(Mac.pool(0, 0), block)
+    Mac.drop_block(block)
+}
+
 /// wire.relay(), with a slot for a stream that is worth it.
-priv fn carry(client: i32, peer: i32, size: u8, stop: i32, slots: Slots) -> bool needs { std.Unsafe, Mac, objc.BlockRuntime, wire.Sockets, std.sys.Clock } {
+priv fn carry(client: i32, peer: i32, size: u8, stop: i32, slots: Slots) -> bool needs { std.Unsafe, Mac, objc.BlockRuntime, wire.Sockets, std.sys.Clock, std.sys.Threads } {
     let .Some(stream) = wire.open(client, peer, size, stop, -1, true) else { return false }
-    let mine: Option<u64> = .None
+    pass_on(move stream, .None, client, slots)
+}
+
+/// The stream until its end, with the slot that it has.
+priv fn pass_on(move stream: wire.Stream, had: Option<u64>, client: i32, slots: Slots) -> bool needs { std.Unsafe, Mac, objc.BlockRuntime, wire.Sockets, std.sys.Clock, std.sys.Threads } {
+    let mine = had
+    let fast = false
     loop {
         let fine = match wire.go_on(mut stream) {
             .Wants(long) => {
-                if mine is .None {
-                    mine = take_free(slots, long)
-                    // Only here, since the stream asks again if the guest has said NO. After a NO it stays ahead.
-                    if long && mine is .Some(_) { step_ahead() }
-                }
+                if mine is .None { mine = take_free(slots, long) }
+                // Only in the first slots: beside 16 such relays, builds on the Mac took longer.
+                fast = long && (mine ?? FAST_SLOTS) < FAST_SLOTS
                 if mine is .Some(slot) { wire.ask(mut stream, slot) } else { wire.stay(mut stream) }
             },
             .Lent(page) => {
                 let slot = mine ?? 0
                 let at = see_slot(slots, slot, page)
                 if at > 0 { set_buffers(client, if slot < FAST_SLOTS { FAST_SEND } else { FAST_RECEIVE }, FAST_RECEIVE) }
-                wire.enter(mut stream, at, patience(slot))
+                wire.enter(mut stream, at, patience(slot), if fast { SETTLED } else { 0 })
+            },
+            .Settled => {
+                if wire.numbers_of(stream) is .Some(numbers) { return go_ahead(numbers, mine ?? 0, client, slots) }
+                true
             },
             .Ended(drained) => {
                 wire.close(mut stream)

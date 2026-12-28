@@ -23,17 +23,20 @@ priv fn pair() -> [i32; 2] needs { Test } {
     ends
 }
 
-priv fn mac_side(tcp: i32, peer: i32, slot: u64, mapped: bool) -> bool needs { std.Unsafe, Sockets, std.sys.Clock } {
-    let .Some(st) = open(tcp, peer, WIDE | RINGS, -1, -1, true) else { return false }
+/// Answers whether it ended well, and how often it was taken apart and put together again.
+priv fn mac_side(tcp: i32, peer: i32, slot: u64, mapped: bool, moves: bool) -> (bool, u64) needs { std.Unsafe, Sockets, std.sys.Clock } {
+    let .Some(st) = open(tcp, peer, WIDE | RINGS, -1, -1, true) else { return (false, 0) }
     defer close(mut st)
+    let moved: u64 = 0
     loop {
         let fine = match go_on(mut st) {
             .Wants { .. } => if slot == 0 { stay(mut st) } else { ask(mut st, 3) },
-            .Lent(page) => enter(mut st, if mapped && page == PAGE { slot } else { 0 }, SPIN),
-            .Ended(drained) => return drained,
+            .Lent(page) => enter(mut st, if mapped && page == PAGE { slot } else { 0 }, SPIN, if moves { 1_000_000 } else { 0 }),
+            .Settled => if numbers_of(st) is .Some(n) { st = stream_of(n); moved += 1; true } else { false },
+            .Ended(drained) => return (drained, moved),
             _ => false,
         }
-        if !fine { return false }
+        if !fine { return (false, moved) }
     }
 }
 
@@ -98,23 +101,25 @@ priv fn lie(slot: u64, how: Guest) needs { std.Unsafe } {
     }
 }
 
-priv struct Passed { up: u64, down: u64, mac: bool, guest: bool, used: bool }
+priv struct Passed { up: u64, down: u64, mac: bool, guest: bool, used: bool, moved: u64 }
 
-priv fn stream(up: u64, down: u64, how: Guest = .Honest, slots: bool = true, mapped: bool = true) -> Passed needs { std.Unsafe, Test, Sockets, std.sys.Clock, std.tasks.Tasks } {
+priv fn stream(up: u64, down: u64, how: Guest = .Honest, slots: bool = true, mapped: bool = true, moves: bool = false) -> Passed needs { std.Unsafe, Test, Sockets, std.sys.Clock, std.tasks.Tasks } {
     let slot = new_slot()
     let client = pair()
     let server = pair()
     let vm = pair()
-    let r = Passed { up: 0, down: 0, mac: false, guest: false, used: false }
+    let r = Passed { up: 0, down: 0, mac: false, guest: false, used: false, moved: 0 }
     scope {
-        let a = fork { mac_side(client[1], vm[0], if slots { slot } else { 0 }, mapped) }
+        let a = fork { mac_side(client[1], vm[0], if slots { slot } else { 0 }, mapped, moves) }
         let b = fork { guest_side(server[1], vm[1], slot, how) }
         let c = fork { write_out(client[0], up, 1) }
         let d = fork { write_out(server[0], down, 2) }
         let e = fork { read_in(server[0], 1) }
         let f = fork { read_in(client[0], 2) }
         let liar = fork { lie(slot, how) }
-        r.mac = a.join_ok()
+        let m = a.join_ok()
+        r.mac = m.0
+        r.moved = m.1
         put(slot + 2048, 1)
         liar.join_ok()
         // A guest that lies does not end by itself. The Mac hangs up on it.
@@ -147,6 +152,25 @@ test "each direction may end long before the other" {
         let b = stream(20_000_000, 1)
         assert b.up == 20_000_000 && b.down == 1 && b.mac && b.guest && b.used
     }
+}
+
+test "a long stream can be taken apart into numbers in the middle, once, and loses nothing" {
+    provide { Test, Sockets, std.Unsafe, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for sizes in [(30_000_001u64, 41_000_003u64), (0, 20_000_000), (20_000_000, 1)] {
+            let r = stream(sizes.0, sizes.1, .Honest, true, true, true)
+            assert r.up == sizes.0 && r.down == sizes.1
+            assert r.mac && r.guest && r.used && r.moved == 1
+        }
+        // Never for one that stays on the VM socket, or that nobody wants to move.
+        assert stream(9_000_000, 9_000_000, .Honest, true, false, true).moved == 0
+        assert stream(9_000_000, 9_000_000).moved == 0
+    }
+}
+
+test "a stream has no field that Numbers does not know" {
+    // If this fails, Stream has changed. Look after numbers_of() and stream_of() in relay.blood, then after this
+    // number: a field that they forget gets its default, and nothing says so.
+    assert std.mem.size_of<Stream>() == 528
 }
 
 test "a short stream stays on the VM socket" {
@@ -182,7 +206,7 @@ test "a client that never reads gets no slot" {
         let slot = new_slot()
         let used = false
         scope {
-            let a = fork { mac_side(client[1], vm[0], slot, true) }
+            let a = fork { mac_side(client[1], vm[0], slot, true, false) }
             let b = fork { guest_side(server[1], vm[1], slot, .Honest) }
             let c = fork { write_out(server[0], 30_000_000, 2) }
             // By then all that fits anywhere has gone out of the server.
