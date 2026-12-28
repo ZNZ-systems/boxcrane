@@ -176,18 +176,45 @@ class Workspace(unittest.TestCase):
             m("rm", "copy", "--yes")
         self.assertLess(min(waits), 15, waits)
 
+    def without_network(self):
+        """Stops dev. After that no VM on this Mac has a network."""
+        self.machine("stop", "dev")
+        for _ in range(150):
+            if not any(re.fullmatch("bridge1..", name) for _, name in socket.if_nameindex()):
+                return
+            time.sleep(.1)
+        self.skipTest("another VM on this Mac has a network")
+
+    @unittest.skipUnless(os.environ.get("TEST_NET"), "needs the internet")
+    def test_names_after_the_start(self):
+        """macOS's DNS server drops all questions in the first seconds of a new network. glibc then waits 5 s, and musl gives up."""
+        m = self.machine
+        m("start", "dev", "--cpus", "2", "--memory", "1024", "--docker")
+        self.guest("sh", "-c", "docker pull -q alpine:3.22 && docker network create own")
+        self.without_network()
+        m("start", "dev")  # leaves the address for the next start of this kind
+        web = ("wget", "-q", "-T", "20", "-O", "/dev/null", "http://example.com")
+        for who, command in {
+            "glibc": ("curl", "-sS", "-m", "20", "-o", "/dev/null", "http://example.com"),
+            "musl": ("sudo", "/opt/boxcrane/busybox", *web),
+            "musl in a container": ("docker", "run", "--rm", "alpine:3.22", *web),
+            "musl behind Docker's own DNS server": ("docker", "run", "--rm", "--network", "own", "alpine:3.22", *web),
+        }.items():
+            with self.subTest(who):
+                self.without_network()
+                m("start", "dev")
+                began = time.monotonic()
+                self.guest(*command)
+                self.assertLess(time.monotonic() - began, 4.5)
+        # Nothing of that stays.
+        self.guest("sh", "-c", "for i in $(seq 60); do ip rule | grep -q 'dport 53' || exit 0; sleep .1; done; exit 1")
+        self.assertNotIn(b"options", self.guest("cat", "/etc/resolv.conf"))
+
     @unittest.skipUnless(os.environ.get("TEST_NET"), "needs the internet")
     def test_network_follows_the_start(self):
         """The first network on the Mac takes macOS a while. The start does not wait for it, but the first command that needs it does."""
         m = self.machine
-
-        def stop_and_wait():
-            m("stop", "dev")
-            for _ in range(150):
-                if not any(re.fullmatch("bridge1..", name) for _, name in socket.if_nameindex()):
-                    return
-                time.sleep(.1)
-            self.skipTest("another VM on this Mac has a network")
+        stop_and_wait = self.without_network
 
         def seconds(call, *args, **kw):
             began = time.monotonic()
@@ -198,8 +225,14 @@ class Workspace(unittest.TestCase):
         m("start", "dev", "--cpus", "2", "--memory", "1024")
         stop_and_wait()
         m("start", "dev")  # leaves the address for the next start of this kind
-        # The DNS server of a new network begins late and drops the first questions.
-        self.assertLess(seconds(self.guest, *web, "https://example.com"), 4)
+
+        # A stop that comes before the network must not leave the disk to a VM that waits for it.
+        for _ in range(2):
+            stop_and_wait()
+            m("start", "dev")
+            m("stop", "dev")
+            self.assertLess(seconds(m, "start", "dev"), 1.5)
+
         # From the next start on, DHCP takes as long as this file says.
         self.guest("sudo", "bash", "-ec", """cd /opt/boxcrane; mv busybox busybox.real; echo 2 >/etc/dhcp-takes
             printf '#!/bin/sh\\ntest "$1" != udhcpc || sleep "$(cat /etc/dhcp-takes)"\\nexec /opt/boxcrane/busybox.real "$@"\\n' >busybox; chmod 755 busybox""")
@@ -218,17 +251,42 @@ class Workspace(unittest.TestCase):
         time.sleep(6)
         self.guest(*web, "https://1.1.1.1")
 
-        # If the gateway is not there either, programs hear so after those 5 s.
+        # If the gateway is not there either, programs hear so after those 5 s, and the user too, once.
         self.guest("sudo", "sed", "-i", r"s/ \([0-9.]*\)\.1 / \1.250 /", "/var/lib/boxcrane/address")
+
+        def said(*args):
+            return subprocess.run([BOX, "machine", *args], capture_output=True, env=self.env, timeout=30, stdin=subprocess.DEVNULL).stderr.decode()
+
+        line = "boxcrane: macOS gave no network address. Shell, exec and forward work. The network comes up by itself once an address is free.\n"
+        note = self.home / "Library/Application Support/boxcrane/machines/dev/no-network"
+        for look in (("exec", "dev", "--", "true"), ("run", "dev", "--", "sudo", "true"), ("status",)):
+            stop_and_wait()
+            began = time.monotonic()
+            self.assertEqual(said("start", "dev"), "")
+            self.assertLess(time.monotonic() - began, 1.5)
+            if look[0] == "exec":
+                self.assertIn(line, said("exec", "dev", "--", *web, "https://1.1.1.1"))
+                self.assertLess(time.monotonic() - began, 10)
+            else:
+                for _ in range(100):
+                    if note.exists():
+                        break
+                    time.sleep(.1)
+                self.assertEqual(said(*look), line.replace(": ", ": dev: ", 1) if look[0] == "status" else line)
+            self.assertEqual(said(*look), "")
+
+        # Nobody hears it any more once the network is there.
+        self.guest("sudo", "sh", "-c", "echo 6 >/etc/dhcp-takes")
         stop_and_wait()
-        self.assertLess(seconds(m, "start", "dev"), 1.5)
-        self.assertLess(seconds(self.guest, *web, "https://1.1.1.1", code=None), 9)
-        log = self.home / "Library/Application Support/boxcrane/machines/dev/boot.log"
-        for _ in range(100):  # programs hear it a moment earlier than the log
-            if "boxcrane: macOS gave no network address" in log.read_text():
-                break
-            time.sleep(.05)
-        self.assertIn("boxcrane: macOS gave no network address", log.read_text())
+        m("start", "dev")
+        for there in (True, False):
+            for _ in range(150):
+                if note.exists() == there:
+                    break
+                time.sleep(.1)
+            self.assertEqual(note.exists(), there)
+        self.assertEqual(said("exec", "dev", "--", *web, "https://1.1.1.1"), "")
+        self.guest("sudo", "sed", "-i", r"s/ \([0-9.]*\)\.1 / \1.250 /", "/var/lib/boxcrane/address")
 
         # An address that macOS does not keep for this workspace is never used.
         self.guest("sudo", "sh", "-c", r"echo 2 >/etc/dhcp-takes; sed -i 's/\.[0-9]* 255/.250 255/' /var/lib/boxcrane/address")

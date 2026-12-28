@@ -9,7 +9,7 @@
 ///   Linux keeps this address on its disk, see ubuntu/start, because it learns it last.
 /// - macOS still has the address on its list for this MAC. Then no other VM has it, whatever
 ///   program started that VM.
-/// - nothing else on the Mac uses that range, for example a VPN or the Wi-Fi.
+/// - no route of the Mac leads into that range. A VPN and the Wi-Fi have one to theirs.
 ///
 /// Otherwise Linux waits for the answer, as it does when a network is there already. That
 /// takes 5 ms.
@@ -32,7 +32,8 @@ pub fn first_on_the_mac() -> bool needs { Mac } {
 /// The addresses that Linux may use before macOS has answered. Often one, and none if in doubt.
 pub fn sure_addresses(mac: str) -> Vec<str> needs { Mac, std.sys.Fs, std.sys.Clock } {
     let list = std.sys.Fs.read_text(LEASES) ?? ""
-    [ip.clone() for ip in kept_for(mac, list, std.sys.Clock.wall().ns / 1_000_000_000) if is_free(ip)]
+    let routes = routes_of_mac()
+    [ip.clone() for ip in kept_for(mac, list, std.sys.Clock.wall().ns / 1_000_000_000) if is_free(ip, routes.view_of())]
 }
 
 /// The addresses on macOS's list that belong to `mac` and that nobody else can get now. The
@@ -70,22 +71,62 @@ priv fn short_mac(mac: str) -> str {
     std.text.join([if part.len() == 2 && part.starts_with("0") { part[1..2].clone() } else { part.clone() } for part in mac.split(":")], ":")
 }
 
-/// Whether the Mac would send packets for `ip` the same way as those for the internet. If not,
-/// some interface already claims its range. Nothing is sent here.
-priv fn is_free(ip: str) -> bool needs { Mac } {
-    let p = [std.num.parse_u64(x) ?? 0 for x in ip.split(".")]
-    if p.len() != 4 { return false }
-    way_to([p[0].to_u8(), p[1].to_u8(), p[2].to_u8(), p[3].to_u8()]) == way_to([1, 1, 1, 1])
+/// The IPv4 routes of the Mac, as it lists them itself. Empty if they do not fit.
+priv fn routes_of_mac() -> Vec<u8> needs { Mac } {
+    let table = Vec.filled<u8>(1_048_576, 0)
+    let size: [u64; 1] = [table.len()]
+    // CTL_NET, PF_ROUTE, any protocol, AF_INET, NET_RT_DUMP
+    if Mac.ask_kernel([4, 17, 0, 2, 1, 0], 6, mut table.items.slice_mut(0, table.len()), mut size, 0, 0) != 0 { return [] }
+    table.truncate(size[0])
+    table
 }
 
-/// The Mac's own address for packets to `ip`, or 0 if it has no way there.
-priv fn way_to(ip: [u8; 4]) -> u64 needs { Mac } {
-    let to: [u8; 16] = [16, 2, 0, 53, ip[0], ip[1], ip[2], ip[3], 0, 0, 0, 0, 0, 0, 0, 0]
-    let from: [u8; 16] = [0; 16]
-    let size: [u32; 1] = [16]
-    let line = Mac.socket(2, 2, 0)
-    let there = line >= 0 && Mac.connect_to(line, to, 16) == 0 && Mac.bound(line, mut from, mut size) == 0
-    let _ = Mac.close(line)
-    if !there { return 0 }
-    (from[4].to_u64() << 24) | (from[5].to_u64() << 16) | (from[6].to_u64() << 8) | from[7].to_u64()
+/// Whether none of `routes` leads to `ip`, except those to the whole internet. Then nothing else
+/// on the Mac uses the range: its Wi-Fi and a VPN have a route to theirs.
+///
+/// A route is a header of 92 bytes (rt_msghdr) and up to three addresses that matter here: where
+/// it leads to, the gateway and the mask. The header begins with the length of all that. The bits
+/// in byte 12 say which addresses follow.
+pub fn is_free(ip: str, routes: [u8]) -> bool {
+    let own = number_of(ip) ?? return false
+    let at: u64 = 0
+    while at + 92 <= routes.len() {
+        let end = at + (routes[at].to_u64() | (routes[at + 1].to_u64() << 8))
+        if end < at + 92 || end > routes.len() { return false }
+        let place = at + 92
+        let to: u64 = 0
+        let mask: u64 = 0xFFFF_FFFF // a route to a single host has none
+        for (bit, kind) in [(1u8, "to"), (2u8, "gateway"), (4u8, "mask")] {
+            if routes[at + 12] & bit == 0 { continue }
+            if place >= end { return false }
+            let size = routes[place].to_u64()
+            let address = part_of(routes, place, std.num.min(place + size, end))
+            if kind == "to" { to = address }
+            if kind == "mask" { mask = address }
+            place += std.num.max((size + 3) / 4 * 4, 4)
+        }
+        // Some VPNs write the way to the internet as two routes, to one half of it each.
+        if mask > 0x8000_0000 && own & mask == to & mask { return false }
+        at = end
+    }
+    at > 0 && at == routes.len()
+}
+
+/// The IPv4 address in the sockaddr at `at`. macOS leaves out zeros at the end of a mask.
+priv fn part_of(routes: [u8], at: u64, end: u64) -> u64 {
+    let n: u64 = 0
+    for i in at + 4..at + 8 { n = (n << 8) | (if i < end { routes[i].to_u64() } else { 0 }) }
+    n
+}
+
+priv fn number_of(ip: str) -> Option<u64> {
+    let parts = ip.split(".")
+    if parts.len() != 4 { return .None }
+    let n: u64 = 0
+    for part in parts {
+        let p = std.num.parse_u64(part) ?? 256
+        if p > 255 { return .None }
+        n = (n << 8) | p
+    }
+    .Some(n)
 }

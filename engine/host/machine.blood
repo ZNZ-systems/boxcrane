@@ -329,10 +329,35 @@ priv fn give_up(move child: std.sys.IoChild, dir: str, log: str) needs { Mac, st
     }
 }
 
+/// How ubuntu/start says that the workspace has no network.
+const NO_ADDRESS: str = "no network address"
+
+/// What to tell the user about a `line` of ubuntu/start.
+priv fn advice_on(line: str) -> str needs { Mac } {
+    // Then the network cannot come up by itself, as the guest believes.
+    let advice = if line.contains(NO_ADDRESS) { no_interface_left() } else { Option<str>.None }
+    if advice is .Some(text) { "boxcrane: $text Shell, exec and forward work." } else { line.clone() }
+}
+
+/// `bx start` does not wait for macOS if Linux knows its address already. If it turns out later that
+/// there is no network, the next command of the user says so, see tell_network().
+priv fn note_network(dir: str, said: str) needs { Mac, std.sys.Fs } {
+    for line in said.split("\n") {
+        if line.starts_with("boxcrane: ") && line.contains(NO_ADDRESS) { note("$dir/no-network", advice_on(line)) ?? () }
+    }
+}
+
+/// Says once that the workspace has no network. `bx exec` mostly does it itself, see src/direct.blood.
+priv fn tell_network(dir: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.sys.Fs.read_text("$dir/no-network") ?? ""
+    // Of several commands at once, only one can remove it.
+    if !text.is_empty() && (try std.sys.Fs.remove("$dir/no-network")) is .Ok(_) { std.sys.Stdio.eprintln(text) }
+}
+
 priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { Failure } {
     if active(dir) { fail Failure { message: "$name is already running" } }
     forget_forwards(dir)
-    for file in ["ssh-failed", "ssh_shared"] { std.sys.Fs.remove("$dir/$file") ?? () }
+    for file in ["ssh-failed", "ssh_shared", "no-network"] { std.sys.Fs.remove("$dir/$file") ?? () }
     note("$dir/stopped", RUNS)?
     let log = "$dir/start-${std.sys.Process.pid()}.log"
     let cmd = std.sys.command(std.sys.Process.self_path() ?? "")
@@ -394,9 +419,8 @@ priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys
     }
     for line in (std.sys.Fs.read_text("$dir/boot.log") ?? "").split("\n") {
         if !line.starts_with("boxcrane: ") { continue }
-        // Then the network cannot come up by itself, as the guest believes.
-        let advice = if line.contains("no network address") { no_interface_left() } else { Option<str>.None }
-        std.sys.Stdio.eprintln(if advice is .Some(text) { "boxcrane: $text Shell, exec and forward work." } else { line.clone() })
+        std.sys.Stdio.eprintln(advice_on(line))
+        if line.contains(NO_ADDRESS) { std.sys.Fs.remove("$dir/no-network") ?? () }
     }
     std.sys.Stdio.write_out("$name is ready.\n") ?? ()
 }
@@ -475,7 +499,7 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>) -> u8
     if args[1] == "rm" {
         if args.len() != 4 || args[3] != "--yes" { fail Failure { message: "use boxcrane machine rm $name --yes to delete $name and its disk" } }
         let code = manage(root, args.slice(1, args.len()))?
-        for file in ["identity", "identity.pub", "known_hosts", "ssh_config", "ssh_shared", "boot.log", "settings.json", "pending", "stopped", "host", "host.pub", "forward.sock", "ssh-failed"] {
+        for file in ["identity", "identity.pub", "known_hosts", "ssh_config", "ssh_shared", "boot.log", "settings.json", "pending", "stopped", "host", "host.pub", "forward.sock", "ssh-failed", "no-network"] {
             std.sys.Fs.remove("$dir/$file") ?? ()
         }
         forget_forwards(dir)
@@ -497,9 +521,14 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>) -> u8
         return 0
     }
     if !live { fail Failure { message: "$name is stopped. ${last_words(dir)}Run boxcrane machine start $name" } }
+    if args[1] != "config" && args[1] != "stop" { tell_network(dir) }
     if args[1] == "forward" && args.len() == 4 { forward_ports(dir, name, args[3])? }
     if args[1] == "exec" || args[1] == "run" {
-        if run_direct(dir, name, command_line(args)?) is .Some(code) { return code }
+        if run_direct(dir, name, command_line(args)?) is .Some(code) {
+            // That may have been the first one to need the network.
+            if code != 0 { tell_network(dir) }
+            return code
+        }
         // If this fails, the call itself will say why.
         let _ = share_ssh(dir, name, "5")?
         return ssh_exec(dir, name, args)?
