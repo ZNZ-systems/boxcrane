@@ -194,6 +194,9 @@ class Linux(unittest.TestCase):
         project = self.home / "project"
         project.mkdir()
         self.assertEqual(self.engine("--share", project), "vz")
+        p = subprocess.run([BOX, "vm", "--share", project, "--", "true"], env={**self.env, "BOXCRANE_VM": "hv"}, capture_output=True, text=True, timeout=10)
+        self.assertEqual((p.returncode, p.stdout), (125, ""))
+        self.assertRegex(p.stderr, "^engine: BOXCRANE_VM=hv .* --share, or unset BOXCRANE_VM\n$")
         for command in (("vm", "--", "true"), ("machine", "start", "dev")):
             p = subprocess.run([BOX, *command], env={**self.env, "BOXCRANE_VM": "apple", "BOXCRANE_NO_AUTO_INIT": "1"}, capture_output=True, text=True, timeout=10)
             self.assertEqual((p.returncode, p.stdout), (125, ""))
@@ -340,6 +343,7 @@ class Linux(unittest.TestCase):
         self.assertTrue(timer.finished.is_set())
 
     def test_read_only(self):
+        self.env.pop("BOXCRANE_VM", None)  # with hv, a shared folder is an error
         project = self.home / "two words"
         project.mkdir()
         (project / "message").write_text("Mac")

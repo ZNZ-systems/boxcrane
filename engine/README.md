@@ -76,12 +76,12 @@ On an M6 running macOS 27.2 with Boxcrane's 16 KB-page Linux 6.18.71 kernel (`en
 | | Usually | With `BOXCRANE_VM=hv` |
 |---|---|---|
 | macOS 27 and later | our own | our own |
-| macOS 15 and 26 | Apple's Virtualization.framework, because ours was never tested there | our own. On macOS 15 only without a network, which macOS gives there to root alone |
-| `--share`, on any macOS | Apple's, a folder needs its virtio-fs | Apple's |
+| macOS 15 and 26 | Apple's Virtualization.framework, because ours was never tested there | our own. On macOS 15 only without a network, which macOS gives there to root alone. Otherwise an error |
+| `--share`, on any macOS | Apple's, a folder needs its virtio-fs | an error |
 
 If our own VM does not get as far as the first process in Linux, or macOS refuses it a network by then, Apple's framework starts the VM with the same disk. No command has run by then, and the first VM is gone and has closed the disk. Later failures are never tried again, because the command may have run. After such a fallback a line in `boot.log` says why, for `boxcrane vm` in `~/Library/Application Support/boxcrane/vms/engine.log`. If it took more than a second, the command says so too.
 
-`BOXCRANE_VM=vz` always takes Apple's framework. `BOXCRANE_VM=hv` takes our own wherever it can do the job, and fails if that does not start. Use them to find out whether a problem comes from one of the two. Any other value is an error. A workspace does not remember it, and `bx --host` does not pass it on.
+`BOXCRANE_VM=vz` always takes Apple's framework. `BOXCRANE_VM=hv` takes our own, and fails if that cannot do the job or does not start. Use them to find out whether a problem comes from one of the two. Any other value is an error. A workspace does not remember it, and `bx --host` does not pass it on.
 
 Two things differ between the two. If you pause `boxcrane-vm`, for example with Ctrl-Z or `kill -STOP`, Linux stands still too when our own program runs it. Apple's VM is another process and goes on. And if a signal from outside ends an interactive `boxcrane vm` that is still starting, ours mostly ends with code 125, and Apple's by that signal. At the prompt, both put your terminal back and end with 125.
 
