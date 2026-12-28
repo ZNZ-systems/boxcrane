@@ -33,6 +33,16 @@ pub shareable service Stage {
 }
 
 const MADV_FREE: i32 = 5
+/// The smallest block that Linux gives back, see REPORTING in engine/host/memory.blood.
+const CRUMB: u64 = 65536
+/// RAM starts in parts of this size, or in 512 parts if it is larger than 4 GiB. Each costs
+/// about a microsecond.
+const PART: u64 = 8_388_608
+// macOS joins neighbours into one piece unless their tags differ (VM_MAKE_TAG(240) to 243).
+const EVEN_PART: i32 = -268_435_456
+const ODD_PART: i32 = -251_658_240
+const EVEN_CRUMB: i32 = -234_881_024
+const ODD_CRUMB: i32 = -218_103_808
 const ACQUIRE: i32 = 2
 const RELEASE: i32 = 3
 /// Of macOS on Apple silicon, and of what the framework maps.
@@ -58,7 +68,24 @@ pub fn Ram.reserve(base: u64, size: u64) -> Option<Ram> needs { Memory } {
     // PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE.
     let at = Memory.map(0, size, 3, 0x1002, -1, 0)
     if at == std.u64.MAX || base > std.u64.MAX - size { return .None }
-    .Some(Ram { at, base, size })
+    let r = Ram { at, base, size }
+    // If this fails, all of it is one part, which works too.
+    cut(r, at, size, r.part()) { from, n, odd => let _ = Memory.map(from, n, 3, 0x1012, if odd { ODD_PART } else { EVEN_PART }, 0) }
+    .Some(r)
+}
+
+/// How large the parts are in which macOS has the RAM. The hypervisor wants one call for each.
+pub fn Ram.part(r: Ram) -> u64 { std.num.max(PART, (r.size + 512 * PART - 1) / (512 * PART) * PART) }
+
+/// Cuts our addresses into pieces of `step`, counted from the start of the RAM.
+priv fn cut(r: Ram, at: u64, n: u64, step: u64, f: (u64, u64, bool) -> ()) {
+    let from = at
+    while from < at + n {
+        let i = (from - r.at) / step
+        let to = std.num.min(at + n, r.at + (i + 1) * step)
+        f(from, to - from, i % 2 == 1)
+        from = to
+    }
 }
 
 /// Where `n` bytes of the guest are for us.
@@ -140,19 +167,26 @@ pub fn Ram.give_back(r: Ram, p: Piece) -> bool needs { Memory, Stage } {
     // The hypervisor holds on to the memory that it was given, so it has to let go first.
     Stage.clear(at, n)
     disown(from, n)
-    // PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED. If macOS cannot do that,
-    // the old pages are still there, and the guest gets them back.
-    let _ = Memory.map(from, n, 3, 0x1012, -1, 0)
-    Stage.set(from, at, n)
+    let whole = true
+    cut(r, from, n, CRUMB) { from, n, odd =>
+        // PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED. If macOS cannot do that,
+        // the old pages are still there, and the guest gets them back.
+        let _ = Memory.map(from, n, 3, 0x1012, if odd { ODD_CRUMB } else { EVEN_CRUMB }, 0)
+        if !Stage.set(from, r.base + (from - r.at), n) { whole = false }
+    }
+    whole
 }
 
 /// Tells macOS that it may take these pages whenever it needs memory, and that nobody needs
 /// what is in them.
 ///
-/// Replacing them is not enough. macOS keeps the old pages until all that was mapped together
-/// with them is replaced too, which can be gigabytes. Meanwhile it counts them nowhere, but
-/// would have to compress them. This spares it that, and no more: old pages still add up, so
-/// a VM can hold more memory than it has RAM.
+/// Replacing them is not enough. macOS frees the old pages only once all that was mapped in one
+/// piece with them is replaced too. Meanwhile it counts them nowhere, but would have to
+/// compress them. This spares it that.
+///
+/// The pieces are small, so that most pages are free at once. A piece that Linux has given back
+/// before is replaced as a whole, so old pages do not add up: at most those are left that the
+/// RAM had at the start.
 ///
 /// One page at a time: for more, XNU leaves out pages that only the guest has written to.
 priv fn disown(at: u64, n: u64) needs { Memory } {
