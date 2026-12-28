@@ -120,6 +120,7 @@ pub shareable extern service Mac {
     fn stat(path: std.ffi.CStr, @ptr mut result: [u64]) -> i32 = "stat";
     fn volume(path: std.ffi.CStr, @ptr mut result: [u64]) -> i32 = "statfs";
     fn lock(fd: i32, flags: i32) -> i32 = "flock";
+    fn place(which: i32, @ptr mut path: [u8], n: u64) -> u64 = "confstr";
     fn open(path: std.ffi.CStr, flags: i32) -> i32 = "open";
     fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
     fn submit(q: Obj, b: objc.OnceBlock<fn() -> ()>) = "dispatch_async";
@@ -186,6 +187,8 @@ pub struct Machine {
     pub own: Option<Own> = .None
     /// Where to note that Apple's framework had to do it. Empty: with the other messages.
     pub log: str = ""
+    /// For the network interface of Apple's framework. One of ours has its own.
+    pub gate: hv.net.Gate = hv.net.Gate { fd: -1 }
 }
 
 const PORT: u32 = 1024
@@ -211,7 +214,7 @@ pub struct Booting {
 
 const UNFIT: str = "invalid VM configuration, check RAM, CPU count and boot files"
 
-pub fn power_on(m: Machine) -> Booting needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
+pub fn power_on(m: Machine) -> Booting needs { Mac, objc.BlockRuntime, std.sys.Stdio, hv.net.Vmnet } fails { Failure } {
     // Keep detached workspaces at interactive priority so macOS does not demote vCPUs.
     let _ = Mac.set_qos(0x21, 0)
     let _ = Mac.begin_activity(Mac.proc_info(Mac.c_proc_info()), 0x0000_00FF_00EF_FFFF, ns("boxcrane vm"))
@@ -222,7 +225,7 @@ pub fn power_on(m: Machine) -> Booting needs { Mac, objc.BlockRuntime, std.sys.S
     Booting { vm: .Own(own), console: own.console, memory: own.memory }
 }
 
-priv fn power_on_apple(m: Machine) -> Booting needs { Mac, objc.BlockRuntime, std.sys.Stdio } fails { Failure } {
+priv fn power_on_apple(m: Machine) -> Booting needs { Mac, objc.BlockRuntime, std.sys.Stdio, hv.net.Vmnet } fails { Failure } {
     let loader = Mac.loader(Mac.alloc(Mac.c_loader()), Mac.url(Mac.c_url(), ns(m.kernel)))
     Mac.set_ramdisk(loader, Mac.url(Mac.c_url(), ns(m.ramdisk)))
     Mac.set_command_line(loader, ns(arguments("hvc0")))
@@ -269,6 +272,8 @@ priv fn power_on_apple(m: Machine) -> Booting needs { Mac, objc.BlockRuntime, st
     let queue = Mac.queue(c"boxcrane.vm", .Some(Mac.queue_attr_qos(.None, 0x21, 0)))
     let vm = Mac.vm(Mac.alloc(Mac.c_vm()), config, queue)
     let console = ends[1]
+    // Until await_linux() returns. Apple's framework never says when its interface is there.
+    if m.network { let _ = m.gate.arrive() }
     let go = Mac.once() { start_on_queue(vm, console) }
     Mac.sync(queue, go)
     objc.once_block_release(move go)
@@ -281,12 +286,17 @@ const BIRTH: u64 = 50
 /// After this, in nanoseconds, the user has noticed that something took longer.
 const NOTICED: u64 = 1_000_000_000
 
-/// Waits until Linux is up, and answers its VM, its console and its memory.
-///
+/// Waits until Linux is up, and answers its VM, its console and its memory. By then the network
+/// interface of Apple's framework is there, so others may leave again.
+priv fn await_linux(b: Booting, m: Machine) -> (Vm, i32, Memory) needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { Failure } {
+    defer m.gate.done()
+    hear_linux(b, m)?
+}
+
 /// If one of ours does not get as far as BORN, or macOS refuses it a network by then, Apple's
 /// framework starts the VM. Until then no command has run, and ours has let go of the disk. From
 /// then on something may have run, so never do it again.
-priv fn await_linux(b: Booting, m: Machine) -> (Vm, i32, Memory) needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { Failure } {
+priv fn hear_linux(b: Booting, m: Machine) -> (Vm, i32, Memory) needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { Failure } {
     let vm = b.vm
     let console = b.console
     let memory = b.memory
@@ -357,21 +367,24 @@ priv fn speaks(console: i32, steps: u64) -> Option<str> needs { Mac } {
     .None
 }
 
-/// Nobody has to know, but whoever wonders can find it. If it took long, say so: it will do that
-/// every time. `bx start` shows lines that begin with "boxcrane: ".
+/// Nobody has to know, but whoever wonders can find it. Without a file, with the other messages.
+pub fn note_down(log: str, what: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    if log.is_empty() { std.sys.Stdio.eprintln("boxcrane-vm: $what") } else { std.sys.write_text(log, "${std.time.format_rfc3339(std.sys.Clock.wall())} boxcrane-vm: $what\n") ?? () }
+}
+
+/// If it took long, say so: it will do that every time. `bx start` shows lines that begin with "boxcrane: ".
 priv fn note_apple(m: Machine, why: str, slow: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    let line = "boxcrane-vm: Apple's framework runs this VM, because our own could not: $why"
-    if m.log.is_empty() { std.sys.Stdio.eprintln(line) } else { std.sys.write_text(m.log, "${std.time.format_rfc3339(std.sys.Clock.wall())} $line\n") ?? () }
+    note_down(m.log, "Apple's framework runs this VM, because our own could not: $why")
     if slow { std.sys.Stdio.eprintln("boxcrane: Boxcrane's own VM did not start ($why), so Apple's framework runs this one. BOXCRANE_VM=vz saves that wait.") }
 }
 
 /// Waits until Linux is up, and calls it.
-pub fn call(b: Booting, m: Machine) -> Line needs { std.Unsafe, wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+pub fn call(b: Booting, m: Machine) -> Line needs { std.Unsafe, wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { Failure } {
     let (vm, console, memory) = await_linux(b, m)?
     try { dial(vm, console, memory, b.door, m)? } catch { Failure { message, .. } => fail Failure { message, early: m.network && vm is .Apple { .. } } }
 }
 
-priv fn dial(vm: Vm, console: i32, memory: Memory, door: i32, m: Machine) -> Line needs { std.Unsafe, wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+priv fn dial(vm: Vm, console: i32, memory: Memory, door: i32, m: Machine) -> Line needs { std.Unsafe, wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { Failure } {
     let fd = connect_port(vm, PORT) catch { Failure { message, .. } => fail Failure { message: reason(vm, console) ?? message } }
     let credit = connect_port(vm, wire.CREDIT) ?? -1
     let slots = open_slots(memory, m.memory)
@@ -379,7 +392,8 @@ priv fn dial(vm: Vm, console: i32, memory: Memory, door: i32, m: Machine) -> Lin
     if door >= 0 { publish(vm, door, wire.PLAIN, slots)? } else if m.publish > 0 { publish(vm, listen_early(m.publish)?, wire.WIDE, slots)? }
     if m.ssh { serve_forwards(vm, std.path.parent(m.disk) ?? "", slots) }
     if vm is .Own(own) && own.network {
-        let waiter = Mac.once() { own.explain_refusal() }
+        let ssh = m.ssh
+        let waiter = Mac.once() { own.explain_refusal(!ssh) }
         Mac.submit(Mac.queue(c"boxcrane.refusal", .None), waiter)
         objc.once_block_release(move waiter)
     }
@@ -440,12 +454,14 @@ pub fn linger() needs { Mac } {
 
 /// Gives up the locks of a workspace, and then cuts off all clients. In this order, because a
 /// client that hears of the end may start the workspace again at once.
-pub fn let_go(workspace: bool) needs { Mac, std.sys.Process } {
+///
+/// `keep` stays locked: our network interface may just be going, see hv.net.Gate.
+pub fn let_go(workspace: bool, keep: i32) needs { Mac, std.sys.Process } {
     // PROC_PIDLISTFDS: the number of each open descriptor, and what it is.
     let open = Vec.filled<u64>(10240, 0)
     let size = Mac.process_info(std.sys.Process.pid().to_i32(), 1, 0, mut open.items.slice_mut(0, 10240), 81920)
     let fds = [(open[i] & 0xFFFF_FFFF).to_i32() for i in 0..std.num.max(size, 0).to_u64() / 8 if (open[i] & 0xFFFF_FFFF) > 2]
-    if workspace { for fd in fds { let _ = Mac.lock(fd, LET_GO) } }
+    if workspace { for fd in fds { if fd != keep { let _ = Mac.lock(fd, LET_GO) } } }
     for fd in fds {
         // A listener cannot be shut down, only closed. That also ends its queue,
         // where the first login of a start waits.

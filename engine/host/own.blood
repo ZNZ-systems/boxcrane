@@ -32,6 +32,8 @@ pub struct Own {
     priv young: i32
     priv make_young: i32
     pub network: bool
+    /// Of its network interface. Whoever gives up all locks must not give up this one.
+    priv gate: hv.net.Gate
     /// Rather fail than let Apple's framework do it.
     pub only: bool
 }
@@ -56,7 +58,7 @@ const TESTED: u64 = 27
 /// for a network interface, longer than Linux to start.
 ///
 /// BOXCRANE_VM=vz always takes Apple's, and hv never falls back to it.
-pub fn choose(args: Vec<str>) -> Option<Own> needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio } fails { Failure } {
+pub fn choose(args: Vec<str>) -> Option<Own> needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Fs } fails { Failure } {
     let wish = std.sys.Env.var("BOXCRANE_VM") ?? ""
     let .Some(network) = suits(args, wish, macos(), hv.net.offered())? else { return .None }
     // With a terminal, a signal has to put that back before it ends this process.
@@ -74,21 +76,28 @@ pub fn choose(args: Vec<str>) -> Option<Own> needs { Mac, hv.Own, objc.BlockRunt
 priv fn suits(args: Vec<str>, wish: str, macos: u64, networks: bool) -> Option<bool> fails { Failure } {
     // The process that `start` makes asks again. But whoever typed that should hear of a mistake.
     if args.is_empty() || args[0] == "--machine" && (args.len() < 2 || args[1] != "start") { return .None }
-    let network = args[0] == "--serve" || args[0] == "--provision"
-    let share = false
-    if args[0] == "--vm" {
-        for i in 1..args.len() {
-            if args[i] == "--" { break }
-            if i == 1 && (args[i] == "list" || args[i] == "rm" || args[i] == "clone") { return .None }
-            if args[i] == "--share" { share = true }
-            if args[i] == "--net" { network = true }
-        }
-    }
+    if args[0] == "--vm" && args.len() > 1 && (args[1] == "list" || args[1] == "rm" || args[1] == "clone") { return .None }
+    let network = wants_network(args)
+    let share = args[0] == "--vm" && has_option(args, "--share")
     if !wish.is_empty() && wish != "vz" && wish != "hv" {
         fail Failure { message: "BOXCRANE_VM is \"$wish\". Use vz for VMs of Apple's Virtualization.framework, or hv for Boxcrane's own" }
     }
     if args[0] == "--machine" || share || wish == "vz" || wish.is_empty() && macos < TESTED || network && !networks { return .None }
     .Some(network)
+}
+
+/// Whether the VM that these arguments ask for has a network, in either kind of VM.
+pub fn wants_network(args: Vec<str>) -> bool {
+    !args.is_empty() && (args[0] == "--serve" || args[0] == "--provision" || args[0] == "--vm" && has_option(args, "--net"))
+}
+
+/// Not behind "--": that belongs to the command in the VM.
+priv fn has_option(args: Vec<str>, option: str) -> bool {
+    for a in args {
+        if a == "--" { return false }
+        if a == option { return true }
+    }
+    false
 }
 
 /// 27 for macOS 27.2.1, and 0 if it does not say.
@@ -113,7 +122,7 @@ pub fn ram() -> u64 needs { Mac } {
 
 /// Everything that has to be there before the order comes. None if this process has no
 /// descriptors left.
-priv fn begin(network: bool, only: bool, watched: bool, workspace: bool) -> Option<Own> needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio } {
+priv fn begin(network: bool, only: bool, watched: bool, workspace: bool) -> Option<Own> needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.sys.Fs } {
     // This also allows more descriptors than macOS usually does.
     // Clients are cut off once the reason is written down, see leave(). So the VM must not do it.
     let .Some(door) = hv.vsock.Door.open(false) else { return .None }
@@ -144,7 +153,8 @@ priv fn begin(network: bool, only: bool, watched: bool, workspace: bool) -> Opti
     let (ram, tell_ram) = (ends[24], ends[25])
     for fd in [console, turn, refused] { if !set_nonblock(fd) { return .None } }
     let _ = Mac.write(give_turn, [0], 1)
-    let own = Own { leash, console, door, memory: .Own { ram, back: tell_ram }, ending, over, gone, told, tell, turn, mine, make_mine, refused, settled, young, make_young, network, only }
+    let gate = open_gate(network)
+    let own = Own { leash, console, door, memory: .Own { ram, back: tell_ram }, ending, over, gone, told, tell, turn, mine, make_mine, refused, settled, young, make_young, network, gate, only }
     if watched && !workspace {
         // For this thread and all that come after it. The only way that never loses one.
         let set = signals_to_catch()
@@ -158,20 +168,20 @@ priv fn begin(network: bool, only: bool, watched: bool, workspace: bool) -> Opti
         Mac.submit(Mac.queue(c"boxcrane.end", .None), watcher)
         objc.once_block_release(move watcher)
     }
-    let work = Mac.once() { live(orders, print, door, network, last_word, is_over, is_gone, refuse, armed, settle, tell_ram) }
+    let work = Mac.once() { live(orders, print, door, network, gate, last_word, is_over, is_gone, refuse, armed, settle, tell_ram) }
     Mac.submit(Mac.queue(c"boxcrane.own", .Some(Mac.queue_attr_qos(.None, 0x21, 0))), work)
     objc.once_block_release(move work)
     .Some(own)
 }
 
 /// The whole life of the VM.
-priv fn live(orders: i32, print: i32, door: hv.vsock.Door, network: bool, tell: i32, is_over: i32, is_gone: i32, refuse: i32, armed: i32, settle: i32, tell_ram: i32) needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio } {
+priv fn live(orders: i32, print: i32, door: hv.vsock.Door, network: bool, gate: hv.net.Gate, tell: i32, is_over: i32, is_gone: i32, refuse: i32, armed: i32, settle: i32, tell_ram: i32) needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio } {
     let cable: Option<hv.net.Cable> = .None
     if network {
         // From here on a signal must not end this process on the spot, see leave().
         let word: [u8; 1] = [0]
         let _ = Mac.read(armed, mut word, 1)
-        cable = hv.net.Cable.plug(refuse, settle)
+        cable = hv.net.Cable.plug(refuse, settle, gate)
         // Then macOS will never answer, and nobody may wait for that, see leave().
         if cable is .None { let _ = Mac.write(settle, "!", 1) }
     }
@@ -259,7 +269,7 @@ pub fn Own.hears(o: Own, steps: u64) -> Option<str> needs { Mac } {
     for _ in 0..steps {
         let fds: [u64; 2] = [watch(o.console), watch(o.refused)]
         if Mac.poll(mut fds, 2, 100) <= 0 { continue }
-        if fds[1] >> 48 != 0 && o.refusal() is .Some(why) { return .Some(why) }
+        if fds[1] >> 48 != 0 && o.word() is .Refused(why) { return .Some(why) }
         if fds[0] >> 48 != 0 { return .Some("") }
     }
     .None
@@ -267,22 +277,42 @@ pub fn Own.hears(o: Own, steps: u64) -> Option<str> needs { Mac } {
 
 pub const REFUSED: str = "macOS gave no network interface"
 
-/// Why macOS gives no network interface, if it has said so. Says it once.
-priv fn Own.refusal(o: Own) -> Option<str> needs { Mac } {
+/// What macOS has said about the network interface, or why there is none. Says it once.
+priv enum Word { Nothing, Second, Refused(str) }
+
+priv fn Own.word(o: Own) -> Word needs { Mac } {
     let bytes = Vec.filled<u8>(64, 0)
     let n = Mac.read(o.refused, mut bytes.items.slice_mut(0, 64), 64)
-    if n <= 0 { return .None }
-    .Some("$REFUSED (${std.text.from_utf8_lossy(bytes.view_of()[0..n.to_u64()])})")
+    read_word(std.text.from_utf8_lossy(bytes.view_of()[0..std.num.max(n, 0).to_u64()]))
+}
+
+/// If both have come, only the reason matters.
+priv fn read_word(text: str) -> Word {
+    let why: view str = if text.starts_with(hv.net.SECOND) { text[hv.net.SECOND.len()..text.len()] } else { text }
+    if !why.is_empty() { .Refused("$REFUSED ($why)") } else if text.is_empty() { .Nothing } else { .Second }
 }
 
 /// macOS may refuse the network when Linux already runs. Then nobody starts the VM again. What
 /// needs no network works, and whoever wonders about the rest finds the reason.
-pub fn Own.explain_refusal(o: Own) needs { Mac, std.sys.Stdio } {
-    let fds: [u64; 1] = [watch(o.refused)]
-    while Mac.poll(mut fds, 1, -1) <= 0 {}
-    let .Some(why) = o.refusal() else { return }
-    std.sys.Stdio.eprintln("boxcrane: $why. This VM stays without a network. BOXCRANE_VM=vz starts it on Apple's framework.")
+///
+/// quiet: the messages of this process are for a user who only wants to see their command.
+pub fn Own.explain_refusal(o: Own, quiet: bool) needs { Mac, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    loop {
+        let fds: [u64; 1] = [watch(o.refused)]
+        while Mac.poll(mut fds, 1, -1) <= 0 {}
+        match o.word() {
+            .Nothing => return,
+            .Second => note_down(if quiet { engine_log(std.sys.Env.var("HOME") ?? "") } else { "" }, "macOS did not make the network interface of this VM in 0.5 s, so it was asked for a second one. The first may be lost until no VM on this Mac has had a network for a minute."),
+            .Refused(why) => {
+                std.sys.Stdio.eprintln("boxcrane: $why. This VM stays without a network. BOXCRANE_VM=vz starts it on Apple's framework.")
+                return
+            },
+        }
+    }
 }
+
+/// What nobody has to know about `boxcrane vm`.
+pub fn engine_log(home: str) -> str { "$home/Library/Application Support/boxcrane/vms/engine.log" }
 
 /// Apple's framework begins with this VM now. For a while macOS may still be making its
 /// network interface, see leave().
@@ -356,12 +386,12 @@ priv fn signals_to_catch() -> u32 needs { Mac } {
 ///
 /// In a session with a terminal, the main thread has the turn: it puts the terminal back and
 /// then ends this process as after any failure.
-priv fn end_by_signal(own: Own, set: u32) needs { Mac, std.sys.Clock, std.sys.Process, std.sys.ProcSys } {
+priv fn end_by_signal(own: Own, set: u32) needs { Mac, std.sys.Clock, std.sys.Process, std.sys.ProcSys, hv.net.Vmnet, std.sys.Fs } {
     let which: [i32; 1] = [0]
     if set == 0 || Mac.wait_signal([set], mut which) != 0 { return }
     let _ = Mac.write(own.tell, [0], 1)
     if !own.takes_turn() { return }
-    leave(.Some(own), own.apple_is_young(), false)
+    leave(.Some(own), own.apple_is_young(), false, own.network)
     let _ = Mac.hold_signals(2, [set], 0)
     let _ = std.sys.ProcSys.kill(std.sys.Process.pid().to_i32(), which[0])
 }
@@ -372,7 +402,7 @@ priv fn is_young(since: u64) -> bool needs { std.sys.Clock } { std.sys.Clock.now
 /// perhaps to a VM of Apple's that is still starting and has been there since `born`. It also
 /// starts other programs, for which nothing may be held back. Whoever waits for `arm` may go on
 /// once the signal is caught.
-pub fn end_workspace(own: Option<Own>, arm: i32, born: u64) needs { Mac, std.sys.Clock, std.sys.Process, std.sys.Signals } {
+pub fn end_workspace(own: Option<Own>, arm: i32, born: u64) needs { Mac, std.sys.Clock, std.sys.Process, std.sys.Signals, hv.net.Vmnet, std.sys.Fs } {
     let watcher = try std.sys.Signals.open([std.sys.Signal.Term])
     if arm >= 0 { let _ = Mac.write(arm, [0], 1) }
     let .Ok(signals) = move watcher else { return }
@@ -385,14 +415,15 @@ pub fn end_workspace(own: Option<Own>, arm: i32, born: u64) needs { Mac, std.sys
             let _ = Mac.write(o.tell, [0], 1)
             young = o.apple_is_young()
         }
-        leave(own, young, true)
+        leave(own, young, true, true)
         std.sys.Process.exit(125)
     }
     std.sys.Signals.close(move signals) ?? ()
 }
 
-/// In milliseconds. Cable.unplug() waits 20 s for macOS at most.
-const BACK_LIMIT: i32 = 22000
+/// In milliseconds. Cable.unplug() takes 22 s at most: 7 until macOS has answered, 5 for others who
+/// arrive, and 5 for each of two interfaces that go back.
+const BACK_LIMIT: i32 = 25000
 
 /// The last thing that this process does. Whatever it has to say is said by now.
 ///
@@ -403,9 +434,11 @@ const BACK_LIMIT: i32 = 22000
 /// about 250 of them no VM gets a network. So ours waits until it is there. Then it goes with
 /// this process too. Only a workspace gives it back itself, as nobody waits for that. Apple's
 /// framework does all this by itself, if it still runs when the interface is there: see linger().
+/// Whoever goes last waits for all who arrive, see hv.net.Gate, and keeps them out until this
+/// process is gone.
 ///
 /// early: Apple's framework runs the VM and may still be making an interface.
-pub fn leave(own: Option<Own>, early: bool, workspace: bool) needs { Mac, std.sys.Clock, std.sys.Process } {
+pub fn leave(own: Option<Own>, early: bool, workspace: bool, network: bool) needs { Mac, hv.net.Vmnet, std.sys.Clock, std.sys.Fs, std.sys.Process } {
     let ours = own is .Some(o) && o.network
     if !workspace && !early {
         // The VM ends with this process. If it has ended by itself, its interface is on its way
@@ -414,15 +447,17 @@ pub fn leave(own: Option<Own>, early: bool, workspace: bool) needs { Mac, std.sy
             let fds: [u64; 1] = [watch(if o.is_over() { o.gone } else { o.settled })]
             let _ = Mac.poll(mut fds, 1, BACK_LIMIT)
         }
+        let _ = open_gate(network).leave()
         return
     }
     // If it does not end, nobody may have its disk before this process is gone. So go at once.
     // Apple's VM is another process, which has a lock of its own on the disk.
     if own is .Some(o) && !o.end() { return }
-    let_go(workspace)
+    let_go(workspace, if own is .Some(o) { o.gate.fd } else { -1 })
     if early { linger() }
     if ours && own is .Some(o) {
         let fds: [u64; 1] = [watch(o.gone)]
         let _ = Mac.poll(mut fds, 1, BACK_LIMIT)
     }
+    let _ = open_gate(network).leave()
 }

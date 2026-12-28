@@ -11,7 +11,7 @@ namespace hv.net
 pub struct Handle { priv raw: u64 }
 
 pub shareable extern service Vmnet {
-    fn start(want: Handle, queue: Handle, done: objc.ObjcBlock<fn(u32, Option<Handle>) -> ()>) -> Option<Handle> = "vmnet_start_interface";
+    fn start(want: Handle, queue: Handle, done: u64) -> Option<Handle> = "vmnet_start_interface";
     fn on_packets(port: Handle, events: u32, queue: Handle, call: u64) -> u32 = "vmnet_interface_set_event_callback";
     fn read(port: Handle, @ptr mut packets: [Packet], @ptr mut count: [i32]) -> u32 = "vmnet_read";
     fn write(port: Handle, @ptr mut packets: [Packet], @ptr mut count: [i32]) -> u32 = "vmnet_write";
@@ -33,11 +33,14 @@ pub shareable extern service Vmnet {
     fn wait(bell: Handle, until: u64) -> i64 = "dispatch_semaphore_wait";
     fn time(from: u64, plus: i64) -> u64 = "dispatch_time";
     fn sleep(microseconds: u32) -> i32 = "usleep";
+    fn lock(fd: i32, how: i32) -> i32 = "flock";
     fn say(fd: i32, @ptr what: [u8], n: u64) -> i64 = "write";
     fn suspend(queue: Handle) = "dispatch_suspend";
     fn resume(queue: Handle) = "dispatch_resume";
     fn swap(at: u64, value: u64, order: i32) -> u64 = "__atomic_exchange_8";
 
+    @objc_block("once") fn once(f: () -> ()) -> objc.OnceBlock<fn() -> ()>
+    fn later(when: u64, queue: Handle, call: objc.OnceBlock<fn() -> ()>) = "dispatch_after";
     @objc_block("repeatable") fn on_answer(f: (u32, Option<Handle>) -> ()) -> objc.ObjcBlock<fn(u32, Option<Handle>) -> ()>
     // A block for as long as this process lives. Only plug() can make blocks, but any thread
     // may hand over the address of one.
@@ -46,15 +49,42 @@ pub shareable extern service Vmnet {
 
 const SHARED: u64 = 1001
 const SUCCESS: u64 = 1000
+const FAILURE: u64 = 1001
 const EXHAUSTED: u64 = 1007
+/// Not answers of macOS: there was none, and the interface came too late, so nobody needs it.
+const SILENCE: u64 = 1
+const SPARE: u64 = 2
+/// When the last VM leaves, macOS shuts down its network for VMs. An interface that somebody
+/// asks for at that moment belongs to no network. macOS makes it, but never says so. Its log
+/// then has "failed to find mis_client". So ask once more after this, in nanoseconds, and take
+/// the interface that answers first. An answer mostly takes 10 ms, and 100 if it is the first
+/// interface on the Mac. 464 have been seen.
+///
+/// Only once more: macOS keeps the silent one until no VM has had a network for a while, and
+/// has room for about 250.
+const PATIENCE: i64 = 500_000_000
+/// If there is no answer by then, there will be none. Less than the 5 s that a start of a
+/// workspace waits for its network, so that the user hears why.
+const LIMIT: i64 = 4_000_000_000
+/// How often we ask at most.
+const ASKS: u64 = 2
 /// Words of the board: what macOS has answered, 0 until then. The longest frame, as it says.
 /// Whether the VM is over. Packets that macOS did not take. Whether the queue of vmnet is
-/// suspended.
+/// suspended. Which interface we use, and for how many we have asked. Whether we hold the gate
+/// open because one of them is arriving. Then for each of them:
+/// what macOS calls when it is there, the interface or 0 once it went back early, and what
+/// macOS said about it.
 const ANSWER: u64 = 0
 const LONGEST_FRAME: u64 = 8
 const OVER: u64 = 16
 const REFUSED: u64 = 24
 const SUSPENDED: u64 = 32
+const CHOSEN: u64 = 40
+const ASKED: u64 = 48
+const ARRIVING: u64 = 56
+const CALLS: u64 = 64
+const PORTS: u64 = 80
+const SAID: u64 = 96
 const PACKETS_AVAILABLE: u32 = 1
 /// Any library that is loaded (RTLD_DEFAULT).
 const ANYWHERE: i64 = -2
@@ -66,7 +96,6 @@ const QUALITY: u32 = 0x21
 /// An interface of vmnet. It is there from the start, but works only once macOS has answered.
 @derive(Copy)
 pub struct Cable {
-    priv port: Handle
     priv queue: Handle
     /// Words that several threads look at, and behind them room for what goes to vmnet with one
     /// call, for each direction.
@@ -79,7 +108,12 @@ pub struct Cable {
     /// Blocks: packets have arrived, and the interface has ended.
     priv on_arrival: u64
     priv on_end: u64
+    priv gate: Gate
 }
+
+/// What `tell` hears when macOS was asked for a second interface. Everything else is a reason
+/// why there is none.
+pub const SECOND: str = "second;"
 
 /// Headers and spans of one direction.
 const SHELF: u64 = 65536 + 16 * (SPANS + 1)
@@ -96,41 +130,127 @@ pub fn offered() -> bool needs { Vmnet } {
 }
 
 /// Asks macOS for an interface and does not wait. None if it has none for us. If it refuses
-/// later, `tell` gets the reason. `settled` gets a byte once it has answered, either way.
+/// later, `tell` gets the reason. `settled` gets a byte once it has answered, either way. If
+/// somebody else is just leaving, see Gate, it asks a moment later.
 ///
 /// VMs with NAT from Apple's own framework cannot reach each other, only the Mac and the
 /// internet. That is what isolation means here, and it also gets us onto their bridge.
-pub fn Cable.plug(tell: i32 = -1, settled: i32 = -1) -> Option<Cable> needs { Vmnet, hv.Memory, objc.BlockRuntime } {
+pub fn Cable.plug(tell: i32 = -1, settled: i32 = -1, gate: Gate = Gate { fd: -1 }) -> Option<Cable> needs { Vmnet, hv.Memory, objc.BlockRuntime } {
     if !offered() { return .None }
-    let .Some(c) = lay_cable() else { return .None }
+    let .Some(c) = lay_cable(gate) else { return .None }
     let want = Vmnet.dictionary(0, 0, 0)
     Vmnet.set_number(want, setting(c"vmnet_operation_mode_key"), SHARED)
     for name in [c"vmnet_enable_tso_key", c"vmnet_enable_virtio_header_key", c"vmnet_enable_isolation_key"] { Vmnet.set_flag(want, setting(name), true) }
     let longest = setting(c"vmnet_max_packet_size_key")
 
-    let done = Vmnet.on_answer() { status, got =>
-        if got is .Some(facts) { hv.Memory.store64(c.board + LONGEST_FRAME, Vmnet.number(facts, longest), 0) }
-        hv.Memory.store64(c.board + ANSWER, status.to_u64(), 3)
+    for i in 0..ASKS {
+        let done = Vmnet.on_answer() { status, got =>
+            hears(c, i, status.to_u64(), if got is .Some(facts) { Vmnet.number(facts, longest) } else { 0 }, tell, settled)
+        }
+        hv.Memory.store64(c.board + CALLS + 8 * i, Vmnet.keep(done), 0)
+        objc.block_release(move done)
+    }
+    hv.Memory.store64(c.board + ARRIVING, 1, 3)
+    if gate.lets_in() {
+        if c.arrive(want, tell, settled) { return .Some(c) }
+        c.arrived_all()
+        return .None
+    }
+    // For unplug(), which may come before that.
+    hv.Memory.store64(c.board + ASKED, 1, 3)
+    let soon = Vmnet.once() {
+        let _ = gate.arrive()
+        // If the VM is over already, nobody misses a network.
+        if c.word(OVER) != 0 { hears(c, 0, FAILURE, 0, -1, settled) } else if !c.arrive(want, tell, settled) { hears(c, 0, FAILURE, 0, tell, settled) }
+    }
+    Vmnet.later(Vmnet.time(NOW, 0), c.queue, soon)
+    objc.once_block_release(move soon)
+    .Some(c)
+}
+
+/// Asks for the first interface, and sees to it that there is an answer in time.
+priv fn Cable.arrive(c: Cable, want: Handle, tell: i32, settled: i32) -> bool needs { Vmnet, hv.Memory, objc.BlockRuntime } {
+    if !c.ask(want, 0) { return false }
+    // Both run on the queue on which macOS answers, so none of this happens at the same time.
+    let again = Vmnet.once() {
+        if c.waits() {
+            if tell >= 0 { let _ = Vmnet.say(tell, SECOND, SECOND.len()) }
+            if !c.ask(want, 1) { hears(c, 1, FAILURE, 0, tell, settled) }
+        }
+    }
+    Vmnet.later(Vmnet.time(NOW, PATIENCE), c.queue, again)
+    objc.once_block_release(move again)
+    let enough = Vmnet.once() { give_up(c, tell, settled) }
+    Vmnet.later(Vmnet.time(NOW, LIMIT), c.queue, enough)
+    objc.once_block_release(move enough)
+    true
+}
+
+/// Whoever still waits for the newest interface waits no longer.
+priv fn give_up(c: Cable, tell: i32, settled: i32) needs { Vmnet, hv.Memory } {
+    let newest = c.word(ASKED) - 1
+    if c.word(SAID + 8 * newest) == 0 { hears(c, newest, SILENCE, 0, tell, settled) }
+}
+
+/// Others may leave again. Only once: unplug() uses the gate after this.
+priv fn Cable.arrived_all(c: Cable) needs { Vmnet } { if Vmnet.swap(c.board + ARRIVING, 0, 4) == 1 { c.gate.done() } }
+
+/// Asks macOS for interface `i`. False if it does not even begin.
+priv fn Cable.ask(c: Cable, want: Handle, i: u64) -> bool needs { Vmnet, hv.Memory } {
+    hv.Memory.store64(c.board + ASKED, i + 1, 3)
+    let .Some(port) = Vmnet.start(want, c.queue, c.word(CALLS + 8 * i)) else { return false }
+    hv.Memory.store64(c.board + PORTS + 8 * i, port.raw, 3)
+    true
+}
+
+/// macOS has answered about interface `i`. The first that is there becomes ours, and stays it.
+/// If one fails, wait for the one that was asked for after it. One that comes too late goes back
+/// at once, or a VM would hold two of the 250 for as long as it runs. If it is the only one, that
+/// has to wait for unplug(): the last one to leave has to wait for all who arrive.
+///
+/// `settled` hears of it once the newest has an answer. Then none is still being made: macOS
+/// makes them one after the other, so an older one without an answer never gets one.
+priv fn hears(c: Cable, i: u64, status: u64, longest: u64, tell: i32, settled: i32) needs { Vmnet, hv.Memory } {
+    let newest = i + 1 == c.word(ASKED)
+    if c.waits() && (status == SUCCESS || newest) {
+        hv.Memory.store64(c.board + LONGEST_FRAME, longest, 0)
+        hv.Memory.store64(c.board + CHOSEN, i, 0)
+        hv.Memory.store64(c.board + ANSWER, status, 3)
         for bell in [c.answered, c.arrived, c.leaving] { let _ = Vmnet.ring(bell) }
-        if status.to_u64() != SUCCESS && tell >= 0 {
-            let why = "status $status"
+        if status != SUCCESS && tell >= 0 {
+            let why = if status == SILENCE { "no answer" } else { "status $status" }
             let _ = Vmnet.say(tell, why, why.len())
         }
-        if settled >= 0 { let _ = Vmnet.say(settled, "!", 1) }
     }
-    let port = Vmnet.start(want, c.queue, done)
-    objc.block_release(move done)
-    let .Some(port) = port else { return .None }
-    .Some(Cable { port, ..c })
+    let spare = status == SUCCESS && !(c.works() && c.word(CHOSEN) == i)
+    if spare {
+        let port = c.word(PORTS + 8 * i)
+        // If macOS does not take it now, unplug() tries again.
+        if port != 0 && c.works() && Vmnet.stop(Handle { raw: port }, c.queue, c.on_end) == SUCCESS { hv.Memory.store64(c.board + PORTS + 8 * i, 0, 3) }
+    }
+    // Last, because unplug() goes on once it sees this.
+    hv.Memory.store64(c.board + SAID + 8 * i, if spare { SPARE } else { status }, 3)
+    if newest { c.arrived_all() }
+    if newest && settled >= 0 { let _ = Vmnet.say(settled, "!", 1) }
+}
+
+/// The interface that has answered. macOS can do that before start() has returned.
+priv fn port_of(c: Cable) -> Handle needs { Vmnet, hv.Memory } {
+    let at = PORTS + 8 * c.word(CHOSEN)
+    loop {
+        let raw = c.word(at)
+        if raw != 0 { return Handle { raw } }
+        let _ = Vmnet.sleep(20)
+    }
 }
 
 /// All of a cable but the interface.
-priv fn lay_cable() -> Option<Cable> needs { Vmnet, hv.Memory, objc.BlockRuntime } {
+priv fn lay_cable(gate: Gate = Gate { fd: -1 }) -> Option<Cable> needs { Vmnet, hv.Memory, objc.BlockRuntime } {
     let board = hv.Memory.map(0, hv.PAGE + 2 * SHELF, 3, 0x1002, -1, 0)
     if board == std.u64.MAX { return .None }
     let c = Cable {
-        port: Handle { raw: 0 }, queue: Vmnet.queue(c"boxcrane.network", .Some(Vmnet.quality(.None, QUALITY, 0))), board,
-        answered: Vmnet.bell(0), arrived: Vmnet.bell(0), leaving: Vmnet.bell(0), ended: Vmnet.bell(0), on_arrival: 0, on_end: 0,
+        queue: Vmnet.queue(c"boxcrane.network", .Some(Vmnet.quality(.None, QUALITY, 0))), board,
+        answered: Vmnet.bell(0), arrived: Vmnet.bell(0), leaving: Vmnet.bell(0), ended: Vmnet.bell(0), on_arrival: 0, on_end: 0, gate,
     }
     let arrival = Vmnet.on_answer() { _, _ => hush(c) }
     let end = Vmnet.on_answer() { _, _ => let _ = Vmnet.ring(c.ended) }
@@ -160,6 +280,8 @@ priv fn Cable.word(c: Cable, at: u64) -> u64 needs { hv.Memory } { hv.Memory.loa
 /// The VM is over: receive() and send() of its card return. Takes no time.
 pub fn Cable.quiet(c: Cable) needs { Vmnet, hv.Memory } {
     hv.Memory.store64(c.board + OVER, 1, 3)
+    // What macOS still has to say about an interface comes on that queue.
+    c.listen()
     for bell in [c.arrived, c.leaving] { let _ = Vmnet.ring(bell) }
 }
 
@@ -168,10 +290,28 @@ pub fn Cable.quiet(c: Cable) needs { Vmnet, hv.Memory } {
 /// them no VM gets a network. So never leave without this, but do it last: nobody else has
 /// to wait. After quiet(), and when the threads of the card have ended.
 pub fn Cable.unplug(c: Cable) needs { Vmnet, hv.Memory } {
-    if c.waits() { let _ = Vmnet.wait(c.answered, Vmnet.time(NOW, 15_000_000_000)) }
-    if !c.works() { return }
+    // There is an answer 2 s (COMING) and LIMIT after the start at the latest.
+    if c.waits() { let _ = Vmnet.wait(c.answered, Vmnet.time(NOW, LIMIT + 3_000_000_000)) }
+    // Another one may still be on its way, see hears(). A last packet may have suspended the
+    // queue after quiet(), and then its answer would never come.
+    for _ in 0..4000 {
+        if c.word(SAID + 8 * (c.word(ASKED) - 1)) != 0 { break }
+        c.listen()
+        let _ = Vmnet.sleep(1000)
+    }
+    c.arrived_all()
+    let _ = c.gate.leave()
+    defer c.gate.done()
+    for i in 0..ASKS {
+        let said = c.word(SAID + 8 * i)
+        if said == SUCCESS || said == SPARE { c.give_back(c.word(PORTS + 8 * i)) }
+    }
+}
+
+/// Waits until one more interface has ended. `port` is 0 if macOS was already asked to end it.
+priv fn Cable.give_back(c: Cable, port: u64) needs { Vmnet, hv.Memory } {
     c.listen()
-    if Vmnet.stop(c.port, c.queue, c.on_end) != SUCCESS { return }
+    if port != 0 && Vmnet.stop(Handle { raw: port }, c.queue, c.on_end) != SUCCESS { return }
     // The answer comes on the queue of vmnet. A last packet may have suspended that just now.
     for _ in 0..100 {
         if Vmnet.wait(c.ended, Vmnet.time(NOW, 50_000_000)) == 0 { return }
@@ -198,7 +338,7 @@ pub fn Cable.receive(c: Cable, mut d: Desk) -> u64 needs { Vmnet, hv.Memory } {
     if !c.works() { return 0 }
     place(d)
     let count: [i32; 1] = [d.packets.len().to_i32()]
-    let status = Vmnet.read(c.port, mut d.packets.items.slice_mut(0, d.packets.len()), mut count)
+    let status = Vmnet.read(port_of(c), mut d.packets.items.slice_mut(0, d.packets.len()), mut count)
     if status != SUCCESS || count[0] < 0 { 0 } else { count[0].to_u64() }
 }
 
@@ -211,7 +351,7 @@ pub fn Cable.send(c: Cable, mut d: Desk, from: u64) -> u64 needs { Vmnet, hv.Mem
     let at = from
     while at < n {
         let count: [i32; 1] = [(n - at).to_i32()]
-        let status = Vmnet.write(c.port, mut d.packets.items.slice_mut(at, n), mut count)
+        let status = Vmnet.write(port_of(c), mut d.packets.items.slice_mut(at, n), mut count)
         if status == SUCCESS && count[0] > 0 { at += std.num.min(count[0].to_u64(), n - at); continue }
         if status == SUCCESS || status == EXHAUSTED { break }
         // Not for lack of room: then the first packet is one that vmnet refuses.
@@ -286,7 +426,7 @@ pub fn Card.receive(c: Card, v: hv.Virtio) needs { Vmnet, hv.Memory, hv.Lines, s
     let bell = c.cable.begin(TO_GUEST)
     let shelf = c.cable.board + hv.PAGE
     let r = Receiver.new(PLACES.to_u64(), c.cable.longest(), shelf + HEADERS, shelf)
-    if c.cable.works() { let _ = Vmnet.on_packets(c.cable.port, PACKETS_AVAILABLE, c.cable.queue, c.cable.on_arrival) }
+    if c.cable.works() { let _ = Vmnet.on_packets(port_of(c.cable), PACKETS_AVAILABLE, c.cable.queue, c.cable.on_arrival) }
     c.cable.serve(bell) { =>
         let s = try {
             v.queue(TO_GUEST).with { mut q => r.step(mut q) { mut d => c.cable.receive(mut d) }? }
