@@ -45,8 +45,6 @@ const DOUBT: u32 = 64
 /// Apple's framework, and 8 only took more time of the Mac's CPUs.
 const WORKERS: u64 = 6
 pub const DISK_THREADS: u64 = WORKERS + 1
-/// So many files can be written at once, each in its order. Others are written in any order.
-const STREAMS: u64 = 4
 /// In sectors, for one part of a request: 2 GiB, and 16 MiB as we may have to write the zeros.
 const MOST_GIVEN_BACK: u32 = 4_194_304
 const MOST_ZEROES: u32 = 32768
@@ -95,10 +93,7 @@ pub fn Disk.kind(d: Disk, cpus: u64) -> Kind {
 priv struct Order { word: u32, sector: u64, verdict: Piece }
 
 /// A request that left the lock of its queue. Or, without one, a queue to take over.
-priv struct Errand { queue: u64, order: Option<Order>, request: Request, stream: u64 = NONE }
-
-/// Writes that follow each other on the disk, while the first of them is still under way.
-priv struct Stream { busy: bool = false, end: u64 = 0, waiting: std.VecDeque<Errand> }
+priv struct Errand { queue: u64, order: Option<Order>, request: Request }
 
 /// A disk of a running VM, for its CPUs and its threads.
 pub struct Block {
@@ -111,13 +106,11 @@ pub struct Block {
     /// How many small requests still have to be looked up first, see is_quick(). To look costs
     /// as much as to read, and all CPUs wait for the same lock of macOS.
     priv doubt: Atomic<u32>
-    /// See send_write().
-    priv streams: Mutex<Vec<Stream>>
     /// For each queue, whether a thread has it, or is about to.
     priv taken: Vec<Atomic<bool>>
 }
 
-pub fn Block.new(disk: Disk) -> Block { Block { disk, jobs: std.sync.Channel.new(0), flushes: std.sync.Channel.new(0), lost: Atomic.new(false), doubt: Atomic.new(DOUBT), taken: [Atomic.new(false), Atomic.new(false)], streams: Mutex.new([Stream { waiting: std.VecDeque.new() } for _ in 0..STREAMS]) } }
+pub fn Block.new(disk: Disk) -> Block { Block { disk, jobs: std.sync.Channel.new(0), flushes: std.sync.Channel.new(0), lost: Atomic.new(false), doubt: Atomic.new(DOUBT), taken: [Atomic.new(false), Atomic.new(false)] } }
 
 /// Its threads finish what was asked for, and end. No CPU may ring any more.
 pub fn Block.stop(b: Block) {
@@ -126,8 +119,7 @@ pub fn Block.stop(b: Block) {
 }
 
 pub fn Block.drop(move b: Block) needs { Mac, Memory } {
-    let Block { disk, jobs, flushes, lost, doubt, taken, streams } = move b
-    let _ = Mutex.into_inner(move streams)
+    let Block { disk, jobs, flushes, lost, doubt, taken } = move b
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move flushes)
     disk.close()
@@ -166,14 +158,9 @@ priv fn Block.serve(b: Block, v: Virtio, queue: u64, until: u64) -> bool needs {
                         continue
                     }
                     v.borrow(queue)?
-                    let n = length(r.sent) / 512
                     let job = Errand { queue, order: .Some(order), request: std.mem.replace(mut r, Request {}) }
                     // Both are open for as long as there are CPUs.
-                    match order.word {
-                        SYNC => { let _ = b.flushes.send(move job) },
-                        WRITE => b.send_write(move job, order.sector, n),
-                        _ => { let _ = b.jobs.send(move job) },
-                    }
+                    let _ = if order.word == SYNC { b.flushes.send(move job) } else { b.jobs.send(move job) }
                 }
                 if q.publish()? { v.raise(QUEUES) }
                 left == 0 || q.rest()?
@@ -192,10 +179,6 @@ pub fn Block.work(b: Block, v: Virtio, thread: u64) needs { Images, Mac, Memory,
             if job.order is .Some(order) {
                 let written = b.answer(order, mut job.request)
                 finish(v, job, written)
-                while b.next_of(job.stream) is .Some(next) {
-                    let written = if next.order is .Some(order) { b.answer(order, mut next.request) } else { 0 }
-                    finish(v, next, written)
-                }
             } else {
                 let _ = b.serve(v, job.queue, std.u64.MAX)
                 let _ = swap(b.taken[job.queue], false)
@@ -214,40 +197,6 @@ pub fn Block.work(b: Block, v: Virtio, thread: u64) needs { Images, Mac, Memory,
             if job.order is .Some(order) { let _ = fill([order.verdict], [status]) }
             finish(v, job, 1)
         }
-    }
-}
-
-/// macOS begins to write a file to the SSD while it still grows, but only if it grows in
-/// order. When several threads shared a large file, all of it was left for the next flush. So
-/// what continues a write that is still under way waits for the thread that does that one.
-priv fn Block.send_write(b: Block, move job: Errand, sector: u64, sectors: u64) {
-    let alone = b.streams.with { mut all =>
-        let free = NONE
-        for i in 0..all.len() {
-            if all[i].busy && all[i].end == sector {
-                all[i].end = sector.wrapping_add(sectors)
-                all[i].waiting.push_back(move job)
-                return Option<Errand>.None
-            }
-            if !all[i].busy { free = i }
-        }
-        if free != NONE {
-            all[free].busy = true
-            all[free].end = sector.wrapping_add(sectors)
-            job.stream = free
-        }
-        Option<Errand>.Some(move job)
-    }
-    if move alone is .Some(job) { let _ = b.jobs.send(move job) }
-}
-
-/// What continues the write that is done now. If there is nothing, the stream has ended.
-priv fn Block.next_of(b: Block, stream: u64) -> Option<Errand> {
-    if stream == NONE { return .None }
-    b.streams.with { mut all =>
-        let next = all[stream].waiting.pop_front()
-        if next is .None { all[stream].busy = false }
-        next
     }
 }
 
