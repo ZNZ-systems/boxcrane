@@ -1440,6 +1440,33 @@ except OSError as e: print(e.strerror)"""
         self.assertEqual(self.guest("cat", "work"), b"saved\n")
         m("stop", "dev")
 
+    def test_host_told_to_end(self):
+        """macOS ends the process of a workspace with SIGTERM when the user logs out. Clients hear of it, the next start does not have to wait, and what was flushed is there."""
+        m = self.machine
+        for young in (True, False):  # a VM that has just started may first have to wait for macOS, see leave()
+            with self.subTest(young=young):
+                m("start", "dev", "--cpus", "1", "--memory", "512")
+                self.guest("sh", "-c", "echo saved >>work; sync")
+                host = int(subprocess.check_output(["pgrep", "-f", f"^{BOX}-vm --serve start dev"]).split()[0])
+                waiting = self.exec_until_up("sleep 60")
+                if not young:
+                    time.sleep(6)
+                os.kill(host, signal.SIGTERM)
+                self.assertEqual(waiting.wait(timeout=5), 255)
+                t0 = time.monotonic()
+                m("start", "dev")
+                self.assertLess(time.monotonic() - t0, 5)
+                self.assertEqual(self.guest("tail", "-n", "1", "work"), b"saved\n")
+                m("stop", "dev")
+                for _ in range(100):  # our own may still be giving its network interface back
+                    try:
+                        os.kill(host, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(.05)
+                else:
+                    self.fail("the process of the first VM is still there")
+
     def test_failed_start_reports_first(self):
         # One of Apple's VMs stays for two seconds after a failed start, or macOS would never
         # remove its network interface. Nobody has to wait for that. Ours gives it back itself.
