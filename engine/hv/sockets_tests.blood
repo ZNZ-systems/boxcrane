@@ -573,6 +573,59 @@ test "sockets: a descriptor that fails ends its connection for both, and nothing
     }
 }
 
+/// Sends `len` bytes in pieces of one byte, listed in a table of their own.
+priv fn crumble(mut g: Guest, i: u64, len: u64, table: u64) -> bool needs { hv.Memory } fails { hv.Broken } {
+    let .Ok(slot) = try g.free.pop() else { return false }
+    let p = g.peers[i]
+    let at = OUTBOX + slot * STRIDE
+    g.ram.write(at, Header { from_cid: GUEST, to_cid: MAC, from: p.port, to: p.number, op: DATA, len: len.to_u32(), room: p.room }.to_bytes())?
+    let words = std.bytes.Bytes.new()
+    words.push_u64_le(at)
+    words.push_u64_le(44 | (1 << 32) | (1 << 48))
+    for k in 1..len + 1 {
+        words.push_u64_le(at + 63 + k)
+        words.push_u64_le(if k < len { 1 | (1 << 32) | ((k + 1) << 48) } else { 1 })
+    }
+    g.ram.write(table, words.view_of())?
+    for k in 0..len { g.data[k] = pattern(p.port, p.sent + k) }
+    g.ram.write(at + 64, g.data.view_of()[0..len])?
+    g.describe(FROM_GUEST, 2 * slot, table, 16 * (len + 1), 4, 0)?
+    g.ram.store16(area(FROM_GUEST, 1) + 4 + 2 * (g.sent.to_u64() % 1024), (2 * slot).to_u16())?
+    g.sent = g.sent.wrapping_add(1)
+    g.ram.store16(area(FROM_GUEST, 1) + 2, g.sent)?
+    g.peers[i].sent += len
+    true
+}
+
+test "sockets: a stream in crumbs is right, and leaves no memory behind" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
+        let g = some_guest()?
+        g.features = EVENTS | hv.INDIRECT
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        let fd = dial(mut d, v, mut g, 5)?
+        let i = d.wires.len() - 1
+        // Almost nothing fits into the descriptor, so all of it has to wait.
+        let _ = Unix.option(d.wires[i].fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [2048], 4)
+        for k in 0u64..100 { assert crumble(mut g, 0, 1022, BASE + 0x700_0000 + k * 0x4000)? }
+        let _ = d.round(v)
+        assert d.wires[i].pieces.cap() > 50_000
+        let wrong: u64 = 0
+        let at: u64 = 0
+        while at < 102_200 {
+            let n = sip(fd, 5, at, 65_536, mut wrong)
+            if n > 0 { at += n.to_u64() } else { settle(mut d, v, mut g)? }
+        }
+        settle(mut d, v, mut g)?
+        assert wrong == 0 && g.free.len() == SLOTS
+        assert d.wires[i].pieces.cap() <= SPARE && d.wires[i].owed.cap() <= SPARE
+        let _ = Unix.close(fd)
+        settle(mut d, v, mut g)?
+        assert clean(d)
+    }
+}
+
 test "sockets: 2,000 connections at once" {
     provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
         let g = some_guest()?
