@@ -1,6 +1,7 @@
-/// Notices that Linux crashed or rebooted. Virtualization.framework then boots
-/// it again and tells nobody: no delegate call, no change of state, and the old
-/// sockets stay open for ever. (After a power-off it does close them.)
+/// Notices that Linux crashed or rebooted. One of our own VMs ends then and says so.
+/// Virtualization.framework boots Linux again and tells nobody: no delegate call, no
+/// change of state, and the old sockets stay open for ever. (After a power-off it does
+/// close them.)
 namespace engine
 
 /// How much of the console to keep for the boot log.
@@ -11,8 +12,38 @@ const LAST_WORDS: u64 = 4096
 /// never waits for the guest without reading on. It sleeps in poll() while Linux
 /// is silent.
 priv fn lookout(vm: Vm, console: i32, fd: i32, tell: i32) needs { Mac, wire.Sockets, objc.BlockRuntime, std.sys.Stdio } {
+    let last = match vm {
+        .Own(own) => {
+            let heard = read_to_end(console)
+            "${own.farewell(heard)}\n$heard"
+        },
+        .Apple { vm: machine, queue } => {
+            let .Some(story) = await_restart(machine, queue, console) else { return }
+            "${verdict(story)}\n$story"
+        },
+    }
+    let _ = Mac.write(tell, last, last.len())
+    let _ = Mac.shutdown(fd, 2)
+}
+
+/// Answers the last words.
+priv fn read_to_end(console: i32) -> str needs { Mac, wire.Sockets } {
+    let chunk = Vec.filled<u8>(4096, 0)
+    let heard = ""
+    loop {
+        let fds: [u64; 1] = [watch(console)]
+        if Mac.poll(mut fds, 1, -1) <= 0 { continue }
+        let n = gulp(console, mut chunk.items.slice_mut(0, 4096))
+        if n == 0 { return heard }
+        if heard.len() > LAST_WORDS { heard = "${heard[heard.len() - LAST_WORDS..heard.len()]}" }
+        heard.push(printable(chunk.view_of()[0..n]))
+    }
+}
+
+/// Answers what Linux said before it restarted, or nothing if it switched itself off.
+priv fn await_restart(machine: Obj, queue: Obj, console: i32) -> Option<str> needs { Mac, wire.Sockets, objc.BlockRuntime, std.sys.Stdio } {
     let answer: [i32; 2] = [0, 0]
-    if Mac.pipe(mut answer) != 0 { return }
+    if Mac.pipe(mut answer) != 0 { return .None }
     let chunk = Vec.filled<u8>(4096, 0)
     let heard = ""
     let story = ""
@@ -25,13 +56,13 @@ priv fn lookout(vm: Vm, console: i32, fd: i32, tell: i32) needs { Mac, wire.Sock
         if ready < 0 { continue }
         if fds[1] >> 48 != 0 {
             let number: [u8; 4] = [0, 0, 0, 0]
-            // Four times 255 when nobody listens, see ask_port().
-            if gulp(answer[0], mut number) == 4 && number[3] != 255 { break }
+            // connect_on_queue sends four times 255 when nobody listens.
+            if gulp(answer[0], mut number) == 4 && number[3] != 255 { return .Some(story) }
             asking = false
         }
         if fds[0] >> 48 != 0 {
             let n = gulp(console, mut chunk.items.slice_mut(0, 4096))
-            if n == 0 { return }
+            if n == 0 { return .None }
             if heard.len() > LAST_WORDS { heard = "${heard[heard.len() - LAST_WORDS..heard.len()]}" }
             heard.push(printable(chunk.view_of()[0..n]))
             // Anyone may print these words, so ask. Only a new first process answers.
@@ -42,19 +73,21 @@ priv fn lookout(vm: Vm, console: i32, fd: i32, tell: i32) needs { Mac, wire.Sock
             }
         }
         if again && (!asking || ready == 0) {
-            // Is a first process waiting for its command? The one we started stopped
-            // listening when we called, so one that answers is new. No time limit can turn
-            // a busy Mac, or one that slept, into a wrong answer. Whoever answers closes its
-            // end, and there may be several questions.
-            ask_port(vm, Mac.dup(answer[1]), PORT)
+            // Whoever answers closes its end, and there may be several questions.
+            ask(machine, queue, Mac.dup(answer[1]))
             asking = true
             again = false
         }
     }
-    // Never empty, or the other side could not tell that it is there.
-    story.push("\n")
-    let _ = Mac.write(tell, story, story.len())
-    let _ = Mac.shutdown(fd, 2)
+}
+
+/// Is a first process waiting for its command? The one we started stopped
+/// listening when we called, so one that answers is new. No time limit can turn
+/// a busy Mac, or one that slept, into a wrong answer.
+priv fn ask(machine: Obj, queue: Obj, answer: i32) needs { Mac, objc.BlockRuntime, std.sys.Stdio } {
+    let call = Mac.once() { connect_on_queue(machine, answer, PORT) }
+    Mac.submit(queue, call)
+    objc.once_block_release(move call)
 }
 
 /// Reads what there is. 0 means the end.

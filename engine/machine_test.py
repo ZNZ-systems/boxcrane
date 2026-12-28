@@ -18,7 +18,7 @@ import time
 import unittest
 import urllib.request
 
-from smoke import add_dead_blocks, allocated, full_disk, read_slowly
+from smoke import APPLE, CHOICE, add_dead_blocks, allocated, full_disk, read_slowly
 
 BOX = Path(__file__).resolve().parent / "out" / "boxcrane"
 PANIC = """echo 2 >/proc/sys/vm/panic_on_oom
@@ -43,7 +43,7 @@ class Workspace(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix="agent test ", dir="/tmp")
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
-        self.env = {"HOME": temp.name, "PATH": "/usr/bin:/bin", "TERM": "xterm-256color"}
+        self.env = {"HOME": temp.name, "PATH": "/usr/bin:/bin", "TERM": "xterm-256color", **CHOICE}
         self.addCleanup(self.shutdown)
 
     def machine(self, *args, data=None, code=0):
@@ -71,7 +71,11 @@ class Workspace(unittest.TestCase):
         m("start", "dev", "--cpus", "2", "--memory", "3072")
         m("start", "dev", code=125)
         log = Path(m("config", "dev").decode().strip()).with_name("boot.log").read_text()
-        self.assertIn("PIPE 262144\n", log, "libboxcrane.dylib is not in effect")
+        if APPLE:
+            self.assertIn("PIPE 262144\n", log, "libboxcrane.dylib is not in effect")
+        else:
+            self.assertIn("PIPE 1048576\n", log, "Apple's framework runs this workspace")
+            self.assertNotIn("Apple's framework", log)
         m("rm", "dev", "--yes", code=125)
         self.assertEqual(self.guest("id", "-un"), b"agent\n")
         self.assertEqual(self.guest("uname", "-m"), b"aarch64\n")
@@ -455,7 +459,7 @@ socketserver.ThreadingTCPServer(("127.0.0.1", 7004), Handler).serve_forever()
             works(good)
 
     def test_forward_guest_panic(self):
-        """The process of a crashed VM stays for two seconds, see linger(). Its forwards must not."""
+        """The process of a crashed VM stays for a moment, see leave(). Its forwards must not."""
         self.machine("start", "dev", "--cpus", "1", "--memory", "512")
         self.guest("tmux", "new", "-d", "python3 -m http.server 8888 --bind 127.0.0.1")
         self.guest("sh", "-c", "until grep -q ':22B8 ' /proc/net/tcp; do sleep .05; done")
@@ -476,7 +480,8 @@ socketserver.ThreadingTCPServer(("127.0.0.1", 7004), Handler).serve_forever()
             with socket.socket() as sock:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 sock.bind(("127.0.0.1", port))
-            os.kill(host, 0)  # That was during the two seconds.
+            if APPLE:
+                os.kill(host, 0)  # That was during its two seconds.
 
     def exec_until_up(self, script, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE):
         """Starts a command and returns its client once the command runs."""
@@ -1225,7 +1230,7 @@ except OSError as e: print(e.strerror)"""
         self.assertEqual(self.guest("echo", "recovered"), b"recovered\n")
 
     def test_guest_panic(self):
-        # macOS restarts a guest that panicked and tells nobody. Everyone must notice.
+        # Apple's framework restarts a guest that panicked and tells nobody. Everyone must notice.
         m = self.machine
         m("start", "dev", "--cpus", "1", "--memory", "512")
         self.guest("sh", "-c", "echo saved > work; sync")
@@ -1238,7 +1243,7 @@ except OSError as e: print(e.strerror)"""
             self.addCleanup(p.stderr.close)
         self.addCleanup(typing.stdin.close)
         # Output on the console, even our own announcement, is not a crash.
-        self.guest("sudo", "sh", "-c", "echo 'boxcrane: boot' >/dev/hvc0; head -c 300000 /dev/zero | tr '\\0' R >/dev/hvc0")
+        self.guest("sudo", "sh", "-c", "echo 'boxcrane: boot' >/dev/console; head -c 300000 /dev/zero | tr '\\0' R >/dev/console")
         time.sleep(.3)
         self.assertIsNone(waiting.poll())
         t0 = time.monotonic()
@@ -1263,8 +1268,8 @@ except OSError as e: print(e.strerror)"""
         m("stop", "dev")
 
     def test_failed_start_reports_first(self):
-        # The VM of a failed start stays for two seconds, or macOS would never remove
-        # its network interface. Nobody has to wait for that.
+        # One of Apple's VMs stays for two seconds after a failed start, or macOS would never
+        # remove its network interface. Nobody has to wait for that. Ours gives it back itself.
         folder = self.home / "Library/Application Support/boxcrane/machines/broken"
         folder.mkdir(parents=True, mode=0o700)
         disk = folder / "root.img"
@@ -1288,6 +1293,9 @@ except OSError as e: print(e.strerror)"""
             self.machine("start", "broken", "--cpus", "1", "--memory", "512", code=125)
             self.assertLess(time.monotonic() - t0, 1.5)
             self.assertIn(b"broken  stopped", self.machine("list"))
+            if not APPLE:
+                self.assertFalse(in_use(), "the VM still runs")
+                continue
             for _ in range(50):
                 if in_use():
                     break
@@ -1318,7 +1326,7 @@ except OSError as e: print(e.strerror)"""
             if b"dev  stopped" in m("list"):
                 break
             time.sleep(.02)
-        # The host stays for two seconds. Another VM that is just ending goes away.
+        # The host stays for a moment. Another VM that is just ending goes away.
         time.sleep(3)
         after = orphans()
         time.sleep(1)

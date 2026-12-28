@@ -70,8 +70,8 @@ priv fn settings(dir: str) -> Resources needs { std.sys.Fs } fails { Failure } {
     }
 }
 
-priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>) -> u8
-    needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, wire.Sockets, objc.BlockRuntime } fails { Failure } {
+priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>, own: Option<Own>) -> u8
+    needs { Mac, hv.Own, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, wire.Sockets, objc.BlockRuntime } fails { Failure } {
     let name = args[2].clone()
     let limits = settings(dir)?
     let cpus = limits.cpus
@@ -102,17 +102,17 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>) -> u8
     let .Some(told) = std.sys.Signals.poll_fd(signals) else { fail Failure { message: "cannot wait for signals" } }
     let fd = told.raw_fd()
     let born = std.sys.Clock.now()
-    let watcher = Mac.once() { leave_when_told(fd, born) }
+    let watcher = Mac.once() { leave_when_told(fd, born, own) }
     Mac.submit(Mac.queue(c"boxcrane.end", .None), watcher)
     objc.once_block_release(move watcher)
     // Persistent machines sync guest barriers via fsync. ext4 replays its
     // journal after an unexpected host exit.
     let m = Machine {
         kernel: "$folder/kernel", ramdisk: "$folder/ramdisk", disk, ssh: true,
-        network: true, mac: mac_of(dir), save: true, cpus, memory: memory * 1048576,
+        network: true, mac: mac_of(dir), save: true, cpus, memory: memory * 1048576, own,
     }
     let vm = power_on(m)?
-    // All this fits into the time that macOS needs to start the VM.
+    // All this fits into the time that Linux needs to start.
     vm.door = listen_early(0)?
     let key = "$dir/identity"
     if !saved_disk(key)? { make_key(key)? }
@@ -136,10 +136,12 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>) -> u8
 }
 
 /// give_up() sends this signal, perhaps to a VM that macOS is still starting.
-priv fn leave_when_told(signals: i32, born: u64) needs { Mac, std.sys.Clock, std.sys.Process } {
+priv fn leave_when_told(signals: i32, born: u64, own: Option<Own>) needs { Mac, std.sys.Clock, std.sys.Process } {
     let fds: [u64; 1] = [watch(signals)]
     if Mac.poll(mut fds, 1, -1) <= 0 || (fds[0] >> 48) != 1 { return }
-    if std.sys.Clock.now() < born + 5_000_000_000 { linger(true) }
+    // Whether Apple's framework is still at it. It also is if one of ours has failed.
+    let apple = own is .None || own is .Some(o) && o.is_over()
+    leave(own, apple && std.sys.Clock.now() < born + 5_000_000_000, true)
     std.sys.Process.exit(125)
 }
 
@@ -418,8 +420,8 @@ priv fn settle(dir: str, name: str) needs { Mac, std.sys.Fs, std.sys.Process, st
     }
 }
 
-pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>) -> u8
-    needs { Mac, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, wire.Sockets, objc.BlockRuntime } fails { Failure } {
+pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>, own: Option<Own>) -> u8
+    needs { Mac, hv.Own, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, wire.Sockets, objc.BlockRuntime } fails { Failure } {
     if root.contains("\n") || root.contains("\r") { fail Failure { message: "invalid HOME for SSH configuration" } }
     std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => fail Failure { message: "cannot create $root" } }
     let json = args.len() == 3 && args[2] == "--json"
@@ -453,7 +455,7 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>) -> u8
     if args[0] == "--serve" {
         reserve(dir, true)?
         // Nobody waits for this process, so after any failure it can stay a moment.
-        return run_machine(dir, folder, args, env) catch { Failure { message, .. } => fail Failure { message, early: true } }
+        return run_machine(dir, folder, args, env, own) catch { Failure { message, early } => fail Failure { message, early: early || own is .None } }
     }
     limit_files()
     if args[1] == "start" { std.sys.Fs.create_dir_mode(dir, 448) ?? () }
