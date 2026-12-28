@@ -196,15 +196,28 @@ class Workspace(unittest.TestCase):
         for url in ("https://example.com", "https://1.1.1.1"):  # with and without DNS
             stop_and_wait()
             self.assertLess(seconds(m, "start", "dev"), 1.5)
-            self.assertGreater(seconds(self.guest, *web, url), .5)
-        self.assertEqual(self.guest("cat", "/proc/sys/net/ipv4/neigh/eth0/app_solicit"), b"0\n")
+            self.guest(*web, url)
+        # Once DHCP has answered, Linux asks for its neighbours as usual.
+        self.guest("sh", "-c", "for i in $(seq 100); do grep -qx 0 /proc/sys/net/ipv4/neigh/eth0/app_solicit && exit; sleep .1; done; exit 1")
 
-        # Without any answer, programs hear so after the same 5 s that a start waits otherwise.
+        # If only DHCP is silent, the network works, also after the 5 s that a start waits otherwise.
         self.guest("sudo", "sh", "-c", "echo 60 >/etc/dhcp-takes")
+        stop_and_wait()
+        self.assertLess(seconds(m, "start", "dev"), 1.5)
+        self.guest(*web, "https://1.1.1.1")
+        time.sleep(6)
+        self.guest(*web, "https://1.1.1.1")
+
+        # If the gateway is not there either, programs hear so after those 5 s.
+        self.guest("sudo", "sed", "-i", r"s/ \([0-9.]*\)\.1 / \1.250 /", "/var/lib/boxcrane/address")
         stop_and_wait()
         self.assertLess(seconds(m, "start", "dev"), 1.5)
         self.assertLess(seconds(self.guest, *web, "https://1.1.1.1", code=None), 9)
         log = self.home / "Library/Application Support/boxcrane/machines/dev/boot.log"
+        for _ in range(100):  # programs hear it a moment earlier than the log
+            if "boxcrane: macOS gave no network address" in log.read_text():
+                break
+            time.sleep(.05)
         self.assertIn("boxcrane: macOS gave no network address", log.read_text())
 
         # An address that macOS does not keep for this workspace is never used.
