@@ -2,6 +2,7 @@
 import concurrent.futures
 import contextlib
 import ctypes
+import errno
 import fcntl
 import hashlib
 import os
@@ -119,6 +120,44 @@ def fill_up(folder, left):
             except OSError:  # smaller pieces may still fit
                 most //= 2
         os.fsync(f.fileno())
+
+
+# Inserted into our programs. The flushes named in FAIL_CALLS fail with FAIL_WITH, but only for the
+# disks of VMs, so that nothing else is in the way.
+BAD_DRIVE = r"""
+#include <errno.h>
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/param.h>
+#include <unistd.h>
+static int refuses(int fd, const char *call) {
+    char path[MAXPATHLEN] = "";
+    fcntl(fd, F_GETPATH, path);
+    return strstr(getenv("FAIL_CALLS"), call) && strstr(path, "root.img") ? (errno = atoi(getenv("FAIL_WITH"))) : 0;
+}
+static int my_fcntl(int fd, int command, ...) {
+    va_list rest;
+    va_start(rest, command);
+    void *argument = va_arg(rest, void *);
+    va_end(rest);
+    if (command == F_FULLFSYNC && refuses(fd, "full")) return -1;
+    if (command == F_BARRIERFSYNC && refuses(fd, "barrier")) return -1;
+    return fcntl(fd, command, argument);
+}
+static int my_fsync(int fd) { return refuses(fd, "fsync") ? -1 : fsync(fd); }
+#define REPLACE(mine, theirs) __attribute__((used, section("__DATA,__interpose"))) static struct { const void *a, *b; } i_##theirs = {(void *)mine, (void *)theirs};
+REPLACE(my_fcntl, fcntl) REPLACE(my_fsync, fsync)
+"""
+
+
+def bad_drive(folder, code, calls):
+    """The environment for a Boxcrane whose drive refuses these flushes with this error."""
+    library = Path(folder, "drive.dylib")
+    if not library.exists():
+        subprocess.run(["/usr/bin/clang", "-dynamiclib", "-x", "c", "-", "-o", library], input=BAD_DRIVE.encode(), check=True)
+    return {"DYLD_INSERT_LIBRARIES": str(library), "FAIL_WITH": str(code), "FAIL_CALLS": calls}
 
 
 class MortalMac:
@@ -693,6 +732,26 @@ class Linux(unittest.TestCase):
         echo(20_000_001, True)
         # Two if the end of one was still under way.
         self.assertIn(lent(), (state(1), state(2)))
+
+    def test_failed_flush_is_no_success(self):
+        """Nobody may read that something is saved if macOS could not write it to the drive."""
+        root, good = self.home / "Library/Application Support/boxcrane/vms", dict(self.env)
+        self.vm("--name", "lab", "--", "true")
+        for calls, code, ends in (("full", errno.EIO, 125), ("barrier", errno.EIO, 125), ("full barrier", errno.ENOTSUP, 0), ("full barrier fsync", errno.ENOTSUP, 125)):
+            with self.subTest(calls=calls, error=errno.errorcode[code]):
+                self.env = good | bad_drive(self.home, code, calls)
+                # The first flush of a copy is a barrier. If that fails, nothing of the copy is left.
+                p = self.vm("clone", "lab", "copy", code=ends)
+                if ends:
+                    self.assertIn(b"macOS could not write", p.stderr)
+                    self.assertIn(os.strerror(code).encode(), p.stderr)
+                self.assertEqual((root / "copy/root.img").exists(), calls == "full" or not ends)
+                self.assertEqual([f.name for f in root.iterdir() if f.name.startswith(".copy-")], [])
+                p = self.vm("--name", "lab", "--", "true", code=125 if "full" in calls and ends else 0)
+                self.assertEqual(b"macOS could not write" in p.stderr, "full" in calls and ends > 0)
+                self.env = good
+                if (root / "copy/root.img").exists():
+                    self.vm("rm", "copy", "--yes")
 
     def test_saved_files_survive_dead_macos(self):
         """Once Linux was told that they are on the disk, and once a command has ended with 0."""

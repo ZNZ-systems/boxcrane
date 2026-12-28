@@ -1,6 +1,7 @@
 """Run after agents.sh on Apple silicon. No access to the user's VM store."""
 import concurrent.futures
 import contextlib
+import errno
 import fcntl
 import json
 import os
@@ -21,7 +22,7 @@ import time
 import unittest
 import urllib.request
 
-from smoke import add_dead_blocks, allocated, copy_disk, fill_up, full_disk, read_slowly
+from smoke import add_dead_blocks, allocated, bad_drive, copy_disk, fill_up, full_disk, read_slowly
 
 BOX = Path(__file__).resolve().parent / "out" / "boxcrane"
 PANIC = """echo 2 >/proc/sys/vm/panic_on_oom
@@ -1207,6 +1208,36 @@ except OSError as e: print(e.strerror)"""
             self.assertEqual((root / name / "root.img").read_bytes(), b"disk")
         says("If it holds files but no disk, remove full first", "fork", "dev", "full")
         self.assertEqual(sorted(f.name for f in root.iterdir()), ["dev", "empty", "full", "new"])
+
+    def test_stop_says_why_the_drive_did_not_take_it(self):
+        good = dict(self.env)
+        self.env = good | bad_drive(self.home, errno.EIO, "full")
+        self.machine("start", "dev", "--cpus", "1", "--memory", "512")
+        self.env = good
+        p = subprocess.run([BOX, "machine", "stop", "dev"], capture_output=True, text=True, env=self.env, timeout=60)
+        self.assertEqual(p.returncode, 125)
+        self.assertRegex(p.stderr, r"unclean shutdown\. macOS could not write .*/dev/root\.img to its drive: Input/output error\. See ")
+
+    def test_unfinished_copies_go(self):
+        """Those that nobody has locked, but only after a minute: their owner may be about to."""
+        root = self.home / "Library/Application Support/boxcrane/machines"
+        for name in ("dev", ".copy-old", ".copy-busy", ".copy-new"):
+            (root / name).mkdir(parents=True)
+            (root / name / "root.img").write_bytes(b"disk")
+        for name in (".copy-old", ".copy-busy"):
+            os.utime(root / name, (time.time() - 61, time.time() - 61))
+        busy = os.open(root / ".copy-busy", os.O_RDONLY)
+        self.addCleanup(os.close, busy)
+        fcntl.flock(busy, fcntl.LOCK_EX)
+        self.machine("fork", "dev", "one")
+        self.assertEqual(sorted(f.name for f in root.iterdir()), [".copy-busy", ".copy-new", "dev", "one"])
+        # A first start has made its folder and locked it, but there is nothing in it yet.
+        (root / "three").mkdir()
+        begun = os.open(root / "three", os.O_RDONLY)
+        self.addCleanup(os.close, begun)
+        fcntl.flock(begun, fcntl.LOCK_EX)
+        self.machine("fork", "dev", "three", code=125)
+        self.assertEqual(list((root / "three").iterdir()), [])
 
     def test_waits_for_others_to_let_go(self):
         m = self.machine
