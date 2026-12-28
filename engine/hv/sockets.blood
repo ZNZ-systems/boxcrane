@@ -488,15 +488,16 @@ priv fn Device.hear(mut d: Device, slot: u32, news: News) needs { Unix } {
     match news {
         .Taken => {
             let fd = d.wires[i].fd
-            let told = Unix.write(fd, [TAKEN], 1) ?? 0
+            // A caller that has left already is no trouble. It may even have sent something.
+            let lost = if (try Unix.write(fd, [TAKEN], 1)) is .Err(e) { !is_gone(e.code) } else { false }
             let none: [Notice; 1] = [Notice {}]
             let both: [Notice; 2] = [
                 Notice { ident: fd.to_u64(), filter: READABLE, flags: ADD | ONCE, slot: i },
                 Notice { ident: fd.to_u64(), filter: WRITABLE, flags: ADD | ONCE, slot: i },
             ]
             // Without its answer the caller waits, or takes the first byte of the data for it. And
-            // without events we never hear of it again. The caller may also have given up.
-            if told != 1 || Unix.kevent(d.door.bell, both, 2, mut none, 0, 0, .None) != 0 {
+            // without events we never hear of it again.
+            if lost || Unix.kevent(d.door.bell, both, 2, mut none, 0, 0, .None) != 0 {
                 d.wires[i].broken = true
                 d.is_due(slot)
             }
@@ -568,6 +569,10 @@ priv fn Device.pass_on(mut d: Device, mut from: hv.Queue) -> bool needs { Unix, 
     some
 }
 
+/// What a write says when the program on the Mac has closed its end. It is ENOTCONN if that
+/// happens in the middle of the write.
+priv fn is_gone(code: i32) -> bool { code == std.os.EPIPE || code == std.os.ENOTCONN }
+
 /// True if anything moved.
 priv fn Device.pour(mut d: Device, slot: u32, mut from: hv.Queue) -> bool needs { Unix, hv.Memory } fails { hv.Broken } {
     let i = slot.to_u64()
@@ -598,13 +603,13 @@ priv fn Device.pour(mut d: Device, slot: u32, mut from: hv.Queue) -> bool needs 
             },
             .Err(e) => {
                 if e.code == std.os.EINTR { continue }
-                if e.code == std.os.EAGAIN { d.wires[i].full = true } else if e.code == std.os.EPIPE {
+                if e.code == std.os.EAGAIN { d.wires[i].full = true } else if is_gone(e.code) {
                     d.wires[i].discard()
                     d.kept -= d.wires[i].release(mut from)?
                     d.nobody_reads(slot)
                 } else {
-                    // macOS sends in parts. Only the two errors above mean that nothing went
-                    // out. After any other, above all if the Mac has no memory for its network
+                    // macOS sends in parts. Only EAGAIN and EINTR mean that nothing went out. After
+                    // any other, above all if the Mac has no memory for its network
                     // (ENOBUFS), a part may be there already, and nobody says how much. To
                     // write again would send that twice.
                     d.wires[i].broken = true
