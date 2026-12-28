@@ -76,6 +76,9 @@ pub shareable extern service Mac {
     @objc("objectAtIndex:") fn item(a: Obj, i: u64) -> Obj
     @objc("bytes") fn bytes(d: Obj) -> u64
     @objc("length") fn length(d: Obj) -> u64
+    @objc("guestMemoryMappingAtPhysicalAddress:length:") fn guest_view(device: Obj, at: u64, n: u64) -> Option<Obj>
+    @objc("mutableBytes") fn view_bytes(view: Obj) -> u64
+    @objc("retain") fn retain(o: Obj) -> Obj
     @objc("setAttachment:") fn set_attachment(p: Obj, a: Obj)
     @objc("initWithFileHandleForReading:fileHandleForWriting:") fn port_attachment(a: Obj, reading: Obj, writing: Obj) -> Obj
     @objc("initWithURL:readOnly:cachingMode:synchronizationMode:error:") fn image(a: Obj, url: Obj, read_only: bool, caching: i64, sync: i64, error: Option<Obj>) -> Option<Obj>
@@ -140,6 +143,8 @@ pub shareable extern service Mac {
     fn write(fd: i32, @ptr from: [u8], n: u64) -> i64 = "write";
     fn write_try(fd: i32, @ptr from: [u8], n: u64) -> i64 fails { std.os.Errno } = "write";
     fn write_at(fd: i32, @ptr from: [u8], n: u64, at: i64) -> i64 = "pwrite";
+    fn read_words(fd: i32, @ptr mut into: [u64], n: u64) -> i64 = "read";
+    fn write_words(fd: i32, @ptr from: [u64], n: u64) -> i64 = "write";
     fn close(fd: i32) -> i32 = "close";
     fn limits(kind: i32, @ptr mut soft_hard: [u64]) -> i32 = "getrlimit";
     fn set_limits(kind: i32, @ptr soft_hard: [u64]) -> i32 = "setrlimit";
@@ -183,6 +188,7 @@ pub struct Booting {
     priv vm: Obj
     priv queue: Obj
     priv console: i32
+    priv memory: Memory
     /// Where clients of the published port are already waiting, see listen_early().
     pub door: i32 = -1
 }
@@ -223,7 +229,7 @@ pub fn power_on(m: Machine) -> Booting needs { Mac, objc.BlockRuntime, std.sys.S
     Mac.set_entropy(config, list(Mac.new(Mac.c_entropy())))
     Mac.set_sockets(config, list(Mac.new(Mac.c_socket())))
     Mac.set_storage(config, list(Mac.block_device(Mac.alloc(Mac.c_block()), image)))
-    return_memory(config)
+    let memory = return_memory(config)
 
     if !m.folder.is_empty() {
         let fs = Mac.filesystem(Mac.alloc(Mac.c_fs()), ns("workspace"))
@@ -244,11 +250,11 @@ pub fn power_on(m: Machine) -> Booting needs { Mac, objc.BlockRuntime, std.sys.S
     let go = Mac.once() { start_on_queue(vm, console) }
     Mac.sync(queue, go)
     objc.once_block_release(move go)
-    Booting { vm, queue, console: ends[0] }
+    Booting { vm, queue, console: ends[0], memory }
 }
 
 /// Waits until Linux is up, and calls it.
-pub fn call(b: Booting, m: Machine) -> Line needs { wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+pub fn call(b: Booting, m: Machine) -> Line needs { std.Unsafe, wire.Sockets, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
     let vm = b.vm
     let queue = b.queue
     let hear = b.console
@@ -271,9 +277,10 @@ pub fn call(b: Booting, m: Machine) -> Line needs { wire.Sockets, Mac, objc.Bloc
 
     let fd = connect_port(vm, queue, PORT)?
     let credit = connect_port(vm, queue, wire.CREDIT) ?? -1
+    let slots = open_slots(b.memory, m.memory)
     // The door is the SSH port.
-    if b.door >= 0 { publish(vm, queue, b.door, wire.PLAIN)? } else if m.publish > 0 { publish(vm, queue, listen_early(m.publish)?, wire.WIDE)? }
-    if m.ssh { serve_forwards(vm, queue, std.path.parent(m.disk) ?? "") }
+    if b.door >= 0 { publish(vm, queue, b.door, wire.PLAIN, slots)? } else if m.publish > 0 { publish(vm, queue, listen_early(m.publish)?, wire.WIDE, slots)? }
+    if m.ssh { serve_forwards(vm, queue, std.path.parent(m.disk) ?? "", slots) }
     let _ = Mac.option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
     // For boot.log: 262144 with libboxcrane.dylib in effect, 8192 without.
     let room: [i32; 1] = [0]
