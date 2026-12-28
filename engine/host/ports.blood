@@ -30,7 +30,7 @@ pub fn listen_early(port: u16) -> i32 needs { Mac, std.sys.Stdio } fails { Failu
 
 /// `size` is PLAIN or WIDE. SSH never fills a WIDE window. It would only make the relay
 /// pass on smaller pieces, which cost a quarter more CPU time for uploads.
-pub fn publish(vm: Vm, listener: i32, size: u8) needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, wire.Sockets } fails { Failure } {
+pub fn publish(vm: Vm, listener: i32, size: u8) needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } fails { Failure } {
     let slots: [i32; 2] = [0, 0]
     let idle: [i32; 2] = [0, 0]
     let pool_cap: [i32; 2] = [0, 0]
@@ -99,20 +99,29 @@ priv fn return_peer(peer: i32, idle_w: i32, cap_r: i32, cap_w: i32) needs { Mac 
     }
 }
 
-priv fn open_peer(vm: Vm) -> i32 needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio } {
-    let peer = connect_port(vm, wire.FORWARD) ?? -1
-    if peer < 0 { return -1 }
-    if Mac.option(peer, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4) != 0 {
-        let _ = Mac.close(peer)
-        return -1
+/// Linux now and then refuses a call for a moment, a few in a row, also when hardly any others wait.
+/// It is not known why. The client would lose its connection for that, so call again.
+priv fn open_peer(vm: Vm) -> i32 needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock } {
+    let pauses: [i32; 4] = [0, 5, 20, 80]
+    for pause in pauses {
+        let none: [u64; 1] = [0]
+        if pause > 0 { let _ = Mac.poll(mut none, 0, pause) }
+        let before = std.sys.Clock.now()
+        let peer = connect_port(vm, wire.FORWARD) ?? -1
+        if peer >= 0 {
+            if Mac.option(peer, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4) == 0 { return peer }
+            let _ = Mac.close(peer)
+        }
+        // A VM that does not answer at all takes 15 s to show it. Once is enough then.
+        if std.sys.Clock.now() - before > 1_000_000_000 { break }
     }
-    peer
+    -1
 }
 
 priv fn accept_clients(
     vm: Vm, listener: i32, qos: Obj, size: u8,
     slots_r: i32, slots_w: i32, idle_r: i32, idle_w: i32, cap_r: i32, cap_w: i32,
-) needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, wire.Sockets } {
+) needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
     loop {
         if !take_slot(slots_r) { break }
         let client: i32 = -1
@@ -139,7 +148,7 @@ priv fn accept_clients(
 priv fn serve_client(
     vm: Vm, client: i32, initial_peer: i32, wanted: u8,
     idle_w: i32, cap_r: i32, cap_w: i32, slots_w: i32, port: u16, stop: i32,
-) needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, wire.Sockets } {
+) needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
     defer {
         let tok: [u8; 1] = [0]
         let _ = Mac.write(slots_w, tok, 1)
