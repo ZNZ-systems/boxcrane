@@ -1,0 +1,110 @@
+namespace hv
+
+/// A disk of 16 sectors in a folder of its own, for a driver with one queue.
+priv struct Bench { d: Driver, v: Virtio, disk: Disk }
+
+priv fn mark_of(at: u64) -> u8 { (at * 131 + 7).to_u8() }
+
+priv fn bench(folder: str) -> Bench needs { Mac, Memory, Lines, std.sys.Fs, std.sys.Stdio } fails { Failed, std.sys.IoError } {
+    let path = "$folder/disk"
+    let all: Vec<u8> = []
+    for at in 0..8192 { all.push(mark_of(at)) }
+    std.sys.Fs.write(path, all)?
+    let d = driver(8)
+    let disk = Disk.open(path, false)?
+    let v = Virtio.new(d.ram, disk.kind(), 7)
+    // As Linux begins: status, features, and where its queue is.
+    for (at, word) in [
+        (0x70u64, 0u64), (0x70, 1), (0x70, 3), (0x24, 0), (0x20, 0x3000_0004), (0x24, 1), (0x20, 1), (0x70, 11),
+        (0x30, 0), (0x38, 8), (0x80, DESCRIPTORS), (0x90, AVAILABLE), (0xA0, USED), (0x44, 1), (0x70, 15),
+    ] { let _ = v.write(at, 4, word) }
+    Bench { d, v, disk }
+}
+
+/// One request, as Linux sends it: a head, data and room for the verdict, which it answers.
+priv fn Bench.ask(mut b: Bench, kind: u32, sector: u64, n: u64) -> u8 needs { Mac, Memory, Lines, std.sys.Stdio } fails { Broken } {
+    let head = std.bytes.Bytes.new()
+    head.push_u32_le(kind)
+    head.push_u32_le(0)
+    head.push_u64_le(sector)
+    b.d.ram.write(DATA, head)?
+    b.d.ram.write(DATA + 32, [0xEE])?
+    b.d.describe(DESCRIPTORS, 0, DATA, 16, 1, 1)?
+    b.d.describe(DESCRIPTORS, 1, DATA + 4096, n, if kind == READ { 3 } else { 1 }, 2)?
+    b.d.describe(DESCRIPTORS, 2, DATA + 32, 1, 2, 0)?
+    b.d.send(0)?
+    if b.v.write(0x50, 4, 0) is .Ring(queue) { b.disk.ring(b.v, queue) }
+    let verdict: [u8; 1] = [0]
+    b.d.ram.read(DATA + 32, mut verdict)?
+    verdict[0]
+}
+
+priv fn Bench.data(b: Bench, n: u64) -> Vec<u8> needs { Memory } fails { Broken } {
+    let all = Vec.filled<u8>(n, 0)
+    b.d.ram.read(DATA + 4096, mut all.items.slice_mut(0, n))?
+    all
+}
+
+priv fn Bench.close(move b: Bench) needs { Mac } {
+    let Bench { d, v, disk } = move b
+    v.drop()
+    disk.close()
+}
+
+priv fn check_edges(mut b: Bench) needs { Mac, Memory, Lines, std.sys.Stdio } fails { Broken } {
+    for sector in [0u64, 15] {
+        assert b.ask(READ, sector, 512)? == DONE
+        let data = b.data(512)?
+        let right = true
+        for i in 0..512 { if data[i] != mark_of(sector * 512 + i) { right = false } }
+        assert right
+    }
+    b.d.ram.write(DATA + 4096, Vec.filled<u8>(1024, 0x77))?
+    assert b.ask(WRITE, 5, 1024)? == DONE
+    b.d.ram.write(DATA + 4096, Vec.filled<u8>(2048, 0))?
+    assert b.ask(READ, 4, 2048)? == DONE
+    let data = b.data(2048)?
+    assert data[511] == mark_of(4 * 512 + 511) && data[512] == 0x77 && data[1535] == 0x77 && data[1536] == mark_of(7 * 512)
+    // Behind the end, across it, no whole sector, and addresses that overflow.
+    for (sector, n) in [(16u64, 512u64), (15, 1024), (0, 500), (std.u64.MAX, 512), (36_028_797_018_963_968, 512)] {
+        b.d.ram.write(DATA + 4096, [0xAB])?
+        assert b.ask(READ, sector, n)? == FAILED && b.data(1)? == [0xAB]
+        assert b.ask(WRITE, sector, n)? == FAILED
+    }
+}
+
+priv fn check_any(mut b: Bench, seed: u64) needs { Mac, Memory, Lines, std.sys.Stdio } fails { Broken } {
+    let x = seed.wrapping_mul(6_364_136_223_846_793_005) | 1
+    let good: u64 = 0
+    for _ in 0..200 {
+        let kind = if scramble(mut x) % 2 == 0 { READ } else { WRITE }
+        let sector = scramble(mut x) % 20
+        let n = match scramble(mut x) % 4 { 0 => x % 2048, 1 => (x >> 8) % 20 * 512, _ => 512 }
+        let fine = n % 512 == 0 && sector * 512 + n <= 8192
+        if fine { good += 1 }
+        assert b.ask(kind, sector, n)? == (if fine { DONE } else { FAILED })
+    }
+    assert good > 20 && good < 180
+}
+
+test "block: reads and writes reach their sector, and nothing beyond the end" {
+    provide { Memory, Mac, Lines.Loose, std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("disk")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let b = bench(folder.path())?
+        let done = try check_edges(mut b)
+        b.close()
+        assert done is .Ok(_)
+    }
+}
+
+test "block: any request gets the right verdict" (seed: u64) {
+    provide { Memory, Mac, Lines.Loose, std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("disk")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let b = bench(folder.path())?
+        let done = try check_any(mut b, seed)
+        b.close()
+        assert done is .Ok(_)
+    }
+}
