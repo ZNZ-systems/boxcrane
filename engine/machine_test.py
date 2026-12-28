@@ -37,6 +37,12 @@ class Handler(socketserver.StreamRequestHandler):
 socketserver.ThreadingTCPServer(("127.0.0.1", 8889), Handler).serve_forever()
 """
 
+# Puts the new file in place as soon as its input ends, sooner than `cat && mv` can.
+SWAP = """import os
+with open("part", "wb") as f:
+    while data := os.read(0, 9999): f.write(data); f.flush()
+os.rename("part", "all")"""
+
 
 class Workspace(unittest.TestCase):
     def setUp(self):
@@ -758,12 +764,6 @@ except ChildProcessError: print("no child")"""
     def test_input_that_breaks_off(self):
         """A command never takes the part of its input that has arrived for all of it."""
         self.machine("start", "dev", "--cpus", "2", "--memory", "512")
-        # Puts the new file in place as soon as its input ends, sooner than `cat && mv` can.
-        swap = """import os
-with open("part", "wb") as f:
-    while data := os.read(0, 9999): f.write(data); f.flush()
-os.rename("part", "all")"""
-
         def call(stdin, *words):
             p = subprocess.Popen([BOX, "machine", "exec", "dev", "--", *words], env=self.env, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             for clean in (p.stdout.close, p.stderr.close, p.wait, p.kill):
@@ -786,7 +786,7 @@ os.rename("part", "all")"""
             with socket.create_server(("127.0.0.1", 0)) as server, socket.create_connection(server.getsockname()) as far:
                 near, _ = server.accept()
                 with near:
-                    p = call(near, "python3", "-c", swap)
+                    p = call(near, "python3", "-c", SWAP)
                 far.sendall(b"half")
                 until("test -s part")
                 far.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
@@ -794,7 +794,7 @@ os.rename("part", "all")"""
             self.guest("sh", "-c", "sleep .2; rm part; test ! -e all")
 
         with self.subTest("a client that is killed"):
-            for words in (("python3", "-c", swap), ("sudo", "python3", "-c", swap), ("sh", "-c", "cat >part && mv part all")) * 5:
+            for words in (("python3", "-c", SWAP), ("sudo", "python3", "-c", SWAP), ("sh", "-c", "cat >part && mv part all")) * 5:
                 line, writer = os.pipe()
                 p = call(line, *words)
                 os.close(line)
@@ -990,6 +990,27 @@ while True:
             self.assertLess(time.monotonic() - began, 3)
         m("start", "dev")
         self.assertEqual(self.guest("sudo", "cat", "/root/polite"), b"bye\n")
+
+    def test_stop_during_uploads(self):
+        """It ends one process after the other. No command may take the end of the first for that of its input."""
+        m = self.machine
+        m("start", "dev", "--cpus", "4", "--memory", "1024")
+        uploads = []
+        for i in range(40):  # half of them below sudo, and half of each kind ignore SIGTERM
+            swap = "import signal; signal.signal(15, signal.SIG_IGN)\n" * (i // 2 % 2) + SWAP
+            p = subprocess.Popen([BOX, "machine", "exec", "dev", "--", *["sudo"][:i % 2], "sh", "-c", 'mkdir "$0"; cd "$0"; exec python3 -c "$1"', f"up{i}", swap],
+                                 env=self.env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for clean in (p.stdin.close, p.wait, p.kill):
+                self.addCleanup(clean)
+            p.stdin.write(b"half")
+            p.stdin.flush()
+            uploads.append(p)
+        self.guest("sh", "-c", "for i in $(seq 900); do test $(find up* -name part -size +0 | wc -l) = 40 && exit; sleep .01; done; exit 1")
+        m("stop", "dev")
+        for p in uploads:
+            self.assertEqual(p.wait(timeout=10), 255)
+        m("start", "dev")
+        self.assertEqual(self.guest("sh", "-c", "ls -d up*/all up*/part 2>/dev/null | cut -d/ -f2 | sort | uniq -c").split(), [b"40", b"part"])
 
     def test_stop_near_end_of_start(self):
         """The start then cannot log in. It must not take that for a broken workspace and kill it."""
