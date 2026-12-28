@@ -780,3 +780,53 @@ test "block: a flush waits for a push that began before it, and fails if that fa
     Shared.release_mutex(move store)
     assert said == [DONE, FAILED]
 }
+
+/// A disk of 4 GB that only exists in a Store. Nobody may write to it, only count.
+priv fn large_disk() -> Disk { Disk { image: Image { fd: -1, bytes: 4_294_967_296, map: std.u64.MAX, hole: 4096 }, keep: true } }
+
+priv struct Dripping { b: Shared<Block>, stop: Shared<Atomic<bool>> }
+
+/// Small writes all over the disk, for as long as it takes. They never wait for a flush.
+priv fn drip(move d: Dripping) needs { Mac, Memory } {
+    let Dripping { b, stop } = move d
+    let x: u64 = 77
+    Shared.with(b) { b =>
+        loop {
+            let over = Shared.with(stop) { s => is_set(s) }
+            if over { break }
+            let _ = b.backlog.note(scramble(mut x) % 1_000_000 * 4096, 4096)
+        }
+    }
+    Shared.release_with(move b) { move b => b.drop() }
+    Shared.release_atomic(move stop)
+}
+
+test "block: a flush ends although small writes go on" {
+    let store = some_store(50_000)
+    let took: u64 = 0
+    let said: u8 = 9
+    provide { Memory, Mac, Images.Pretended(store.share()), Lines.Loose, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        rig(large_disk(), store) { r =>
+            let stop: Shared<Atomic<bool>> = Shared.new_atomic(false)
+            Shared.with(r.b) { b => for i in 0..4 { let _ = b.backlog.note(i * PORTION, PORTION) } }
+            let writer = std.sys.Thread.spawn(Dripping { b: r.b.share(), stop: stop.share() }) { move d => drip(move d) }
+            rest_for(5_000_000)
+            let c = client(r, 0)
+            let begun = Mac.ticks()
+            said = c.ask(r, SYNC, 0, 0) ?? 9
+            took = Mac.ticks() - begun
+            Shared.with(stop) { s => put(s, true) }
+            match move writer {
+                .Ok(t) => std.sys.Thread.join(move t),
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move e
+                    drip(move arg)
+                },
+            }
+            Shared.release_atomic(move stop)
+        }
+    }
+    Shared.release_mutex(move store)
+    // It gave up waiting after 10 s if not. 16 MB in pieces of 0.1 ms take a few ms.
+    assert said == DONE && took < 48_000_000
+}
