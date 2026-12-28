@@ -73,8 +73,7 @@ const TRY: u64 = 5_000
 const TRY_SMALL: u64 = 1_000
 const LOOK: u64 = 1_000_000
 /// After so many waits in a row in which nothing came while a side looked, it sleeps at once in the
-/// next waits. In a conversation with pauses, looking would only cost CPU time. This is for small
-/// messages only: in a long stream something nearly always comes, and each bell costs more.
+/// next waits. In a conversation with pauses, looking would only cost CPU time.
 const MISSES: u64 = 4
 const NO_LOOKS: u64 = 100
 /// After so many small messages in turn, one there and one back, it counts as a conversation.
@@ -148,6 +147,8 @@ priv struct Slot {
     load: i32 = -1
     few: u64 = 0
     spin: u64 = 0
+    /// Only looks in a conversation, and only while Linux has CPUs to spare.
+    shy: bool = false
     quiet: u64 = 0
     tried: u64 = 0
     looked: u64 = 0
@@ -226,10 +227,12 @@ pub fn stay(mut st: Stream) -> bool needs { Sockets } {
 }
 
 /// The guest has the slot at this address, and Linux in this huge page of its memory. `load` is
-/// /proc/loadavg, and `few` the number of tasks with which Linux still has CPUs to spare.
-pub fn lend(mut st: Stream, at: u64, page: u64, spin: u64, load: i32 = -1, few: u64 = 0) -> bool needs { std.Unsafe, Sockets } {
+/// /proc/loadavg, and `few` the number of tasks with which Linux still has CPUs to spare. For `shy`
+/// see Slot.
+pub fn lend(mut st: Stream, at: u64, page: u64, spin: u64, load: i32 = -1, few: u64 = 0, shy: bool = false) -> bool needs { std.Unsafe, Sockets } {
     st.slot.load = load
     st.slot.few = few
+    st.slot.shy = shy
     for i in 0..6 { put(at + i * 128, 0) }
     settle_in(mut st.slot, at)
     st.slot.spin = spin
@@ -343,7 +346,7 @@ priv fn awake(st: Stream) needs { std.Unsafe, Sockets } { put(st.slot.sleeps, 0)
 /// only delay them.
 priv fn nap(mut st: Stream) needs { std.sys.Clock } {
     let w = st.slot.tx
-    if !st.slot.fast || st.slot.spin == 0 || !w.on || st.up_eof_sent || has_room(w, w.seen) { return }
+    if !st.slot.fast || patience_of(st.slot) == 0 || !w.on || st.up_eof_sent || has_room(w, w.seen) { return }
     if st.slot.no_naps > 0 { st.slot.no_naps -= 1; return }
     let before = std.sys.Clock.now()
     std.sys.Clock.sleep(std.time.nanos(if st.slot.mac { NAP_MAC } else { NAP_GUEST }))
@@ -358,7 +361,7 @@ priv fn begin_wait(mut s: Slot) {
 
 /// Nothing came while this side looked. A wait can get here more than once, and only counts once.
 priv fn missed(mut s: Slot) {
-    if !s.looks || !s.small { return }
+    if !s.looks { return }
     s.looks = false
     s.misses += 1
     if s.misses == MISSES { s.misses = 0; s.no_looks = NO_LOOKS }
@@ -376,6 +379,10 @@ priv fn note(mut s: Slot, answered: bool) {
 /// guest's side see SMALL.
 priv fn clients_turn(s: Slot) -> bool { s.mac && s.answered && s.talk >= TALK }
 
+/// How long this side looks now. If several long streams all looked, they would take the CPUs from
+/// their own servers.
+priv fn patience_of(s: Slot) -> u64 { if s.shy && !(s.small && s.calm) { 0 } else { s.spin } }
+
 /// Whether this side has looked long enough in this wait.
 priv fn must_sleep(mut s: Slot, now: u64) -> bool {
     if clients_turn(s) {
@@ -384,7 +391,7 @@ priv fn must_sleep(mut s: Slot, now: u64) -> bool {
         s.looks = false
         return true
     }
-    if s.looks && now - s.quiet < s.spin { return false }
+    if s.looks && now - s.quiet < patience_of(s) { return false }
     missed(mut s)
     true
 }
