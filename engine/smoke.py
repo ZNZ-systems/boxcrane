@@ -983,7 +983,12 @@ class Linux(unittest.TestCase):
             p.send_signal(signal.SIGTERM)
             if not APPLE:
                 p.send_signal(signal.SIGTERM)
-            self.assertIn(p.wait(timeout=5), (125,) if ready else (125, -signal.SIGTERM))
+            # It puts the terminal back only once somebody has read its last words.
+            end = time.monotonic() + 5
+            while p.poll() is None and time.monotonic() < end:
+                if select.select([master], [], [], .05)[0]:
+                    os.read(master, 8192)
+            self.assertIn(p.poll(), (125,) if ready else (125, -signal.SIGTERM))
             self.assertEqual(terminal, termios.tcgetattr(slave))
             os.close(master)
             os.close(slave)
