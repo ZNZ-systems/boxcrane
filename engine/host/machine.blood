@@ -104,8 +104,7 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>, own: O
         Mac.submit(Mac.queue(c"boxcrane.end", .None), watcher)
         objc.once_block_release(move watcher)
     }
-    // Persistent machines sync guest barriers via fsync. ext4 replays its
-    // journal after an unexpected host exit.
+    // ext4 replays its journal after an unexpected end of this process.
     let m = Machine {
         kernel: "$folder/kernel", ramdisk: "$folder/ramdisk", disk, ssh: true,
         network: true, mac: mac_of(dir), save: true, cpus, memory: memory * 1048576, own, arrival,
@@ -116,7 +115,16 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>, own: O
     // All this fits into the time that Linux needs to start.
     vm.door = listen_early(0)?
     let key = "$dir/identity"
-    if !saved_disk(key)? { make_key(key)? }
+    if !saved_disk(key)? {
+        // Under another name until it is whole. A damaged key would be used for ever.
+        let fresh = "$key.new"
+        for file in [fresh.clone(), "$fresh.pub"] { std.sys.Fs.remove(file) ?? () }
+        make_key(fresh)?
+        for file in [fresh.clone(), "$fresh.pub"] { secure(file, IN_ORDER)? }
+        for end in [".pub", ""] {
+            std.sys.Fs.rename("$fresh$end", "$key$end") catch { std.sys.IoError { .. } => fail unwritable("$key$end") }
+        }
+    }
     let public = std.sys.Fs.read_text("$key.pub") ?? ""
     if public.is_empty() || script.is_empty() { fail Failure { message: "missing SSH public key or Ubuntu startup script" } }
     // Not an argument, because every program in the guest can read those.
@@ -137,9 +145,12 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>, own: O
     if first_write >= 0 { let _ = Mac.read(first_write, mut end, 1); let _ = Mac.close(first_write) }
     let code = attend(m, vm, request, payload)?.code
     if code == 0 {
+        // Linux writes nothing more, so a stopped workspace survives a power cut.
+        secure(m.disk, FOR_GOOD)?
         // On a full disk macOS makes no new file, but this still fits into the log.
         std.sys.Stdio.write_out("$SAVED\n") ?? ()
-        save("$dir/stopped", "clean") ?? ()
+        // Only for whoever waits for the stop. The next start writes it again.
+        note("$dir/stopped", "clean") ?? ()
     }
     code
 }
@@ -244,10 +255,18 @@ priv fn is_shared(config: str) -> bool needs { Mac, std.sys.Fs } {
     false
 }
 
-priv fn close_control(config: str, name: str) needs { std.sys.Process } {
+/// Lets the shared SSH connection take no more commands. Those that run go on. Nobody waits for
+/// this, because the ssh process that holds the connection may be frozen.
+priv fn close_to_new(config: str, name: str) needs { std.sys.Process } {
     let cmd = std.sys.command("/usr/bin/ssh")
-    cmd.args = ["-F", config.clone(), "-O", "exit", name.clone()]
-    let _ = try std.sys.Process.run_status(cmd)
+    cmd.args = ["-F", config.clone(), "-O", "stop", name.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }) catch {
+        std.sys.IoError { .. } => return
+    }
+    match child.detach() {
+        .Ok(_) => (),
+        .Err(std.sys.IoDetachError { child: c, .. }) => c.abort(),
+    }
 }
 
 /// The log of the last run. It gets its name from the start, unless that was interrupted.
@@ -267,7 +286,7 @@ priv fn log_of(dir: str) -> str needs { std.sys.Fs } {
 /// Why a workspace that nobody stopped has ended, if its host still could say so.
 priv fn last_words(dir: str) -> str needs { std.sys.Fs } {
     for line in (std.sys.Fs.read_text(log_of(dir)) ?? "").split("\n") {
-        if line.starts_with("engine: Linux ") { return "${line[8..line.len()]}. " }
+        if line.starts_with("engine: Linux ") || line.starts_with("engine: macOS could not ") { return "${line[8..line.len()]}. " }
     }
     ""
 }
@@ -337,6 +356,10 @@ priv fn give_up(move child: std.sys.IoChild, dir: str, log: str) needs { Mac, st
 
 priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { Failure } {
     if active(dir) { fail Failure { message: "$name is already running" } }
+    // It has run before. A new, empty disk would look as if all its files were gone.
+    if !saved_disk("$dir/root.img")? && (std.sys.Fs.exists("$dir/settings.json") ?? false) {
+        fail Failure { message: "the disk of $name is missing: $dir/root.img. Put it back, or run boxcrane machine rm $name --yes to begin with a new one" }
+    }
     if if_low(dir) is .Some(text) { std.sys.Stdio.eprintln("boxcrane: $text") }
     forget_forwards(dir)
     for file in ["ssh-failed", "ssh_shared"] { std.sys.Fs.remove("$dir/$file") ?? () }
@@ -399,9 +422,10 @@ priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys
         },
     }
     std.sys.Fs.rename(log, "$dir/boot.log") ?? ()
-    std.sys.Fs.rename("$dir/pending", "$dir/settings.json") catch {
+    match try std.sys.Fs.rename("$dir/pending", "$dir/settings.json") {
+        .Ok(_) => secure("$dir/settings.json", IN_ORDER) ?? (),
         // Without that file they have not changed.
-        std.sys.IoError { kind, .. } => if !(kind is .NotFound) { fail Failure { message: "$name started, but could not save resource settings" } }
+        .Err(std.sys.IoError { kind, .. }) => if !(kind is .NotFound) { fail Failure { message: "$name started, but could not save resource settings" } },
     }
     let said = std.sys.Fs.read_text("$dir/boot.log") ?? ""
     // To count the interfaces takes a moment, so only do it if there is a reason.
@@ -520,9 +544,10 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>, own: Optio
     if args[1] == "rm" {
         if args.len() != 4 || args[3] != "--yes" { fail Failure { message: "use boxcrane machine rm $name --yes to delete $name and its disk" } }
         let code = manage(root, args.slice(1, args.len()))?
-        for file in ["identity", "identity.pub", "known_hosts", "ssh_config", "ssh_shared", "boot.log", "settings.json", "pending", "stopped", "host", "host.pub", "forward.sock", "ssh-failed"] {
+        for file in ["identity", "identity.pub", "identity.new", "identity.new.pub", "known_hosts", "ssh_config", "ssh_shared", "boot.log", "settings.json", "pending", "stopped", "host", "host.pub", "forward.sock", "ssh-failed"] {
             std.sys.Fs.remove("$dir/$file") ?? ()
         }
+        for f in std.sys.Fs.list(dir) ?? [] { if f.name.starts_with("start-") { std.sys.Fs.remove("$dir/${f.name}") ?? () } }
         forget_forwards(dir)
         return code
     }
@@ -533,12 +558,10 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>, own: Optio
     let config = "$dir/ssh_config"
     if args[1] == "fork" {
         if args.len() != 4 || !valid_name(args[3]) { fail Failure { message: "use boxcrane machine fork FROM TO, with a new lowercase name for TO" } }
-        let dest = "$root/${args[3]}"
-        reserve(dest, true)?
-        if saved_disk("$dest/root.img")? { fail Failure { message: "destination already exists" } }
+        if saved_disk("$root/${args[3]}/root.img")? { fail Failure { message: "destination already exists" } }
         settle(dir, name)?
         if !saved_disk("$dir/root.img")? { fail Failure { message: "no machine named $name" } }
-        clone_disk("$dir/root.img", "$dest/root.img")?
+        copy_as("$dir/root.img", root, args[3])?
         return 0
     }
     if !live { fail Failure { message: "$name is stopped. ${last_words(dir)}Run boxcrane machine start $name" } }
@@ -561,10 +584,14 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>, own: Optio
     if !asks_to_stop(dir) {
         stop_res = try checked("/usr/bin/ssh", ["-F", config.clone(), name.clone(), "sudo -n sh -c 'touch /run/boxcrane/stop; [ -r /run/boxcrane/init.pid ] && kill -USR1 \"$(cat /run/boxcrane/init.pid)\" 2>/dev/null || true'"])
     }
-    close_control(config, name)
-    let limit: u64 = if stop_res is .Ok(_) { 12000 } else { 400 }
-    for _ in 0..limit {
-        std.sys.Clock.sleep(std.time.millis(5))
+    // The SSH connection that the calls share takes no new ones, and ends with the VM. If it ended
+    // now, their commands would take that for the end of their input, before Linux ends them.
+    if is_shared(config) { close_to_new(config, name) }
+    let limit: u64 = if stop_res is .Ok(_) { 60_000_000_000 } else { 2_000_000_000 }
+    let end = std.sys.Clock.now() + limit
+    while std.sys.Clock.now() < end {
+        // A stop takes about 30 ms. Looking every 5 ms cost 2 of them.
+        std.sys.Clock.sleep(std.time.millis(1))
         if !active(dir) {
             // A host of an older version makes only the file.
             if !saved_disk("$dir/stopped")? && !(std.sys.Fs.read_text(log_of(dir)) ?? "").ends_with("\n$SAVED\n") {
