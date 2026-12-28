@@ -91,6 +91,8 @@ Two things differ between the two. If you pause `boxcrane-vm`, for example with 
 
 **Free memory and disk space go back.** Linux names the blocks of memory that it has freed, and `ram.blood` puts empty pages in their place before Linux may use them again. The old ones are marked as free, so macOS does not have to keep what is in them. It no longer counts them for the VM, but they stay in its memory until it takes them for something else, and it may drop other things first, such as files it has read. So the footprint of a VM can be much lower than what the Mac could use at once. Blocks of deleted files become holes in the image.
 
+**How large a VM looks.** macOS counts a page of memory once for Linux, and once more if `boxcrane-vm` has touched it too, for example to put data from the disk there. So a VM that has read many files looks far larger than it is. Once it has grown and then been quiet for five seconds, `boxcrane-vm` takes the RAM out of its own page table. The pages stay where they are. That takes about 20 ms, and it stops at once for a device that gets work. Activity Monitor then shows what Linux has used, without files that Linux was given in advance and never looked at.
+
 **Network.** A VM gets an interface of macOS's vmnet with NAT (`wire.blood`), and Linux sees a virtio network card (`net.blood`). As with Apple's framework, VMs reach the Mac and the internet but not each other. This needs macOS 26, because before that only root or a program with a permission from Apple gets an interface. macOS needs 7 ms for an interface if another VM has one, 0.1 s for the first, and 0.2 s if no VM had a network for a minute. So it is asked for first, Linux starts meanwhile, and packets wait until the interface is there.
 
 ## Scope

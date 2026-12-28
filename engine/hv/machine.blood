@@ -83,6 +83,16 @@ priv struct Machine {
     blocks: Vec<Shared<Block>>
     /// Something in here: the balloon has a report. That is always the last device.
     reports: std.sync.Channel<()>
+    /// Our page table shall let go of the RAM, or is about to. The same thread does it, see
+    /// Ram.let_go().
+    tidy: Atomic<bool>
+    /// A device got work since then, so that has to wait.
+    stirred: Atomic<bool>
+    /// How large we were at least since the last Ram.let_go(), in bytes.
+    least: Atomic<u64>
+    /// The RAM before this holds Linux itself and the ramdisk, which are files of the Mac. It is
+    /// small, so it stays as it is.
+    plain: u64
     console: i32
     trace: i32
     reach: Mutex<Reach>
@@ -97,8 +107,10 @@ priv struct Machine {
 }
 
 const MIB: u64 = 1_048_576
-/// How often to look whether the Mac has slept, in milliseconds.
+/// How often to look whether the Mac has slept and how large we are, in milliseconds.
 const LOOK: i32 = 5000
+/// The same while Ram.let_go() has stopped for some work and is not through.
+const SOON: i32 = 100
 
 /// Runs a VM until it ends, and answers why. When this returns, no CPU of it runs any more,
 /// and its disks are closed.
@@ -279,14 +291,14 @@ priv fn prepare(s: Setup) -> Machine needs { Mac, Memory } fails { Failed } {
         devices.push_linear(Device { virtio: Shared.new(Virtio.new(ram, move kind, FIRST_VIRTIO_SPI + devices.len().to_u32())), model })
     }
     Machine {
-        ram, cpus, devices, blocks, reports: std.sync.Channel.new(1), console: s.console, trace: s.trace,
+        ram, cpus, devices, blocks, reports: std.sync.Channel.new(1), tidy: Atomic.new(false), stirred: Atomic.new(false), least: Atomic.new(0), plain: files.cuts[4], console: s.console, trace: s.trace,
         reach: Mutex.new(Reach { offset: Mac.ticks(), ids: Vec.filled(s.cpus, NONE) }), round: Atomic.new(0), missing: std.sync.Latch.new(s.cpus),
         ending: Mutex.new(Option<Ending>.None), over: Atomic.new(false), ended,
     }
 }
 
 priv fn dismantle(move m: Machine) needs { Mac, Memory } {
-    let Machine { ram, cpus, devices, blocks, reports, console, trace, reach, round, missing, ending, over, ended } = move m
+    let Machine { ram, cpus, devices, blocks, reports, tidy, stirred, least, plain, console, trace, reach, round, missing, ending, over, ended } = move m
     Vec.drain_with(move cpus) { move c =>
         let Cpu { on, inside, entries } = move c
         std.sync.Channel.release(move entries)
@@ -417,11 +429,12 @@ priv fn kick(r: Reach) needs { Mac } {
 /// Programs in the guest then see that the time has passed: what waited for longer is late.
 priv fn Machine.watch(m: Machine, leash: i32) needs { Mac, Naps } {
     let known = Naps.total()
+    let size: u64 = 0
     loop {
         // struct pollfd: the descriptor, POLLIN, and what poll() answers. It skips -1.
         let readable: u64 = 1 << 32
         let fds: [u64; 2] = [m.ended[0].to_u64() | readable, if leash < 0 { 0xFFFF_FFFF } else { leash.to_u64() | readable }]
-        let _ = Mac.poll(mut fds, 2, LOOK)
+        let _ = Mac.poll(mut fds, 2, if is_set(m.tidy) { SOON } else { LOOK })
         if (fds[0] >> 48) != 0 { return }
         if (fds[1] >> 48) != 0 {
             stop(m, .Told)
@@ -433,7 +446,30 @@ priv fn Machine.watch(m: Machine, leash: i32) needs { Mac, Naps } {
             m.jump(now - known)
             known = now
         }
+        let last = size
+        size = footprint()
+        let least = m.least.load(std.sync.Ordering.SeqCst)
+        if size > 0 && size < least { m.least.store(size, std.sync.Ordering.SeqCst) }
+        if !is_set(m.tidy) && outgrown(last, least, size) { put(m.tidy, true) }
+        if is_set(m.tidy) { let _ = m.reports.try_send(()) }
     }
+}
+
+/// Whether it is time for Ram.let_go(): we have grown, and are quiet since the last look. It
+/// takes about 20 ms of one thread, and everything that we touch later costs a page fault.
+///
+/// At the start `least` is 0. Until the first look a VM has read most of what it needs, and that
+/// has to count as growth.
+priv fn outgrown(last: u64, least: u64, now: u64) -> bool {
+    let quiet = std.num.max(now, last) - std.num.min(now, last) < 4 * MIB
+    quiet && now >= least + 8 * MIB
+}
+
+/// In bytes, as Activity Monitor shows it. 0 if macOS does not say.
+priv fn footprint() -> u64 needs { Mac } {
+    // struct rusage_info_v4, 296 bytes, and ri_phys_footprint in it.
+    let info: [u64; 37] = [0; 37]
+    if Mac.usage(Mac.pid(), 4, mut info) == 0 { info[9] } else { 0 }
 }
 
 /// All CPUs must have the same counter, or time would run backwards for a program that moves
@@ -471,6 +507,8 @@ priv fn access(m: Machine, at: u64, n: u64, write: bool, value: u64) -> u64 need
 }
 
 priv fn Machine.tell(m: Machine, i: u64, v: Virtio, e: Event) needs { Images, Mac, Memory, Lines, hv.net.Vmnet, hv.vsock.Unix, std.sys.Stdio } {
+    // Free memory is no work. For all else, only write while somebody looks: every CPU comes here.
+    if is_set(m.tidy) && e != Event.Nothing && !(m.devices[i].model is .Balloon) { put(m.stirred, true) }
     match m.devices[i].model {
         .Disk(n) => if e is .Ring(queue) { Shared.with(m.blocks[n]) { b => b.ring(v, queue) } },
         .Sockets(door) => if e != Event.Nothing { door.ring() },
@@ -485,7 +523,18 @@ priv fn Machine.tell(m: Machine, i: u64, v: Virtio, e: Event) needs { Images, Ma
 priv fn take_reports(move p: Post) needs { Mac, Memory, Stage, Lines, std.sys.Stdio } {
     let _ = Mac.set_qos(0x21, 0)
     Shared.with(p.m) { m =>
+        let rest = m.plain
         while (try m.reports.recv()) is .Ok(_) {
+            if is_set(m.tidy) {
+                put(m.stirred, false)
+                rest = m.ram.let_go(rest) { => is_set(m.stirred) }
+                if rest == m.ram.base + m.ram.size {
+                    rest = m.plain
+                    // Now, and not at the next look: until then Linux can have read a lot again.
+                    m.least.store(footprint(), std.sync.Ordering.SeqCst)
+                    put(m.tidy, false)
+                }
+            }
             let whole = Shared.with(m.devices[m.devices.len() - 1].virtio) { v => give_back(v) }
             if !whole { stop(m, .Failed("macOS did not give Linux its RAM back")) }
         }
