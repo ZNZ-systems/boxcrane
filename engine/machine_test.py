@@ -1043,22 +1043,97 @@ while True:
         """It ends one process after the other. No command may take the end of the first for that of its input."""
         m = self.machine
         m("start", "dev", "--cpus", "4", "--memory", "1024")
-        uploads = []
-        for i in range(40):  # half of them below sudo, and half of each kind ignore SIGTERM
-            swap = "import signal; signal.signal(15, signal.SIG_IGN)\n" * (i // 2 % 2) + SWAP
-            p = subprocess.Popen([BOX, "machine", "exec", "dev", "--", *["sudo"][:i % 2], "sh", "-c", 'mkdir "$0"; cd "$0"; exec python3 -c "$1"', f"up{i}", swap],
+
+        def upload(i, *sudo, ignore):
+            swap = "import signal; signal.signal(15, signal.SIG_IGN)\n" * ignore + SWAP
+            p = subprocess.Popen([BOX, "machine", "exec", "dev", "--", *sudo, "sh", "-c", 'mkdir "$0"; cd "$0"; exec python3 -c "$1"', f"up{i}", swap],
                                  env=self.env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            for clean in (p.stdin.close, p.wait, p.kill):
-                self.addCleanup(clean)
-            p.stdin.write(b"half")
-            p.stdin.flush()
-            uploads.append(p)
-        self.guest("sh", "-c", "for i in $(seq 900); do test $(find up* -name part -size +0 | wc -l) = 40 && exit; sleep .01; done; exit 1")
-        m("stop", "dev")
-        for p in uploads:
-            self.assertEqual(p.wait(timeout=10), 255)
-        m("start", "dev")
-        self.assertEqual(self.guest("sh", "-c", "ls -d up*/all up*/part 2>/dev/null | cut -d/ -f2 | sort | uniq -c").split(), [b"40", b"part"])
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+            with contextlib.suppress(BrokenPipeError):  # the workspace may be gone already
+                os.write(p.stdin.fileno(), b"half")
+            self.addCleanup(p.stdin.close)
+            return p
+
+        for way in ("directly", "through SSH"):
+            with self.subTest(way):
+                if way == "through SSH":
+                    self.guest("sh", "-c", "sudo rm -r up*; mkdir -p .ssh; echo true >.ssh/rc")
+                    self.assertFalse(self.has_server())
+                # Half of them below sudo, and half of each kind ignore SIGTERM.
+                uploads = [upload(i, *["sudo"][:i % 2], ignore=i // 2 % 2) for i in range(40)]
+                self.guest("sh", "-c", "for i in $(seq 900); do test $(find up* -name part -size +0 | wc -l) = 40 && exit; sleep .01; done; exit 1")
+                # And more that only begin while it stops.
+                stop = subprocess.Popen([BOX, "machine", "stop", "dev"], env=self.env, stderr=subprocess.PIPE)
+                late = []
+                while stop.poll() is None and len(late) < 60:
+                    late.append(upload(40 + len(late), "sudo", ignore=True))
+                    time.sleep(.005)
+                self.assertEqual((stop.wait(timeout=30), stop.stderr.read()), (0, b""))
+                stop.stderr.close()
+                for p in uploads:
+                    self.assertEqual(p.wait(timeout=10), 255)
+                for p in late:
+                    p.wait(timeout=10)
+                m("start", "dev")
+                self.assertEqual(self.guest("sh", "-c", "ls -d up*/all 2>/dev/null; ls -d up?/part up[123]?/part | wc -l"), b"40\n")
+
+    def test_stop_takes_no_more_calls(self):
+        """Each new command would have to be told and waited for as well."""
+        self.machine("start", "dev", "--cpus", "2", "--memory", "512")
+        self.exec_until_up("trap '' TERM; while :; do sleep .1; done")  # the stop has to wait for this
+        config = Path(self.machine("config", "dev").decode().strip())
+        shared = ["/usr/bin/ssh", "-F", config, "-O", "check", "dev"]  # `bx start` does not wait for it
+        self.assertTrue(any(subprocess.run(shared, capture_output=True).returncode == 0 or time.sleep(.05) for _ in range(100)))
+        stop = subprocess.Popen([BOX, "machine", "stop", "dev"], env=self.env)
+        time.sleep(.15)
+        for data in (None, b"input"):
+            p = subprocess.run([BOX, "machine", "exec", "dev", "--", "touch", "late"], env=self.env, capture_output=True, timeout=20,
+                               **({"input": data} if data else {"stdin": subprocess.DEVNULL}))
+            self.assertEqual(p.returncode, 125, p.stderr)
+            self.assertRegex(p.stderr, b"^(boxcrane: dev is stopping\n$|engine: dev is stopped)")
+        p = subprocess.run(["/usr/bin/ssh", "-F", config, "dev", "touch late"], env=self.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+        self.assertEqual(p.returncode, 255, p.stderr)
+        self.assertEqual(stop.wait(timeout=30), 0)
+        self.machine("start", "dev")
+        self.guest("test", "!", "-e", "late")
+
+    def test_stop_lets_programs_finish(self):
+        """Also those with a terminal of their own. What handles SIGTERM may not handle SIGHUP."""
+        m = self.machine
+        m("start", "dev", "--cpus", "2", "--memory", "512")
+        last = """import os, signal, sys, time
+def end(*_): time.sleep(.1); open(sys.argv[1] + ".done", "w").close(); os._exit(0)
+signal.signal(signal.SIGTERM, end); open(sys.argv[1] + ".up", "w").close()
+while True: time.sleep(1)"""
+        self.guest("sh", "-c", "cat >last.py", data=last.encode())
+        ways = {"exec": "exec python3 last.py exec", "sudo": "exec sudo python3 last.py sudo", "terminal": "exec script -qc 'python3 last.py terminal' /dev/null",
+                "tmux": "tmux new-session -d; tmux send-keys 'python3 last.py tmux & disown' Enter", "detached": "nohup python3 last.py detached >/dev/null 2>&1 &"}
+        for ssh in (False, True):
+            with self.subTest("through SSH" if ssh else "directly"):
+                self.guest("sh", "-c", "sudo rm -f *.up *.done" + "; mkdir -p .ssh; echo true >.ssh/rc" * ssh)
+                self.assertEqual(self.has_server(), not ssh)
+                for line in ways.values():
+                    p = subprocess.Popen([BOX, "machine", "exec", "dev", "--", "sh", "-c", line], env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    self.addCleanup(p.wait)
+                    self.addCleanup(p.kill)
+                self.guest("sh", "-c", f"for i in $(seq 500); do test $(ls *.up | wc -l) = {len(ways)} && exit; sleep .02; done; ls *.up; exit 1")
+                m("stop", "dev")
+                m("start", "dev")
+                self.assertEqual(self.guest("sh", "-c", "ls *.done").decode().split(), sorted(f"{way}.done" for way in ways))
+
+    def test_stop_finds_the_orphans(self):
+        """A process whose parent ends while the stop looks at them all is still there."""
+        self.machine("start", "dev", "--cpus", "1", "--memory", "512")
+        script = (BOX.parent / "ubuntu-start").read_text()
+        others = script[script.index("others() {"):].split("\n}\n")[0] + "\n}\n"
+        # The server 9050 was still there when its child 9040 was read, and then it was gone. 9041 is
+        # a child of the first process, and 3 one of the kernel.
+        look = """set -euo pipefail; cd "$(mktemp -d)"
+            for line in "1 init 0" "2 kthreadd 0" "3 kworker 2" "$PPID tini 1" "$$ bash $PPID" "9040 boxcrane-exec 9050" "9042 python3 9040" "9041 init 1"; do
+                read -r pid name parent <<<"$line"; mkdir -p "proc/$pid"; echo "$pid ($name) S $parent 0 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 0" >"proc/$pid/stat"
+            done\n""" + others.replace("/proc/", "proc/") + 'others; echo "${found[@]} ${last[@]} busy=$busy"'
+        self.assertEqual(self.guest("bash", "-c", look), b"9042 9040 busy=1\n")
 
     def test_stop_near_end_of_start(self):
         """The start then cannot log in. It must not take that for a broken workspace and kill it."""
