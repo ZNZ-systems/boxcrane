@@ -281,6 +281,7 @@ class Workspace(unittest.TestCase):
 
         # If the gateway is not there either, programs hear so after those 5 s, and the user too, once.
         self.guest("sudo", "sed", "-i", r"s/ \([0-9.]*\)\.1 / \1.250 /", "/var/lib/boxcrane/address")
+        self.guest("mkdir", "project")  # where `run` goes
 
         def said(*args):
             return subprocess.run([BOX, "machine", *args], capture_output=True, env=self.env, timeout=30, stdin=subprocess.DEVNULL).stderr.decode()
