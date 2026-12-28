@@ -22,9 +22,12 @@ const TCP4: u64 = 0x800
 const TCP6: u64 = 0x1000
 /// One packet may fill several buffers. Without this each needs one of 64 KB.
 const MERGED: u64 = 0x8000
-const STATUS: u64 = 0x1_0000
 
-pub const FEATURES: u64 = CHECKSUM | GUEST_CHECKSUM | HAS_MAC | GUEST_TCP4 | GUEST_TCP6 | TCP4 | TCP6 | MERGED | STATUS
+/// Not offered: that the guest may ask whether the cable is plugged in (0x1_0000), as it always
+/// is. With it, 8 of 60 workspaces lost their first request for an address inside Linux and
+/// waited 2 s for the next. Without it none of 120 did. Apple's card offers it and loses none;
+/// why is not known.
+pub const FEATURES: u64 = CHECKSUM | GUEST_CHECKSUM | HAS_MAC | GUEST_TCP4 | GUEST_TCP6 | TCP4 | TCP6 | MERGED
 
 /// Bytes in front of each packet, for vmnet as well as for the guest.
 pub const HEADER: u64 = 12
@@ -77,8 +80,8 @@ pub struct Step {
     pub empty: bool = false
 }
 
-/// What the guest reads as configuration: its MAC address, that the cable is plugged in, one
-/// pair of queues, and the longest IP packet.
+/// What the guest reads as configuration: its MAC address, that the cable is plugged in, which
+/// it does not look at, one pair of queues, and the longest IP packet.
 pub fn config(mac: [u8; 6]) -> Vec<u8> {
     let c: Vec<u8> = []
     for b in mac { c.push(b) }
@@ -160,20 +163,19 @@ pub fn Receiver.new(places: u64, most: u64, table: u64, headers: u64) -> Receive
     Receiver { held, most, desk: Desk { table, headers } }
 }
 
-/// The guest has taken its buffers back.
-pub fn Receiver.forget(mut r: Receiver) { r.count = 0 }
-
 /// One call. `read` fills the packets on the desk, sets their sizes, and answers how many
 /// there were. Afterwards, wait for a bell unless `again`: from vmnet for a new packet, or
 /// from the guest for a new buffer.
 pub fn Receiver.step(mut r: Receiver, mut q: hv.Queue, read: (mut Desk) -> u64 from { read }) -> Step needs { hv.Memory } fails { hv.Broken } {
-    if !q.is_open() {
-        r.count = 0
-        return Step {}
-    }
+    // After a reset the buffers from before are no longer ours, even if the guest has opened
+    // the queue again since the last step.
+    if q.is_new() || !q.is_open() { r.count = 0 }
+    if !q.is_open() { return Step {} }
     errdefer q.close()
     while r.count < r.held.len() && q.next(mut r.held[r.count])? {
         if r.held[r.count].sent.len() > 0 { fail hv.Broken { why: "a buffer for packets that holds something" } }
+        // Its first bytes have to say how many buffers the packet fills.
+        if hv.length(r.held[r.count].room) < HEADER { fail hv.Broken { why: "a buffer for packets without room for a header" } }
         r.count += 1
     }
     r.lay_out()?
