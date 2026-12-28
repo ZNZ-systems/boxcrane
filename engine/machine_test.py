@@ -776,10 +776,13 @@ except ChildProcessError: print("no child")"""
         def until(test):
             self.guest("sh", "-c", f"for i in $(seq 400); do {test} && exit; sleep .01; done; exit 1")
 
-        with self.subTest("a directory: nothing runs"):
+        with self.subTest("a directory, a socket without a connection: nothing runs"):
             folder = os.open("/", os.O_RDONLY)
             self.addCleanup(os.close, folder)
             self.assertEqual(result(call(folder, "touch", "ran")), (b"", b"boxcrane: cannot read the input: Is a directory\n", 125))
+            for lonely in (socket.socket(), socket.create_server(("127.0.0.1", 0))):
+                with lonely:
+                    self.assertEqual(result(call(lonely, "touch", "ran")), (b"", b"boxcrane: cannot read the input: Socket is not connected\n", 125))
             self.guest("test", "!", "-e", "ran")
 
         with self.subTest("a connection that is reset"):
@@ -804,6 +807,13 @@ except ChildProcessError: print("no child")"""
                 p.wait()
                 os.close(writer)
                 self.guest("sh", "-c", "sleep .2; sudo rm part; test ! -e all")
+
+        with self.subTest("every message of a datagram socket arrives"):
+            near, far = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+            with near, far:
+                for text in (b"one ", b"two ", b""):  # an empty one is the end
+                    far.send(text)
+                self.assertEqual(result(call(near, "cat")), (b"one two ", b"", 0))
 
         with self.subTest("a named pipe ends with its last writer, however late that comes"):
             fifo = self.home / "fifo"
