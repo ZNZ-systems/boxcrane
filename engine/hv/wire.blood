@@ -51,7 +51,8 @@ const SHARED: u64 = 1001
 const SUCCESS: u64 = 1000
 const FAILURE: u64 = 1001
 const EXHAUSTED: u64 = 1007
-/// Not answers of macOS: there was none, and the interface came too late, so nobody needs it.
+/// Not answers of macOS: there was none for the second one, and the interface came too late, so
+/// nobody needs it.
 const SILENCE: u64 = 1
 const SPARE: u64 = 2
 /// When the last VM leaves, macOS shuts down its network for VMs. An interface that somebody
@@ -63,9 +64,12 @@ const SPARE: u64 = 2
 /// Only once more: macOS keeps the silent one until no VM has had a network for a while, and
 /// has room for about 250.
 const PATIENCE: i64 = 500_000_000
-/// If there is no answer by then, there will be none. Less than the 5 s that a start of a
-/// workspace waits for its network, so that the user hears why.
+/// If there is no answer by then, others may leave again, and the log says so. A busy Mac has
+/// taken 6 s. The card goes on waiting: the packets of Linux stay in its queue, and it asks for an
+/// address again and again. So the network works as soon as macOS answers.
 const LIMIT: i64 = 4_000_000_000
+/// How long an end waits for an answer that has not come by then, if nobody waits for the end.
+const LAST: i64 = 15_000_000_000
 /// How often we ask at most.
 const ASKS: u64 = 2
 /// Words of the board: what macOS has answered, 0 until then. The longest frame, as it says.
@@ -115,6 +119,9 @@ pub struct Cable {
 /// for too long. Everything else is a reason why there is none.
 pub const SECOND: str = "second;"
 pub const HELD: str = "held;"
+/// The same when LIMIT is over, and when an answer comes after that.
+pub const SILENT: str = "silent;"
+pub const LATE: str = "late;"
 
 /// Headers and spans of one direction.
 const SHELF: u64 = 65536 + 16 * (SPANS + 1)
@@ -181,16 +188,20 @@ priv fn Cable.arrive(c: Cable, want: Handle, tell: i32, settled: i32) -> bool ne
     }
     Vmnet.later(Vmnet.time(NOW, PATIENCE), c.queue, again)
     objc.once_block_release(move again)
-    let enough = Vmnet.once() { give_up(c, tell, settled) }
+    let enough = Vmnet.once() { be_patient(c, tell, settled) }
     Vmnet.later(Vmnet.time(NOW, LIMIT), c.queue, enough)
     objc.once_block_release(move enough)
     true
 }
 
-/// Whoever still waits for the newest interface waits no longer.
-priv fn give_up(c: Cable, tell: i32, settled: i32) needs { Vmnet, hv.Memory } {
+/// LIMIT is over. Nobody else waits any longer, only the card does, if it has no interface.
+priv fn be_patient(c: Cable, tell: i32, settled: i32) needs { Vmnet, hv.Memory } {
     let newest = c.word(ASKED) - 1
-    if c.word(SAID + 8 * newest) == 0 { hears(c, newest, SILENCE, 0, tell, settled) }
+    if c.word(SAID + 8 * newest) != 0 { return }
+    if !c.waits() { hears(c, newest, SILENCE, 0, tell, settled); return }
+    if tell >= 0 { let _ = Vmnet.say(tell, SILENT, SILENT.len()) }
+    c.arrived_all()
+    if settled >= 0 { let _ = Vmnet.say(settled, "!", 1) }
 }
 
 /// Others may leave again. Only once: unplug() uses the gate after this.
@@ -218,8 +229,10 @@ priv fn hears(c: Cable, i: u64, status: u64, longest: u64, tell: i32, settled: i
         hv.Memory.store64(c.board + CHOSEN, i, 0)
         hv.Memory.store64(c.board + ANSWER, status, 3)
         for bell in [c.answered, c.arrived, c.leaving] { let _ = Vmnet.ring(bell) }
+        // Nobody holds the gate for this one any more: LIMIT is over.
+        if c.word(ARRIVING) == 0 && tell >= 0 { let _ = Vmnet.say(tell, LATE, LATE.len()) }
         if status != SUCCESS && tell >= 0 {
-            let why = if status == SILENCE { "no answer" } else { "status $status" }
+            let why = "status $status"
             let _ = Vmnet.say(tell, why, why.len())
         }
     }
@@ -293,12 +306,14 @@ pub fn Cable.quiet(c: Cable) needs { Vmnet, hv.Memory } {
 /// to wait. After quiet(), and when the threads of the card have ended. False if somebody held the
 /// gate for longer than `limit`.
 pub fn Cable.unplug(c: Cable, limit: u64 = LATER) -> bool needs { Vmnet, hv.Memory } {
-    // There is an answer 0.3 s (SOON) and LIMIT after the start at the latest.
-    if c.waits() { let _ = Vmnet.wait(c.answered, Vmnet.time(NOW, LIMIT + 1_000_000_000)) }
+    // Once LIMIT is over, only if no user waits for this. macOS then loses one that comes later.
+    if c.waits() && (limit == LATER || c.word(ARRIVING) != 0) {
+        let _ = Vmnet.wait(c.answered, Vmnet.time(NOW, if limit == LATER { LAST } else { LIMIT + 1_000_000_000 }))
+    }
     // Another one may still be on its way, see hears(). A last packet may have suspended the
     // queue after quiet(), and then its answer would never come.
     for _ in 0..4000 {
-        if c.word(SAID + 8 * (c.word(ASKED) - 1)) != 0 { break }
+        if c.waits() || c.word(SAID + 8 * (c.word(ASKED) - 1)) != 0 { break }
         c.listen()
         let _ = Vmnet.sleep(1000)
     }

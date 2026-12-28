@@ -615,9 +615,14 @@ test "net: the first interface that answers is ours, and nobody leaves while mac
             ([(1, AGAIN), (0, FAILURE), (1, SUCCESS)], 1, 9, "", 2),
             ([(1, AGAIN), (0, SUCCESS), (1, SILENCE)], 0, 9, "", 2),
             ([(0, FAILURE)], 9, 9, "status 1001", 0),
-            ([(1, AGAIN), (1, SILENCE)], 9, 9, "no answer", 1),
+            // The Mac is very slow. Nobody else waits any longer, but the card does.
+            ([(1, AGAIN), (1, SILENCE)], 9, 9, SILENT, 1),
+            ([(1, AGAIN), (1, SILENCE), (0, SUCCESS)], 0, 9, "$SILENT$LATE", 1),
+            ([(1, AGAIN), (1, SILENCE), (1, SUCCESS), (0, SUCCESS)], 1, 0, "$SILENT$LATE", 1),
+            ([(1, AGAIN), (1, SILENCE), (0, FAILURE), (1, SUCCESS)], 1, 9, "$SILENT$LATE", 1),
+            ([(1, AGAIN), (1, SILENCE), (1, FAILURE)], 9, 9, "$SILENT${LATE}status 1001", 1),
             // Too late: the user has heard that there is none.
-            ([(1, AGAIN), (1, SILENCE), (0, SUCCESS)], 9, 0, "no answer", 1),
+            ([(1, AGAIN), (1, FAILURE), (0, SUCCESS)], 9, 0, "status 1001", 1),
         ]
         for (steps, ours, spare, told, done) in cases {
             let .Some(c) = lay_cable(gate) else { assert false; return }
@@ -629,7 +634,11 @@ test "net: the first interface that answers is ours, and nobody leaves while mac
             hv.Memory.store64(c.board + ASKED, 1, 3)
             for n in 0..steps.len() {
                 let (i, status) = steps[n]
-                if status == AGAIN { hv.Memory.store64(c.board + ASKED, i + 1, 3) } else { hears(c, i, status, 1500 + i, tell[1], settled[1]) }
+                if status == AGAIN {
+                    hv.Memory.store64(c.board + ASKED, i + 1, 3)
+                } else if status == SILENCE {
+                    be_patient(c, tell[1], settled[1])
+                } else { hears(c, i, status, 1500 + i, tell[1], settled[1]) }
                 assert has_come(settled[0]) == (n >= done)
                 assert other.leave(0) == (n >= done)
                 other.done()
@@ -639,7 +648,7 @@ test "net: the first interface that answers is ours, and nobody leaves while mac
                 // Not before, or hears() would hand it to macOS as a real one.
                 hv.Memory.store64(c.board + PORTS + 8 * i, 100 + i, 3)
             }
-            assert hv.Memory.load64(c.board + ANSWER, 2) != 0 && c.works() == (ours < 9)
+            assert (hv.Memory.load64(c.board + ANSWER, 2) == 0) == (told == SILENT) && c.works() == (ours < 9)
             // Not the one that we use. And if none works, one that came too late may be the last on
             // the Mac: that has to wait for unplug(), which waits for all who arrive.
             for i in 0..ASKS { assert not_needed(c, i) == (if ours < 9 && i != ours { 100 + i } else { 0 }) }
@@ -663,7 +672,7 @@ test "net: if the first interface works, nobody waits for ever for the second on
         hv.Memory.store64(c.board + ASKED, 2, 3)
         hears(c, 0, SUCCESS, 1500, -1, settled[1])
         assert !has_come(settled[0])
-        give_up(c, -1, settled[1])
+        be_patient(c, -1, settled[1])
         assert has_come(settled[0]) && c.works() && hv.Memory.load64(c.board + SAID + 8, 2) == SILENCE
         for fd in settled { let _ = hv.vsock.Unix.close(fd) }
     }
@@ -683,5 +692,22 @@ test "net: a last packet does not hold up the end while macOS still makes an int
         objc.once_block_release(move answer)
         assert c.unplug()
         assert hv.Memory.load64(c.board + SAID + 8, 2) == FAILURE
+    }
+}
+
+test "net: an end that nobody waits for takes an interface back that comes very late" {
+    provide { hv.Memory, Vmnet, hv.vsock.Unix, objc.BlockSys, objc.DarwinBlockRuntime } {
+        for (limit, patient) in [(LATER, true), (SOON, false)] {
+            let .Some(c) = lay_cable() else { assert false; return }
+            hv.Memory.store64(c.board + ASKED, 1, 3)
+            be_patient(c, -1, -1)
+            c.quiet()
+            let answer = Vmnet.once() { hears(c, 0, FAILURE, 0, -1, -1) }
+            Vmnet.later(Vmnet.time(NOW, 300_000_000), c.queue, answer)
+            objc.once_block_release(move answer)
+            let begun = std.perf.now_ns()
+            assert c.unplug(limit)
+            assert (std.perf.now_ns() - begun > 200_000_000) == patient && (hv.Memory.load64(c.board + ANSWER, 2) != 0) == patient
+        }
     }
 }
