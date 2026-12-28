@@ -865,72 +865,75 @@ class Linux(unittest.TestCase):
         # Two if the end of one was still under way.
         self.assertIn(lent(), (state(1), state(2)))
 
-    @unittest.skipIf(int(platform.mac_ver()[0].split(".")[0]) < 27, "macOS 27 lets a program see the memory of its VM")
-    def test_long_stream_steps_ahead(self):
-        """macOS keeps the relay of a long stream on a fast core only if it has a higher priority than all others.
-        Threads of macOS's own pool cannot get one, and only the speed would show that."""
+    def ports_server(self):
+        """A VM behind a port that answers "echo" with what follows, and a number with so many bytes. Its process and the port."""
         with socket.socket() as reserved:
             reserved.bind(("127.0.0.1", 0))
             port = reserved.getsockname()[1]
         p = self.start("--publish", f"{port}:8000", "--", "sh", "-c",
-                       "nc -lk -p 8000 -e cat & until grep -q ':1F40 ' /proc/net/tcp*; do sleep .02; done; echo ready; wait",
+                       # No "yes | head" behind nc: there the "yes" runs on for ever and holds the connection.
+                       "yes 0123456789ab | head -c 1300000 >/tmp/m; echo 'read what; [ $what = echo ] && exec cat; "
+                       "while [ $what -gt 1300000 ]; do cat /tmp/m; what=$((what - 1300000)); done; head -c $what /tmp/m' >/tmp/s; "
+                       "nc -lk -p 8000 -e /bin/sh /tmp/s & until grep -q ':1F40 ' /proc/net/tcp*; do sleep .02; done; echo ready; wait",
                        stdout=subprocess.PIPE)
         self.assertEqual(p.stdout.readline(), b"ready\n")
+        return p, port
+
+    def download(self, port, size, half_way=lambda: None):
+        with socket.create_connection(("127.0.0.1", port), timeout=20) as s:
+            s.sendall(b"%d\n" % size)
+            got = bytearray()
+            while len(got) < size:
+                got += s.recv(1 << 20) or self.fail(f"the stream ended after {len(got)} of {size} bytes")
+                if half_way and len(got) >= size // 2:
+                    half_way()
+                    half_way = None
+            self.assertEqual(s.recv(1), b"", "more than asked for")
+        self.assertTrue(got == (b"0123456789ab\n" * (size // 13 + 1))[:size], "the data changed on the way")
+
+    @unittest.skipIf(int(platform.mac_ver()[0].split(".")[0]) < 27, "macOS 27 lets a program see the memory of its VM")
+    def test_long_download_steps_ahead(self):
+        """macOS keeps the relay of a long download on a fast core only if it has a higher priority than all others.
+        Threads of macOS's own pool cannot get one, and only the speed would show that."""
+        p, port = self.ports_server()
 
         def highest():
             time.sleep(.5)  # a thread that has just worked hard stands lower for a moment
             threads = subprocess.run(["ps", "-M", "-p", str(p.pid)], capture_output=True, text=True, check=True).stdout
             return max(map(int, re.findall(r" (\d+)[A-Z] +\d+:\d\d\.\d\d", threads)))
 
-        def echo(s, size):
-            sender = threading.Thread(target=s.sendall, args=(bytes(size),))
-            sender.start()
-            while size:
-                size -= len(s.recv(min(size, 1 << 20))) or self.fail("the stream ended")
-            sender.join()
-
         usual = highest()
-        with socket.create_connection(("127.0.0.1", port), timeout=20) as s:
-            echo(s, 1000)
-            self.assertEqual(highest(), usual)
-            echo(s, 5_000_000)
-            self.assertEqual(highest(), usual)  # too short to be worth it, see SETTLED in host/slots.blood
-            echo(s, 100_000_000)
-            self.assertEqual(highest(), usual + 2)
+        seen = []
+        self.download(port, 200_000_000, lambda: seen.append(highest()))
+        self.assertEqual(seen, [usual + 2])
         self.assertEqual(highest(), usual)
+        # Too short to be worth it, see SETTLED in host/slots.blood.
+        self.download(port, 20_000_000, lambda: seen.append(highest()))
+        # An upload is slower for it, so it stays where it is, also if it comes back.
+        with socket.create_connection(("127.0.0.1", port), timeout=20) as s:
+            sender = threading.Thread(target=s.sendall, args=(b"echo\n" + bytes(100_000_000),))
+            sender.start()
+            left = 100_000_000
+            while left:
+                left -= len(s.recv(min(left, 1 << 20))) or self.fail("the stream ended")
+            sender.join()
+            seen.append(highest())
+        self.assertEqual(seen, [usual + 2, usual, usual])
 
     def test_ports_without_new_threads(self):
-        """A long stream gets a thread of its own. If macOS has none, it stays where it is, and short ones never need one."""
+        """A long download gets a thread of its own. If macOS has none, it stays where it is, and short ones never need one."""
         library, stop = self.home / "threads.dylib", self.home / "no-threads"
         subprocess.run(["/usr/bin/clang", "-dynamiclib", "-x", "c", "-", "-o", library], input=NO_THREADS.encode(), check=True)
         self.env = self.env | {"DYLD_INSERT_LIBRARIES": str(library), "NO_THREADS": str(stop)}
-        with socket.socket() as reserved:
-            reserved.bind(("127.0.0.1", 0))
-            port = reserved.getsockname()[1]
-        p = self.start("--publish", f"{port}:8000", "--", "sh", "-c",
-                       "nc -lk -p 8000 -e cat & until grep -q ':1F40 ' /proc/net/tcp*; do sleep .02; done; echo ready; wait",
-                       stdout=subprocess.PIPE)
-        self.assertEqual(p.stdout.readline(), b"ready\n")
-
-        def echo(data):
-            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
-                sender = threading.Thread(target=s.sendall, args=(data,))
-                sender.start()
-                got = bytearray()
-                while len(got) < len(data):
-                    got += s.recv(1 << 20) or self.fail(f"the stream ended after {len(got)} of {len(data)} bytes")
-                sender.join()
-                self.assertTrue(got == data, "the data changed on the way")
-
-        long = os.urandom(1 << 20) * 100
-        echo(long)
+        _, port = self.ports_server()
+        self.download(port, 100_000_000)
         stop.touch()
         # More than there are places for clients, see WORKERS in wire/relay.blood.
         for _ in range(70):
-            echo(b"hello")
-        echo(long)
+            self.download(port, 100)
+        self.download(port, 100_000_000)
         stop.unlink()
-        echo(long)
+        self.download(port, 100_000_000)
 
     def test_failed_flush_is_no_success(self):
         """Nobody may read that something is saved if macOS could not write it to the drive."""
