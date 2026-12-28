@@ -1602,17 +1602,31 @@ except OSError as e: print(e.strerror)"""
                     self.assertEqual(bx("fork", "dev", "healthy"), (0, ""))
                     self.guest("sudo", "chown", "agent:agent", ".")
                 self.assertEqual(bx("stop", "dev"), (0, ""))
-                with self.subTest("only names are lost, and there is space again"):
-                    self.assertEqual(bx("start", "dev")[0], 0)
-                    fill_up(disk, 0)
-                    self.guest("sh", "-c", "mkdir d; cd d; seq 1000 | xargs touch; sync; sync")
-                    os.unlink(disk + "/ballast")
-                    code, said = bx("fork", "dev", "copy")
-                    self.assertEqual(code, 125)
-                    self.assertIn(lost + ", so a copy would lack what was written last", said)
-                    code, said = bx("stop", "dev")
-                    self.assertEqual(code, 125)
-                    self.assertIn("dev has stopped, but data is lost. " + lost, said)
+                # A start ends early, as with Ctrl-C, but its VM already runs. The log of the run before says SAVED.
+                self.assertTrue(image.with_name("boot.log").read_text().endswith("\nSAVED\n"))
+                p = subprocess.Popen([BOX, "machine", "start", "dev"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=self.env, start_new_session=True)
+                end = time.monotonic() + 20
+                while not (logs := [f for f in image.parent.glob("start-*.log") if "PORT " in f.read_text()]):
+                    self.assertLess(time.monotonic(), end)
+                os.killpg(p.pid, signal.SIGKILL)  # a test in the background may ignore SIGINT
+                log = logs[0]
+                self.assertEqual(p.wait(timeout=10), -signal.SIGKILL)
+                while time.monotonic() < end and "\nready\n" not in log.read_text():
+                    time.sleep(.01)
+                # Only names, and there is space again. What is in the journal already has its space.
+                fill_up(disk, 0)
+                self.guest("sh", "-c", """for i in $(seq 100); do
+                    mkdir d$i; (cd d$i; seq 5000 | xargs touch); sync
+                    ! sudo dmesg | grep -q "Aborting journal" || exit 0
+                done; exit 1""")
+                os.unlink(disk + "/ballast")
+                code, said = bx("fork", "dev", "copy")
+                self.assertEqual(code, 125)
+                self.assertIn(lost + ", so a copy would lack what was written last", said)
+                code, said = bx("stop", "dev")
+                self.assertEqual(code, 125)
+                self.assertIn("dev has stopped, but data is lost. " + lost, said)
+                self.assertIn(f"See {log}", said)
             finally:
                 self.shutdown()
                 self.env["HOME"] = home
