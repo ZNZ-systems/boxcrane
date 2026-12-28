@@ -127,6 +127,10 @@ priv struct Conn {
     taken: u32 = 0
     room: u32 = 0
     asked: u32 = 0
+    /// Little room is left, see is_scarce(). We have asked whether there is more by now, and the
+    /// guest has said that there is not.
+    asking: bool = false
+    no_more: bool = false
     /// Bytes from the guest: received, passed on to the descriptor, and what it knows of that.
     received: u32 = 0
     passed: u32 = 0
@@ -190,19 +194,29 @@ pub fn Table.new(guest: u64) -> Table { Table { guest } }
 /// Bytes sent but not yet taken by the guest.
 priv fn under_way(c: Conn) -> u32 { c.sent.wrapping_sub(c.taken) }
 
-/// How much may be read from the descriptor for the guest now.
-priv fn allowance(c: Conn) -> u32 {
-    if !(c.phase is .Open) || !c.readable || (c.mac_ended & MUTE) != 0 || (c.guest_ended & DEAF) != 0 { return 0 }
-    let used = under_way(c)
-    if used >= c.room { return 0 }
-    let left = c.room - used
-    // Once the guest has taken what is under way, it offers all of its room again. A few
-    // bytes now would only take one of its buffers from others.
-    if used > 0 && left < std.num.min(c.room / 4, PIECE) { 0 } else { left }
+/// Whether there may be something to read for the guest, and room for it.
+priv fn is_ready(c: Conn) -> bool {
+    c.phase is .Open && c.readable && (c.mac_ended & MUTE) == 0 && (c.guest_ended & DEAF) == 0 && under_way(c) < c.room
 }
+
+/// Once the guest has taken what is under way, it offers all of its room again. If we sent it a
+/// few bytes for each few that it takes, the packets would stay small for good. So ask first.
+/// Linux answers at once. But a program there may read nothing before it has all that fits
+/// (SO_RCVLOWAT). Then nothing changes, and it gets the rest.
+priv fn is_scarce(c: Conn) -> bool {
+    let used = under_way(c)
+    used > 0 && !c.no_more && c.room - used < std.num.min(c.room / 4, PIECE)
+}
+
+/// How much may be read from the descriptor for the guest now.
+priv fn allowance(c: Conn) -> u32 { if is_ready(c) && !is_scarce(c) { c.room - under_way(c) } else { 0 } }
 
 priv fn enlist(mut t: Table, slot: u32) {
     let i = slot.to_u64()
+    if !t.all[i].asking && is_ready(t.all[i]) && is_scarce(t.all[i]) {
+        t.all[i].asking = true
+        t.all[i].owes |= OWES_QUESTION
+    }
     if t.all[i].listed || (t.all[i].owes == 0 && allowance(t.all[i]) == 0) { return }
     t.all[i].listed = true
     t.turns.push_back(slot)
@@ -290,6 +304,9 @@ pub fn Table.receive(mut t: Table, h: Header, space: u64) -> Heard {
         // wait eight seconds and then do so anyway, however slow the reader is.
         if ended == BOTH { return end(mut t, slot, OWES_RESET) }
         if ended != before { news = if ended == MUTE { .Mute } else { .Deaf } }
+    } else if h.op == CREDIT_UPDATE {
+        t.all[i].no_more = t.all[i].asking
+        t.all[i].asking = false
     } else if h.op == CREDIT_REQUEST {
         if !calling { t.all[i].owes |= OWES_CREDIT }
     } else if h.op == REQUEST {
@@ -365,6 +382,7 @@ priv fn header_of(mut t: Table, slot: u32, op: u16, len: u32) -> Header {
 pub fn Table.sent(mut t: Table, slot: u32, len: u32) -> Header {
     let i = slot.to_u64()
     t.all[i].sent = t.all[i].sent.wrapping_add(len)
+    t.all[i].no_more = false
     t.all[i].owes &= ~OWES_CREDIT
     // Linux says what it has taken only once almost all of its room is used up, and by then
     // the stream stands still. So ask after each half of it.
@@ -407,6 +425,11 @@ pub fn Table.mac_is_mute(mut t: Table, slot: u32, now: u64) { mac_ends(mut t, sl
 
 /// It takes no more: a write has failed. What the guest still sends is thrown away.
 pub fn Table.mac_is_deaf(mut t: Table, slot: u32, now: u64) { mac_ends(mut t, slot, DEAF, now) }
+
+/// Data is lost, so the guest hears a reset and not the end of a stream. Say closed() next.
+pub fn Table.cut(mut t: Table, slot: u32) {
+    if lives(t.all[slot.to_u64()]) { let _ = end(mut t, slot, OWES_RESET) }
+}
 
 /// The descriptor is closed. The slot must not be used for it any more.
 pub fn Table.closed(mut t: Table, slot: u32, now: u64) {
@@ -454,12 +477,13 @@ pub fn Table.expired(mut t: Table, now: u64) -> Option<u32> {
 }
 
 /// The guest has reset the device and knows nothing any more. Answers the slots whose
-/// descriptors are still there. Pass on what is left, close them, and say closed().
+/// descriptors are still there. Pass on what is left, close them, and say closed(). A call of
+/// which the guest has never heard goes on: the next guest gets it.
 pub fn Table.forgotten(mut t: Table) -> Vec<u32> {
     t.strays.clear()
     let left: Vec<u32> = []
     for i in 0..t.all.len() {
-        if t.all[i].phase is .Free { continue }
+        if t.all[i].phase is .Free || t.all[i].phase is .Calling && (t.all[i].owes & OWES_REQUEST) != 0 { continue }
         if end(mut t, i.to_u32(), 0).news is .Over { left.push(i.to_u32()) }
     }
     left

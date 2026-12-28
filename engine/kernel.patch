@@ -240,3 +240,158 @@ each. If there is no memory for a large buffer, a single page takes its place.
  			if (payload_len)
  				virtio_vsock_skb_put(skb, payload_len);
  
+
+jitterentropy: test the generator when it is first used, not at every boot
+
+Linux tests this random number generator for 4 ms each time it boots, the longest
+single step of all. Our VMs need it only for encrypted networks (ESP), for example
+those of Docker Swarm. Now whoever uses it first waits for the test. As before, a
+generator that fails is not used.
+
+--- a/crypto/jitterentropy-kcapi.c
++++ b/crypto/jitterentropy-kcapi.c
+@@ -220,6 +220,43 @@
+ 		jent_entropy_collector_free(rng->entropy_collector);
+ 	rng->entropy_collector = NULL;
+ 	mutex_unlock(&rng->jent_lock);
++}
++
++/*
++ * The self test takes about 4 ms, a third of the boot of our VMs, which hardly
++ * ever use this generator. So the first user waits for it, not the boot.
++ */
++static int jent_self_test(void)
++{
++	static DEFINE_MUTEX(lock);
++	static int result = 1; /* not tested yet */
++	struct crypto_shash *tfm;
++
++	guard(mutex)(&lock);
++	if (result <= 0)
++		return result;
++
++	tfm = crypto_alloc_shash(JENT_CONDITIONING_HASH, 0, 0);
++	if (IS_ERR(tfm))
++		return PTR_ERR(tfm);
++
++	{
++		SHASH_DESC_ON_STACK(desc, tfm);
++
++		desc->tfm = tfm;
++		crypto_shash_init(desc);
++		result = jent_entropy_init(CONFIG_CRYPTO_JITTERENTROPY_OSR, 0, desc, NULL);
++		shash_desc_zero(desc);
++	}
++	crypto_free_shash(tfm);
++	if (result) {
++		/* Handle permanent health test error */
++		if (fips_enabled)
++			panic("jitterentropy: Initialization failed with host not compliant with requirements: %d\n", result);
++		pr_info("jitterentropy: Initialization failed with host not compliant with requirements: %d\n", result);
++		result = -EFAULT;
++	}
++	return result;
+ }
+ 
+ static int jent_kcapi_init(struct crypto_tfm *tfm)
+@@ -231,6 +268,10 @@
+ 
+ 	mutex_init(&rng->jent_lock);
+ 
++	ret = jent_self_test();
++	if (ret)
++		return ret;
++
+ 	/*
+ 	 * Use SHA3-256 as conditioner. We allocate only the generic
+ 	 * implementation as we are not interested in high-performance. The
+@@ -334,32 +375,7 @@
+ 
+ static int __init jent_mod_init(void)
+ {
+-	SHASH_DESC_ON_STACK(desc, tfm);
+-	struct crypto_shash *tfm;
+-	int ret = 0;
+-
+ 	jent_testing_init();
+-
+-	tfm = crypto_alloc_shash(JENT_CONDITIONING_HASH, 0, 0);
+-	if (IS_ERR(tfm)) {
+-		jent_testing_exit();
+-		return PTR_ERR(tfm);
+-	}
+-
+-	desc->tfm = tfm;
+-	crypto_shash_init(desc);
+-	ret = jent_entropy_init(CONFIG_CRYPTO_JITTERENTROPY_OSR, 0, desc, NULL);
+-	shash_desc_zero(desc);
+-	crypto_free_shash(tfm);
+-	if (ret) {
+-		/* Handle permanent health test error */
+-		if (fips_enabled)
+-			panic("jitterentropy: Initialization failed with host not compliant with requirements: %d\n", ret);
+-
+-		jent_testing_exit();
+-		pr_info("jitterentropy: Initialization failed with host not compliant with requirements: %d\n", ret);
+-		return -EFAULT;
+-	}
+ 	return crypto_register_rng(&jent_alg);
+ }
+ 
+
+arm64: do not patch in instructions that the compiler may already use
+
+Linux finds out at boot whether the CPU has LSE atomics and LDAPR, and then rewrites
+43,000 places in its own code. We build for Apple silicon, which always has both, so
+these places can be right from the start. That makes the kernel 1.2 MB smaller, and
+a VM program that maps the kernel's file has fewer pages to copy.
+
+--- a/arch/arm64/include/asm/lse.h
++++ b/arch/arm64/include/asm/lse.h
+@@ -16,6 +16,15 @@
+ #include <asm/atomic_lse.h>
+ #include <asm/cpucaps.h>
+ 
++#ifdef __ARM_FEATURE_ATOMICS
++
++/* Built for CPUs that all have these instructions: nothing to patch at boot. */
++#define __lse_ll_sc_body(op, ...)		__lse_##op(__VA_ARGS__)
++
++#define ARM64_LSE_ATOMIC_INSN(llsc, lse)	__LSE_PREAMBLE lse
++
++#else	/* __ARM_FEATURE_ATOMICS */
++
+ #define __lse_ll_sc_body(op, ...)					\
+ ({									\
+ 	alternative_has_cap_likely(ARM64_HAS_LSE_ATOMICS) ?		\
+@@ -27,6 +36,8 @@
+ #define ARM64_LSE_ATOMIC_INSN(llsc, lse)				\
+ 	ALTERNATIVE(llsc, __LSE_PREAMBLE lse, ARM64_HAS_LSE_ATOMICS)
+ 
++#endif	/* __ARM_FEATURE_ATOMICS */
++
+ #else	/* CONFIG_ARM64_LSE_ATOMICS */
+ 
+ #define __lse_ll_sc_body(op, ...)		__ll_sc_##op(__VA_ARGS__)
+--- a/arch/arm64/include/asm/rwonce.h
++++ b/arch/arm64/include/asm/rwonce.h
+@@ -12,12 +12,19 @@
+ 
+ #ifndef BUILD_VDSO
+ 
++#ifdef __ARM_FEATURE_RCPC
++/* Built for CPUs that all have this instruction: nothing to patch at boot. */
+ #define __LOAD_RCPC(sfx, regs...)					\
++	".arch_extension rcpc\n"					\
++	"ldapr"	#sfx "\t" #regs
++#else
++#define __LOAD_RCPC(sfx, regs...)					\
+ 	ALTERNATIVE(							\
+ 		"ldar"	#sfx "\t" #regs,				\
+ 		".arch_extension rcpc\n"				\
+ 		"ldapr"	#sfx "\t" #regs,				\
+ 	ARM64_HAS_LDAPR)
++#endif
+ 
+ /*
+  * When building with LTO, there is an increased risk of the compiler

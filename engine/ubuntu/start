@@ -67,10 +67,10 @@ commands=$!
 disown "$commands" # or Bash reports its end in the log
 # The first network on the Mac takes macOS a while. If this workspace had its address under
 # the same conditions last time, and macOS still keeps it, nobody has to wait for that: the
-# address and the route are there at once. What programs send waits in the kernel until
-# macOS has confirmed the address, and then leaves.
+# address and the route are there at once. What programs send waits in the kernel until the
+# gateway has shown itself, or DHCP has answered. A wrong gateway never shows itself.
 known=/var/lib/boxcrane/address ip= mask= router= dns=
-read -r mac </sys/class/net/eth0/address || mac=
+{ read -r mac </sys/class/net/eth0/address; } 2>/dev/null || mac=
 if [[ -n $addresses && -r $known ]]; then
   read -r owner ip mask router dns <$known || true
   [[ $owner == "$mac" && " $addresses " == *" $ip "* && -n $dns ]] || ip=
@@ -107,11 +107,14 @@ if [ "$1" = bound ]; then
   servers options timeout:1 attempts:5
   (sleep 10; servers) </dev/null >/dev/null 2>&1 &
 else servers; fi
+[ -z "$BX_EARLY" ] || exit 0
+: >/run/boxcrane/confirmed
 line="$BX_MAC $ip $subnet $router $dns"
 [ "$line" = "$(cat "$BX_KNOWN" 2>/dev/null)" ] || { mkdir -p "${BX_KNOWN%/*}" && echo "$line" >"$BX_KNOWN"; }
 LEASE
 # While app_solicit is set, Linux asks nobody for the hardware address of a neighbour. It
-# keeps the packets for that neighbour and looks again every 10 ms.
+# keeps the packets for that neighbour and looks again every 10 ms. If the neighbour says
+# something by itself, as macOS does when its side is ready, they leave at once.
 neighbours=/proc/sys/net/ipv4/neigh/eth0
 hold_packets() {
   echo 10 >$neighbours/retrans_time_ms
@@ -124,6 +127,9 @@ let_packets_go() {
   (sleep 1; echo 3 >$neighbours/mcast_solicit; echo 1000 >$neighbours/retrans_time_ms) &
 }
 # The Mac waits for the word NETWORK before it lets go of a VM that is stopped at once.
+no_address() {
+  echo 'boxcrane: macOS gave no network address. Shell, exec and forward work. The network comes up by itself once an address is free.' >&2
+}
 # SSH and forwarded ports use the VM socket, so a workspace is of use without an
 # address. Wait as long as three requests take, then leave the search to the
 # background. All of it is here because the scripts on older disks never change.
@@ -132,21 +138,36 @@ join_network() {
   if [[ -n $first ]]; then
     script=/run/boxcrane/lease
     chmod 755 $script
-    export BX_KNOWN=$known BX_MAC=$mac BX_IP=$ip BX_ROUTER=$router
+    export BX_KNOWN=$known BX_MAC=$mac BX_IP=$ip BX_ROUTER=$router BX_EARLY=
     if [[ -n $ip ]]; then
       hold_packets || true
-      interface=eth0 ip=$ip subnet=$mask router=$router dns=$dns $script bound || true
+      BX_EARLY=1 interface=eth0 ip=$ip subnet=$mask router=$router dns=$dns $script bound || true
       echo >&"$told"
     else "$b" ip link set eth0 up || true; fi
     timeout 5 "$b" udhcpc -i eth0 -s $script -n -t 5 -T 2 </dev/null >/run/dhcp.log 2>&1 && { [[ -z $ip ]] || let_packets_go; echo NETWORK; return; }
-    # Programs shall hear at once that there is no network, and not wait for it.
-    [[ -z $ip ]] || { "$b" ifconfig eth0 0.0.0.0; let_packets_go; } || true
+    if [[ -n $ip ]]; then
+      let_packets_go
+      { echo >/dev/udp/$router/9; sleep .1; } 2>/dev/null || true
+      if grep -q "^$router .* 0x2 " /proc/net/arp; then
+        # The network works, only DHCP is silent. macOS keeps the address for us for another
+        # minute at least, so do not cut anybody off before that.
+        echo NETWORK
+        "$b" udhcpc -f -i eth0 -s $script -t 3 -T 2 -A 5 </dev/null >>/run/dhcp.log 2>&1 &
+        (sleep 45; [[ -e /run/boxcrane/confirmed ]] || { "$b" ifconfig eth0 0.0.0.0; no_address; }) </dev/null &
+        return
+      fi
+      # Programs shall hear at once that there is no network. Linux gives the waiting packets
+      # back as errors when it stops asking, but only while the address is still there.
+      echo 3 >$neighbours/mcast_solicit || true
+      sleep .05
+      "$b" ifconfig eth0 0.0.0.0 || true
+    fi
   else
     timeout 5 /opt/boxcrane/network </dev/null >/dev/null 2>&1 && { echo NETWORK; return; }
   fi
   "$b" ip link set eth0 up || true
   "$b" udhcpc -f -i eth0 -s $script -t 3 -T 2 -A 5 </dev/null >>/run/dhcp.log 2>&1 &
-  echo 'boxcrane: macOS gave no network address. Shell, exec and forward work. The network comes up by itself once an address is free.' >&2
+  no_address
 }
 exec {told}<> <(:)
 join_network &

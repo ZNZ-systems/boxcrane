@@ -29,6 +29,8 @@ priv fn sound(t: Table) -> bool {
         if c.phase is .Free && !c.closed { return false }
         // Whoever has something to say must have a turn, or it is never said.
         if (c.owes != 0 || allowance(c) > 0) && !c.listed { return false }
+        // Whoever holds something back must have asked for more room.
+        if is_ready(c) && is_scarce(c) && !c.asking { return false }
     }
     listed == t.turns.len() && t.strays.len() <= STRAYS && t.count() <= t.all.len()
 }
@@ -119,6 +121,24 @@ test "data that comes after the Mac has left is thrown away" {
     assert t.receive(from_guest(t, slot, DATA, WINDOW), WINDOW.to_u64()) == Heard { slot, news: .Nothing }
     assert t.all[0].received == t.all[0].passed
     assert word(mut t) == SHUTDOWN && sound(t)
+}
+
+test "a connection that lost data ends with a reset and frees its slot" {
+    let t = Table.new(GUEST)
+    let slot = opened(mut t)
+    t.readable(slot)
+    t.mac_is_mute(slot, 0)
+    // The guest has not heard of that end yet, and must not take it for one.
+    t.cut(slot)
+    t.closed(slot, 0)
+    assert word(mut t) == RESET && word(mut t) == 0
+    assert t.count() == 0 && sound(t)
+    // One that the guest has ended already is none of its business any more.
+    let over = opened(mut t)
+    let _ = t.receive(from_guest(t, over, RESET), 0)
+    t.cut(over)
+    t.closed(over, 0)
+    assert word(mut t) == 0 && t.count() == 0
 }
 
 test "a refused call, a reset, and nobody at home" {
@@ -313,6 +333,35 @@ test "the guest gets no more than its credit, across the end of the counters" {
     }
 }
 
+test "little room is asked for first, and a guest that reads nothing before it is full gets the rest" {
+    let t = Table.new(GUEST)
+    let slot = opened(mut t, 262_144)
+    let sent: u32 = 0
+    for part in [200_000u32, 60_000, 2_144] {
+        t.readable(slot)
+        if sent > 0 {
+            assert word(mut t) == CREDIT_REQUEST && word(mut t) == 0
+            // Another packet is no answer.
+            let _ = t.receive(from_guest(t, slot, DATA, 1), 1)
+            assert word(mut t) == 0
+            let _ = t.receive(from_guest(t, slot, CREDIT_UPDATE), 0)
+        }
+        assert t.next() == Next.Read { slot, most: 262_144 - sent }
+        let _ = t.sent(slot, part)
+        t.was_read(slot, true)
+        while t.next() is .Word(_) {}
+        assert sound(t)
+        sent += part
+    }
+    assert under_way(t.all[0]) == 262_144
+    // If the guest has read in the meantime, all of that counts at once.
+    t.readable(slot)
+    let _ = t.receive(from_guest(t, slot, CREDIT_UPDATE, 0, 0, 262_144, 10_000), 0)
+    assert word(mut t) == CREDIT_REQUEST
+    let _ = t.receive(from_guest(t, slot, CREDIT_UPDATE, 0, 0, 262_144, 262_144), 0)
+    assert t.next() == Next.Read { slot, most: 262_144 }
+}
+
 test "credit lies neither trap nor win anything" {
     let t = Table.new(GUEST)
     let slot = opened(mut t, 1000)
@@ -416,6 +465,20 @@ test "after a reset of the device nothing of the old guest is left" {
     assert sound(t)
 }
 
+test "a call that the old guest has not heard of reaches the next one" {
+    let t = Table.new(GUEST)
+    let heard = t.call(1, LATER) ?? 9
+    assert word(mut t) == REQUEST
+    let waiting = t.call(2, LATER) ?? 9
+    assert t.forgotten() == [heard]
+    t.closed(heard, 0)
+    assert t.count() == 1 && t.has_next()
+    let .Word(h) = t.next() else { assert false; return }
+    assert h.op == REQUEST && h.to == 2
+    assert t.receive(from_guest(t, waiting, RESPONSE), 0) == Heard { slot: waiting, news: .Taken }
+    assert sound(t)
+}
+
 test "100,000 random packets from a hostile guest" (seed: u64) {
     let r = std.rand.seeded(seed)
     let t = Table.new(GUEST)
@@ -466,7 +529,11 @@ test "100,000 random packets from a hostile guest" (seed: u64) {
         clock += r.below(3)
         while t.expired(clock) is .Some(late) { t.closed(late, clock) }
         if step % 64 == 0 { assert sound(t) }
-        if step % 20_000 == 19_999 { for left in t.forgotten() { t.closed(left, clock) }; assert t.count() == 0 }
+        if step % 20_000 == 19_999 {
+            for left in t.forgotten() { t.closed(left, clock) }
+            // Only calls that the guest has never heard of are left.
+            for c in t.all { assert c.phase is .Free || c.phase is .Calling && (c.owes & OWES_REQUEST) != 0 }
+        }
     }
     assert sound(t)
 }
