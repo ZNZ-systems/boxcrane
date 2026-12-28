@@ -23,9 +23,11 @@ import unittest
 
 BOX = Path(__file__).resolve().parent / "out" / "boxcrane"
 # Who runs the VMs: BOXCRANE_VM=vz for Apple's framework, hv for our own program and nothing
-# else. Without it Boxcrane chooses, as for its users, and takes our own where it can.
+# else. Without it Boxcrane chooses, as for its users: our own from macOS 27 on.
 CHOICE = {name: value for name, value in os.environ.items() if name == "BOXCRANE_VM"}
-APPLE = CHOICE.get("BOXCRANE_VM") == "vz"
+MACOS = int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.osproductversion"], text=True).split(".")[0])
+USUAL = "hv" if MACOS >= 27 else "vz"
+APPLE = CHOICE.get("BOXCRANE_VM", USUAL) == "vz"
 
 
 def allocated(disk):
@@ -154,28 +156,45 @@ class Linux(unittest.TestCase):
         return folder
 
     def test_choice_of_engine(self):
-        self.assertEqual(self.engine(), "hv")
+        self.assertEqual(self.engine(), USUAL)
         self.assertEqual(self.engine(choice="hv"), "hv")
         self.assertEqual(self.engine(choice="vz"), "vz")
-        self.assertEqual(self.engine("--name", "lab"), "hv")
+        self.assertEqual(self.engine("--name", "lab"), USUAL)
         self.assertEqual(self.engine("--name", "lab", choice="vz"), "vz")
         # Only Apple's framework can share a folder.
         project = self.home / "project"
         project.mkdir()
         self.assertEqual(self.engine("--share", project), "vz")
+        for command in (("vm", "--", "true"), ("machine", "start", "dev")):
+            p = subprocess.run([BOX, *command], env={**self.env, "BOXCRANE_VM": "apple", "BOXCRANE_NO_AUTO_INIT": "1"}, capture_output=True, text=True, timeout=10)
+            self.assertEqual((p.returncode, p.stdout), (125, ""))
+            self.assertRegex(p.stderr, '^engine: BOXCRANE_VM is "apple". Use vz .* or hv .*\n$')
         # None of this was an emergency.
         self.assertFalse((self.home / "Library/Application Support/boxcrane/vms/engine.log").exists())
 
+    def test_more_memory_than_the_mac_has(self):
+        ram = int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"])) >> 20
+        if ram >= 65536:
+            self.skipTest("this Mac has all that a VM may get")
+        p = self.vm("--memory", str(ram + 1024), "--", "true", code=125)
+        self.assertEqual(p.stderr, b"engine: invalid VM configuration, check RAM, CPU count and boot files\n")
+
+    @unittest.skipIf(MACOS < 27, "Apple's framework is the usual one")
     def test_fallback(self):
-        # Whatever keeps our own VM from starting, the user gets one of Apple's and hears nothing.
+        # Whatever keeps our own VM from starting, the user gets one of Apple's.
         note = self.home / "Library/Application Support/boxcrane/vms/engine.log"
 
-        def falls_back(folder, why, *args):
+        def falls_back(folder, why, slow=False):
             note.unlink(missing_ok=True)
-            self.assertEqual(self.engine(*args, box=folder / "boxcrane"), "vz")
-            self.assertRegex(note.read_text(), f"^boxcrane-vm: Apple's framework runs this VM, because our own could not: .*{why}.*\n$")
+            env = {k: v for k, v in self.env.items() if k != "BOXCRANE_VM"}
+            p = subprocess.run([folder / "boxcrane", "vm", "--", "cat", "/proc/cmdline"], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("console=hvc0", p.stdout)
+            # Nobody has to hear of it, unless it takes long every time.
+            self.assertRegex(p.stderr, f"^boxcrane: .*{why}.* BOXCRANE_VM=vz .*\n$" if slow else r"\A\Z")
+            self.assertRegex(note.read_text(), rf"^20\S+ boxcrane-vm: Apple's framework runs this VM, because our own could not: .*{why}.*\n$")
             # Whoever wants our own or nothing gets the reason.
-            p = subprocess.run([folder / "boxcrane", "vm", *args, "--", "true"], env={**self.env, "BOXCRANE_VM": "hv"},
+            p = subprocess.run([folder / "boxcrane", "vm", "--", "true"], env={**self.env, "BOXCRANE_VM": "hv"},
                                capture_output=True, text=True, timeout=30)
             self.assertEqual(p.returncode, 125)
             self.assertRegex(p.stderr, f"^engine: .*{why}.*\n$")
@@ -193,7 +212,7 @@ class Linux(unittest.TestCase):
         kernel = (silent / "kernel").read_bytes()
         self.assertIn(b"ttyAMA\0", kernel)
         (silent / "kernel").write_bytes(kernel.replace(b"ttyAMA\0", b"ttyXYZ\0"))
-        falls_back(silent, "timed out waiting for boot")
+        falls_back(silent, "timed out waiting for boot", slow=True)
 
         # A named disk is the same one, and gets what the command writes, once.
         note.unlink()
@@ -202,6 +221,17 @@ class Linux(unittest.TestCase):
                        env={k: v for k, v in self.env.items() if k != "BOXCRANE_VM"}, check=True, timeout=30)
         self.assertTrue(note.exists())
         self.assertEqual(self.vm("--name", "lab", "--", "cat", "/root/n").stdout, b"ours\ntheirs\n")
+
+    def test_leftover_disks_go(self):
+        # A run that is killed before its VM has the disk leaves it behind. The next one removes it.
+        vms = self.home / "Library/Application Support/boxcrane/vms"
+        vms.mkdir(parents=True)
+        gone = subprocess.Popen(["/usr/bin/true"])
+        gone.wait()
+        (vms / f".session-{gone.pid}").write_bytes(b"left over")
+        (vms / f".session-{os.getpid()}").write_bytes(b"of a run that is not over")
+        self.vm("--", "true")
+        self.assertEqual([f.name for f in vms.glob(".session*")], [f".session-{os.getpid()}"])
 
     def test_no_second_try(self):
         # Once Linux has begun, something may have run. Then a failure is a failure.
@@ -933,8 +963,30 @@ class Linux(unittest.TestCase):
                 time.sleep(.04)  # macOS is still making the interface.
             t0 = time.monotonic()
             p.send_signal(number)
+            time.sleep(.01)
+            if p.poll() is None:
+                p.send_signal(number)  # An impatient user. That must not cut the way out short.
             self.assertEqual(p.wait(timeout=5), -number)
             self.assertLess(time.monotonic() - t0, 1)
+
+        # With a terminal: while Linux starts it is the same. Later the terminal is put back first.
+        for ready in (False, True):
+            if APPLE and not ready:
+                continue
+            master, slave = pty.openpty()
+            terminal = termios.tcgetattr(slave)
+            p = self.start("--net", "--memory", "256", stdin=slave, stdout=slave, stderr=slave)
+            if ready:
+                self.expect(master, b"# ")
+            else:
+                time.sleep(.015)
+            p.send_signal(signal.SIGTERM)
+            if not APPLE:
+                p.send_signal(signal.SIGTERM)
+            self.assertIn(p.wait(timeout=5), (125,) if ready else (125, -signal.SIGTERM))
+            self.assertEqual(terminal, termios.tcgetattr(slave))
+            os.close(master)
+            os.close(slave)
 
         p = self.start("--net", "--memory", "256", "--", "sh", "-c", "echo ready; sleep .5; echo still here", stdout=subprocess.PIPE,
                        preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
