@@ -22,6 +22,8 @@ pub struct Own {
     priv turn: i32
     /// Says that macOS gives no network interface, and why. Then it is empty, or ends.
     priv refused: i32
+    /// Can be read once macOS has answered about the network interface. Nobody takes the byte.
+    priv settled: i32
     /// Both ends of a pipe that gets the time when Apple's framework had to take over.
     priv since: i32
     priv take_over: i32
@@ -39,7 +41,7 @@ priv struct Order { kernel: str, ramdisk: str, disk: str, save: bool, mac: str, 
 /// swiotlb: Linux keeps memory for devices that cannot reach all of RAM, 64 MB of it from
 /// 2.25 GB of RAM on, and fills it with zeros. Ours reach everything and never use it.
 pub fn arguments(console: str) -> str {
-    "console=$console quiet loglevel=1 panic=-1 rdinit=/init audit=0 selinux=0 rcupdate.rcu_expedited=1 maxcpus=1 swiotlb=noforce"
+    "console=$console quiet loglevel=1 panic=-1 rdinit=/init audit=0 selinux=0 rcupdate.rcu_expedited=1 maxcpus=1 swiotlb=noforce $REPORTING"
 }
 
 /// The first macOS on which our own VMs were tested. Before that Apple's framework has them.
@@ -105,7 +107,7 @@ pub fn ram() -> u64 needs { Mac } {
 /// descriptors left.
 priv fn begin(network: bool, only: bool, watched: bool, workspace: bool) -> Option<Own> needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio } {
     let ends: Vec<i32> = []
-    for _ in 0..10 {
+    for _ in 0..11 {
         let pair: [i32; 2] = [0, 0]
         if Mac.pipe(mut pair) != 0 { return .None }
         for fd in pair {
@@ -123,29 +125,30 @@ priv fn begin(network: bool, only: bool, watched: bool, workspace: bool) -> Opti
     let (refused, refuse) = (ends[14], ends[15])
     let (since, take_over) = (ends[16], ends[17])
     let (armed, arm) = (ends[18], ends[19])
+    let (settled, settle) = (ends[20], ends[21])
     for fd in [console, turn, refused, since] { if !set_nonblock(fd) { return .None } }
     let _ = Mac.write(give_turn, [0], 1)
     let .Some(door) = hv.vsock.Door.open() else { return .None }
-    let own = Own { leash, console, door, ending, over, gone, told, tell, turn, refused, since, take_over, network, only }
+    let own = Own { leash, console, door, ending, over, gone, told, tell, turn, refused, settled, since, take_over, network, only }
     if watched {
         let watcher = Mac.once() { leave_on_signal(.Some(own), workspace, arm, 0) }
         Mac.submit(Mac.queue(c"boxcrane.end", .None), watcher)
         objc.once_block_release(move watcher)
     }
-    let work = Mac.once() { live(orders, print, door, network, last_word, is_over, is_gone, refuse, armed) }
+    let work = Mac.once() { live(orders, print, door, network, last_word, is_over, is_gone, refuse, armed, settle) }
     Mac.submit(Mac.queue(c"boxcrane.own", .Some(Mac.queue_attr_qos(.None, 0x21, 0))), work)
     objc.once_block_release(move work)
     .Some(own)
 }
 
 /// The whole life of the VM.
-priv fn live(orders: i32, print: i32, door: hv.vsock.Door, network: bool, tell: i32, is_over: i32, is_gone: i32, refuse: i32, armed: i32) needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio } {
+priv fn live(orders: i32, print: i32, door: hv.vsock.Door, network: bool, tell: i32, is_over: i32, is_gone: i32, refuse: i32, armed: i32, settle: i32) needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio } {
     let cable: Option<hv.net.Cable> = .None
     if network {
         // From here on a signal must not end this process on the spot, see leave().
         let word: [u8; 1] = [0]
         let _ = Mac.read(armed, mut word, 1)
-        cable = hv.net.Cable.plug(refuse)
+        cable = hv.net.Cable.plug(refuse, settle)
     }
     let ending = try { obey(orders, print, door, network, cable)? } catch { hv.Failed { why } => hv.Ending.Failed(why) }
     let word = match ending {
@@ -342,27 +345,36 @@ priv fn next_signal(signals: std.sys.SignalWatcher) -> Option<std.sys.Signal> ne
     }
 }
 
+/// In milliseconds. Cable.unplug() waits 20 s for macOS at most.
+const BACK_LIMIT: i32 = 22000
+
 /// The last thing that this process does. Whatever it has to say is said by now.
 ///
 /// Without a network there is nothing to do: the VM ends with this process. But macOS keeps
 /// the network interface of a program that ends while it is still being made. After about 250
-/// of them no VM gets a network. One of ours is given back here. Apple's framework does
-/// that by itself, if it is still there when the interface is: see linger().
+/// of them no VM gets a network. So ours waits until it is there. Then it goes with this
+/// process too. Only a workspace gives it back itself, as nobody waits for that. Apple's
+/// framework does all this by itself, if it still runs when the interface is there: see linger().
 ///
 /// All others go on meanwhile: clients are cut off, and the workspace is free for the next
 /// start. That is why the VM ends first.
 ///
 /// early: Apple's framework runs the VM and may still be making an interface.
-pub fn leave(own: Option<Own>, early: bool, workspace: bool) needs { Mac, std.sys.Clock } {
+pub fn leave(own: Option<Own>, early: bool, workspace: bool) needs { Mac, std.sys.Clock, std.sys.Process } {
     let ours = own is .Some(o) && o.network
     if !ours && !early { return }
+    if own is .Some(o) && !workspace && !early {
+        // If the VM has ended by itself, its interface is on its way back already.
+        let fds: [u64; 1] = [watch(if o.is_over() { o.gone } else { o.settled })]
+        let _ = Mac.poll(mut fds, 1, BACK_LIMIT)
+        return
+    }
     // If it does not end, nobody may have its disk before this process is gone. So go at once.
     if own is .Some(o) && !o.end() { return }
     let_go(workspace)
     if early { linger() }
     if own is .Some(o) {
-        // Unplugging waits 20 s for macOS at most.
         let fds: [u64; 1] = [watch(o.gone)]
-        let _ = Mac.poll(mut fds, 1, 22000)
+        let _ = Mac.poll(mut fds, 1, BACK_LIMIT)
     }
 }
