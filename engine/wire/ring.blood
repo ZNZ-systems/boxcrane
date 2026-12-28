@@ -68,6 +68,8 @@ const DOWN_PIECE: u64 = 262144
 /// data. The end of a stream is seen at once, because by then this side sleeps. All in nanoseconds.
 pub const SPIN: u64 = 50_000
 const TRY: u64 = 5_000
+/// The same after a small message. The answer may be there any moment.
+const TRY_SMALL: u64 = 1_000
 const LOOK: u64 = 1_000_000
 /// How long a side naps, and what is too long for it, see nap(). A nap takes about twice what was
 /// asked for. The Mac has just the 20 us in which the guest empties the ring: with twice that,
@@ -123,6 +125,11 @@ priv struct Slot {
     fast: bool = false
     busy: bool = false
     no_naps: u64 = 0
+    steps: u64 = 0
+    calm: bool = false
+    /// The guest: /proc/loadavg, and how many tasks may run at once for it to count as calm.
+    load: i32 = -1
+    few: u64 = 0
     spin: u64 = 0
     quiet: u64 = 0
     tried: u64 = 0
@@ -201,8 +208,11 @@ pub fn stay(mut st: Stream) -> bool needs { Sockets } {
     st.slot.mac || say(mut st, NO)
 }
 
-/// The guest has the slot at this address, and Linux in this huge page of its memory.
-pub fn lend(mut st: Stream, at: u64, page: u64, spin: u64) -> bool needs { std.Unsafe, Sockets } {
+/// The guest has the slot at this address, and Linux in this huge page of its memory. `load` is
+/// /proc/loadavg, and `few` the number of tasks with which Linux still has CPUs to spare.
+pub fn lend(mut st: Stream, at: u64, page: u64, spin: u64, load: i32 = -1, few: u64 = 0) -> bool needs { std.Unsafe, Sockets } {
+    st.slot.load = load
+    st.slot.few = few
     for i in 0..6 { put(at + i * 128, 0) }
     settle_in(mut st.slot, at)
     st.slot.spin = spin
@@ -342,7 +352,7 @@ priv fn turn(mut st: Stream) -> Turn needs { std.Unsafe, Sockets, std.sys.Clock 
     let look = now - st.slot.looked >= LOOK
     if moved { st.slot.quiet = now } else {
         if now - st.slot.quiet >= st.slot.spin { return .Sleep }
-        if now - st.slot.tried >= TRY {
+        if now - st.slot.tried >= if st.slot.fast { TRY } else { TRY_SMALL } {
             st.slot.tried = now
             st.slot.dry = false
             st.slot.full = false
@@ -356,12 +366,60 @@ priv fn turn(mut st: Stream) -> Turn needs { std.Unsafe, Sockets, std.sys.Clock 
 /// all the rest. But a CPU that only runs tasks of the class SCHED_IDLE (5) counts as free. So the
 /// guest's forwarder is one for the moment of the send, and the server starts right here.
 const SMALL: u64 = 16384
+/// On a busy CPU that would be a trap: a task of this class weighs so little that others can keep
+/// it waiting for 400 ms. So the forwarder only does it while at most half of the CPUs have work, and
+/// looks at that again after so many messages, about once per millisecond.
+const CHECK_LOAD: u64 = 32
+/// Linux only leaves the server where it is if that is where the forwarder is too. So the
+/// forwarder goes to the CPU of the server early in a conversation, and looks again now and then.
+const FIRST_MOVE: u64 = 4
+const NEXT_MOVE: u64 = 256
 
-priv fn step_back(st: Stream, n: u64, yes: bool) needs { Sockets } {
-    if std.os.target() is .Linux {
-        // sched_setscheduler. The function of that name in musl does nothing.
-        if !st.slot.mac && st.slot.spin > 0 && n <= SMALL { let _ = Sockets.scheduler(119, 0, if yes { 5 } else { 0 }, [0]) }
+/// "0.10 0.05 0.01 2/123 456": the fourth number says how many tasks run or want to, this one included.
+priv fn is_calm(s: Slot) -> bool needs { Sockets } {
+    let text: [u8; 64] = [0; 64]
+    let n = Sockets.read_at(s.load, mut text, 64, 0)
+    let spaces: u64 = 0
+    let running: u64 = 0
+    for i in 0..if n > 0 { n.to_u64() } else { 0 } {
+        if text[i] == ' ' { spaces += 1 } else if spaces == 3 {
+            if text[i] == '/' { return running <= s.few }
+            running = running * 10 + (text[i] - '0').to_u64()
+        }
     }
+    false
+}
+
+/// Moves this process to the CPU on which the server sent its last answer. It may leave again.
+priv fn follow(st: Stream) needs { Sockets } {
+    if std.os.target() is .Linux {
+        let cpu: [i32; 1] = [-1]
+        let size: [u32; 1] = [4]
+        // SO_INCOMING_CPU. 122 is sched_setaffinity.
+        if Sockets.option_of(st.tcp, std.os.SOL_SOCKET, 49, mut cpu, mut size) != 0 || cpu[0] < 0 || cpu[0] > 63 { return }
+        let _ = Sockets.own_cpus(122, 0, 8, [1u64 << cpu[0].to_u64()])
+        let _ = Sockets.own_cpus(122, 0, 8, [std.u64.MAX])
+    }
+}
+
+/// Writes from the ring to the socket, see SMALL.
+priv fn hand_over(mut st: Stream, n: u64) -> Result<i64, std.os.Errno> needs { Sockets } {
+    let from = st.slot.rx.data + st.slot.rx.at
+    if std.os.target() is .Linux {
+        if !st.slot.mac && st.slot.spin > 0 && n <= SMALL {
+            if st.slot.steps % CHECK_LOAD == 0 { st.slot.calm = is_calm(st.slot) }
+            st.slot.steps += 1
+            if st.slot.calm {
+                if st.slot.steps % NEXT_MOVE == FIRST_MOVE { follow(st) }
+                // sched_setscheduler. The function of that name in musl does nothing.
+                let _ = Sockets.scheduler(119, 0, 5, [0])
+                let result = try Sockets.send_from(st.tcp, from, n, std.os.MSG_NOSIGNAL)
+                let _ = Sockets.scheduler(119, 0, 0, [0])
+                return result
+            }
+        }
+    }
+    try Sockets.send_from(st.tcp, from, n, std.os.MSG_NOSIGNAL)
 }
 
 /// From the ring to the socket.
@@ -371,10 +429,7 @@ priv fn empty_ring(mut st: Stream, mut moved: bool) -> bool needs { std.Unsafe, 
     st.slot.rx.seen = head
     let n = std.num.min(std.num.min(head - st.slot.rx.done, st.slot.rx.size - st.slot.rx.at), PIECE_OUT)
     if n == 0 { return true }
-    step_back(st, n, true)
-    let result = try Sockets.send_from(st.tcp, st.slot.rx.data + st.slot.rx.at, n, std.os.MSG_NOSIGNAL)
-    step_back(st, n, false)
-    match result {
+    match hand_over(mut st, n) {
         .Ok(sent) => {
             if sent <= 0 { return false }
             let u = sent.to_u64()
