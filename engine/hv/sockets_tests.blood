@@ -624,6 +624,90 @@ test "sockets: random packets of a hostile guest, with real descriptors behind t
     }
 }
 
+/// Whether a read of `fd` would return within `ms`, with data or with the end.
+priv fn returns(fd: i32, ms: i32) -> bool needs { Unix } {
+    let fds: [u64; 1] = [fd.to_u64() | (1 << 32)]
+    Unix.poll(mut fds, 1, ms) > 0
+}
+
+test "sockets: a call that Linux has not answered ends with the VM" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let .Some(door) = Door.open() else { assert false; return }
+        let since = std.perf.now_ns()
+        let answers = scope {
+            let device = fork { serve_all(door, v) }
+            let one = fork { door.connect(1024) }
+            let two = fork { door.connect(1025) }
+            // The device has taken both by now.
+            std.sys.Clock.sleep(std.time.millis(50))
+            door.close()
+            std.tasks.Task.join_ok(move device)
+            [std.tasks.Task.join_ok(move one), std.tasks.Task.join_ok(move two)]
+        }
+        assert answers == [-1i32, -1]
+        assert std.perf.now_ns() - since < 5_000_000_000
+        // And from now on at once.
+        assert door.connect(1024) == -1
+    }
+}
+
+test "sockets: a call that is still in the pipe when the VM ends is answered" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let .Some(door) = Door.open() else { assert false; return }
+        // Both are there before the thread looks.
+        door.close()
+        let near = door.begin(1024)
+        assert near >= 0
+        serve_all(door, v)
+        assert returns(near, 1000)
+        assert !takes(door, near)
+        let _ = Unix.close(near)
+    }
+}
+
+test "sockets: a call that nobody has taken out of the pipe does not wait for the limit" {
+    provide { Unix } {
+        let .Some(door) = Door.open() else { assert false; return }
+        let near = door.begin(1024)
+        assert near >= 0
+        // As if the thread had looked into the pipe for the last time just before.
+        let _ = Unix.close(door.heard)
+        let since = std.perf.now_ns()
+        assert !takes(door, near)
+        assert std.perf.now_ns() - since < 1_000_000_000
+        let _ = Unix.close(near)
+    }
+}
+
+test "sockets: when the VM ends, a program gets all that the guest has sent, and then the end" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        let fd = dial(mut d, v, mut g, 80)?
+        // More packets than the device takes at once.
+        for _ in 0..SLOTS { assert g.say(0, 1000, d.door)? == 1000 }
+        d.door.close()
+        d.serve(v)
+        let wrong: u64 = 0
+        let at: u64 = 0
+        loop {
+            let n = sip(fd, 80, at, 65_536, mut wrong)
+            if n <= 0 { assert n == 0; break }
+            at += n.to_u64()
+        }
+        assert at == 1000 * SLOTS && wrong == 0
+        let _ = Unix.close(fd)
+    }
+}
+
 test "sockets: the thread sleeps, and a call, a ring and a descriptor each wake it" {
     provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let g = some_guest()?

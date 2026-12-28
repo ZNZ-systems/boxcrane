@@ -20,6 +20,9 @@ const QUEUE_SIZES: [u32; 3] = [256, 1024, 16]
 
 /// How long the guest may take to answer a call. Linux may still be starting.
 const PATIENCE: u64 = 15_000_000_000
+/// How long connect() waits. The device gives a call up after PATIENCE and says so. This is
+/// for the case that nobody is there to say anything.
+const LIMIT: u64 = PATIENCE + 1_000_000_000
 /// After the last work, look for more for so long before the thread sleeps. To wake it costs
 /// about as much. An idle VM never gets here.
 const LOOK: u64 = 30_000
@@ -59,6 +62,7 @@ pub shareable extern service Unix {
     fn limits(kind: i32, @ptr mut soft_hard: [u64]) -> i32 = "getrlimit";
     fn set_limits(kind: i32, @ptr soft_hard: [u64]) -> i32 = "setrlimit";
     fn kqueue() -> i32 = "kqueue";
+    fn poll(@ptr mut fds: [u64], count: u32, ms: i32) -> i32 = "poll";
     fn kevent(kq: i32, @ptr changes: [Notice], n: i32, @ptr mut events: [Notice], most: i32, flags: u32, @ptr wait: Option<[u64]>) -> i32 = "kevent64";
 }
 
@@ -250,6 +254,8 @@ pub fn Door.open() -> Option<Door> needs { Unix } {
     let bell = Unix.kqueue()
     let ends: [i32; 2] = [0, 0]
     if bell < 0 || Unix.pipe(mut ends) != 0 { return .None }
+    // F_SETNOSIGPIPE: a call after the end of the VM is no reason to end this process.
+    let _ = Unix.control(ends[1], 73, 1)
     for fd in [bell, ends[0], ends[1]] { stay_ours(fd) }
     never_block(ends[0])
     let none: [Notice; 1] = [Notice {}]
@@ -282,17 +288,30 @@ pub fn Door.ring(d: Door) needs { Unix } {
 /// takes the call. The caller owns it. Waits as long as Linux needs to start.
 pub fn Door.connect(d: Door, port: u32) -> i32 needs { Unix } {
     let near = d.begin(port)
-    if near < 0 { return -1 }
-    // The device answers in any case, with a byte or by closing its end.
-    let word: [u8; 1] = [0]
-    loop {
-        match try Unix.read(near, mut word, 1) {
-            .Ok(n) => { if n == 1 && word[0] == TAKEN { return near } else { break } },
-            .Err(e) => if e.code != std.os.EINTR { break },
-        }
-    }
+    if near < 0 || takes(d, near) { return near }
     let _ = Unix.close(near)
     -1
+}
+
+/// Waits for the answer to a call: a byte, or the end of the connection. When the VM ends, the
+/// device closes all connections that it knows, and then its end of the pipe for calls. A call
+/// that was still in there is lost. poll() tells us that the pipe has no reader any more.
+priv fn takes(d: Door, near: i32) -> bool needs { Unix } {
+    let end = std.perf.now_ns() + LIMIT
+    let last = false
+    loop {
+        let now = std.perf.now_ns()
+        // Two struct pollfd: POLLIN (1) and POLLHUP (16), with what is true of it in the last 16 bits.
+        let fds: [u64; 2] = [near.to_u64() | (1 << 32), d.calls.to_u64() | (16 << 32)]
+        if now < end { let _ = Unix.poll(mut fds, 2, ((end - now) / 1_000_000).to_i32() + 1) }
+        if fds[0] >> 48 != 0 {
+            let word: [u8; 1] = [0]
+            return (Unix.read(near, mut word, 1) ?? 0) == 1 && word[0] == TAKEN
+        }
+        // The answer may have come just before the pipe closed.
+        if last || now >= end { return false }
+        last = fds[1] >> 48 != 0
+    }
 }
 
 /// Calls, and does not wait for the answer, which is the first byte: see connect().
@@ -320,7 +339,7 @@ pub fn Door.begin(d: Door, port: u32) -> i32 needs { Unix } {
     near
 }
 
-/// Ends the thread of the device. The connections stay as they are, until the process ends.
+/// Ends the thread of the device, and with it all connections.
 pub fn Door.close(d: Door) needs { Unix } { let _ = try Unix.write(d.calls, [255, 255, 255, 255, 255, 255, 255, 255], 8) }
 
 // ---- The thread of the device ----
@@ -333,7 +352,11 @@ pub fn Device.serve(mut d: Device, v: hv.Virtio) needs { Unix, hv.Memory, hv.Lin
         if std.perf.now_ns() - last < LOOK { continue }
         if d.may_sleep(v) { let _ = d.listen(true) }
     }
-    // Whoever calls now gets no connection.
+    // No CPU of the guest runs any more. What it has sent still arrives, as far as it fits.
+    for _ in 0..QUEUE_SIZES[FROM_GUEST] / ROUND.to_u32() { let _ = d.round(v) }
+    // Nobody may wait for a VM that is gone. The pipe comes last, see takes().
+    d.take_calls()
+    for w in d.wires { if w.fd >= 0 { let _ = Unix.close(w.fd) } }
     let _ = Unix.close(d.door.heard)
 }
 
