@@ -108,3 +108,60 @@ test "block: any request gets the right verdict" (seed: u64) {
         assert done is .Ok(_)
     }
 }
+
+/// A request to give blocks back: sector, sectors and flags of each part.
+priv fn Bench.give(mut b: Bench, parts: [(u64, u32, u32)]) -> u8 needs { Mac, Memory, Lines, std.sys.Stdio } fails { Broken } {
+    let list = std.bytes.Bytes.new()
+    for (sector, sectors, flags) in parts {
+        list.push_u64_le(sector)
+        list.push_u32_le(sectors)
+        list.push_u32_le(flags)
+    }
+    b.d.ram.write(DATA + 4096, list)?
+    b.ask(GIVE_BACK, 0, list.len())?
+}
+
+/// Which of the 16 sectors are what they were (1), empty (0) or anything else (2).
+priv fn Bench.sectors(mut b: Bench) -> Vec<u8> needs { Mac, Memory, Lines, std.sys.Stdio } fails { Broken } {
+    assert b.ask(READ, 0, 8192)? == DONE
+    let all = b.data(8192)?
+    let out: Vec<u8> = []
+    for sector in 0..16 {
+        let kept: u64 = 0
+        let empty: u64 = 0
+        for i in sector * 512..sector * 512 + 512 {
+            if all[i] == mark_of(i) { kept += 1 }
+            if all[i] == 0 { empty += 1 }
+        }
+        out.push(if kept == 512 { 1 } else if empty == 512 { 0 } else { 2 })
+    }
+    out
+}
+
+priv fn check_giving(mut b: Bench) needs { Mac, Memory, Lines, std.sys.Stdio } fails { Broken } {
+    let whole = Vec.filled<u8>(16, 1)
+    // Not one whole block of the Mac (8 sectors), so nothing happens.
+    for part in [(1u64, 7u32, 0u32), (3, 11, 0), (9, 7, 0), (16, 0, 0)] { assert b.give([part])? == DONE && b.sectors()? == whole }
+    // One wrong part, and none is done.
+    for wrong in [(16u64, 1u32, 0u32), (15, 2, 0), (0, 4_194_305, 0), (std.u64.MAX, 1, 0), (36_028_797_018_963_968, 8, 0)] {
+        assert b.give([(0, 8, 0), wrong])? == FAILED && b.sectors()? == whole
+    }
+    assert b.give([(0, 8, 1)])? == UNKNOWN && b.sectors()? == whole
+    assert b.ask(GIVE_BACK, 0, 0)? == FAILED && b.ask(GIVE_BACK, 0, 24)? == FAILED && b.ask(GIVE_BACK, 0, 257 * 16)? == FAILED
+    // From sector 5 to the end: only the second block is whole.
+    assert b.give([(5, 11, 0)])? == DONE
+    assert b.sectors()? == [1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert b.give([(8, 8, 0), (0, 8, 0)])? == DONE && b.sectors()? == Vec.filled<u8>(16, 0)
+}
+
+test "block: only whole blocks inside the disk go back to the Mac" {
+    provide { Memory, Mac, Lines.Loose, std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("disk")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let b = bench(folder.path())?
+        assert b.disk.hole == 4096
+        let done = try check_giving(mut b)
+        b.close()
+        assert done is .Ok(_)
+    }
+}

@@ -4,16 +4,22 @@ namespace hv
 
 const SEGMENTS: u64 = 0x4
 const FLUSH: u64 = 0x200
+const DISCARD: u64 = 0x2000
 
 /// Requests.
 const READ: u32 = 0
 const WRITE: u32 = 1
 const SYNC: u32 = 4
 const NAME: u32 = 8
+const GIVE_BACK: u32 = 11
 
 const DONE: u8 = 0
 const FAILED: u8 = 1
 const UNKNOWN: u8 = 2
+
+/// To give blocks back: the most sectors in one part of a request, 2 GiB, and the most parts.
+const MOST_GIVEN_BACK: u32 = 4_194_304
+const MOST_PARTS: u64 = 256
 
 @derive(Copy)
 pub struct Disk {
@@ -21,11 +27,16 @@ pub struct Disk {
     priv bytes: u64
     /// What the guest has flushed must survive the end of this process, and of macOS.
     priv keep: bool
+    /// The smallest hole that its file system can make, or 0 if it makes none.
+    priv hole: u64
 }
 
 pub fn Disk.open(path: str, keep: bool) -> Disk needs { Mac } fails { Failed } {
     let (fd, bytes) = open_file(path, true)?
-    Disk { fd, bytes: bytes / 512 * 512, keep }
+    // _PC_MIN_HOLE_SIZE. Anything but a power of two would be useless here.
+    let hole = std.num.max(Mac.limit_of(fd, 27), 0).to_u64()
+    if hole < 512 || hole > 1_048_576 || (hole & (hole - 1)) != 0 { hole = 0 }
+    Disk { fd, bytes: bytes / 512 * 512, keep, hole }
 }
 
 pub fn Disk.close(d: Disk) needs { Mac } { let _ = Mac.close(d.fd) }
@@ -37,7 +48,16 @@ pub fn Disk.kind(d: Disk) -> Kind {
     config.push_u32_le(0)
     // Pieces per request, or Linux sends every page in one of its own.
     config.push_u32_le(126)
-    Kind { id: 2, features: if d.keep { SEGMENTS | FLUSH } else { SEGMENTS }, config: std.bytes.Bytes.into_vec(move config), queues: [256] }
+    // Geometry, block size, topology, cache mode and queues, none of which we offer.
+    for _ in 0..20 { config.push_byte(0) }
+    // To give blocks back: the most sectors, the most parts, and how they have to be aligned.
+    config.push_u32_le(MOST_GIVEN_BACK)
+    config.push_u32_le(MOST_PARTS.to_u32())
+    config.push_u32_le((d.hole / 512).to_u32())
+    let features = SEGMENTS
+    if d.keep { features |= FLUSH }
+    if d.hole > 0 { features |= DISCARD }
+    Kind { id: 2, features, config: std.bytes.Bytes.into_vec(move config), queues: [256] }
 }
 
 /// Does all that is waiting in a queue.
@@ -80,6 +100,7 @@ priv fn Disk.answer(d: Disk, mut r: Request) -> u64 needs { Mac, Memory } fails 
             filled = fill(r.room, "boxcrane\x00")
             DONE
         },
+        GIVE_BACK => d.give_back(mut r),
         _ => UNKNOWN,
     }
     let _ = fill([verdict], [status])
@@ -95,4 +116,32 @@ priv fn Disk.move_data(d: Disk, pieces: Vec<Piece>, sector: u64, to_guest: bool)
     let count = pieces.len().to_i32()
     let moved = if to_guest { Memory.file_to_guest(d.fd, pieces, count, at) ?? -1 } else { Memory.guest_to_file(d.fd, pieces, count, at) ?? -1 }
     if moved == n.to_i64() { DONE } else { FAILED }
+}
+
+/// Deleted files leave blocks that nobody needs. The Mac can have them, and they read as zeros
+/// from then on. All parts are looked at before the first is done.
+priv fn Disk.give_back(d: Disk, mut r: Request) -> u8 needs { Mac, Memory } {
+    if d.hole == 0 { return UNKNOWN }
+    let n = length(r.sent)
+    if n == 0 || n % 16 != 0 || n / 16 > MOST_PARTS { return FAILED }
+    let parts: Vec<(u64, u64)> = []
+    for _ in 0..n / 16 {
+        let part: [u8; 16] = [0; 16]
+        let _ = take(mut r.sent, mut part)
+        let sector = long(part, 0)
+        let rest = long(part, 8)
+        let sectors = rest & 0xFFFF_FFFF
+        // No flag has a meaning here.
+        if (rest >> 32) != 0 { return UNKNOWN }
+        if sectors > MOST_GIVEN_BACK || sector > d.bytes / 512 || sectors > d.bytes / 512 - sector { return FAILED }
+        // Only whole blocks of the Mac: what is around them can belong to a neighbour.
+        let from = (sector * 512 + d.hole - 1) / d.hole * d.hole
+        let to = (sector + sectors) * 512 / d.hole * d.hole
+        if from < to { parts.push((from, to - from)) }
+    }
+    for (from, size) in parts {
+        // F_PUNCHHOLE with struct fpunchhole: flags, reserved, offset, length.
+        if (Mac.control(d.fd, 99, [0u64, from, size]) ?? -1) != 0 { return FAILED }
+    }
+    DONE
 }
