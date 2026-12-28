@@ -184,6 +184,13 @@ class Workspace(smoke.Case):
                 break
             time.sleep(.1)
         self.assertEqual(address("dev"), first)
+        # The Mac hears it, and forgets that there was no network.
+        note = self.home / "Library/Application Support/boxcrane/machines/dev/no-network"
+        for _ in range(20):
+            if not note.exists():
+                break
+            time.sleep(.1)
+        self.assertFalse(note.exists())
 
     @unittest.skipUnless(APPLE, "Linux in our own VMs is up before that write could be done, and its reads would wait for it")
     def test_fork_mounts_quickly(self):

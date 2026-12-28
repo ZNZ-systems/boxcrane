@@ -31,6 +31,9 @@ pub struct Own {
     /// Both ends of a pipe that holds a byte while a VM of Apple's is young that had to take over.
     priv young: i32
     priv make_young: i32
+    /// The same while macOS is silent about the network interface, see lacks_network().
+    priv mute: i32
+    priv make_mute: i32
     pub network: bool
     /// No VM on the Mac had a network when this one asked for its own, see address.blood.
     pub first: bool
@@ -141,7 +144,7 @@ priv fn begin(network: bool, only: bool, watched: bool, workspace: bool, arrival
     // Clients are cut off once the reason is written down, see leave(). So the VM must not do it.
     let .Some(door) = hv.vsock.Door.open(false) else { return .None }
     let ends: Vec<i32> = []
-    for _ in 0..13 {
+    for _ in 0..14 {
         let pair: [i32; 2] = [0, 0]
         if Mac.pipe(mut pair) != 0 { return .None }
         for fd in pair {
@@ -165,12 +168,13 @@ priv fn begin(network: bool, only: bool, watched: bool, workspace: bool, arrival
     let (settled, settle) = (ends[20], ends[21])
     let (mine, make_mine) = (ends[22], ends[23])
     let (ram, tell_ram) = (ends[24], ends[25])
+    let (mute, make_mute) = (ends[26], ends[27])
     for fd in [console, turn, refused] { if !set_nonblock(fd) { return .None } }
     let _ = Mac.write(give_turn, [0], 1)
     // live() asks macOS for a network at once.
     let first = workspace && first_on_the_mac()
     let gate = open_gate(network)
-    let own = Own { leash, console, door, memory: .Own { ram, back: tell_ram }, ending, over, gone, told, tell, turn, mine, make_mine, refused, settled, young, make_young, network, first, workspace, gate, arrival, only }
+    let own = Own { leash, console, door, memory: .Own { ram, back: tell_ram }, ending, over, gone, told, tell, turn, mine, make_mine, refused, settled, young, make_young, mute, make_mute, network, first, workspace, gate, arrival, only }
     if watched && !workspace {
         // For this thread and all that come after it. The only way that never loses one.
         let set = signals_to_catch()
@@ -300,15 +304,26 @@ priv fn Own.word(o: Own) -> Option<str> needs { Mac, std.sys.Clock, std.sys.Env,
     let n = Mac.read(o.refused, mut bytes.items.slice_mut(0, 64), 64)
     if n <= 0 { return .None }
     let (notes, why) = read_word(std.text.from_utf8_lossy(bytes.view_of()[0..n.to_u64()]))
-    for note in notes { remark(o.workspace, note) }
+    for note in notes {
+        remark(o.workspace, note)
+        if note == SLOW { let _ = Mac.write(o.make_mute, [0], 1) }
+        let word: [u8; 1] = [0]
+        if note == AT_LAST && o.lacks_network() { let _ = Mac.read(o.mute, mut word, 1) }
+    }
     .Some(why)
+}
+
+/// Whether macOS has taken more than 4 s for its network interface, and still not made it.
+pub fn Own.lacks_network(o: Own) -> bool needs { Mac } {
+    let fds: [u64; 1] = [watch(o.mute)]
+    Mac.poll(mut fds, 1, 0) > 0
 }
 
 /// What goes into the log, and the reason. All that came until now can be in one text.
 priv fn read_word(text: str) -> (Vec<str>, str) {
     let notes: Vec<str> = []
     let rest = text.clone()
-    for (word, note) in [(hv.net.HELD, IN_THE_WAY), (hv.net.SECOND, SECOND_ONE)] {
+    for (word, note) in [(hv.net.HELD, IN_THE_WAY), (hv.net.SECOND, SECOND_ONE), (hv.net.SILENT, SLOW), (hv.net.LATE, AT_LAST)] {
         if rest.starts_with(word) { notes.push(note.clone()); rest = "${rest[word.len()..rest.len()]}" }
     }
     (notes, if rest.is_empty() { "" } else { "$REFUSED ($rest)" })
@@ -316,6 +331,9 @@ priv fn read_word(text: str) -> (Vec<str>, str) {
 
 const IN_THE_WAY: str = "Another VM has held the lock for macOS's network for too long, perhaps because it is stopped. This one went on without it, so one of them may lose its network interface."
 const SECOND_ONE: str = "macOS did not make the network interface of this VM in 0.5 s, so it was asked for a second one. The first may be lost until no VM on this Mac has had a network for a minute."
+
+pub const SLOW: str = "macOS has not made the network interface of this VM in 4 s. It goes on without one, and will use it as soon as it is there."
+pub const AT_LAST: str = "macOS has answered about the network interface of this VM after all."
 
 /// For whoever wonders. The messages of `boxcrane vm` are for a user who only wants to see their
 /// command, so this goes elsewhere.
@@ -343,6 +361,9 @@ pub fn engine_log(home: str) -> str { "$home/Library/Application Support/boxcran
 /// network interface, see leave().
 pub fn Own.taken_over(o: Own) needs { Mac, objc.BlockRuntime, std.sys.Clock } {
     if !o.network { return }
+    // Whether that VM gets its network is not our matter.
+    let word: [u8; 1] = [0]
+    if o.lacks_network() { let _ = Mac.read(o.mute, mut word, 1) }
     let _ = Mac.write(o.make_young, [0], 1)
     let young = o.young
     let later = Mac.once() { grow_up(young) }
@@ -446,9 +467,9 @@ pub fn end_workspace(own: Option<Own>, arm: i32, born: u64, arrival: Arrival) ne
     std.sys.Signals.close(move signals) ?? ()
 }
 
-/// In milliseconds. Cable.unplug() takes 20 s at most: 5 until macOS has answered, 5 for others who
-/// arrive, and 5 for each of two interfaces that go back.
-const BACK_LIMIT: i32 = 25000
+/// In milliseconds. Cable.unplug() takes 36 s at most: 15 until macOS has answered, 6 for a second
+/// interface, 5 for others who arrive, and 5 for each of two interfaces that go back.
+const BACK_LIMIT: i32 = 40000
 
 /// The last thing that this process does. Whatever it has to say is said by now.
 ///
