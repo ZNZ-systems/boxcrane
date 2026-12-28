@@ -52,7 +52,7 @@ priv fn door(dir: str) -> std.bytes.Bytes needs { Mac } {
 }
 
 /// Best effort: without it `bx forward` uses SSH.
-pub fn serve_forwards(vm: Vm, dir: str, slots: Slots) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Sockets } {
+pub fn serve_forwards(vm: Vm, dir: str, slots: Slots) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Sockets, std.sys.Threads } {
     let limits: [u64; 2] = [0, 0]
     if Mac.limits(RLIMIT_NOFILE, mut limits) != 0 { return }
     if limits[0] < DESCRIPTORS {
@@ -127,7 +127,7 @@ priv fn log_in(heard: i32, own: u64) needs { Mac, std.sys.Fs, std.sys.Process, s
     }
 }
 
-priv fn answer_door(vm: Vm, listener: i32, qos: Obj, free: i32, back: i32, shared: Shared) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+priv fn answer_door(vm: Vm, listener: i32, qos: Obj, free: i32, back: i32, shared: Shared) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
     loop {
         match try Mac.accept(listener, .None, .None) {
             .Ok(caller) => {
@@ -142,7 +142,7 @@ priv fn answer_door(vm: Vm, listener: i32, qos: Obj, free: i32, back: i32, share
     }
 }
 
-priv fn admit(vm: Vm, caller: i32, free: i32, back: i32, shared: Shared) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+priv fn admit(vm: Vm, caller: i32, free: i32, back: i32, shared: Shared) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
     defer { let _ = Mac.close(caller) }
     let user: [u32; 1] = [0]
     let group: [u32; 1] = [0]
@@ -248,7 +248,7 @@ priv fn before_end(fd: i32, caller: i32) -> bool needs { Mac, wire.Sockets } {
     }
 }
 
-priv fn forward(vm: Vm, caller: i32, ports: [u8; 4], shared: Shared) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+priv fn forward(vm: Vm, caller: i32, ports: [u8; 4], shared: Shared) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
     // A connection to the guest shows whether its program knows PORT. The first client
     // then gets it.
     let first = open_peer(vm)
@@ -269,6 +269,7 @@ priv fn forward(vm: Vm, caller: i32, ports: [u8; 4], shared: Shared) needs { std
     let slots_r = slots[0]
     let slots_w = slots[1]
     let ended = stop[0]
+    let relays = no_relays()
     if ok { for _ in 0..SHARE { let _ = Mac.write(slots_w, [0], 1) } }
     if Mac.write(caller, if ok { [OPEN] } else { [TAKEN] }, 1) == 1 && ok {
         while before_end(slots_r, caller) && before_end(shared.free, caller) && before_end(listener, caller) {
@@ -289,8 +290,11 @@ priv fn forward(vm: Vm, caller: i32, ports: [u8; 4], shared: Shared) needs { std
             let _ = take_slot(slots_r)
             let cached = pop_peer(shared.idle_r, shared.cap_w)
             let work = Mac.once() { serve_line(vm, client, cached, shared, slots_w, port, ended) }
-            alone(work)
-            objc.once_block_release(move work)
+            if !start_relay(mut relays, move work) {
+                turn_away(client, cached, shared.idle_w, shared.cap_r, shared.cap_w)
+                let _ = Mac.write(slots_w, [0], 1)
+                let _ = Mac.write(shared.back, line, 1)
+            }
         }
     }
     let _ = Mac.close(listener)
@@ -298,6 +302,7 @@ priv fn forward(vm: Vm, caller: i32, ports: [u8; 4], shared: Shared) needs { std
     // and only then may the descriptors they use be closed.
     let _ = Mac.close(stop[1])
     if ok { for _ in 0..SHARE { let _ = take_slot(slots_r) } }
+    join_relays(move relays)
     for fd in [slots_r, slots_w, ended] { if fd >= 0 { let _ = Mac.close(fd) } }
 }
 

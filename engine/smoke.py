@@ -159,6 +159,20 @@ REPLACE(my_fcntl, fcntl) REPLACE(my_fsync, fsync)
 """
 
 
+# While the file in NO_THREADS exists, a program with this library cannot start a thread.
+NO_THREADS = r"""
+#include <errno.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <unistd.h>
+static int mine(pthread_t *t, const pthread_attr_t *a, void *(*f)(void *), void *x) {
+    const char *file = getenv("NO_THREADS");
+    return file && access(file, F_OK) == 0 ? EAGAIN : pthread_create(t, a, f, x);
+}
+__attribute__((used, section("__DATA,__interpose"))) static struct { const void *now, *was; } swap = {(void *)mine, (void *)pthread_create};
+"""
+
+
 def bad_drive(folder, code, calls, files="root.img"):
     """The environment for a Boxcrane whose drive refuses these flushes with this error."""
     library = Path(folder, "drive.dylib")
@@ -882,6 +896,35 @@ class Linux(unittest.TestCase):
             echo(s, 50_000_000)
             self.assertEqual(highest(), usual + 2)
         self.assertEqual(highest(), usual)
+
+    def test_client_without_a_thread(self):
+        """If macOS has no thread for a client, it is cut off, and later ones find their place free."""
+        library, stop = self.home / "threads.dylib", self.home / "no-threads"
+        subprocess.run(["/usr/bin/clang", "-dynamiclib", "-x", "c", "-", "-o", library], input=NO_THREADS.encode(), check=True)
+        self.env = self.env | {"DYLD_INSERT_LIBRARIES": str(library), "NO_THREADS": str(stop)}
+        with socket.socket() as reserved:
+            reserved.bind(("127.0.0.1", 0))
+            port = reserved.getsockname()[1]
+        p = self.start("--publish", f"{port}:8000", "--", "sh", "-c",
+                       "nc -lk -p 8000 -e cat & until grep -q ':1F40 ' /proc/net/tcp*; do sleep .02; done; echo ready; wait",
+                       stdout=subprocess.PIPE)
+        self.assertEqual(p.stdout.readline(), b"ready\n")
+
+        def answer():
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
+                try:
+                    s.sendall(b"hello")
+                    return s.recv(5)
+                except ConnectionError:
+                    return b""
+
+        self.assertEqual(answer(), b"hello")
+        stop.touch()
+        # More than there are places for clients, see WORKERS in wire/relay.blood.
+        for _ in range(70):
+            self.assertIn(answer(), (b"", b"hello"))
+        stop.unlink()
+        self.assertEqual(answer(), b"hello")
 
     def test_failed_flush_is_no_success(self):
         """Nobody may read that something is saved if macOS could not write it to the drive."""
