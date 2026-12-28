@@ -1,0 +1,143 @@
+/// What was written to a disk and may not be on the SSD yet, and how it gets there early.
+///
+/// A flush waits until all of that is on the SSD. fsync() alone needs twice as long as the SSD
+/// would, because the disk of a VM is a clone of another file. And after long writes the SSD
+/// gets twenty times slower. So we begin early, with several pieces at once, and never let
+/// more wait than the SSD can take in a moment.
+///
+/// None of this decides what is safe. Every flush still ends with an fsync() of the whole file.
+namespace hv
+
+/// Pieces of a disk that are counted and written as one.
+const PORTION: u64 = 4_194_304
+/// With less than this nobody begins early: what is overwritten soon costs the SSD nothing. But
+/// as long as flushes come, they would have to do it, so then we begin at once.
+const START: u64 = 33_554_432
+const AT_ONCE: u64 = 1_048_576
+/// While flushes come, a push looks after so many bytes whether one waits.
+const STEP_OUT: u64 = 1_048_576
+/// With less than this, fsync() is faster alone.
+const WORTH: u64 = 4_194_304
+/// So much time a flush may find to do, in ms, as long as flushes come. They come if there
+/// was one in this many ticks, 5 s.
+const MOMENT: u64 = 200
+const LATELY: u64 = 120_000_000
+/// Without flushes nobody waits for the SSD. This is only for the memory of the Mac.
+const MOST_WAITING: u64 = 2_147_483_648
+
+pub struct Backlog {
+    /// Bytes written to each part since it was last pushed out.
+    priv parts: Vec<Atomic<u64>>
+    /// The sum of them, but no part counts for more than its size. Threads change the two one
+    /// after the other, so it can be a little off, also below 0.
+    priv total: Atomic<i64>
+    /// Where to look for the next part.
+    priv hand: Atomic<u64>
+    /// How many parts are being pushed right now, and what the SSD took lately, in bytes per ms.
+    priv busy: Atomic<u64>
+    priv speed: Atomic<u64>
+    /// When the last flush came, in ticks.
+    priv flushed: Atomic<u64>
+}
+
+pub fn Backlog.new(bytes: u64) -> Backlog {
+    let parts: Vec<Atomic<u64>> = []
+    for _ in 0..(bytes + PORTION - 1) / PORTION { parts.push(Atomic.new(0u64)) }
+    Backlog { parts, total: Atomic.new(0i64), hand: Atomic.new(0), busy: Atomic.new(0), speed: Atomic.new(4_000_000), flushed: Atomic.new(0) }
+}
+
+priv fn look(a: Atomic<u64>) -> u64 { a.load(std.sync.Ordering.Relaxed) }
+priv fn add(a: Atomic<u64>, n: u64) -> u64 { a.fetch_add(n, std.sync.Ordering.Relaxed) }
+priv fn empty(a: Atomic<u64>) -> u64 { a.swap(0, std.sync.Ordering.Relaxed) }
+
+pub fn Backlog.bytes(g: Backlog) -> u64 { std.num.max(g.total.load(std.sync.Ordering.Relaxed), 0).to_u64() }
+
+/// After a write. True if that is when somebody has to begin.
+pub fn Backlog.note(g: Backlog, at: u64, n: u64) -> bool needs { Mac } {
+    let more: u64 = 0
+    let from = at
+    while from < at + n {
+        let i = from / PORTION
+        let size = std.num.min(at + n, (i + 1) * PORTION) - from
+        // One that is full counts no further, so writing to the same place again costs nothing.
+        if look(g.parts[i]) < PORTION {
+            let before = add(g.parts[i], size)
+            more += std.num.min(before + size, PORTION) - std.num.min(before, PORTION)
+        }
+        from += size
+    }
+    if more == 0 { return false }
+    let before = g.total.fetch_add(more.to_i64(), std.sync.Ordering.Relaxed)
+    let enough = g.enough()
+    before <= enough && before + more.to_i64() > enough
+}
+
+/// Do flushes come?
+priv fn Backlog.is_watched(g: Backlog) -> bool needs { Mac } {
+    let last = look(g.flushed)
+    // Another CPU may have read the clock after we did, and still be seen first.
+    last != 0 && Mac.ticks().saturating_sub(last) < LATELY
+}
+
+priv fn Backlog.enough(g: Backlog) -> i64 needs { Mac } { if g.is_watched() { AT_ONCE.to_i64() } else { START.to_i64() } }
+
+/// Is there enough to go on without being asked?
+pub fn Backlog.is_long(g: Backlog) -> bool needs { Mac } { g.total.load(std.sync.Ordering.Relaxed) > g.enough() / 2 }
+
+/// Must large writes wait? Only while somebody flushes, or a build that never does would run at
+/// the speed of the SSD and not of the memory.
+pub fn Backlog.is_too_long(g: Backlog) -> bool needs { Mac } {
+    let bytes = g.bytes()
+    if bytes <= START { return false }
+    if bytes > MOST_WAITING { return true }
+    bytes > std.num.max(look(g.speed) * MOMENT, START) && g.is_watched()
+}
+
+pub fn Backlog.flush_comes(g: Backlog) needs { Mac } { g.flushed.store(Mac.ticks(), std.sync.Ordering.Relaxed) }
+
+/// Takes a part in which at least that much was written. It counts as empty before it is pushed:
+/// what is written there meanwhile counts again.
+priv fn take_part(g: Backlog, least: u64) -> Option<(u64, u64)> {
+    let n = g.parts.len()
+    let from = look(g.hand)
+    for k in 0..n {
+        let i = if from + k < n { from + k } else { (from + k) % n }
+        if look(g.parts[i]) < least { continue }
+        let size = std.num.min(empty(g.parts[i]), PORTION)
+        if size == 0 { continue }
+        g.hand.store(i + 1, std.sync.Ordering.Relaxed)
+        let _ = g.total.fetch_sub(size.to_i64(), std.sync.Ordering.Relaxed)
+        return .Some((i, size))
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum Push { Nothing, Good, Bad }
+
+/// Writes one part to the SSD and waits for it. Whole ones first: the others may still grow. If
+/// it has to stop on the way, the rest counts again.
+pub fn Backlog.push(g: Backlog, i: Image, stop: Atomic<bool>) -> Push needs { Images, Mac } {
+    let next = take_part(g, PORTION)
+    if next is .None { next = take_part(g, 1) }
+    let .Some((part, size)) = next else { return .Nothing }
+    let begun = Mac.ticks()
+    let others = add(g.busy, 1)
+    let at = part * PORTION
+    let n = std.num.min(PORTION, i.bytes - at)
+    let step = if g.is_watched() { STEP_OUT } else { n }
+    let done: u64 = 0
+    let good = true
+    while good && done < n && !(done > 0 && is_set(stop)) {
+        good = Images.push(i, at + done, std.num.min(step, n - done))
+        done = std.num.min(done + step, n)
+    }
+    if done < n { let _ = g.note(at + done, std.num.min(n - done, size)) }
+    let _ = g.busy.fetch_sub(1, std.sync.Ordering.Relaxed)
+    // A small one says nothing about the speed.
+    if size >= PORTION / 4 && done == n {
+        let now = size * 24_000 / std.num.max(Mac.ticks() - begun, 1) * (others + 1)
+        g.speed.store((look(g.speed) * 7 + now) / 8, std.sync.Ordering.Relaxed)
+    }
+    if good { .Good } else { .Bad }
+}
