@@ -162,6 +162,20 @@ class Workspace(unittest.TestCase):
             time.sleep(.1)
         self.assertEqual(address("dev"), first)
 
+    def test_fork_mounts_quickly(self):
+        """macOS needs 30 ms for the first write to a cloned disk. Linux must not be the one that waits for it."""
+        m = self.machine
+        m("start", "dev", "--cpus", "2", "--memory", "512")
+        waits = []
+        for _ in range(3):
+            m("fork", "dev", "copy")
+            m("start", "copy", "--cpus", "2", "--memory", "512")
+            # What Linux has spent on writes to its disk since it booted, in milliseconds.
+            waits.append(int(self.guest("awk", '$3 == "vda" {print $11}', "/proc/diskstats", name="copy")))
+            m("stop", "copy")
+            m("rm", "copy", "--yes")
+        self.assertLess(min(waits), 15, waits)
+
     def test_agent_roundtrip(self):
         m = self.machine
         m("start", "dev", "--memory", "3072")

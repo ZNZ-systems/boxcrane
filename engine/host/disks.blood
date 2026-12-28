@@ -75,6 +75,33 @@ pub fn clone_disk(base: str, disk: str) needs { Mac } fails { Failure } {
     }
 }
 
+/// macOS clones a disk at once, but the two then share one map of their blocks. Whoever writes
+/// first has to copy that map, which takes 6 us for each piece of the disk: 25 ms for a new
+/// Ubuntu. Linux writes when it mounts the disk, and would wait for that. So this writes the
+/// first byte, which stays what it was, while macOS starts the VM.
+///
+/// Meanwhile nobody can open the disk. So call this once our own process has opened it, which
+/// is after power_on(). Apple's process opens it some 30 ms later. Best effort. Answers a pipe
+/// that ends when it is done, or -1.
+pub fn unshare(disk: str) -> i32 needs { Mac, objc.BlockRuntime } {
+    let ends: [i32; 2] = [-1, -1]
+    let fd = -1
+    provide { std.mem.Arena } { fd = Mac.open(std.ffi.CStr.from_str(disk) ?? c"", 2 | CLOSE_ON_EXEC) }
+    if fd < 0 || Mac.pipe(mut ends) != 0 { let _ = Mac.close(fd); return -1 }
+    let done = ends[1]
+    let work = Mac.once() { write_first(fd, done) }
+    Mac.submit(Mac.queue(c"boxcrane.disk", .Some(Mac.queue_attr_qos(.None, 0x21, 0))), work)
+    objc.once_block_release(move work)
+    ends[0]
+}
+
+priv fn write_first(fd: i32, done: i32) needs { Mac } {
+    let first: [u8; 1] = [0]
+    if Mac.read(fd, mut first, 1) == 1 { let _ = Mac.write_at(fd, first, 1, 0) }
+    let _ = Mac.close(fd)
+    let _ = Mac.close(done)
+}
+
 /// Apple's VM process outlives the host that started it by up to 0.3 s and keeps
 /// its disk locked, so a start right after a stop or a crash would fail. The next
 /// VM may only have the disk once that lock is gone.
