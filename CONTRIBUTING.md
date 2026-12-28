@@ -17,12 +17,25 @@ Before opening a pull request, run `blood check && blood test`. On Apple silicon
 
 Keep each pull request to one thing, and add a test when behaviour changes.
 
+## Before a release, and before merging a change to the engine
+
+CI starts a few VMs only if its Mac can run any. The job `engine` says so in the step *Start VMs*, and it is not required. So a green check does not mean that VMs work. Run both suites with both VM programs on a real Mac with macOS 27, after `engine/agents.sh`:
+
+```sh
+for vm in hv vz; do
+  BOXCRANE_VM=$vm TEST_NET=1 python3 engine/smoke.py
+  BOXCRANE_VM=$vm TEST_NET=1 python3 engine/machine_test.py
+done
+```
+
+Each round uses about 40 of the 253 network addresses that macOS lends to VMs for an hour.
+
 ## Where things are
 
 | Folder | What is in it |
 | --- | --- |
 | `src/` | CLI, native VM backend (`native_cli.blood`), `bx init`/`ws`/`remote`, MCP server, Compose runner, live TUI, the Yard, and `--demo` |
-| `engine/` | Apple silicon Virtualization host (`host/`), arm64 Linux PID 1 guest (`guest/`), wire protocol (`wire/`), 16 KB kernel config, and Ubuntu workspace scripts |
+| `engine/` | Apple silicon host (`host/`), our own VM program on Hypervisor.framework (`hv/`), arm64 Linux PID 1 guest (`guest/`), wire protocol (`wire/`), 16 KB kernel config, and Ubuntu workspace scripts |
 | `tools/site/` | Blood static site generator that renders the guides in `docs/` and checks links |
 | `skills/` | Claude Code and Codex skills for working inside Boxcrane workspaces |
 | `benchmarks/` | Reproducible benchmark scripts and raw measurements |
