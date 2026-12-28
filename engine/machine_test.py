@@ -176,6 +176,66 @@ class Workspace(unittest.TestCase):
             m("rm", "copy", "--yes")
         self.assertLess(min(waits), 15, waits)
 
+    @unittest.skipUnless(os.environ.get("TEST_NET"), "needs the internet")
+    def test_network_follows_the_start(self):
+        """The first network on the Mac takes macOS a while. The start does not wait for it, but the first command that needs it does."""
+        m = self.machine
+
+        def stop_and_wait():
+            m("stop", "dev")
+            for _ in range(150):
+                if not any(re.fullmatch("bridge1..", name) for _, name in socket.if_nameindex()):
+                    return
+                time.sleep(.1)
+            self.skipTest("another VM on this Mac has a network")
+
+        def seconds(call, *args, **kw):
+            began = time.monotonic()
+            call(*args, **kw)
+            return time.monotonic() - began
+
+        web = ("curl", "-sS", "-m", "20", "-o", "/dev/null")
+        m("start", "dev", "--cpus", "2", "--memory", "1024")
+        stop_and_wait()
+        m("start", "dev")  # leaves the address for the next start of this kind
+        # The DNS server of a new network begins late and drops the first questions.
+        self.assertLess(seconds(self.guest, *web, "https://example.com"), 4)
+        # From the next start on, DHCP takes as long as this file says.
+        self.guest("sudo", "bash", "-ec", """cd /opt/boxcrane; mv busybox busybox.real; echo 2 >/etc/dhcp-takes
+            printf '#!/bin/sh\\ntest "$1" != udhcpc || sleep "$(cat /etc/dhcp-takes)"\\nexec /opt/boxcrane/busybox.real "$@"\\n' >busybox; chmod 755 busybox""")
+        for url in ("https://example.com", "https://1.1.1.1"):  # with and without DNS
+            stop_and_wait()
+            self.assertLess(seconds(m, "start", "dev"), 1.5)
+            self.guest(*web, url)
+        # Once DHCP has answered, Linux asks for its neighbours as usual.
+        self.guest("sh", "-c", "for i in $(seq 100); do grep -qx 0 /proc/sys/net/ipv4/neigh/eth0/app_solicit && exit; sleep .1; done; exit 1")
+
+        # If only DHCP is silent, the network works, also after the 5 s that a start waits otherwise.
+        self.guest("sudo", "sh", "-c", "echo 60 >/etc/dhcp-takes")
+        stop_and_wait()
+        self.assertLess(seconds(m, "start", "dev"), 1.5)
+        self.guest(*web, "https://1.1.1.1")
+        time.sleep(6)
+        self.guest(*web, "https://1.1.1.1")
+
+        # If the gateway is not there either, programs hear so after those 5 s.
+        self.guest("sudo", "sed", "-i", r"s/ \([0-9.]*\)\.1 / \1.250 /", "/var/lib/boxcrane/address")
+        stop_and_wait()
+        self.assertLess(seconds(m, "start", "dev"), 1.5)
+        self.assertLess(seconds(self.guest, *web, "https://1.1.1.1", code=None), 9)
+        log = self.home / "Library/Application Support/boxcrane/machines/dev/boot.log"
+        for _ in range(100):  # programs hear it a moment earlier than the log
+            if "boxcrane: macOS gave no network address" in log.read_text():
+                break
+            time.sleep(.05)
+        self.assertIn("boxcrane: macOS gave no network address", log.read_text())
+
+        # An address that macOS does not keep for this workspace is never used.
+        self.guest("sudo", "sh", "-c", r"echo 2 >/etc/dhcp-takes; sed -i 's/\.[0-9]* 255/.250 255/' /var/lib/boxcrane/address")
+        stop_and_wait()
+        self.assertGreater(seconds(m, "start", "dev"), 2)
+        self.assertNotIn(b".250/", self.guest("ip", "-4", "-o", "address"))
+
     def test_agent_roundtrip(self):
         m = self.machine
         m("start", "dev", "--memory", "3072")

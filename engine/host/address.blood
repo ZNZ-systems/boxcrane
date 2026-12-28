@@ -1,0 +1,91 @@
+/// Which address a workspace will get, before macOS can say so.
+///
+/// If no VM on the Mac has a network, macOS first builds one, and its DHCP server answers
+/// about 95 ms after Linux could already run commands. But it nearly always gives a MAC the
+/// address that it had before. Linux may use that one at once, while it still asks for it, if
+///
+/// - it had this address after its last start without another network. macOS numbers its
+///   networks in the order in which they come, so with others around it can be another one.
+///   Linux keeps this address on its disk, see ubuntu/start, because it learns it last.
+/// - macOS still has the address on its list for this MAC. Then no other VM has it, whatever
+///   program started that VM.
+/// - nothing else on the Mac uses that range, for example a VPN or the Wi-Fi.
+///
+/// Otherwise Linux waits for the answer, as it does when a network is there already. That
+/// takes 5 ms.
+namespace engine
+
+const LEASES: str = "/var/db/dhcpd_leases"
+/// How many addresses a network of macOS has for VMs.
+const POOL: u64 = 253
+/// More VMs than this do not start in the same tenth of a second.
+const SPARE: u64 = 16
+
+/// Whether the next VM will be the first with a network. macOS has a bridge for each one.
+pub fn first_on_the_mac() -> bool needs { Mac } {
+    provide { std.mem.Arena } {
+        for i in 100..132 { if Mac.interface(std.ffi.CStr.from_str("bridge$i") ?? c"") != 0 { return false } }
+    }
+    true
+}
+
+/// The addresses that Linux may use before macOS has answered. Often one, and none if in doubt.
+pub fn sure_addresses(mac: str) -> Vec<str> needs { Mac, std.sys.Fs, std.sys.Clock } {
+    let list = std.sys.Fs.read_text(LEASES) ?? ""
+    [ip.clone() for ip in kept_for(mac, list, std.sys.Clock.wall().ns / 1_000_000_000) if is_free(ip)]
+}
+
+/// The addresses on macOS's list that belong to `mac` and that nobody else can get now. The
+/// server takes an expired one away only if it has no other left (man bootpd).
+pub fn kept_for(mac: str, list: str, now: i64) -> Vec<str> {
+    let kept: Vec<str> = []
+    let own = short_mac(mac)
+    if own.is_empty() { return kept }
+    let used: Map<str, u64> = Map.new()
+    let expired: Vec<str> = []
+    for entry in list.split("}") {
+        let ip = ""
+        let owner = ""
+        let end: i64 = 0
+        for line in entry.split("\n") {
+            let word = line.trim()
+            if word.starts_with("ip_address=") { ip = word[11..word.len()].clone() }
+            if word.starts_with("hw_address=1,") { owner = word[13..word.len()].clone() }
+            if word.starts_with("lease=0x") { end = std.num.parse_i64_radix(word[8..word.len()], 16) ?? 0 }
+        }
+        if ip.is_empty() { continue }
+        let range = range_of(ip)
+        used.insert(range.clone(), (used.lookup(range) ?? 0) + 1)
+        if owner != own { continue }
+        if end > now + 60 { kept.push(ip.clone()) } else { expired.push(ip.clone()) }
+    }
+    for ip in expired { if (used.lookup(range_of(ip)) ?? POOL) + SPARE <= POOL { kept.push(ip.clone()) } }
+    kept
+}
+
+priv fn range_of(ip: str) -> str { let p = ip.split("."); if p.len() == 4 { "${p[0]}.${p[1]}.${p[2]}" } else { "" } }
+
+/// macOS writes no leading zeros: 0a:01 is a:1.
+priv fn short_mac(mac: str) -> str {
+    std.text.join([if part.len() == 2 && part.starts_with("0") { part[1..2].clone() } else { part.clone() } for part in mac.split(":")], ":")
+}
+
+/// Whether the Mac would send packets for `ip` the same way as those for the internet. If not,
+/// some interface already claims its range. Nothing is sent here.
+priv fn is_free(ip: str) -> bool needs { Mac } {
+    let p = [std.num.parse_u64(x) ?? 0 for x in ip.split(".")]
+    if p.len() != 4 { return false }
+    way_to([p[0].to_u8(), p[1].to_u8(), p[2].to_u8(), p[3].to_u8()]) == way_to([1, 1, 1, 1])
+}
+
+/// The Mac's own address for packets to `ip`, or 0 if it has no way there.
+priv fn way_to(ip: [u8; 4]) -> u64 needs { Mac } {
+    let to: [u8; 16] = [16, 2, 0, 53, ip[0], ip[1], ip[2], ip[3], 0, 0, 0, 0, 0, 0, 0, 0]
+    let from: [u8; 16] = [0; 16]
+    let size: [u32; 1] = [16]
+    let line = Mac.socket(2, 2, 0)
+    let there = line >= 0 && Mac.connect_to(line, to, 16) == 0 && Mac.bound(line, mut from, mut size) == 0
+    let _ = Mac.close(line)
+    if !there { return 0 }
+    (from[4].to_u64() << 24) | (from[5].to_u64() << 16) | (from[6].to_u64() << 8) | from[7].to_u64()
+}

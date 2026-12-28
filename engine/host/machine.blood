@@ -107,9 +107,12 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>) -> u8
     objc.once_block_release(move watcher)
     // Persistent machines sync guest barriers via fsync. ext4 replays its
     // journal after an unexpected host exit.
+    let mac = mac_of(dir)
+    // Asked before this VM gets a network itself.
+    let first = first_on_the_mac()
     let m = Machine {
         kernel: "$folder/kernel", ramdisk: "$folder/ramdisk", disk, ssh: true,
-        network: true, mac: mac_of(dir), save: true, cpus, memory: memory * 1048576,
+        network: true, mac: mac.clone(), save: true, cpus, memory: memory * 1048576,
     }
     let vm = power_on(m)?
     let first_write = unshare(m.disk)
@@ -122,6 +125,7 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>) -> u8
     // Not an argument, because every program in the guest can read those.
     let vars = env.clone()
     vars.push("BX_HOST_KEY=${host_key(dir)?.trim()}")
+    if first { vars.push("BX_ADDRESSES=${std.text.join(sure_addresses(mac), " ")}") }
     let request = wire.Request {
         args: ["/usr/bin/tini", "-s", "--", "/bin/bash", "-c", script, "boxcrane", name, public.trim().clone(), if docker { "docker" } else { "off" }],
         env: vars, network: true, publish: 22, save: true,
@@ -133,11 +137,14 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>) -> u8
     } else { save("$dir/pending", wanted)? }
     let payload = payload_of(m, request)?
     // No program of the guest may run before that write is done. It is by now.
-    let end: [u8; 1] = [0]
-    if first_write >= 0 { let _ = Mac.read(first_write, mut end, 1); let _ = Mac.close(first_write) }
-    let code = attend(m, vm, request, payload)?.code
-    if code == 0 { save("$dir/stopped", "clean")? }
-    code
+    let written: [u8; 1] = [0]
+    if first_write >= 0 { let _ = Mac.read(first_write, mut written, 1); let _ = Mac.close(first_write) }
+    let end = attend(m, vm, request, payload)?
+    if end.code == 0 { save("$dir/stopped", "clean")? }
+    // A start can return before macOS has made the interface. If the stop comes just as
+    // early, the VM must outlive that moment, see linger().
+    if first && !end.connected && std.sys.Clock.now() < born + 5_000_000_000 { linger(true) }
+    end.code
 }
 
 /// give_up() sends this signal, perhaps to a VM that macOS is still starting.
@@ -295,11 +302,11 @@ priv fn is_ready(mut child: std.sys.IoChild, dir: str, log: str) -> bool needs {
     false
 }
 
-/// What went wrong, without the three lines that every start writes.
+/// What went wrong, without the lines that every start writes.
 priv fn complaint(log: str) -> str needs { std.sys.Fs } {
     let kept: Vec<str> = []
     for line in (std.sys.Fs.read_text(log) ?? "").split("\n") {
-        if !line.starts_with("PORT ") && !line.starts_with("ssh-ed25519 ") && !line.starts_with("PIPE ") { kept.push(line.clone()) }
+        if !line.starts_with("PORT ") && !line.starts_with("ssh-ed25519 ") && !line.starts_with("PIPE ") && line != "NETWORK" { kept.push(line.clone()) }
     }
     std.text.join(kept, "\n").trim().clone()
 }
