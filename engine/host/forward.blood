@@ -52,7 +52,7 @@ priv fn door(dir: str) -> std.bytes.Bytes needs { Mac } {
 }
 
 /// Best effort: without it `bx forward` uses SSH.
-pub fn serve_forwards(vm: Obj, queue: Obj, dir: str) needs { Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Sockets } {
+pub fn serve_forwards(vm: Vm, dir: str) needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Sockets } {
     let limits: [u64; 2] = [0, 0]
     if Mac.limits(RLIMIT_NOFILE, mut limits) != 0 { return }
     if limits[0] < DESCRIPTORS {
@@ -81,7 +81,7 @@ pub fn serve_forwards(vm: Obj, queue: Obj, dir: str) needs { Mac, objc.BlockRunt
     let qos = Mac.queue_attr_qos(.None, 0x21, 0)
     let free = seats[0]
     let back = seats[1]
-    let work = Mac.once() { answer_door(vm, queue, listener, qos, free, back, shared) }
+    let work = Mac.once() { answer_door(vm, listener, qos, free, back, shared) }
     Mac.submit(Mac.queue(c"boxcrane.door", .Some(qos)), work)
     objc.once_block_release(move work)
     let heard = news[0]
@@ -126,12 +126,12 @@ priv fn log_in(heard: i32, own: u64) needs { Mac, std.sys.Fs, std.sys.Process, s
     }
 }
 
-priv fn answer_door(vm: Obj, queue: Obj, listener: i32, qos: Obj, free: i32, back: i32, shared: Shared) needs { Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+priv fn answer_door(vm: Vm, listener: i32, qos: Obj, free: i32, back: i32, shared: Shared) needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
     loop {
         match try Mac.accept(listener, .None, .None) {
             .Ok(caller) => {
                 let own = Mac.queue(c"boxcrane.forwards", .Some(qos))
-                let work = Mac.once() { admit(vm, queue, caller, qos, free, back, shared) }
+                let work = Mac.once() { admit(vm, caller, qos, free, back, shared) }
                 Mac.submit(own, work)
                 objc.once_block_release(move work)
                 Mac.release(own)
@@ -141,7 +141,7 @@ priv fn answer_door(vm: Obj, queue: Obj, listener: i32, qos: Obj, free: i32, bac
     }
 }
 
-priv fn admit(vm: Obj, queue: Obj, caller: i32, qos: Obj, free: i32, back: i32, shared: Shared) needs { Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+priv fn admit(vm: Vm, caller: i32, qos: Obj, free: i32, back: i32, shared: Shared) needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
     defer { let _ = Mac.close(caller) }
     let user: [u32; 1] = [0]
     let group: [u32; 1] = [0]
@@ -152,11 +152,11 @@ priv fn admit(vm: Obj, queue: Obj, caller: i32, qos: Obj, free: i32, back: i32, 
     let ports: [u8; 4] = [0, 0, 0, 0]
     if Mac.read(caller, mut ports, 4) != 4 { return }
     if (ports[0] | ports[1] | ports[2] | ports[3]) == 0 {
-        if !command(vm, queue, caller, shared) { let _ = Mac.write(caller, [USE_SSH], 1) }
+        if !command(vm, caller, shared) { let _ = Mac.write(caller, [USE_SSH], 1) }
         return
     }
     if (ports[0] | ports[1] | ports[3]) == 0 && ports[2] == 1 {
-        let peer = open_peer(vm, queue)
+        let peer = open_peer(vm)
         let _ = Mac.write(caller, [greet(peer, wire.STOP)], 1)
         if peer >= 0 { let _ = Mac.close(peer) }
         return
@@ -164,14 +164,14 @@ priv fn admit(vm: Obj, queue: Obj, caller: i32, qos: Obj, free: i32, back: i32, 
     if (ports[0] | ports[1]) == 0 || (ports[2] | ports[3]) == 0 { return }
     let seat: [u8; 1] = [0]
     if Mac.read(free, mut seat, 1) != 1 { let _ = Mac.write(caller, [USE_SSH], 1); return }
-    forward(vm, queue, caller, ports, qos, shared)
+    forward(vm, caller, ports, qos, shared)
     let _ = Mac.write(back, seat, 1)
 }
 
 /// One `bx exec`. It talks to the command server in the guest, see wire/commands.blood.
 /// This only passes the data on, so that a command which stops or ends at any moment never
 /// leaves the VM waiting. False if the guest cannot do it. Then nothing has been said.
-priv fn command(vm: Obj, queue: Obj, caller: i32, shared: Shared) -> bool needs { Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+priv fn command(vm: Vm, caller: i32, shared: Shared) -> bool needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
     let place: [u8; 1] = [0]
     if !gets_place(caller, shared) { return false }
     // Whoever waits for a place looks for a free one first, so this comes after the next line.
@@ -185,7 +185,7 @@ priv fn command(vm: Obj, queue: Obj, caller: i32, shared: Shared) -> bool needs 
     if said == 0 {
         // There was none, or it is an old one.
         if peer >= 0 { let _ = Mac.close(peer) }
-        peer = open_peer(vm, queue)
+        peer = open_peer(vm)
         said = ask_peer(peer, caller, shared.leaving, mut counted)
     }
     if said != wire.COMMAND {
@@ -243,10 +243,10 @@ priv fn before_end(fd: i32, caller: i32) -> bool needs { Mac, wire.Sockets } {
     }
 }
 
-priv fn forward(vm: Obj, queue: Obj, caller: i32, ports: [u8; 4], qos: Obj, shared: Shared) needs { Mac, objc.BlockRuntime, std.sys.Stdio, wire.Sockets } {
+priv fn forward(vm: Vm, caller: i32, ports: [u8; 4], qos: Obj, shared: Shared) needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, wire.Sockets } {
     // A connection to the guest shows whether its program knows PORT. The first client
     // then gets it.
-    let first = open_peer(vm, queue)
+    let first = open_peer(vm)
     if greet(first, wire.HELLO) != wire.HELLO {
         if first >= 0 { let _ = Mac.close(first) }
         let _ = Mac.write(caller, [USE_SSH], 1)
@@ -286,7 +286,7 @@ priv fn forward(vm: Obj, queue: Obj, caller: i32, ports: [u8; 4], qos: Obj, shar
             let _ = take_slot(slots_r)
             let cached = pop_peer(shared.idle_r, shared.cap_w)
             let own = Mac.queue(c"boxcrane.forward", .Some(qos))
-            let work = Mac.once() { serve_line(vm, queue, client, cached, shared, slots_w, port, ended) }
+            let work = Mac.once() { serve_line(vm, client, cached, shared, slots_w, port, ended) }
             Mac.submit(own, work)
             objc.once_block_release(move work)
             Mac.release(own)
@@ -300,8 +300,8 @@ priv fn forward(vm: Obj, queue: Obj, caller: i32, ports: [u8; 4], qos: Obj, shar
     for fd in [slots_r, slots_w, ended] { if fd >= 0 { let _ = Mac.close(fd) } }
 }
 
-priv fn serve_line(vm: Obj, queue: Obj, client: i32, cached: i32, shared: Shared, slots_w: i32, port: u16, ended: i32) needs { Mac, objc.BlockRuntime, std.sys.Stdio, wire.Sockets } {
-    serve_client(vm, queue, client, cached, wire.PORT, shared.idle_w, shared.cap_r, shared.cap_w, slots_w, port, ended)
+priv fn serve_line(vm: Vm, client: i32, cached: i32, shared: Shared, slots_w: i32, port: u16, ended: i32) needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, wire.Sockets } {
+    serve_client(vm, client, cached, wire.PORT, shared.idle_w, shared.cap_r, shared.cap_w, slots_w, port, ended)
     let _ = Mac.write(shared.back, [0], 1)
 }
 

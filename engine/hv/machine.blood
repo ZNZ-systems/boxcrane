@@ -16,8 +16,14 @@ pub struct Setup {
     pub memory: u64 = 1_073_741_824
     /// vda, vdb and so on.
     pub disks: Vec<Disk> = []
+    /// For VM sockets. Whoever has a copy can call the guest.
+    pub sockets: Option<hv.vsock.Door> = .None
+    /// Its cable has to be plugged in before, and unplugged after run() has returned.
+    pub network: Option<hv.net.Card> = .None
     /// All that Linux prints goes to this descriptor. If that is a full pipe, Linux waits.
     pub console: i32
+    /// If not -1, the VM ends once this descriptor has something to read, or its other end closes.
+    pub leash: i32 = -1
     /// If not -1, a line with a name and the time in ticks goes here at every step of a start.
     pub trace: i32 = -1
 }
@@ -27,9 +33,14 @@ pub enum Ending {
     PowerOff
     /// Linux restarted itself, which it also does after a panic (with panic=-1).
     Reset
+    /// Whoever holds the leash wanted it.
+    Told
     /// The VM could not start, or the guest did what we do not support.
     Failed { why: str }
 }
+
+/// All that run() needs, for real.
+pub bundle Own = { Mac, Memory, Images.Mac, Stage.Mac, Lines.Gic, Naps.Mac, hv.net.Vmnet, hv.vsock.Unix, std.sys.Threads.Live }
 
 /// Where a CPU begins, and what it finds in its first register.
 @derive(Copy)
@@ -49,7 +60,7 @@ pub struct Device {
 
 /// Every kind of device has one line here and one in Machine.tell().
 @derive(Copy)
-pub enum Model { Disk { n: u64 } }
+pub enum Model { Disk { n: u64 }, Sockets { door: hv.vsock.Door }, Net { card: hv.net.Card }, Entropy, Balloon }
 
 /// What anyone needs to reach the CPUs from outside.
 priv struct Reach {
@@ -66,7 +77,9 @@ priv struct Machine {
     cpus: Vec<Cpu>
     devices: Vec<Device>
     /// What Model.Disk counts.
-    blocks: Vec<Block>
+    blocks: Vec<Shared<Block>>
+    /// Something in here: the balloon has a report. That is always the last device.
+    reports: std.sync.Channel<()>
     console: i32
     trace: i32
     reach: Mutex<Reach>
@@ -76,17 +89,23 @@ priv struct Machine {
     missing: std.sync.Latch
     ending: Mutex<Option<Ending>>
     over: Atomic<bool>
-    ended: std.sync.WaitFlag
+    /// A pipe that gets one byte at the end.
+    ended: [i32; 2]
 }
 
 const MIB: u64 = 1_048_576
-/// How often to look whether the Mac has slept.
-const LOOK: u64 = 5_000_000_000
+/// How often to look whether the Mac has slept, in milliseconds.
+const LOOK: i32 = 5000
 
-/// Runs a VM until it ends, and answers why. When this returns, no CPU of it runs any more
-/// and nothing writes to its disks.
-pub fn run(s: Setup) -> Ending needs { Images, Mac, Memory, Lines, Naps, std.sys.Threads, std.sys.Stdio } {
-    let m = Shared.new(prepare(s) catch { Failed { why } => return .Failed(why) })
+/// Runs a VM until it ends, and answers why. When this returns, no CPU of it runs any more,
+/// and its disks are closed.
+pub fn run(s: Setup) -> Ending needs { Images, Mac, Memory, Stage, Lines, Naps, hv.net.Vmnet, hv.vsock.Unix, std.sys.Threads, std.sys.Stdio } {
+    let m = Shared.new(prepare(s) catch { Failed { why } => {
+        for d in s.disks { d.close() }
+        let _ = Mac.vm_destroy()
+        return .Failed(why)
+    } })
+    let helpers = Shared.with(m) { m => m.get_help() }
     let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
     for i in 0..s.cpus {
         match move std.sys.Thread.spawn(Post { m: m.share(), cpu: i }, { move p => serve(move p) }) {
@@ -101,11 +120,22 @@ pub fn run(s: Setup) -> Ending needs { Images, Mac, Memory, Lines, Naps, std.sys
             },
         }
     }
+    match move std.sys.Thread.spawn(Post { m: m.share(), cpu: NONE }, { move p => take_reports(move p) }) {
+        .Ok(t) => threads.push_linear(move t),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            Shared.with(arg.m) { m => stop(m, .Failed("no thread for the balloon")) }
+            leave(move arg)
+        },
+    }
     // After the CPUs, whose first requests need no thread.
-    let helpers = hire(m)
-    Shared.with(m) { m => m.watch_naps() }
+    let clerks = Shared.with(m) { m => m.hire() }
+    Shared.with(m) { m => m.watch(s.leash) }
     Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
-    Shared.with(m) { m => for i in 0..m.blocks.len() { m.blocks[i].stop() } }
+    Shared.with(m) { m => for i in 0..m.blocks.len() { Shared.with(m.blocks[i]) { b => b.stop() } } }
+    Vec.drain_with(move clerks) { move t => std.sys.Thread.join(move t) }
+    if s.sockets is .Some(door) { door.close() }
+    if s.network is .Some(card) { card.cable.quiet() }
     Vec.drain_with(move helpers) { move t => std.sys.Thread.join(move t) }
     let _ = Mac.vm_destroy()
     let ending = Shared.with(m) { m => m.ending.with { mut e => e.clone() } }
@@ -113,22 +143,28 @@ pub fn run(s: Setup) -> Ending needs { Images, Mac, Memory, Lines, Naps, std.sys
     ending ?? .Failed("the VM ended without a reason")
 }
 
-/// One of the threads of a disk.
-priv struct Helper { m: Shared<Machine>, device: u64, thread: u64 }
+/// What has a thread of its own, so that no CPU of the guest waits for it.
+@derive(Copy)
+priv enum Job { Calls { door: hv.vsock.Door }, PacketsIn { card: hv.net.Card }, PacketsOut { card: hv.net.Card } }
 
-priv fn hire(m: Shared<Machine>) -> Vec<std.sys.Thread<()>> needs { Images, Mac, Memory, Lines, std.sys.Threads, std.sys.Stdio } {
-    let disks: Vec<u64> = []
-    Shared.with(m) { m => for i in 0..m.devices.len() { if m.devices[i].model is .Disk(_) { disks.push(i) } } }
+priv struct Helper { virtio: Shared<Virtio>, job: Job }
+
+priv fn Machine.get_help(m: Machine) -> Vec<std.sys.Thread<()>> needs { Mac, Memory, Lines, hv.net.Vmnet, hv.vsock.Unix, std.sys.Threads, std.sys.Stdio } {
     let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
-    for device in disks {
-        for thread in 0..DISK_THREADS {
-            match move std.sys.Thread.spawn(Helper { m: m.share(), device, thread }, { move h => help(move h) }) {
+    for d in m.devices {
+        let jobs: Vec<Job> = match d.model {
+            .Disk(_) | .Entropy | .Balloon => [],
+            .Sockets(door) => [.Calls(door)],
+            .Net(card) => [.PacketsIn(card), .PacketsOut(card)],
+        }
+        for job in jobs {
+            match move std.sys.Thread.spawn(Helper { virtio: d.virtio.share(), job }, { move h => help(move h) }) {
                 .Ok(t) => threads.push_linear(move t),
                 .Err(e) => {
                     let std.sys.Thread.SpawnError { arg, error } = move e
-                    let Helper { m, device, thread } = move arg
-                    Shared.with(m) { m => stop(m, .Failed("no thread for a disk")) }
-                    Shared.release_with(move m) { move m => dismantle(move m) }
+                    let Helper { virtio, job } = move arg
+                    Shared.release_with(move virtio) { move v => v.drop() }
+                    stop(m, .Failed("no thread for a device"))
                 },
             }
         }
@@ -136,13 +172,51 @@ priv fn hire(m: Shared<Machine>) -> Vec<std.sys.Thread<()>> needs { Images, Mac,
     threads
 }
 
-priv fn help(move h: Helper) needs { Images, Mac, Memory, Lines, std.sys.Stdio } {
+priv fn help(move h: Helper) needs { Mac, Memory, Lines, hv.net.Vmnet, hv.vsock.Unix, std.sys.Stdio } {
     let _ = Mac.set_qos(0x21, 0)
-    let Helper { m, device, thread } = move h
-    Shared.with(m) { m =>
-        if m.devices[device].model is .Disk(n) { Shared.with(m.devices[device].virtio) { v => m.blocks[n].work(v, thread) } }
+    let Helper { virtio, job } = move h
+    Shared.with(virtio) { v => match job {
+        .Calls(door) => {
+            let device = hv.vsock.Device.new(door)
+            device.serve(v)
+        },
+        .PacketsIn(card) => card.receive(v),
+        .PacketsOut(card) => card.send(v),
+    } }
+    Shared.release_with(move virtio) { move v => v.drop() }
+}
+
+/// One of the threads of a disk.
+priv struct Clerk { virtio: Shared<Virtio>, block: Shared<Block>, thread: u64 }
+
+priv fn Machine.hire(m: Machine) -> Vec<std.sys.Thread<()>> needs { Images, Mac, Memory, Lines, std.sys.Threads, std.sys.Stdio } {
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    for d in m.devices {
+        let .Disk(n) = d.model else { continue }
+        for thread in 0..DISK_THREADS {
+            match move std.sys.Thread.spawn(Clerk { virtio: d.virtio.share(), block: m.blocks[n].share(), thread }, { move c => serve_disk(move c) }) {
+                .Ok(t) => threads.push_linear(move t),
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move e
+                    dismiss_clerk(move arg)
+                    stop(m, .Failed("no thread for a disk"))
+                },
+            }
+        }
     }
-    Shared.release_with(move m) { move m => dismantle(move m) }
+    threads
+}
+
+priv fn serve_disk(move c: Clerk) needs { Images, Mac, Memory, Lines, std.sys.Stdio } {
+    let _ = Mac.set_qos(0x21, 0)
+    Shared.with(c.virtio) { v => Shared.with(c.block) { b => b.work(v, c.thread) } }
+    dismiss_clerk(move c)
+}
+
+priv fn dismiss_clerk(move c: Clerk) needs { Mac, Memory } {
+    let Clerk { virtio, block, thread } = move c
+    Shared.release_with(move virtio) { move v => v.drop() }
+    Shared.release_with(move block) { move b => b.drop() }
 }
 
 priv fn prepare(s: Setup) -> Machine needs { Mac, Memory } fails { Failed } {
@@ -169,33 +243,42 @@ priv fn prepare(s: Setup) -> Machine needs { Mac, Memory } fails { Failed } {
     }
     mark(s.trace, "ram_mapped")
 
+    let models: Vec<Model> = []
+    for n in 0..s.disks.len() { models.push(.Disk(n)) }
+    if s.sockets is .Some(door) { models.push(.Sockets(door)) }
+    if s.network is .Some(card) { models.push(.Net(card)) }
+    models.push(.Entropy)
+    models.push(.Balloon)
     let seed = Vec.filled<u8>(72, 0)
     Mac.random(mut seed.items.slice_mut(0, 72), 72)
     let tree = Board {
-        cpus: s.cpus, memory: s.memory, distributor, redistributors, redistributors_size, devices: s.disks.len(),
+        cpus: s.cpus, memory: s.memory, distributor, redistributors, redistributors_size, devices: models.len(),
         args: s.args.clone(), ramdisk: files.ramdisk, ramdisk_size: files.ramdisk_size, seed,
     }.tree()
     if tree.len() > TREE_ROOM { fail Failed { why: "the arguments for Linux are too long" } }
     ram.write(files.tree, tree.view_of()) catch { Broken { why } => fail Failed { why } }
 
+    let ended: [i32; 2] = [-1, -1]
+    if Mac.pipe(mut ended) != 0 { fail Failed { why: "no pipe for the VM" } }
     let cpus: Vec<Cpu> = Vec.new_linear<Cpu>()
     for i in 0..s.cpus { cpus.push_linear(Cpu { on: Atomic.new(i == 0), inside: Atomic.new(false), entries: std.sync.Channel.new(1) }) }
     let _ = cpus[0].entries.send(Entry { pc: files.kernel, x0: files.tree })
+    let blocks: Vec<Shared<Block>> = Vec.new_linear<Shared<Block>>()
+    for d in s.disks { blocks.push_linear(Shared.new(Block.new(d))) }
     let devices: Vec<Device> = Vec.new_linear<Device>()
-    let blocks: Vec<Block> = Vec.new_linear<Block>()
-    for d in s.disks {
-        devices.push_linear(Device { virtio: Shared.new(Virtio.new(ram, d.kind(s.cpus), FIRST_VIRTIO_SPI + devices.len().to_u32())), model: .Disk(blocks.len()) })
-        blocks.push_linear(Block.new(d))
+    for model in models {
+        let kind = match model { .Disk(n) => s.disks[n].kind(s.cpus), .Sockets(_) => hv.vsock.kind(), .Net(card) => card.kind(), .Entropy => entropy(), .Balloon => balloon() }
+        devices.push_linear(Device { virtio: Shared.new(Virtio.new(ram, move kind, FIRST_VIRTIO_SPI + devices.len().to_u32())), model })
     }
     Machine {
-        ram, cpus, devices, blocks, console: s.console, trace: s.trace,
+        ram, cpus, devices, blocks, reports: std.sync.Channel.new(1), console: s.console, trace: s.trace,
         reach: Mutex.new(Reach { offset: Mac.ticks(), ids: Vec.filled(s.cpus, NONE) }), round: Atomic.new(0), missing: std.sync.Latch.new(s.cpus),
-        ending: Mutex.new(Option<Ending>.None), over: Atomic.new(false), ended: std.sync.WaitFlag.new(),
+        ending: Mutex.new(Option<Ending>.None), over: Atomic.new(false), ended,
     }
 }
 
 priv fn dismantle(move m: Machine) needs { Mac, Memory } {
-    let Machine { ram, cpus, devices, blocks, console, trace, reach, round, missing, ending, over, ended } = move m
+    let Machine { ram, cpus, devices, blocks, reports, console, trace, reach, round, missing, ending, over, ended } = move m
     Vec.drain_with(move cpus) { move c =>
         let Cpu { on, inside, entries } = move c
         std.sync.Channel.release(move entries)
@@ -204,20 +287,26 @@ priv fn dismantle(move m: Machine) needs { Mac, Memory } {
         let Device { virtio, model } = move d
         Shared.release_with(move virtio) { move v => v.drop() }
     }
-    Vec.drain_with(move blocks) { move b => b.drop() }
+    Vec.drain_with(move blocks) { move b => Shared.release_with(move b) { move b => b.drop() } }
+    std.sync.Channel.release(move reports)
     let _ = Mutex.into_inner(move reach)
     let _ = Mutex.into_inner(move ending)
-    std.sync.WaitFlag.close(move ended)
+    for fd in ended { let _ = Mac.close(fd) }
+}
+
+/// Are there so many addresses, with this many bits?
+priv fn fits(addresses: u64, bits: u32) -> bool {
+    let one: u64 = 1
+    bits >= 64 || addresses <= one << bits
 }
 
 /// The framework gives a VM 64 GiB of addresses, unless we ask for more.
 priv fn make_vm(memory: u64) needs { Mac } fails { Failed } {
     let bits: [u32; 1] = [0]
     ok(Mac.default_address_bits(mut bits), "hv_vm_config_get_default_ipa_size")?
-    let one: u64 = 1
-    if RAM + memory <= one << bits[0] { return ok(Mac.vm_create(0), "hv_vm_create")? }
+    if fits(RAM + memory, bits[0]) { return ok(Mac.vm_create(0), "hv_vm_create")? }
     ok(Mac.most_address_bits(mut bits), "hv_vm_config_get_max_ipa_size")?
-    if RAM + memory > one << bits[0] { fail Failed { why: "this Mac cannot give a VM ${memory / MIB} MiB of RAM" } }
+    if !fits(RAM + memory, bits[0]) { fail Failed { why: "this Mac cannot give a VM ${memory / MIB} MiB of RAM" } }
     let config = Mac.vm_config()
     ok(Mac.set_address_bits(config, bits[0]), "hv_vm_config_set_ipa_size")?
     ok(Mac.vm_create(config), "hv_vm_create")?
@@ -299,8 +388,9 @@ priv fn stop(m: Machine, ending: Ending) needs { Mac } {
     if !first { return }
     put(m.over, true)
     for i in 0..m.cpus.len() { std.sync.Channel.close(m.cpus[i].entries) }
+    std.sync.Channel.close(m.reports)
     m.reach.with { mut r => kick(r) }
-    m.ended.notify_all()
+    let _ = Mac.write(m.ended[1], [0], 1)
 }
 
 /// Gets every CPU out of the guest. One that is just on its way in turns back at once.
@@ -312,12 +402,23 @@ priv fn kick(r: Reach) needs { Mac } {
     }
 }
 
+/// Waits for the end of the VM, or of the leash.
+///
 /// While the Mac sleeps its counter stands still, and so does Linux, whose clock would be
 /// late for ever after. So its counter jumps ahead by that time, as in a VM on a Linux host.
 /// Programs in the guest then see that the time has passed: what waited for longer is late.
-priv fn Machine.watch_naps(m: Machine) needs { Mac, Naps } {
+priv fn Machine.watch(m: Machine, leash: i32) needs { Mac, Naps } {
     let known = Naps.total()
-    while !m.ended.wait_timeout(LOOK) {
+    loop {
+        // struct pollfd: the descriptor, POLLIN, and what poll() answers. It skips -1.
+        let readable: u64 = 1 << 32
+        let fds: [u64; 2] = [m.ended[0].to_u64() | readable, if leash < 0 { 0xFFFF_FFFF } else { leash.to_u64() | readable }]
+        let _ = Mac.poll(mut fds, 2, LOOK)
+        if (fds[0] >> 48) != 0 { return }
+        if (fds[1] >> 48) != 0 {
+            stop(m, .Told)
+            return
+        }
         let now = Naps.total()
         // The two clocks behind this are not read at the same moment, so ignore 10 ms.
         if now > known + 240_000 {
@@ -346,7 +447,7 @@ priv fn wait_outside(m: Machine) needs { Mac } {
 }
 
 /// An access to an address that is not RAM. Answers what the guest reads.
-priv fn access(m: Machine, at: u64, n: u64, write: bool, value: u64) -> u64 needs { Images, Mac, Memory, Lines, std.sys.Stdio } fails { Failed } {
+priv fn access(m: Machine, at: u64, n: u64, write: bool, value: u64) -> u64 needs { Images, Mac, Memory, Lines, hv.net.Vmnet, hv.vsock.Unix, std.sys.Stdio } fails { Failed } {
     if at >= VIRTIO && at < VIRTIO + VIRTIO_STEP * m.devices.len() {
         let i = (at - VIRTIO) / VIRTIO_STEP
         return Shared.with(m.devices[i].virtio) { v =>
@@ -361,11 +462,27 @@ priv fn access(m: Machine, at: u64, n: u64, write: bool, value: u64) -> u64 need
     fail Failed { why: "Linux ${if write { "wrote to" } else { "read from" }} the address 0x${hex(at)}, where there is nothing" }
 }
 
-priv fn Machine.tell(m: Machine, i: u64, v: Virtio, e: Event) needs { Images, Mac, Memory, Lines, std.sys.Stdio } {
-    let .Ring(queue) = e else { return }
+priv fn Machine.tell(m: Machine, i: u64, v: Virtio, e: Event) needs { Images, Mac, Memory, Lines, hv.net.Vmnet, hv.vsock.Unix, std.sys.Stdio } {
     match m.devices[i].model {
-        .Disk(n) => m.blocks[n].ring(v, queue),
+        .Disk(n) => if e is .Ring(queue) { Shared.with(m.blocks[n]) { b => b.ring(v, queue) } },
+        .Sockets(door) => if e != Event.Nothing { door.ring() },
+        .Net(card) => card.tell(e),
+        .Entropy => if e is .Ring(_) { give_random(v) },
+        // One in the channel is enough: whoever takes it looks at all there is.
+        .Balloon => if e is .Ring(_) { let _ = m.reports.try_send(()) },
     }
+}
+
+/// A report can name a GiB. That takes too long for a CPU of Linux to wait for it.
+priv fn take_reports(move p: Post) needs { Mac, Memory, Stage, Lines, std.sys.Stdio } {
+    let _ = Mac.set_qos(0x21, 0)
+    Shared.with(p.m) { m =>
+        while (try m.reports.recv()) is .Ok(_) {
+            let whole = Shared.with(m.devices[m.devices.len() - 1].virtio) { v => give_back(v) }
+            if !whole { stop(m, .Failed("macOS did not give Linux its RAM back")) }
+        }
+    }
+    leave(move p)
 }
 
 /// A PL011 that only sends. It says that it is empty and never busy, so Linux writes all it

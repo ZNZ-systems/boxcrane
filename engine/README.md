@@ -2,7 +2,7 @@
 
 For a persistent Ubuntu environment with SSH, tmux, Codex, Git project import, live forks and Docker Compose, see [Run coding agents on Apple silicon](workspaces.md).
 
-`boxcrane vm` opens an Alpine Linux shell on your Mac. Type `exit` to throw the VM away. Use `--name` to keep its disk. The Blood host uses macOS Virtualization.framework directly. The Blood guest runs as PID 1. Neither setup nor runtime needs Docker or Apple's `container`.
+`boxcrane vm` opens an Alpine Linux shell on your Mac. Type `exit` to throw the VM away. Use `--name` to keep its disk. The Blood host uses macOS's Hypervisor.framework or Virtualization.framework directly. The Blood guest runs as PID 1. Neither setup nor runtime needs Docker or Apple's `container`.
 
 The dashboard, the Yard, Compose, MCP server, and sandbox commands are also written in Blood and run directly over Boxcrane's native VM engine with zero external container CLI dependencies.
 
@@ -18,7 +18,7 @@ engine/out/boxcrane vm
 
 Setup downloads about 700 MiB, mostly the [Kata 4.3.1 release archive](https://github.com/kata-containers/kata-containers/releases/tag/4.3.1). It checks the downloads against pinned SHA-256 hashes, extracts the arm64 kernel, and builds a 4 GiB sparse disk from the [Alpine 3.25.1 mini root filesystem](https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/). Extraction happens as root **inside** a temporary offline Linux VM. Setup checks the new disk with `e2fsck` before replacing the template. Rerunning setup leaves named disks alone.
 
-Keep `boxcrane`, `boxcrane-vm`, `libboxcrane.dylib`, `kernel`, `ramdisk` and `alpine.img` together. Without the library VMs work, but data moves through their connections about three times slower. A workspace's `boot.log` says `PIPE 262144` with it and `PIPE 8192` without. The compiler, build tools and download cache are only needed for rebuilding.
+Keep `boxcrane`, `boxcrane-vm`, `libboxcrane.dylib`, `kernel`, `ramdisk` and `alpine.img` together. The library is for VMs of Virtualization.framework, see below. Without it data moves through their connections about three times slower: a workspace's `boot.log` then says `PIPE 8192` instead of `PIPE 262144`. The compiler, build tools and download cache are only needed for rebuilding.
 
 ## Keep a toolbox and clone it
 
@@ -34,7 +34,7 @@ bcvm=./engine/out/boxcrane
 - Each invocation boots a new VM. A name saves filesystem changes, including package installs, across boots. RAM, processes, `/tmp`, shares and networking settings last one boot.
 - Each boot works on an APFS clone. The guest flushes and remounts the root disk read-only before the host atomically replaces the saved image. **A nonzero guest exit still saves changes.** Killing the host before that point keeps the previous disk. A stale working copy is discarded on the next boot of that name.
 - Before that, the guest gives blocks of deleted files back to the Mac, so the sparse image can shrink.
-- If Linux crashes or reboots, the VM ends at once with exit code 125 and one line that says why. With `--net` the command prints that line at once but exits two seconds later, so that macOS can finish making the network interface. Otherwise macOS would keep it for ever. A named disk then keeps its previous contents. A power-off from inside Linux ends the VM too.
+- If Linux crashes or reboots, the VM ends at once with exit code 125 and one line that says why. With `--net` the command prints that line at once but exits a moment later, once macOS has its network interface back. Otherwise macOS would keep it for ever. With Apple's framework that takes two seconds. A named disk then keeps its previous contents. A power-off from inside Linux ends the VM too.
 - The host locks the named directory for the session. A boot waits for clones in progress. Cloning refuses to overwrite another disk. Saved disks live in `~/Library/Application Support/boxcrane/vms/NAME/root.img`.
 - A shell gets a Linux PTY and the initial terminal dimensions. Ctrl-C interrupts the foreground Linux job. With an explicit command, stdout, stderr and exit status pass through separately. Use `-i` for binary stdin, which the command gets as a pipe.
 
@@ -61,17 +61,34 @@ export PATH="$HOME/.blood/bin:$PATH"
 engine/setup.sh
 python3 engine/smoke.py
 TEST_NET=1 python3 engine/smoke.py
+BOXCRANE_VM=vz python3 engine/smoke.py
 ```
 
 The tests use a temporary home and an empty executable search path. The opt-in test downloads a package and uses it after rebooting offline. For a quick rebuild of just the signed host and guest ramdisk, run `engine/build.sh`. The low-level host also accepts `engine/out/boxcrane-vm KERNEL RAMDISK DISK -- COMMAND` to test a disposable clone of a custom arm64 ext4 root.
 
 On an M6 running macOS 27.2 with Boxcrane's 16 KB-page Linux 6.18.71 kernel (`engine/kernel.sh`), the median elapsed time of 20 `engine/out/boxcrane vm -- uname -m` runs was **104 ms**. With the same kernel before `engine/kernel.patch` it was 185 ms. Each run started a new offline VM using an already prepared local disk and included process startup and shutdown. This is a single-machine measurement.
 
-## Our own VM program
+## Who runs the VMs
 
-`hv/` runs Linux with Apple's Hypervisor.framework instead of Virtualization.framework, which starts it much sooner. It is not used by any command yet. `hv.boot` is a program for tests that boots the same kernel, ramdisk and disk and prints how long each step took. Sign it with the entitlement `com.apple.security.hypervisor`.
+`boxcrane-vm` has a VM program of its own, in `hv/`. It uses Apple's public Hypervisor.framework, which only gives us CPUs and an interrupt controller. The rest is ours: the devices, the firmware calls and the boot of Linux. Virtualization.framework does all of that itself, but takes about 70 ms before Linux runs its first instruction.
 
-**This moves work into our process.** Apple emulates the devices of a VM in a sandboxed process of its own. Here they run in the process that started the VM, with the rights of your user. So everything that Linux says to a device counts as hostile: `ram.blood` is the only file that touches the memory of the guest, and it refuses every address that is not part of it.
+| | Usually | With `BOXCRANE_VM=hv` |
+|---|---|---|
+| macOS 27 and later | our own | our own |
+| macOS 15 and 26 | Apple's Virtualization.framework, because ours was never tested there | our own. On macOS 15 only without a network, which macOS gives there to root alone |
+| `--share`, on any macOS | Apple's, a folder needs its virtio-fs | Apple's |
+
+If our own VM does not get as far as the first process in Linux, or macOS refuses it a network by then, Apple's framework starts the VM with the same disk. Nothing has touched the disk by then. Later failures are never tried again, because the command may have run. After such a fallback a line in `boot.log` says why, for `boxcrane vm` in `~/Library/Application Support/boxcrane/vms/engine.log`. If it took more than a second, the command says so too.
+
+`BOXCRANE_VM=vz` always takes Apple's framework. `BOXCRANE_VM=hv` takes our own wherever it can do the job, and fails if that does not start. Use them to find out whether a problem comes from one of the two. Any other value is an error. A workspace does not remember it, and `bx --host` does not pass it on.
+
+**The price: less separation.** Apple emulates the devices of a VM in a sandboxed process of its own. A program in Linux that breaks out of its VM is then still locked in there. Ours run in `boxcrane-vm`, with the rights of your user, so a mistake in our devices could reach your files. Therefore everything that Linux says to a device counts as hostile. `hv/ram.blood` is the only file that touches the memory of the guest, and it refuses every address that is not part of it. Blood also checks every index into our own memory. If you run code that you do not trust at all, `BOXCRANE_VM=vz` gives you Apple's sandbox.
+
+**How the parts fit.** `host/own.blood` starts the VM on a thread and gives everybody else descriptors: one with what Linux prints, one that ends when the VM does, and one connection for each call into it. So all other code is the same for both kinds of VM. Each CPU of the VM is a thread. It leaves Linux when that writes to a device. When Linux restarts or switches itself off, the VM ends and says so, where Apple's framework would boot it again.
+
+**Free memory and disk space go back.** Linux names the blocks of memory that it has freed, and `ram.blood` puts empty pages in their place before Linux may use them again. The old ones are marked as free: macOS no longer counts them for the VM, and takes them as soon as it needs memory, without compressing them or writing them to the SSD. Until then they stay where they are, so the free memory of the Mac does not rise at once. Blocks of deleted files become holes in the image.
+
+**Network.** A VM gets an interface of macOS's vmnet with NAT (`wire.blood`), and Linux sees a virtio network card (`net.blood`). As with Apple's framework, VMs reach the Mac and the internet but not each other. This needs macOS 26, because before that only root or a program with a permission from Apple gets an interface. macOS needs 7 ms for an interface if another VM has one, 0.1 s for the first, and 0.2 s if no VM had a network for a minute. So it is asked for first, Linux starts meanwhile, and packets wait until the interface is there.
 
 ## Scope
 

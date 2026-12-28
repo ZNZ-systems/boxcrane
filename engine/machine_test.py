@@ -5,8 +5,10 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import pty
 import resource
 import re
+import select
 import signal
 import socket
 import statistics
@@ -18,7 +20,7 @@ import time
 import unittest
 import urllib.request
 
-from smoke import add_dead_blocks, allocated, full_disk, read_slowly
+from smoke import APPLE, CHOICE, add_dead_blocks, allocated, full_disk, read_slowly
 
 BOX = Path(__file__).resolve().parent / "out" / "boxcrane"
 PANIC = """echo 2 >/proc/sys/vm/panic_on_oom
@@ -43,7 +45,7 @@ class Workspace(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix="agent test ", dir="/tmp")
         self.addCleanup(temp.cleanup)
         self.home = Path(temp.name)
-        self.env = {"HOME": temp.name, "PATH": "/usr/bin:/bin", "TERM": "xterm-256color"}
+        self.env = {"HOME": temp.name, "PATH": "/usr/bin:/bin", "TERM": "xterm-256color", **CHOICE}
         self.addCleanup(self.shutdown)
 
     def machine(self, *args, data=None, code=0):
@@ -71,7 +73,11 @@ class Workspace(unittest.TestCase):
         m("start", "dev", "--cpus", "2", "--memory", "3072")
         m("start", "dev", code=125)
         log = Path(m("config", "dev").decode().strip()).with_name("boot.log").read_text()
-        self.assertIn("PIPE 262144\n", log, "libboxcrane.dylib is not in effect")
+        if APPLE:
+            self.assertIn("PIPE 262144\n", log, "libboxcrane.dylib is not in effect")
+        else:
+            self.assertGreater(int(re.search(r"PIPE (\d+)\n", log)[1]), 262144, "a narrow connection to the VM")
+            self.assertNotIn("Apple's framework", log)
         m("rm", "dev", "--yes", code=125)
         self.assertEqual(self.guest("id", "-un"), b"agent\n")
         self.assertEqual(self.guest("uname", "-m"), b"aarch64\n")
@@ -159,6 +165,66 @@ class Workspace(unittest.TestCase):
                 break
             time.sleep(.1)
         self.assertEqual(address("dev"), first)
+
+    @unittest.skipUnless(os.environ.get("TEST_NET"), "needs the internet")
+    def test_network_follows_the_start(self):
+        """The first network on the Mac takes macOS a while. The start does not wait for it, but the first command that needs it does."""
+        m = self.machine
+
+        def stop_and_wait():
+            m("stop", "dev")
+            for _ in range(150):
+                if not any(re.fullmatch("bridge1..", name) for _, name in socket.if_nameindex()):
+                    return
+                time.sleep(.1)
+            self.skipTest("another VM on this Mac has a network")
+
+        def seconds(call, *args, **kw):
+            began = time.monotonic()
+            call(*args, **kw)
+            return time.monotonic() - began
+
+        web = ("curl", "-sS", "-m", "20", "-o", "/dev/null")
+        m("start", "dev", "--cpus", "2", "--memory", "1024")
+        stop_and_wait()
+        m("start", "dev")  # leaves the address for the next start of this kind
+        # The DNS server of a new network begins late and drops the first questions.
+        self.assertLess(seconds(self.guest, *web, "https://example.com"), 4)
+        # From the next start on, DHCP takes as long as this file says.
+        self.guest("sudo", "bash", "-ec", """cd /opt/boxcrane; mv busybox busybox.real; echo 2 >/etc/dhcp-takes
+            printf '#!/bin/sh\\ntest "$1" != udhcpc || sleep "$(cat /etc/dhcp-takes)"\\nexec /opt/boxcrane/busybox.real "$@"\\n' >busybox; chmod 755 busybox""")
+        for url in ("https://example.com", "https://1.1.1.1"):  # with and without DNS
+            stop_and_wait()
+            self.assertLess(seconds(m, "start", "dev"), 1.5)
+            self.guest(*web, url)
+        # Once DHCP has answered, Linux asks for its neighbours as usual.
+        self.guest("sh", "-c", "for i in $(seq 100); do grep -qx 0 /proc/sys/net/ipv4/neigh/eth0/app_solicit && exit; sleep .1; done; exit 1")
+
+        # If only DHCP is silent, the network works, also after the 5 s that a start waits otherwise.
+        self.guest("sudo", "sh", "-c", "echo 60 >/etc/dhcp-takes")
+        stop_and_wait()
+        self.assertLess(seconds(m, "start", "dev"), 1.5)
+        self.guest(*web, "https://1.1.1.1")
+        time.sleep(6)
+        self.guest(*web, "https://1.1.1.1")
+
+        # If the gateway is not there either, programs hear so after those 5 s.
+        self.guest("sudo", "sed", "-i", r"s/ \([0-9.]*\)\.1 / \1.250 /", "/var/lib/boxcrane/address")
+        stop_and_wait()
+        self.assertLess(seconds(m, "start", "dev"), 1.5)
+        self.assertLess(seconds(self.guest, *web, "https://1.1.1.1", code=None), 9)
+        log = self.home / "Library/Application Support/boxcrane/machines/dev/boot.log"
+        for _ in range(100):  # programs hear it a moment earlier than the log
+            if "boxcrane: macOS gave no network address" in log.read_text():
+                break
+            time.sleep(.05)
+        self.assertIn("boxcrane: macOS gave no network address", log.read_text())
+
+        # An address that macOS does not keep for this workspace is never used.
+        self.guest("sudo", "sh", "-c", r"echo 2 >/etc/dhcp-takes; sed -i 's/\.[0-9]* 255/.250 255/' /var/lib/boxcrane/address")
+        stop_and_wait()
+        self.assertGreater(seconds(m, "start", "dev"), 2)
+        self.assertNotIn(b".250/", self.guest("ip", "-4", "-o", "address"))
 
     def test_agent_roundtrip(self):
         m = self.machine
@@ -455,7 +521,7 @@ socketserver.ThreadingTCPServer(("127.0.0.1", 7004), Handler).serve_forever()
             works(good)
 
     def test_forward_guest_panic(self):
-        """The process of a crashed VM stays for two seconds, see linger(). Its forwards must not."""
+        """The process of a crashed VM stays for a moment, see leave(). Its forwards must not."""
         self.machine("start", "dev", "--cpus", "1", "--memory", "512")
         self.guest("tmux", "new", "-d", "python3 -m http.server 8888 --bind 127.0.0.1")
         self.guest("sh", "-c", "until grep -q ':22B8 ' /proc/net/tcp; do sleep .05; done")
@@ -476,7 +542,8 @@ socketserver.ThreadingTCPServer(("127.0.0.1", 7004), Handler).serve_forever()
             with socket.socket() as sock:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 sock.bind(("127.0.0.1", port))
-            os.kill(host, 0)  # That was during the two seconds.
+            if APPLE:
+                os.kill(host, 0)  # That was during its two seconds.
 
     def exec_until_up(self, script, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE):
         """Starts a command and returns its client once the command runs."""
@@ -660,6 +727,25 @@ socketserver.ThreadingTCPServer(("127.0.0.1", 7004), Handler).serve_forever()
                 self.assertEqual(self.guest("cat", data=data), data)
             crowd.kill()
 
+        with self.subTest("a flood on one output does not hold back the other, however slowly it is read"):
+            for loud, quiet, word in (("stdout", "stderr", "echo late >&2"), ("stderr", "stdout", "echo late")) * 2:
+                flood = f"import os\nwhile True: os.write({1 if loud == 'stdout' else 2}, bytes(1 << 20))"
+                reader, writer = os.pipe()
+                self.addCleanup(os.close, reader)
+                p = subprocess.Popen([BOX, "machine", "exec", "dev", "--", "sh", "-c", f'python3 -c "$0" & sleep .2; {word}; wait', flood],
+                                     env=self.env, stdin=subprocess.DEVNULL, **{loud: writer, quiet: subprocess.PIPE})
+                os.close(writer)
+                pipe = getattr(p, quiet)
+                for clean in (pipe.close, p.wait, p.kill):
+                    self.addCleanup(clean)
+                # About 2 MB are on their way at any time. The word comes after those, not after all.
+                taken = 0
+                while not select.select([pipe], [], [], .02)[0]:
+                    taken += len(os.read(reader, 40000))
+                    self.assertLess(taken, 6 << 20, f"{quiet} waits behind {loud}")
+                self.assertEqual(os.read(pipe.fileno(), 100), b"late\n")
+                p.kill()
+
         with self.subTest("a program may write a lot before it reads the first answer"):
             p = subprocess.Popen([BOX, "machine", "exec", "dev", "--", "cat"], env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             self.addCleanup(p.kill)
@@ -719,6 +805,84 @@ except ChildProcessError: print("no child")"""
             for words in (("sh", "-c", "kill -9 $$"), ("sh", "-c", "sleep .2 & echo hi; exit 4"), ("printf", "%s|", "é", "", "it's", "$HOME")):
                 p = self.over_ssh(*words, stdin=subprocess.DEVNULL)
                 self.assertEqual(self.guest(*words, code=p.returncode), p.stdout, words)
+
+    def test_input_that_breaks_off(self):
+        """A command never takes the part of its input that has arrived for all of it."""
+        self.machine("start", "dev", "--cpus", "2", "--memory", "512")
+        # Puts the new file in place as soon as its input ends, sooner than `cat && mv` can.
+        swap = """import os
+with open("part", "wb") as f:
+    while data := os.read(0, 9999): f.write(data); f.flush()
+os.rename("part", "all")"""
+
+        def call(stdin, *words):
+            p = subprocess.Popen([BOX, "machine", "exec", "dev", "--", *words], env=self.env, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            for clean in (p.stdout.close, p.stderr.close, p.wait, p.kill):
+                self.addCleanup(clean)
+            return p
+
+        def result(p):
+            return *p.communicate(timeout=20), p.returncode
+
+        def until(test):
+            self.guest("sh", "-c", f"for i in $(seq 400); do {test} && exit; sleep .01; done; exit 1")
+
+        with self.subTest("a directory: nothing runs"):
+            folder = os.open("/", os.O_RDONLY)
+            self.addCleanup(os.close, folder)
+            self.assertEqual(result(call(folder, "touch", "ran")), (b"", b"boxcrane: cannot read the input: Is a directory\n", 125))
+            self.guest("test", "!", "-e", "ran")
+
+        with self.subTest("a connection that is reset"):
+            with socket.create_server(("127.0.0.1", 0)) as server, socket.create_connection(server.getsockname()) as far:
+                near, _ = server.accept()
+                with near:
+                    p = call(near, "python3", "-c", swap)
+                far.sendall(b"half")
+                until("test -s part")
+                far.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            self.assertEqual(result(p), (b"", b"boxcrane: cannot read the input: Connection reset by peer\n", 125))
+            self.guest("sh", "-c", "sleep .2; rm part; test ! -e all")
+
+        with self.subTest("a client that is killed"):
+            for words in (("python3", "-c", swap), ("sudo", "python3", "-c", swap), ("sh", "-c", "cat >part && mv part all")) * 5:
+                line, writer = os.pipe()
+                p = call(line, *words)
+                os.close(line)
+                os.write(writer, b"half")
+                until("test -s part")
+                p.kill()
+                p.wait()
+                os.close(writer)
+                self.guest("sh", "-c", "sleep .2; sudo rm part; test ! -e all")
+
+        with self.subTest("what ignores SIGTERM ends with its input, long before SIGKILL"):
+            for sudo in ((), ("sudo",)):
+                line, writer = os.pipe()
+                p = call(line, *sudo, "sh", "-c", "trap '' TERM; echo >up; cat; echo >ended")
+                os.close(line)
+                until("test -e up")
+                p.kill()
+                os.close(writer)
+                until("test -e ended")
+                self.guest("sudo", "rm", "up", "ended")
+
+        with self.subTest("no input, or a terminal that this job may not read, is just the end"):
+            bx = f"'{BOX}' machine exec dev -- sh -c 'cat; echo end'"
+            for none in ("<&-", "0>/dev/null"):
+                p = subprocess.run(["/bin/bash", "-c", f"{bx} {none}"], env=self.env, capture_output=True, timeout=20)
+                self.assertEqual((p.stdout, p.stderr, p.returncode), (b"end\n", b"", 0))
+            pid, terminal = pty.fork()
+            if pid == 0:
+                os.execve("/bin/bash", ["bash", "-c", f"trap '' TTIN; set -m; {bx} >'{self.home}/said' 2>&1 & wait"], self.env)
+            os.write(terminal, b"typed\n")
+            for _ in range(200):
+                if (self.home / "said").exists() and (self.home / "said").read_bytes():
+                    break
+                time.sleep(.05)
+            os.close(terminal)  # or the shell waits at its end until someone reads what was typed
+            os.waitpid(pid, 0)
+            self.assertEqual((self.home / "said").read_bytes(), b"end\n")
 
     def test_all_output_arrives(self):
         """Or the call fails and says why. Output must never be cut without a word."""
@@ -1225,7 +1389,7 @@ except OSError as e: print(e.strerror)"""
         self.assertEqual(self.guest("echo", "recovered"), b"recovered\n")
 
     def test_guest_panic(self):
-        # macOS restarts a guest that panicked and tells nobody. Everyone must notice.
+        # Apple's framework restarts a guest that panicked and tells nobody. Everyone must notice.
         m = self.machine
         m("start", "dev", "--cpus", "1", "--memory", "512")
         self.guest("sh", "-c", "echo saved > work; sync")
@@ -1238,7 +1402,7 @@ except OSError as e: print(e.strerror)"""
             self.addCleanup(p.stderr.close)
         self.addCleanup(typing.stdin.close)
         # Output on the console, even our own announcement, is not a crash.
-        self.guest("sudo", "sh", "-c", "echo 'boxcrane: boot' >/dev/hvc0; head -c 300000 /dev/zero | tr '\\0' R >/dev/hvc0")
+        self.guest("sudo", "sh", "-c", "echo 'boxcrane: boot' >/dev/console; head -c 300000 /dev/zero | tr '\\0' R >/dev/console")
         time.sleep(.3)
         self.assertIsNone(waiting.poll())
         t0 = time.monotonic()
@@ -1263,8 +1427,8 @@ except OSError as e: print(e.strerror)"""
         m("stop", "dev")
 
     def test_failed_start_reports_first(self):
-        # The VM of a failed start stays for two seconds, or macOS would never remove
-        # its network interface. Nobody has to wait for that.
+        # One of Apple's VMs stays for two seconds after a failed start, or macOS would never
+        # remove its network interface. Nobody has to wait for that. Ours gives it back itself.
         folder = self.home / "Library/Application Support/boxcrane/machines/broken"
         folder.mkdir(parents=True, mode=0o700)
         disk = folder / "root.img"
@@ -1288,6 +1452,9 @@ except OSError as e: print(e.strerror)"""
             self.machine("start", "broken", "--cpus", "1", "--memory", "512", code=125)
             self.assertLess(time.monotonic() - t0, 1.5)
             self.assertIn(b"broken  stopped", self.machine("list"))
+            if not APPLE:
+                self.assertFalse(in_use(), "the VM still runs")
+                continue
             for _ in range(50):
                 if in_use():
                     break
@@ -1318,7 +1485,7 @@ except OSError as e: print(e.strerror)"""
             if b"dev  stopped" in m("list"):
                 break
             time.sleep(.02)
-        # The host stays for two seconds. Another VM that is just ending goes away.
+        # The host stays for a moment. Another VM that is just ending goes away.
         time.sleep(3)
         after = orphans()
         time.sleep(1)
@@ -1336,6 +1503,10 @@ except OSError as e: print(e.strerror)"""
 
         def held():
             """MB that macOS would have to compress or swap to get back from the VM."""
+            if not APPLE:
+                # vmmap does not count the memory that only Linux has touched, but this does.
+                out = subprocess.run(["/usr/bin/footprint", *(x for pid in pids for x in ("-p", pid))], capture_output=True, text=True).stdout
+                return sum(float(n) * {"KB": 1 / 1024, "MB": 1, "GB": 1024}[unit] for n, unit in re.findall(r"phys_footprint: ([\d.]+) (KB|MB|GB)", out))
             most = 0
             for pid in pids:
                 out = subprocess.run(["vmmap", "-summary", pid], capture_output=True, text=True).stdout

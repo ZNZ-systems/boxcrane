@@ -104,7 +104,11 @@ priv fn left_alone(boss: i32, ms: i32) -> bool needs { Pty } {
 /// Below sudo there are processes that this user can neither judge nor end. Then root does
 /// all of it, see `end_as_root`: that process holds a pipe as `boss`, which closes when
 /// `leader` is no longer held. It also gets the processes that stay, from an earlier look.
-pub fn end_session(leader: i32, stay: Vec<i32>, boss: i32) needs { Session, Linux, Pty, std.sys.ProcSys, std.sys.Fs, std.sys.Clock } {
+///
+/// `input` is our end of the command's standard input, or -1. It closes only once the command
+/// has been told to end. Otherwise `cat >new && mv new old` would take the part that has
+/// arrived for all of it. What ignores SIGTERM may still wait for the end of its input.
+pub fn end_session(leader: i32, stay: Vec<i32>, boss: i32, input: i32 = -1) needs { Session, Linux, Pty, std.sys.ProcSys, std.sys.Fs, std.sys.Clock } {
     // Before setsid() the command has not begun, and nothing below would find it.
     if boss < 0 && look("$leader") is .Some(p) && p.session != leader { let _ = std.sys.ProcSys.kill(leader, std.sys.SIGKILL) }
     let told: Map<i32, Fate> = Map.new()
@@ -112,6 +116,8 @@ pub fn end_session(leader: i32, stay: Vec<i32>, boss: i32) needs { Session, Linu
     let limit = std.sys.Clock.now() + GRACE
     let asked: Map<i32, bool> = Map.new()
     let try_root = boss < 0
+    let typing = input
+    let asking = true
     let wait: i32 = 10
     while std.sys.Clock.now() < limit + GRACE {
         let every: Vec<Proc> = []
@@ -132,7 +138,7 @@ pub fn end_session(leader: i32, stay: Vec<i32>, boss: i32) needs { Session, Linu
         }
         if beyond && try_root {
             try_root = false
-            if ask_root(leader, kept) { return }
+            if ask_root(leader, kept, mut typing) { return }
             limit = std.sys.Clock.now() + GRACE
             continue
         }
@@ -144,6 +150,9 @@ pub fn end_session(leader: i32, stay: Vec<i32>, boss: i32) needs { Session, Linu
             let _ = std.sys.ProcSys.kill(-leader, std.os.SIGTERM)
         }
         for p in ending { ask(p, ending, mut asked) }
+        if boss >= 0 && asking { let _ = Linux.write(1, "T", 1) }
+        if typing >= 0 { let _ = Pty.close(typing); typing = -1 }
+        asking = false
         if std.sys.Clock.now() > limit { for p in ending { send_signal(p, std.sys.SIGKILL) } }
         if left_alone(boss, wait) { return }
         wait = std.num.min(wait * 2, 250)
@@ -151,8 +160,8 @@ pub fn end_session(leader: i32, stay: Vec<i32>, boss: i32) needs { Session, Linu
 }
 
 /// Lets root end the session, if this user may become root without a password. False if
-/// that did not work.
-priv fn ask_root(leader: i32, stay: Vec<i32>) -> bool needs { Linux, Pty, std.sys.ProcSys } {
+/// that did not work. Closes `typing` as soon as root has told the command to end.
+priv fn ask_root(leader: i32, stay: Vec<i32>, mut typing: i32) -> bool needs { Linux, Pty, std.sys.ProcSys } {
     let orders = std.sys.PipePair { read: -1, write: -1 }
     let news = std.sys.PipePair { read: -1, write: -1 }
     if (try std.sys.ProcSys.pipe2(mut orders, std.os.O_CLOEXEC)) is .Err(_) || (try std.sys.ProcSys.pipe2(mut news, std.os.O_CLOEXEC)) is .Err(_) { return false }
@@ -169,9 +178,13 @@ priv fn ask_root(leader: i32, stay: Vec<i32>) -> bool needs { Linux, Pty, std.sy
     let _ = Pty.close(news.write)
     let word: [u8; 1] = [0]
     // sudo can hang, for example while it asks a server for its rules. It must say that it is
-    // there, and later that it is done. When this process closes the pipe, it does nothing more.
-    let done = left_alone(news.read, 2000) && Linux.read(news.read, mut word, 1) == 1 &&
-        left_alone(news.read, 15000) && Linux.read(news.read, mut word, 1) == 1
+    // there (S), perhaps that it has told the command to end (T), and later that it is done (D).
+    // When this process closes the pipe, it does nothing more.
+    let done = left_alone(news.read, 2000) && Linux.read(news.read, mut word, 1) == 1
+    while done && word[0] != 'D' {
+        done = left_alone(news.read, 15000) && Linux.read(news.read, mut word, 1) == 1
+        if done && word[0] == 'T' && typing >= 0 { let _ = Pty.close(typing); typing = -1 }
+    }
     let _ = Pty.close(orders.write)
     let _ = Pty.close(news.read)
     done

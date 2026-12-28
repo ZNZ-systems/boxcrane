@@ -8,6 +8,8 @@ namespace hv
 pub shareable extern service Memory {
     fn map(at: u64, n: u64, access: i32, flags: i32, fd: i32, offset: i64) -> u64 = "mmap";
     fn unmap(at: u64, n: u64) -> i32 = "munmap";
+    fn advise(at: u64, n: u64, advice: i32) -> i32 = "madvise";
+    fn residency(at: u64, n: u64, @ptr mut state: [u8]) -> i32 = "mincore";
     // Blood keeps its own atomics for std. These are the ones that macOS has for C compilers.
     fn load16(at: u64, order: i32) -> u16 = "__atomic_load_2";
     fn load32(at: u64, order: i32) -> u32 = "__atomic_load_4";
@@ -21,6 +23,14 @@ pub shareable extern service Memory {
     fn guest_to_file(fd: i32, @ptr pieces: [Piece], count: i32, offset: i64) -> i64 fails { std.os.Errno } = "pwritev";
 }
 
+/// What the guest finds at its addresses.
+pub shareable service Stage {
+    /// Our `n` bytes at `host` become its RAM at `at`.
+    fn set(host: u64, at: u64, n: u64) -> bool;
+    fn clear(at: u64, n: u64);
+}
+
+const MADV_FREE: i32 = 5
 const ACQUIRE: i32 = 2
 const RELEASE: i32 = 3
 /// Of macOS on Apple silicon, and of what the framework maps.
@@ -105,6 +115,46 @@ pub fn Piece.len(p: Piece) -> u64 { p.n }
 
 /// For a system call. Whatever is there can change at any moment.
 pub fn Piece.host(p: Piece) -> u64 { p.at }
+
+/// Its first `n` bytes, and what is behind them.
+pub fn Piece.first(p: Piece, n: u64) -> Piece { Piece { at: p.at, n: std.num.min(p.n, n) } }
+pub fn Piece.after(p: Piece, n: u64) -> Piece { let m = std.num.min(p.n, n); Piece { at: p.at + m, n: p.n - m } }
+
+/// Copies as much of it as fits.
+pub fn Piece.read(p: Piece, mut into: [u8]) needs { Memory } { let _ = Memory.copy_in(mut into, p.at, std.num.min(p.n, into.len())) }
+
+/// Gives macOS the pages of which all is in this piece, and puts empty ones in their place.
+/// They cost nothing until somebody uses them. False if the guest has lost that RAM for good.
+///
+/// Until this returns, a CPU that touches them comes out and tries again, see Core.answer().
+/// For us and for system calls there is always something there, either the old or the new.
+pub fn Ram.give_back(r: Ram, p: Piece) -> bool needs { Memory, Stage } {
+    // Never more than the guest has named: what is beside it may be in use.
+    let from = (p.at + PAGE - 1) / PAGE * PAGE
+    let to = (p.at + p.n) / PAGE * PAGE
+    if from >= to { return true }
+    let n = to - from
+    let at = r.base + (from - r.at)
+    // The hypervisor holds on to the memory that it was given, so it has to let go first.
+    Stage.clear(at, n)
+    disown(from, n)
+    // PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED. If macOS cannot do that,
+    // the old pages are still there, and the guest gets them back.
+    let _ = Memory.map(from, n, 3, 0x1012, -1, 0)
+    Stage.set(from, at, n)
+}
+
+/// Tells macOS that it may take these pages whenever it needs memory, and that nobody needs
+/// what is in them.
+///
+/// Replacing them is not enough. macOS keeps the old pages until all that was mapped together
+/// with them is replaced too, which can be gigabytes. Meanwhile it counts them nowhere, but
+/// would have to compress them, and a VM could hold more memory than it has RAM.
+///
+/// One page at a time: for more, XNU leaves out pages that only the guest has written to.
+priv fn disown(at: u64, n: u64) needs { Memory } {
+    for i in 0..n / PAGE { let _ = Memory.advise(at + i * PAGE, PAGE, MADV_FREE) }
+}
 
 pub fn length(pieces: [Piece]) -> u64 {
     let n: u64 = 0

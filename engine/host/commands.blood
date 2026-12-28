@@ -9,24 +9,35 @@ const ANSWER_LIMIT: i32 = 1000
 
 /// Runs `line` in the user's shell and answers its exit code. None if SSH has to do it.
 /// Then nothing of the command has run.
-pub fn run_direct(dir: str, name: str, line: str) -> Option<u8> needs { Mac, objc.BlockRuntime, std.sys.Fs, wire.Sockets } {
+pub fn run_direct(dir: str, name: str, line: str) -> Option<u8> needs { Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Stdio, wire.Sockets } {
     if line.len() > wire.LINE_LIMIT { return .None }
+    // Nobody can read a directory, and this read of no bytes says so before anything runs. With
+    // a terminal it could stop a job in the background.
+    let keyboard = std.sys.Stdio.is_tty(0)
+    let none: [u8; 1] = [0]
+    if !keyboard && (try wire.Sockets.read(0, mut none, 0)) is .Err(e) && e.code != std.os.EBADF { return .Some(unread(e.code)) }
     let call = Mac.socket(1, 1, 0)
     if call < 0 { return .None }
     if !answers(call, dir) { let _ = Mac.close(call); return .None }
     let ears: [i32; 2] = [-1, -1]
-    if Mac.pipe(mut ears) != 0 { let _ = Mac.close(call); return .None }
+    let faults: [i32; 2] = [-1, -1]
+    if Mac.pipe(mut ears) != 0 || Mac.pipe(mut faults) != 0 { let _ = Mac.close(call); return .None }
     let hear = ears[0]
     let tell = ears[1]
+    let fault = faults[1]
     // From here on there is no way back to SSH.
     let code = try {
         send(call, "R", line)?
-        let task = Mac.once() { type_in(call, hear) }
+        let task = Mac.once() { type_in(call, hear, fault, keyboard) }
         Mac.submit(Mac.queue(c"boxcrane.stdin", .Some(Mac.queue_attr_qos(.None, 0x21, 0))), task)
         objc.once_block_release(move task)
         listen_to(call, tell)?
     } catch {
         Failure { .. } => {
+            // Or was it type_in that ended the call?
+            let fds: [u64; 1] = [watch(faults[0])]
+            let why: [u8; 1] = [0]
+            if Mac.poll(mut fds, 1, 0) == 1 && Mac.read(faults[0], mut why, 1) == 1 { return .Some(unread(why[0].to_i32())) }
             // After a crash of Linux the log has the reason. It is written before anyone is cut off.
             let what = if active(dir) { "lost the connection to $name" } else { "$name has stopped" }
             complain("$what. ${last_words(dir)}".trim())
@@ -88,6 +99,12 @@ priv fn says(call: i32, dir: str, request: [u8; 4], want: u8) -> bool needs { Ma
 
 priv fn complain(text: str) needs { Mac } { let _ = put(2, std.bytes.of_str("boxcrane: $text\n")) }
 
+/// The exit code when the input cannot be read.
+priv fn unread(code: i32) -> u8 needs { Mac } {
+    complain("cannot read the input: ${std.os.Errno.message(std.os.Errno { code })}")
+    125
+}
+
 /// Passes on what the command prints until it has ended.
 priv fn listen_to(call: i32, tell: i32) -> u8 needs { Mac } fails { Failure } {
     // What stopped the writing to each of the two. Nothing more goes there then.
@@ -125,7 +142,11 @@ priv fn listen_to(call: i32, tell: i32) -> u8 needs { Mac } fails { Failure } {
 
 /// Sends the input. Reading it can block for ever, and so can writing the output, so each
 /// has its own queue. Only this one writes to the guest. It ends with the process.
-priv fn type_in(call: i32, hear: i32) needs { Mac, wire.Sockets } {
+///
+/// If the input cannot be read, the command must not take the part it has for all of it. So
+/// the call ends as if this process had been killed, and `fault` gets the reason.
+/// A `keyboard` that is gone is different: with nohup the command goes on without it.
+priv fn type_in(call: i32, hear: i32, fault: i32, keyboard: bool) needs { Mac, wire.Sockets } {
     let buffer = Vec.filled<u8>(wire.FRAME, 0)
     let words: [u8; 64] = [0; 64]
     let credit = wire.INPUT_WINDOW
@@ -142,7 +163,16 @@ priv fn type_in(call: i32, hear: i32) needs { Mac, wire.Sockets } {
         if fds[1] >> 48 != 0 {
             let most = std.num.min(credit, wire.FRAME)
             let n = wire.Sockets.read(0, mut buffer.items.slice_mut(0, most), most) catch {
-                std.os.Errno { code } => if code == std.os.EINTR || code == std.os.EAGAIN { continue } else { 0 }
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR || code == std.os.EAGAIN { continue }
+                    // Whoever has closed the input (EBADF) has none.
+                    if !keyboard && code != std.os.EBADF {
+                        let _ = Mac.write(fault, [code.to_u8()], 1)
+                        let _ = Mac.shutdown(call, 2)
+                        return
+                    }
+                    0
+                }
             }
             let frame = std.bytes.Bytes.with_capacity(n.to_u64() + 5)
             frame.push_str("I")

@@ -135,7 +135,7 @@ You can also boot disposable Alpine VMs in ~180 ms with `boxcrane vm` (see [engi
 
 ## Written 100% in Blood
 
-Everything in this repository — the CLI, native VM backend, Virtualization.framework host (`boxcrane-vm`), arm64 Linux PID 1 (`ramdisk`), wire/vsock relay, live TUI, the Yard, Compose runner, MCP server, and static site builder — is written in [Blood](https://github.com/anomalyco/blood).
+Everything in this repository — the CLI, native VM backend, the host for Apple's Hypervisor.framework and Virtualization.framework (`boxcrane-vm`), arm64 Linux PID 1 (`ramdisk`), wire/vsock relay, live TUI, the Yard, Compose runner, MCP server, and static site builder — is written in [Blood](https://github.com/anomalyco/blood).
 
 On an Apple M6:
 - **4.3 MB** CLI (`798 KB` signed VM host, `402 KB` Linux PID 1 ramdisk) and **0** background daemons when stopped.

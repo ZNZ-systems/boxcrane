@@ -93,13 +93,13 @@ pub fn Disk.kind(d: Disk, cpus: u64) -> Kind {
 priv struct Order { word: u32, sector: u64, verdict: Piece }
 
 /// A request that left the lock of its queue. Or, without one, a queue to take over.
-priv struct Job { queue: u64, order: Option<Order>, request: Request }
+priv struct Errand { queue: u64, order: Option<Order>, request: Request }
 
 /// A disk of a running VM, for its CPUs and its threads.
 pub struct Block {
     pub disk: Disk
-    priv jobs: std.sync.Channel<Job>
-    priv flushes: std.sync.Channel<Job>
+    priv jobs: std.sync.Channel<Errand>
+    priv flushes: std.sync.Channel<Errand>
     /// The Mac could not flush once. What the guest wrote before may be lost, although we
     /// said that it was written. A later flush may succeed without it, so none counts any more.
     priv lost: Atomic<bool>
@@ -127,7 +127,7 @@ pub fn Block.drop(move b: Block) needs { Mac, Memory } {
 pub fn Block.ring(b: Block, v: Virtio, queue: u64) needs { Images, Mac, Memory, Lines, std.sys.Stdio } {
     if !b.serve(v, queue, Mac.ticks() + TIRED) { return }
     // The guest was not asked to ring again, so nobody else looks until a thread does.
-    let _ = b.jobs.send(Job { queue, order: .None, request: Request {} })
+    let _ = b.jobs.send(Errand { queue, order: .None, request: Request {} })
 }
 
 /// Until the queue is empty, or until then. True if there may be more.
@@ -148,7 +148,7 @@ priv fn Block.serve(b: Block, v: Virtio, queue: u64, until: u64) -> bool needs {
                         continue
                     }
                     v.borrow(queue)?
-                    let job = Job { queue, order: .Some(order), request: std.mem.replace(mut r, Request {}) }
+                    let job = Errand { queue, order: .Some(order), request: std.mem.replace(mut r, Request {}) }
                     // Both are open for as long as there are CPUs.
                     let _ = if order.word == SYNC { b.flushes.send(move job) } else { b.jobs.send(move job) }
                 }
@@ -176,7 +176,7 @@ pub fn Block.work(b: Block, v: Virtio, thread: u64) needs { Images, Mac, Memory,
     while (try b.flushes.recv()) is .Ok(first) {
         // One flush is enough for all that wait when it begins: it covers every write that
         // was answered until then, whatever queue it came from.
-        let waiting: Vec<Job> = []
+        let waiting: Vec<Errand> = []
         waiting.push(move first)
         while b.flushes.try_recv() is .Ok(next) { waiting.push(move next) }
         let status = b.flush()
@@ -188,7 +188,7 @@ pub fn Block.work(b: Block, v: Virtio, thread: u64) needs { Images, Mac, Memory,
 }
 
 /// Tells the guest. Only then may a reset go on.
-priv fn finish(v: Virtio, job: Job, written: u64) needs { Memory, Lines, std.sys.Stdio } {
+priv fn finish(v: Virtio, job: Errand, written: u64) needs { Memory, Lines, std.sys.Stdio } {
     try {
         let wanted = v.queue(job.queue).with { mut q =>
             q.hand_back(job.request, written)?
@@ -281,12 +281,12 @@ priv fn Block.flush(b: Block) -> u8 needs { Images } {
     FAILED
 }
 
-/// Gives blocks back or writes zeros, for each part of the request.
+/// Gives blocks back or writes zeros. All parts are looked at before the first is done.
 priv fn Block.clear(b: Block, mut r: Request, zeros: bool) -> u8 needs { Images, Memory } {
-    let hole = b.disk.image.hole
     let n = length(r.sent)
-    if hole == 0 { return UNKNOWN }
+    if b.disk.image.hole == 0 { return UNKNOWN }
     if n == 0 || n % 16 != 0 || n / 16 > (if zeros { 1 } else { MOST_PARTS }) { return FAILED }
+    let parts: Vec<(u64, u64, bool)> = []
     for _ in 0..n / 16 {
         let part: [u8; 16] = [0; 16]
         let _ = take(mut r.sent, mut part)
@@ -294,7 +294,10 @@ priv fn Block.clear(b: Block, mut r: Request, zeros: bool) -> u8 needs { Images,
         // The only flag is for zeros: 1 allows us to give the blocks back.
         if flags > (if zeros { 1 } else { 0 }) { return UNKNOWN }
         if sectors > (if zeros { MOST_ZEROES } else { MOST_GIVEN_BACK }).to_u64() || !b.has(sector, sectors) { return FAILED }
-        let good = if zeros { b.write_zeros(sector * 512, sectors * 512, flags == 1) } else { b.give_back(sector * 512, sectors * 512) }
+        parts.push((sector * 512, sectors * 512, flags == 1))
+    }
+    for (at, size, may_give_back) in parts {
+        let good = if zeros { b.write_zeros(at, size, may_give_back) } else { b.give_back(at, size) }
         if !good { return FAILED }
     }
     DONE

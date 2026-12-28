@@ -6,6 +6,8 @@
 ///     -o   until the VM ends, with its console on stdout. Then nothing is measured.
 ///     -s   the disks are to be kept: what Linux flushes gets to the disk of the Mac
 ///     -n S pretend that the Mac sleeps for S seconds, 5 seconds after the start
+///     -w M a network card with this MAC address. End such a VM with SIGTERM, which gives
+///          macOS its interface back, or by itself. Only with -o and without -t
 ///     -t S give up after S seconds (10, without a limit with -o)
 ///
 /// It has to be signed with ../host/engine.entitlements, and ends as the VM does: 0 for a
@@ -18,6 +20,8 @@ priv shareable extern service Own {
     fn pid() -> i32 = "getpid";
     fn usage(pid: i32, kind: i32, @ptr mut into: [u64]) -> i32 = "proc_pid_rusage";
     fn exit(code: i32) = "_exit";
+    fn mask_signals(how: i32, @ptr set: [u32], old: u64) -> i32 = "pthread_sigmask";
+    fn wait_signal(@ptr set: [u32], @ptr mut which: [i32]) -> i32 = "sigwait";
 }
 
 /// What the Mac has slept, and what we pretend.
@@ -30,6 +34,7 @@ priv struct Options {
     ramdisk: str = ""
     disks: Vec<str> = []
     more: str = ""
+    mac: str = ""
     cpus: u64 = 1
     memory: u64 = 1024
     open: bool = false
@@ -54,6 +59,7 @@ priv fn parse(args: Vec<str>) -> Option<Options> {
             "-i" => o.ramdisk = value,
             "-d" => o.disks.push(value),
             "-a" => o.more = value,
+            "-w" => o.mac = value,
             "-c" => o.cpus = std.num.parse_u64(value) ?? 0,
             "-m" => o.memory = std.num.parse_u64(value) ?? 0,
             "-n" => o.nap = std.num.parse_u64(value) ?? 0,
@@ -61,7 +67,7 @@ priv fn parse(args: Vec<str>) -> Option<Options> {
             _ => return .None,
         }
     }
-    if o.kernel.is_empty() || o.memory > 1 << 20 { return .None }
+    if o.kernel.is_empty() || o.memory > 1 << 20 || (!o.mac.is_empty() && (!o.open || o.limit > 0)) { return .None }
     if o.limit == 0 && !o.open { o.limit = 10 }
     .Some(o)
 }
@@ -122,11 +128,18 @@ priv fn started() -> u64 needs { Own } {
 }
 
 pub fn main() -> u8 {
-    provide { hv.Mac, hv.Memory, hv.Images.Mac, Own, std.sys.Threads.Live, std.sys.Host } {
+    provide { hv.Mac, hv.Memory, hv.net.Vmnet, hv.vsock.Unix, Own, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Threads.Live, std.sys.Host } {
         let now = hv.Mac.ticks()
         let .Some(o) = parse(std.os.args()) else {
-            std.sys.Stdio.eprintln("use hvboot -k KERNEL -i RAMDISK [-d DISK]... [-c CPUS] [-m MIB] [-a ARGUMENTS] [-o] [-s] [-n S] [-t S]")
+            std.sys.Stdio.eprintln("use hvboot -k KERNEL -i RAMDISK [-d DISK]... [-c CPUS] [-m MIB] [-a ARGUMENTS] [-o] [-s] [-w MAC] [-n S] [-t S]")
             return 2
+        }
+        let network: Option<hv.net.Card> = .None
+        if hv.net.mac_from(o.mac) is .Some(mac) {
+            // For all threads to come, so that only the one that waits for them gets them.
+            let _ = Own.mask_signals(1, [ENDS], 0)
+            // Before all else, because macOS needs longer for it than Linux needs to start.
+            if hv.net.Cable.plug() is .Some(cable) { network = .Some(hv.net.Card { cable, mac }) } else { std.sys.Stdio.eprintln("hvboot: macOS has no network for us") }
         }
         let begun = started()
         if !o.open { at("main", now, begun) }
@@ -134,6 +147,7 @@ pub fn main() -> u8 {
         for path in o.disks {
             disks.push(hv.Disk.open(path, o.keep) catch { hv.Failed { why } => {
                 std.sys.Stdio.eprintln("hvboot: $why")
+                if network is .Some(card) { card.cable.unplug() }
                 return 1
             } })
         }
@@ -142,10 +156,13 @@ pub fn main() -> u8 {
         if !o.open && (Own.pipe(mut console) != 0 || Own.pipe(mut trace) != 0) { return 1 }
         let quiet = if o.cpus > 1 { "" } else { " maxcpus=1" }
         let setup = hv.Setup {
-            kernel: o.kernel.clone(), ramdisk: o.ramdisk.clone(), cpus: o.cpus, memory: o.memory << 20, disks: move disks, console: console[1], trace: trace[1],
+            kernel: o.kernel.clone(), ramdisk: o.ramdisk.clone(), cpus: o.cpus, memory: o.memory << 20, disks: move disks, console: console[1], trace: trace[1], network,
             args: "console=ttyAMA0 panic=-1 rdinit=/init audit=0 selinux=0 rcupdate.rcu_expedited=1 quiet loglevel=1$quiet ${o.more}",
         }
         let helpers: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+        if network is .Some(card) {
+            if move std.sys.Thread.spawn(card, { move c => end_when_told(c) }) is .Ok(t) { helpers.push_linear(move t) }
+        }
         if !o.open {
             let ears = Ears { console: console[0], trace: trace[0], started: begun, disk: !o.disks.is_empty() }
             if move std.sys.Thread.spawn(ears, { move e => listen(e) }) is .Ok(t) { helpers.push_linear(move t) }
@@ -153,7 +170,7 @@ pub fn main() -> u8 {
         if o.limit > 0 {
             if move std.sys.Thread.spawn(o.limit, { move s => give_up(s) }) is .Ok(t) { helpers.push_linear(move t) }
         }
-        let ending = provide { hv.Lines.Gic, hv.Naps.Pretended(now + 5 * TICKS, o.nap * TICKS) } { hv.run(setup) }
+        let ending = provide { hv.Images.Mac, hv.Stage.Mac, hv.Lines.Gic, hv.Naps.Pretended(now + 5 * TICKS, o.nap * TICKS) } { hv.run(setup) }
         let code: i32 = match ending {
             .PowerOff => {
                 std.sys.Stdio.eprintln("hvboot: Linux switched itself off")
@@ -163,16 +180,33 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("hvboot: Linux restarted")
                 3
             },
+            .Told => 1,
             .Failed(why) => {
                 std.sys.Stdio.eprintln("hvboot: $why")
                 1
             },
+        }
+        if network is .Some(card) {
+            card.cable.unplug()
+            if card.cable.refused() > 0 { std.sys.Stdio.eprintln("hvboot: macOS did not take ${card.cable.refused()} packets") }
         }
         // The helpers may wait for ever.
         Own.exit(code)
         Vec.drain_with(move helpers) { move t => std.sys.Thread.join(move t) }
         0
     }
+}
+
+/// SIGTERM (15) and SIGINT (2), as macOS keeps them in a set.
+const ENDS: u32 = 0x4002
+
+priv fn end_when_told(c: hv.net.Card) needs { hv.Memory, hv.net.Vmnet, Own, std.sys.Stdio } {
+    let which: [i32; 1] = [0]
+    let _ = Own.wait_signal([ENDS], mut which)
+    c.cable.quiet()
+    c.cable.unplug()
+    if c.cable.refused() > 0 { std.sys.Stdio.eprintln("hvboot: macOS did not take ${c.cable.refused()} packets") }
+    Own.exit(0)
 }
 
 priv fn give_up(s: u64) needs { Own, std.sys.Clock, std.sys.Stdio } {

@@ -1,0 +1,1014 @@
+/// The device against real sockets, with a driver that lays out its queues in guest RAM as
+/// Linux does.
+namespace hv.vsock
+
+const BASE: u64 = 0x7000_0000
+const RAM_SIZE: u64 = 0x800_0000
+/// Descriptors, available and used ring of queue `i`, 64 KiB for each queue.
+const AREAS: u64 = BASE
+const AREA: u64 = 0x1_0000
+/// Free buffers for the Mac's packets, and the guest's own packets.
+const INBOX: u64 = BASE + 0x10_0000
+const OUTBOX: u64 = BASE + 0x200_0000
+const STRIDE: u64 = 0x1_1000
+const SLOTS: u64 = 500
+
+const EVENTS: u64 = 0x1_2000_0000
+
+/// One connection as the guest sees it. It takes everything at once, unless it is lazy.
+priv struct Peer {
+    number: u32
+    port: u32
+    room: u32 = 2_097_152
+    lazy: bool = false
+    got: u64 = 0
+    wrong: u64 = 0
+    took: u64 = 0
+    sent: u64 = 0
+    mac_room: u32 = 0
+    mac_took: u32 = 0
+    mac_ended: u32 = 0
+    gone: bool = false
+}
+
+priv struct Guest {
+    ram: hv.Ram
+    /// How large its free buffers are, and how many it keeps offering.
+    size: u64 = 65_216
+    count: u64 = 64
+    features: u64 = EVENTS
+    offered: u16 = 0
+    filled: u16 = 0
+    sent: u16 = 0
+    returned: u16 = 0
+    free: Vec<u64> = []
+    peers: Vec<Peer> = []
+    accepts: bool = true
+    /// Packets that came, by kind of word.
+    words: u64 = 0
+    datas: u64 = 0
+    rings: u64 = 0
+    data: Vec<u8> = Vec.filled<u8>(65_536, 0)
+}
+
+priv fn area(queue: u64, part: u64) -> u64 { AREAS + queue * AREA + part * 0x5000 }
+
+/// Byte `at` of stream `s`. No two parts of a stream look alike.
+@overflow(wrap)
+priv fn pattern(s: u32, at: u64) -> u8 { (at ^ (at >> 7) ^ (at >> 15) ^ (at >> 23)).to_u8() + s.to_u8() }
+
+priv fn long(v: hv.Virtio, at: u64, value: u64) needs { hv.Lines, std.sys.Stdio } {
+    let _ = v.write(at, 4, value & 0xFFFF_FFFF)
+    let _ = v.write(at + 4, 4, value >> 32)
+}
+
+/// Resets the device and starts it, as virtio_vsock_probe() does.
+priv fn begin(mut g: Guest, v: hv.Virtio) needs { hv.Memory, hv.Lines, std.sys.Stdio } fails { hv.Broken } {
+    for status in [0u64, 1, 3] { let _ = v.write(0x70, 4, status) }
+    for half in 0u64..2 {
+        let _ = v.write(0x24, 4, half)
+        let _ = v.write(0x20, 4, (g.features >> (32 * half)) & 0xFFFF_FFFF)
+    }
+    let _ = v.write(0x70, 4, 11)
+    for q in 0u64..3 {
+        let _ = v.write(0x30, 4, q)
+        let _ = v.write(0x38, 4, QUEUE_SIZES[q].to_u64())
+        g.ram.store32(area(q, 1), 0)?
+        g.ram.store32(area(q, 2), 0)?
+        long(v, 0x80, area(q, 0))
+        long(v, 0x90, area(q, 1))
+        long(v, 0xA0, area(q, 2))
+        let _ = v.write(0x44, 4, 1)
+    }
+    let _ = v.write(0x70, 4, 15)
+    g.offered = 0
+    g.filled = 0
+    g.sent = 0
+    g.returned = 0
+    g.free.clear()
+    for i in 0..SLOTS { g.free.push(i) }
+    g.peers.clear()
+    for i in 0..g.count { g.offer(i)? }
+}
+
+priv fn Guest.describe(g: Guest, queue: u64, i: u64, at: u64, n: u64, flags: u64, next: u64) needs { hv.Memory } fails { hv.Broken } {
+    g.ram.store64(area(queue, 0) + 16 * i, at)?
+    g.ram.store64(area(queue, 0) + 16 * i + 8, n | (flags << 32) | (next << 48))?
+}
+
+priv fn Guest.offer(mut g: Guest, i: u64) needs { hv.Memory } fails { hv.Broken } {
+    g.describe(TO_GUEST, i, INBOX + i * STRIDE, g.size, 2, 0)?
+    g.ram.store16(area(TO_GUEST, 1) + 4 + 2 * (g.offered.to_u64() % 256), i.to_u16())?
+    g.offered = g.offered.wrapping_add(1)
+    g.ram.store16(area(TO_GUEST, 1) + 2, g.offered)?
+}
+
+/// False if all places of the queue are taken. Rings if the device asked for it.
+priv fn Guest.packet(mut g: Guest, h: Header, door: Door) -> bool needs { hv.Memory, Unix } fails { hv.Broken } {
+    let .Ok(slot) = try g.free.pop() else { return false }
+    let at = OUTBOX + slot * STRIDE
+    let b = h.to_bytes()
+    g.ram.write(at, b)?
+    g.describe(FROM_GUEST, 2 * slot, at, 44, if h.len > 0 { 1 } else { 0 }, 2 * slot + 1)?
+    if h.len > 0 { g.describe(FROM_GUEST, 2 * slot + 1, at + 64, h.len.to_u64(), 0, 0)? }
+    g.ram.store16(area(FROM_GUEST, 1) + 4 + 2 * (g.sent.to_u64() % 1024), (2 * slot).to_u16())?
+    let before = g.sent
+    g.sent = g.sent.wrapping_add(1)
+    g.ram.store16(area(FROM_GUEST, 1) + 2, g.sent)?
+    hv.full_fence()
+    if g.ram.load16(area(FROM_GUEST, 2) + 4 + 8 * 1024)? == before { g.rings += 1; door.ring() }
+    true
+}
+
+priv fn Guest.word(mut g: Guest, i: u64, op: u16, flags: u32, door: Door) -> bool needs { hv.Memory, Unix } fails { hv.Broken } {
+    let p = g.peers[i]
+    g.packet(Header { from_cid: GUEST, to_cid: MAC, from: p.port, to: p.number, op, flags, room: p.room, taken: p.took.to_u32() }, door)?
+}
+
+/// Sends the next bytes of the stream, no more than the Mac has room for. Answers how many.
+priv fn Guest.say(mut g: Guest, i: u64, most: u64, door: Door) -> u64 needs { hv.Memory, Unix } fails { hv.Broken } {
+    let p = g.peers[i]
+    let room = std.num.min(p.mac_room, p.room).saturating_sub(p.sent.to_u32().wrapping_sub(p.mac_took))
+    let n = std.num.min(std.num.min(room.to_u64(), most), 65_536)
+    if n == 0 || g.free.is_empty() { return 0 }
+    for k in 0..n { g.data[k] = pattern(p.port, p.sent + k) }
+    g.ram.write(OUTBOX + g.free[g.free.len() - 1] * STRIDE + 64, g.data.view_of()[0..n])?
+    let _ = g.packet(Header { from_cid: GUEST, to_cid: MAC, from: p.port, to: p.number, op: DATA, len: n.to_u32(), room: p.room, taken: p.took.to_u32() }, door)?
+    g.peers[i].sent += n
+    n
+}
+
+/// Takes in all that has come and offers the buffers again. True if there was something.
+priv fn Guest.hear(mut g: Guest, door: Door) -> bool needs { hv.Memory, Unix } fails { hv.Broken } {
+    let some = false
+    while g.returned != g.ram.load16(area(FROM_GUEST, 2) + 2)? {
+        g.free.push(g.ram.load32(area(FROM_GUEST, 2) + 4 + 8 * (g.returned.to_u64() % 1024))?.to_u64() / 2)
+        g.returned = g.returned.wrapping_add(1)
+        some = true
+    }
+    while g.free.len() > 2 && g.filled != g.ram.load16(area(TO_GUEST, 2) + 2)? {
+        some = true
+        let at = area(TO_GUEST, 2) + 4 + 8 * (g.filled.to_u64() % 256)
+        let id = g.ram.load32(at)?.to_u64()
+        let n = g.ram.load32(at + 4)?.to_u64()
+        g.filled = g.filled.wrapping_add(1)
+        let head: [u8; 44] = [0; 44]
+        g.ram.read(INBOX + id * STRIDE, mut head)?
+        let h = Header.from_bytes(head)
+        assert n == HEADER + h.len.to_u64() && h.from_cid == MAC && h.to_cid == GUEST
+        if h.op == DATA { g.datas += 1 } else { g.words += 1 }
+        g.take(h, INBOX + id * STRIDE + HEADER, door)?
+        g.offer(id)?
+    }
+    some
+}
+
+priv fn Guest.take(mut g: Guest, h: Header, at: u64, door: Door) needs { hv.Memory, Unix } fails { hv.Broken } {
+    if h.op == REQUEST {
+        g.peers.push(Peer { number: h.from, port: h.to, mac_room: h.room, mac_took: h.taken })
+        let i = g.peers.len() - 1
+        g.peers[i].gone = !g.accepts
+        let _ = g.word(i, if g.accepts { RESPONSE } else { RESET }, 0, door)?
+        return
+    }
+    // The newest first: old ones are gone and may have the same number.
+    let i = g.peers.len()
+    while i > 0 {
+        i -= 1
+        if g.peers[i].number != h.from || g.peers[i].gone { continue }
+        g.peers[i].mac_room = h.room
+        g.peers[i].mac_took = h.taken
+        if h.op == DATA {
+            let n = h.len.to_u64()
+            g.ram.read(at, mut g.data.items.slice_mut(0, n))?
+            for k in 0..n { if g.data[k] != pattern(g.peers[i].port, g.peers[i].got + k) { g.peers[i].wrong += 1 } }
+            g.peers[i].got += n
+            // Linux resets a peer that sends more than it may.
+            assert g.peers[i].got - g.peers[i].took <= g.peers[i].room.to_u64()
+            if !g.peers[i].lazy { g.peers[i].took = g.peers[i].got; let _ = g.word(i, CREDIT_UPDATE, 0, door)? }
+        } else if h.op == CREDIT_REQUEST { let _ = g.word(i, CREDIT_UPDATE, 0, door)? } else if h.op == RESET { g.peers[i].gone = true } else if h.op == SHUTDOWN {
+            g.peers[i].mac_ended |= h.flags
+            if g.peers[i].mac_ended == BOTH { let _ = g.word(i, RESET, 0, door)?; g.peers[i].gone = true }
+        }
+        return
+    }
+}
+
+// ---- The Mac's programs ----
+
+/// Reads what is there and checks it. The count, 0 at the end, -1 if there is nothing now.
+priv fn sip(fd: i32, s: u32, at: u64, most: u64, mut wrong: u64) -> i64 needs { Unix } {
+    let bytes = Vec.filled<u8>(most, 0)
+    let n = Unix.read(fd, mut bytes.items.slice_mut(0, most), most) catch { std.os.Errno { .. } => return -1 }
+    for k in 0..n.to_u64() { if bytes[k] != pattern(s, at + k) { wrong += 1 } }
+    n
+}
+
+/// Writes the next bytes of the stream, as many as fit. -1 if nobody listens.
+priv fn blurt(fd: i32, s: u32, at: u64, most: u64) -> i64 needs { Unix } {
+    let bytes = Vec.filled<u8>(most, 0)
+    for k in 0..most { bytes[k] = pattern(s, at + k) }
+    Unix.write(fd, bytes.view_of(), most) catch { std.os.Errno { code } => return if code == std.os.EAGAIN { 0 } else { -1 } }
+}
+
+/// The device for a guest that has just started.
+priv fn start(mut g: Guest, v: hv.Virtio) -> Device needs { hv.Memory, hv.Lines, Unix, std.sys.Stdio } fails { hv.Broken } {
+    begin(mut g, v)?
+    let .Some(door) = Door.open() else { fail hv.Broken { why: "no device" } }
+    Device.new(door)
+}
+
+priv fn some_guest() -> Guest needs { hv.Memory } fails { hv.Broken } {
+    let .Some(ram) = hv.Ram.reserve(BASE, RAM_SIZE) else { fail hv.Broken { why: "no RAM" } }
+    Guest { ram }
+}
+
+/// Lets both sides work until neither has anything left to do.
+priv fn settle(mut d: Device, v: hv.Virtio, mut g: Guest) needs { hv.Memory, hv.Lines, Unix, std.sys.Stdio } fails { hv.Broken } {
+    let calm: u64 = 0
+    while calm < 3 {
+        let a = d.round(v) || !d.may_sleep(v)
+        let b = g.hear(d.door)?
+        calm = if a || b { 0 } else { calm + 1 }
+    }
+}
+
+/// A call that was taken. Its descriptor never blocks in these tests.
+priv fn dial(mut d: Device, v: hv.Virtio, mut g: Guest, port: u32) -> i32 needs { hv.Memory, hv.Lines, Unix, std.sys.Stdio } fails { hv.Broken } {
+    let fd = d.door.begin(port)
+    assert fd >= 0
+    never_block(fd)
+    settle(mut d, v, mut g)?
+    let word: [u8; 1] = [0]
+    let n = Unix.read(fd, mut word, 1) catch { std.os.Errno { .. } => -1 }
+    if n == 1 && word[0] == TAKEN { settle(mut d, v, mut g)?; return fd }
+    let _ = Unix.close(fd)
+    -1
+}
+
+/// Nothing of the guest is kept, and all descriptors are closed.
+priv fn clean(d: Device) -> bool {
+    for w in d.wires { if w.fd >= 0 || w.pieces.len() + w.owed.len() + w.saved.len() > 0 { return false } }
+    d.kept == 0 && d.table.count() == 0
+}
+
+test "sockets: a call, bytes both ways, and the end from the Mac" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        let fd = dial(mut d, v, mut g, 80)?
+        assert fd >= 0
+        assert g.say(0, 5000, d.door)? == 5000
+        settle(mut d, v, mut g)?
+        let wrong: u64 = 0
+        assert sip(fd, 80, 0, 9000, mut wrong) == 5000
+        assert blurt(fd, 80, 0, 7000) == 7000
+        settle(mut d, v, mut g)?
+        assert g.peers[0].got == 7000 && g.datas == 1
+        let _ = Unix.close(fd)
+        settle(mut d, v, mut g)?
+        assert g.peers[0].gone && g.peers[0].wrong + wrong == 0
+        assert clean(d)
+    }
+}
+
+test "sockets: a refused call answers at once" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
+        let g = some_guest()?
+        g.accepts = false
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        assert dial(mut d, v, mut g, 81)? == -1
+        assert clean(d)
+    }
+}
+
+/// 8 MiB each way at once, in pieces of random length.
+priv fn check_streams_of(features: u64, size: u64, seed: u64) needs { hv.Memory, hv.Lines, Unix, std.sys.Stdio } fails { hv.Broken } {
+    let total: u64 = 8_388_608
+    let r = std.rand.seeded(seed)
+    let g = some_guest()?
+    g.features = features
+    g.size = size
+    let v = hv.Virtio.new(g.ram, kind(), 0)
+    defer hv.Virtio.drop(move v)
+    let d = start(mut g, v)?
+    let fd = dial(mut d, v, mut g, 7)?
+    let read: u64 = 0
+    let written: u64 = 0
+    let wrong: u64 = 0
+    let rounds: u64 = 0
+    let filled: u64 = 0
+    while read < total || g.peers[0].got < total {
+        rounds += 1
+        assert rounds < 200_000
+        // Now the readers are slower than the writers, now faster.
+        let slow = (rounds / 200) % 2 == 0
+        if d.wires[0].full { filled += 1 }
+        if g.peers[0].sent < total { let _ = g.say(0, std.num.min(1 + r.below(65_536), total - g.peers[0].sent), d.door)? }
+        if written < total {
+            let n = blurt(fd, 7, written, std.num.min(1 + r.below(200_000), total - written))
+            if n > 0 { written += n.to_u64() }
+        }
+        if r.below(2) == 0 { let _ = d.round(v) }
+        if r.below(16) == 0 { let _ = d.may_sleep(v) }
+        if r.below(if slow { 9 } else { 2 }) == 0 { let _ = g.hear(d.door)? }
+        if r.below(if slow { 12 } else { 3 }) == 0 {
+            let n = sip(fd, 7, read, 1 + r.below(300_000), mut wrong)
+            if n > 0 { read += n.to_u64() }
+        }
+    }
+    assert wrong == 0 && g.peers[0].wrong == 0 && g.peers[0].got == total
+    // Only a full descriptor takes a packet in parts.
+    assert filled > 0
+    let _ = Unix.close(fd)
+    settle(mut d, v, mut g)?
+    assert clean(d)
+}
+
+test "sockets: every byte of streams both ways arrives once and in order" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } { check_streams_of(EVENTS, 65_216, 1)? }
+}
+
+test "sockets: the same into small buffers, without event indexes" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } { check_streams_of(0x1_0000_0000, 3776, 2)? }
+}
+
+test "sockets: a connection that nobody reads stops nobody else and loses nothing" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        let stuck: Vec<i32> = []
+        for i in 0u32..4 { stuck.push(dial(mut d, v, mut g, 100 + i)?) }
+        // Those with small packets hold little, so that they soon wait in the queue.
+        for i in 1u64..4 { let _ = Unix.option(d.wires[i].fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [8192], 4) }
+        // One with large packets, three with small ones, which would fill the queue.
+        for round in 0u64..3000 {
+            let _ = g.say(0, 65_536, d.door)?
+            for i in 1u64..4 { let _ = g.say(i, 1 + round % 50, d.door)? }
+            if round % 16 == 0 { settle(mut d, v, mut g)? }
+        }
+        settle(mut d, v, mut g)?
+        // As much as the window and the socket hold, and not all of it was worth a message.
+        let holds = room(std.num.max(stuck[0], d.wires[0].fd)).to_u64()
+        assert g.peers[0].sent > WINDOW.to_u64() + holds / 2 && g.peers[0].sent <= WINDOW.to_u64() + holds
+        assert g.peers[1].sent > 70_000
+        assert g.free.len() > SLOTS / 3
+        let live = dial(mut d, v, mut g, 200)?
+        let wrong: u64 = 0
+        let read: u64 = 0
+        for _ in 0u64..100 {
+            let _ = g.say(4, 50_000, d.door)?
+            settle(mut d, v, mut g)?
+            read += sip(live, 200, read, 60_000, mut wrong).to_u64()
+        }
+        assert read == 5_000_000
+        // Late, but complete.
+        for i in 0u64..4 {
+            let at: u64 = 0
+            loop {
+                let n = sip(stuck[i], 100 + i.to_u32(), at, 100_000, mut wrong)
+                if n < 0 { settle(mut d, v, mut g)?; n = sip(stuck[i], 100 + i.to_u32(), at, 100_000, mut wrong) }
+                if n <= 0 { break }
+                at += n.to_u64()
+            }
+            assert at == g.peers[i].sent
+            let _ = Unix.close(stuck[i])
+        }
+        let _ = Unix.close(live)
+        settle(mut d, v, mut g)?
+        assert wrong == 0 && clean(d)
+    }
+}
+
+test "sockets: a guest that reads nothing before its buffer is almost full gets that much" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        let fd = dial(mut d, v, mut g, 5)?
+        g.peers[0].lazy = true
+        g.peers[0].room = 262_144
+        let _ = g.word(0, CREDIT_UPDATE, 0, d.door)?
+        settle(mut d, v, mut g)?
+        let at: u64 = 0
+        for _ in 0u64..10 {
+            at += blurt(fd, 5, at, 30_000).to_u64()
+            settle(mut d, v, mut g)?
+        }
+        assert at == 300_000 && g.peers[0].got == 262_144 && g.peers[0].wrong == 0
+        let _ = Unix.close(fd)
+    }
+}
+
+test "sockets: a slow reader does not have to empty its socket before more comes" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        let fd = dial(mut d, v, mut g, 6)?
+        for _ in 0u64..40 { let _ = g.say(0, 65_536, d.door)?; settle(mut d, v, mut g)? }
+        assert d.wires[0].full
+        let before = d.table.all[0].passed
+        let wrong: u64 = 0
+        let half = room(std.num.max(fd, d.wires[0].fd)).to_u64() / 2 + 20_000
+        let at: u64 = 0
+        while at < half { at += sip(fd, 6, at, half - at, mut wrong).to_u64() }
+        settle(mut d, v, mut g)?
+        assert d.table.all[0].passed > before + 65_536 && wrong == 0
+        let _ = Unix.close(fd)
+        settle(mut d, v, mut g)?
+        assert clean(d)
+    }
+}
+
+test "sockets: few connections get much room, and many together no more than the Mac can spare" {
+    assert room(3) == ROOM && room(40) == ROOM && room(200) < ROOM && room(1_000_000) == LITTLE
+    // Two sockets for each connection, and one that the engine has for its client.
+    let all: u64 = 0
+    for fd in 50i32..50 + 3 * 176 { if fd % 3 != 0 { all += room(fd).to_u64() } }
+    assert all < 40 * 1_048_576
+}
+
+test "sockets: a guest program that does not read stops only its own connection" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        let slow = dial(mut d, v, mut g, 1)?
+        let quick = dial(mut d, v, mut g, 2)?
+        g.peers[0].lazy = true
+        let at: u64 = 0
+        for _ in 0u64..100 {
+            let n = blurt(slow, 1, at, 200_000)
+            at += n.to_u64()
+            settle(mut d, v, mut g)?
+        }
+        assert g.peers[0].got == g.peers[0].room.to_u64() && at < 4_000_000
+        for i in 0u64..50 { assert blurt(quick, 2, i * 1000, 1000) == 1000; settle(mut d, v, mut g)? }
+        assert g.peers[1].got == 50_000
+        // It reads again.
+        g.peers[0].lazy = false
+        g.peers[0].took = g.peers[0].got
+        let _ = g.word(0, CREDIT_UPDATE, 0, d.door)?
+        settle(mut d, v, mut g)?
+        assert g.peers[0].got == at && g.peers[0].wrong + g.peers[1].wrong == 0
+        let _ = Unix.close(slow)
+        let _ = Unix.close(quick)
+        settle(mut d, v, mut g)?
+        assert clean(d)
+    }
+}
+
+test "sockets: a slow reader gets all of a guest that has closed, and then the end" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
+        for flags in [BOTH, MUTE] {
+            let g = some_guest()?
+            let v = hv.Virtio.new(g.ram, kind(), 0)
+            defer hv.Virtio.drop(move v)
+            let d = start(mut g, v)?
+            let fd = dial(mut d, v, mut g, 9)?
+            for _ in 0u64..40 { let _ = g.say(0, 65_536, d.door)?; settle(mut d, v, mut g)? }
+            assert g.peers[0].sent == 2_621_440
+            let _ = g.word(0, SHUTDOWN, flags, d.door)?
+            settle(mut d, v, mut g)?
+            assert g.peers[0].gone == (flags == BOTH)
+            let wrong: u64 = 0
+            let at: u64 = 0
+            loop {
+                let n = sip(fd, 9, at, 65_536, mut wrong)
+                if n == 0 { break }
+                if n > 0 { at += n.to_u64() } else { settle(mut d, v, mut g)? }
+            }
+            assert at == 2_621_440 && wrong == 0
+            if flags == MUTE {
+                // The other direction still works.
+                assert blurt(fd, 9, 0, 1000) == 1000
+                settle(mut d, v, mut g)?
+                assert g.peers[0].got == 1000
+            }
+            let _ = Unix.close(fd)
+            settle(mut d, v, mut g)?
+            assert clean(d)
+        }
+    }
+}
+
+test "sockets: the last words of a program that has closed reach the guest" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        let fd = dial(mut d, v, mut g, 9)?
+        assert blurt(fd, 9, 0, 400_000) == 400_000
+        // The guest talks on, to nobody.
+        let _ = g.say(0, 65_536, d.door)?
+        let _ = Unix.close(fd)
+        let _ = g.say(0, 65_536, d.door)?
+        settle(mut d, v, mut g)?
+        assert g.peers[0].got == 400_000 && g.peers[0].wrong == 0 && g.peers[0].gone
+        assert clean(d) && g.free.len() == SLOTS
+
+        // Half a close: the program still wants the answer.
+        let half = dial(mut d, v, mut g, 10)?
+        assert blurt(half, 10, 0, 100) == 100
+        let _ = Unix.shutdown(half, std.os.SHUT_WR)
+        settle(mut d, v, mut g)?
+        assert g.peers[1].got == 100 && g.peers[1].mac_ended == MUTE
+        let _ = g.say(1, 300, d.door)?
+        settle(mut d, v, mut g)?
+        let wrong: u64 = 0
+        assert sip(half, 10, 0, 1000, mut wrong) == 300
+        let _ = g.word(1, SHUTDOWN, BOTH, d.door)?
+        settle(mut d, v, mut g)?
+        assert sip(half, 10, 300, 1000, mut wrong) == 0 && wrong == 0
+        let _ = Unix.close(half)
+        assert clean(d)
+    }
+}
+
+test "sockets: a guest program that only stops to listen never blocks the writer, and leaves nothing behind" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        let fd = dial(mut d, v, mut g, 3)?
+        let _ = g.word(0, SHUTDOWN, DEAF, d.door)?
+        settle(mut d, v, mut g)?
+        for _ in 0u64..40 { assert blurt(fd, 3, 0, 100_000) == 100_000 }
+        // It still talks.
+        let wrong: u64 = 0
+        assert g.say(0, 500, d.door)? == 500
+        settle(mut d, v, mut g)?
+        assert sip(fd, 3, 0, 1000, mut wrong) == 500 && wrong == 0
+        let _ = Unix.close(fd)
+        settle(mut d, v, mut g)?
+        assert g.peers[0].gone && g.peers[0].got == 0 && clean(d)
+    }
+}
+
+priv extern service Trick { fn put_in_place(fd: i32, of: i32) -> i32 = "dup2"; }
+
+test "sockets: a descriptor that fails ends its connection for both, and nothing is sent twice" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, Trick, std.sys.Stdio.Null } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        // The reading end of a pipe cannot be written to, and the other one cannot be read.
+        let ends: [i32; 2] = [0, 0]
+        assert Unix.pipe(mut ends) == 0
+        for reading in [false, true] {
+            let other = dial(mut d, v, mut g, 6)?
+            let fd = dial(mut d, v, mut g, 5)?
+            let i = g.peers.len() - 1
+            let slot = g.peers[i].number.to_u64() & 0xFFFF
+            assert Trick.put_in_place(if reading { ends[1] } else { ends[0] }, d.wires[slot].fd) >= 0
+            if reading { d.table.readable(slot.to_u32()) } else { for _ in 0u64..20 { let _ = g.say(i, 50_000, d.door)? } }
+            settle(mut d, v, mut g)?
+            // A reset, and no word about an end.
+            assert g.peers[i].gone && g.peers[i].mac_ended == 0
+            let wrong: u64 = 0
+            assert sip(fd, 5, 0, 10, mut wrong) == 0
+            let _ = Unix.close(fd)
+            // All packets are back, and the other connection does not notice.
+            assert g.free.len() == SLOTS && d.kept == 0
+            assert g.say(i - 1, 700, d.door)? == 700
+            settle(mut d, v, mut g)?
+            assert sip(other, 6, 0, 1000, mut wrong) == 700 && wrong == 0
+            let _ = Unix.close(other)
+            settle(mut d, v, mut g)?
+            assert clean(d)
+        }
+        // The answer to a call cannot be written. Then the caller must not wait for it.
+        let near = d.door.begin(9)
+        let _ = d.round(v)
+        let slot = d.table.all.len() - 1
+        for k in 0..d.table.all.len() { if d.table.all[k].phase is .Calling { slot = k } }
+        assert Trick.put_in_place(ends[0], d.wires[slot].fd) >= 0
+        settle(mut d, v, mut g)?
+        assert !takes(d.door, near)
+        assert g.peers[g.peers.len() - 1].gone && clean(d)
+        for fd in [near, ends[0], ends[1]] { let _ = Unix.close(fd) }
+    }
+}
+
+/// Sends `len` bytes in pieces of one byte, listed in a table of their own.
+priv fn crumble(mut g: Guest, i: u64, len: u64, table: u64) -> bool needs { hv.Memory } fails { hv.Broken } {
+    let .Ok(slot) = try g.free.pop() else { return false }
+    let p = g.peers[i]
+    let at = OUTBOX + slot * STRIDE
+    g.ram.write(at, Header { from_cid: GUEST, to_cid: MAC, from: p.port, to: p.number, op: DATA, len: len.to_u32(), room: p.room }.to_bytes())?
+    let words = std.bytes.Bytes.new()
+    words.push_u64_le(at)
+    words.push_u64_le(44 | (1 << 32) | (1 << 48))
+    for k in 1..len + 1 {
+        words.push_u64_le(at + 63 + k)
+        words.push_u64_le(if k < len { 1 | (1 << 32) | ((k + 1) << 48) } else { 1 })
+    }
+    g.ram.write(table, words.view_of())?
+    for k in 0..len { g.data[k] = pattern(p.port, p.sent + k) }
+    g.ram.write(at + 64, g.data.view_of()[0..len])?
+    g.describe(FROM_GUEST, 2 * slot, table, 16 * (len + 1), 4, 0)?
+    g.ram.store16(area(FROM_GUEST, 1) + 4 + 2 * (g.sent.to_u64() % 1024), (2 * slot).to_u16())?
+    g.sent = g.sent.wrapping_add(1)
+    g.ram.store16(area(FROM_GUEST, 1) + 2, g.sent)?
+    g.peers[i].sent += len
+    true
+}
+
+test "sockets: a stream in crumbs is right, and leaves no memory behind" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
+        let g = some_guest()?
+        g.features = EVENTS | hv.INDIRECT
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        let fd = dial(mut d, v, mut g, 5)?
+        let i = d.wires.len() - 1
+        // Almost nothing fits into the descriptor, so all of it has to wait.
+        let _ = Unix.option(d.wires[i].fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [2048], 4)
+        for k in 0u64..100 { assert crumble(mut g, 0, 1022, BASE + 0x700_0000 + k * 0x4000)? }
+        let _ = d.round(v)
+        assert d.wires[i].pieces.cap() > 50_000
+        let wrong: u64 = 0
+        let at: u64 = 0
+        while at < 102_200 {
+            let n = sip(fd, 5, at, 65_536, mut wrong)
+            if n > 0 { at += n.to_u64() } else { settle(mut d, v, mut g)? }
+        }
+        settle(mut d, v, mut g)?
+        assert wrong == 0 && g.free.len() == SLOTS
+        assert d.wires[i].pieces.cap() <= SPARE && d.wires[i].owed.cap() <= SPARE
+        let _ = Unix.close(fd)
+        settle(mut d, v, mut g)?
+        assert clean(d)
+    }
+}
+
+test "sockets: 2,000 connections at once" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        let all: Vec<i32> = []
+        for i in 0u32..2000 {
+            let fd = d.door.begin(1000 + i)
+            assert fd >= 0
+            never_block(fd)
+            all.push(fd)
+            if i % 100 == 99 { settle(mut d, v, mut g)? }
+        }
+        let word: [u8; 1] = [0]
+        for fd in all { assert (Unix.read(fd, mut word, 1) catch { std.os.Errno { .. } => -1 }) == 1 }
+        settle(mut d, v, mut g)?
+        assert g.peers.len() == 2000 && d.table.count() == 2000
+        let wrong: u64 = 0
+        for i in 0u64..2000 {
+            while g.say(i, 100, d.door)? == 0 { settle(mut d, v, mut g)? }
+            assert blurt(all[i], 1000 + i.to_u32(), 0, 10) == 10
+        }
+        settle(mut d, v, mut g)?
+        for i in 0u64..2000 {
+            assert sip(all[i], 1000 + i.to_u32(), 0, 200, mut wrong) == 100
+            assert g.peers[i].got == 10
+            let _ = Unix.close(all[i])
+        }
+        for _ in 0u64..100 { settle(mut d, v, mut g)? }
+        assert wrong == 0 && clean(d)
+    }
+}
+
+test "sockets: a reset of the device ends all, and the next guest starts clean" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        let fd = dial(mut d, v, mut g, 5)?
+        let idle = dial(mut d, v, mut g, 6)?
+        for _ in 0u64..40 { let _ = g.say(0, 65_536, d.door)?; let _ = d.round(v); let _ = g.hear(d.door)? }
+        assert d.kept > 0
+        let holds = room(std.num.max(fd, d.wires[0].fd)).to_u64()
+        begin(mut g, v)?
+        // A guest that is new writes where the old one had its packets.
+        g.ram.write(OUTBOX, Vec.filled<u8>(1_000_000, 0xEE).view_of())?
+        settle(mut d, v, mut g)?
+        assert g.peers.is_empty() && g.free.len() == SLOTS
+        let wrong: u64 = 0
+        let at: u64 = 0
+        loop {
+            let n = sip(fd, 5, at, 65_536, mut wrong)
+            if n <= 0 { break }
+            at += n.to_u64()
+            settle(mut d, v, mut g)?
+        }
+        assert wrong == 0 && at == holds
+        assert sip(idle, 6, 0, 10, mut wrong) == 0
+        assert clean(d)
+        let again = dial(mut d, v, mut g, 7)?
+        assert g.say(0, 10, d.door)? == 10
+        settle(mut d, v, mut g)?
+        assert sip(again, 7, 0, 100, mut wrong) == 10 && wrong == 0
+        for old in [fd, idle, again] { let _ = Unix.close(old) }
+        settle(mut d, v, mut g)?
+        assert clean(d)
+    }
+}
+
+test "sockets: the thread can sleep while only one queue is open, whatever is in there" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
+        for closed in [TO_GUEST, FROM_GUEST] {
+            let g = some_guest()?
+            let v = hv.Virtio.new(g.ram, kind(), 0)
+            defer hv.Virtio.drop(move v)
+            let d = start(mut g, v)?
+            let _ = v.write(0x30, 4, closed)
+            let _ = v.write(0x44, 4, 0)
+            let _ = g.packet(Header { from_cid: GUEST, to_cid: MAC, from: 1, to: 1, op: DATA }, d.door)?
+            let near = d.door.begin(7)
+            for _ in 0u64..20 { let _ = d.round(v) }
+            assert d.may_sleep(v)
+            // With both, it goes on.
+            begin(mut g, v)?
+            settle(mut d, v, mut g)?
+            assert g.peers.len() == 1 && takes(d.door, near)
+            let _ = Unix.close(near)
+        }
+    }
+}
+
+test "sockets: random packets of a hostile guest, with real descriptors behind them" (seed: u64) {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
+        let r = std.rand.seeded(seed)
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        let open: Vec<i32> = []
+        let word: [u8; 4096] = [0; 4096]
+        for step in 0u64..4000 {
+            if open.len() < 20 { let fd = d.door.begin(r.below(4).to_u32()); if fd >= 0 { never_block(fd); open.push(fd) } }
+            // It answers calls only by accident, and its packets are of all kinds.
+            for _ in 0..r.below(4) {
+                if g.free.is_empty() || d.table.all.is_empty() { break }
+                let c = d.table.all[r.below(d.table.all.len())]
+                let _ = g.packet(Header {
+                    from_cid: GUEST, to_cid: MAC, from: c.port, to: if r.below(20) == 0 { r.next().to_u32() } else { c.number },
+                    op: if r.below(3) == 0 { r.below(9).to_u16() } else if c.phase is .Calling { RESPONSE } else { DATA },
+                    len: r.below(65_536).to_u32(), flags: r.below(4).to_u32(), room: r.next().to_u32(), taken: if r.below(2) == 0 { c.sent } else { r.next().to_u32() },
+                }, d.door)?
+            }
+            let k = r.below(open.len() + 1)
+            if k < open.len() {
+                match r.below(4) {
+                    0 => { let _ = try Unix.write(open[k], word, 4096) },
+                    1 => { let _ = Unix.close(open[k]); let _ = try open.swap_remove(k) },
+                    2 => { let _ = Unix.shutdown(open[k], r.below(2).to_i32()) },
+                    _ => { let _ = try Unix.read(open[k], mut word, 4096) },
+                }
+            }
+            let _ = d.round(v)
+            let _ = d.may_sleep(v)
+            // Returns the buffers without a look at them.
+            while g.returned != g.ram.load16(area(FROM_GUEST, 2) + 2)? {
+                g.free.push(g.ram.load32(area(FROM_GUEST, 2) + 4 + 8 * (g.returned.to_u64() % 1024))?.to_u64() / 2)
+                g.returned = g.returned.wrapping_add(1)
+            }
+            while g.filled != g.ram.load16(area(TO_GUEST, 2) + 2)? && r.below(5) != 0 {
+                g.offer(g.ram.load32(area(TO_GUEST, 2) + 4 + 8 * (g.filled.to_u64() % 256))?.to_u64())?
+                g.filled = g.filled.wrapping_add(1)
+            }
+            if step % 256 == 0 { assert sound(d.table) }
+        }
+        for fd in open { let _ = Unix.close(fd) }
+        for _ in 0u64..50 { let _ = d.round(v) }
+        assert sound(d.table) && d.kept <= 1024
+    }
+}
+
+/// Calls again and again, says something and leaves, without a look at what the guest says.
+priv fn come_and_go(door: Door, times: u64, stop: Atomic<bool>) needs { Unix } {
+    for i in 0..times {
+        let fd = door.connect(7)
+        if fd < 0 { break }
+        let at: u64 = 0
+        while at < 30_000 {
+            let n = blurt(fd, 7, at, 30_000 - at)
+            if n <= 0 { break }
+            at += n.to_u64()
+        }
+        // At a different moment each time.
+        let until = std.perf.now_ns() + (i % 64) * 500
+        while std.perf.now_ns() < until {}
+        let _ = Unix.close(fd)
+    }
+    stop.store(true, std.sync.Ordering.Release)
+}
+
+/// Talks to everybody without a pause until `stop`, and hears what they say. How many have left.
+priv fn chat(mut g: Guest, door: Door, stop: Atomic<bool>) -> u64 needs { hv.Memory, Unix } fails { hv.Broken } {
+    let gone: u64 = 0
+    let since = std.perf.now_ns()
+    loop {
+        let _ = g.hear(door)?
+        while gone < g.peers.len() && g.peers[gone].gone { gone += 1 }
+        if gone < g.peers.len() { let _ = g.say(gone, 65_536, door)? }
+        if gone == g.peers.len() && stop.load(std.sync.Ordering.Acquire) { return gone }
+        if std.perf.now_ns() - since > 30_000_000_000 { return 0 }
+    }
+}
+
+test "sockets: a program that leaves while the guest talks to it has said all that it has said" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        begin(mut g, v)?
+        let .Some(door) = Door.open() else { assert false; return }
+        let stop: Atomic<bool> = Atomic.new(false)
+        let all = scope {
+            let device = fork { serve_all(door, v) }
+            let program = fork { come_and_go(door, 1500, stop) }
+            let gone = try chat(mut g, door, stop)
+            stop.store(true, std.sync.Ordering.Release)
+            door.close()
+            std.tasks.Task.join_ok(move program)
+            std.tasks.Task.join_ok(move device)
+            gone
+        }
+        assert all is .Ok(1500)
+        for p in g.peers { assert p.got == 30_000 && p.wrong == 0 }
+    }
+}
+
+/// Whether a read of `fd` would return within `ms`, with data or with the end.
+priv fn returns(fd: i32, ms: i32) -> bool needs { Unix } {
+    let fds: [u64; 1] = [fd.to_u64() | (1 << 32)]
+    Unix.poll(mut fds, 1, ms) > 0
+}
+
+test "sockets: a call that Linux has not answered ends with the VM" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let .Some(door) = Door.open() else { assert false; return }
+        let since = std.perf.now_ns()
+        let answers = scope {
+            let device = fork { serve_all(door, v) }
+            let one = fork { door.connect(1024) }
+            let two = fork { door.connect(1025) }
+            // The device has taken both by now.
+            std.sys.Clock.sleep(std.time.millis(50))
+            door.close()
+            std.tasks.Task.join_ok(move device)
+            [std.tasks.Task.join_ok(move one), std.tasks.Task.join_ok(move two)]
+        }
+        assert answers == [-1i32, -1]
+        assert std.perf.now_ns() - since < 5_000_000_000
+        // And from now on at once.
+        assert door.connect(1024) == -1
+    }
+}
+
+test "sockets: a call that is still in the pipe when the VM ends is answered" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let .Some(door) = Door.open() else { assert false; return }
+        // Both are there before the thread looks.
+        door.close()
+        let near = door.begin(1024)
+        assert near >= 0
+        serve_all(door, v)
+        assert returns(near, 1000)
+        assert !takes(door, near)
+        let _ = Unix.close(near)
+    }
+}
+
+test "sockets: a call that nobody has taken out of the pipe does not wait for the limit" {
+    provide { Unix } {
+        let .Some(door) = Door.open() else { assert false; return }
+        let near = door.begin(1024)
+        assert near >= 0
+        // As if the thread had looked into the pipe for the last time just before.
+        let _ = Unix.close(door.heard)
+        let since = std.perf.now_ns()
+        assert !takes(door, near)
+        assert std.perf.now_ns() - since < 1_000_000_000
+        let _ = Unix.close(near)
+    }
+}
+
+test "sockets: when the VM ends, a program gets all that the guest has sent, and then the end" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        let fd = dial(mut d, v, mut g, 80)?
+        // More packets than the device takes at once.
+        for _ in 0..SLOTS { assert g.say(0, 1000, d.door)? == 1000 }
+        d.door.close()
+        d.serve(v)
+        let wrong: u64 = 0
+        let at: u64 = 0
+        loop {
+            let n = sip(fd, 80, at, 65_536, mut wrong)
+            if n <= 0 { assert n == 0; break }
+            at += n.to_u64()
+        }
+        assert at == 1000 * SLOTS && wrong == 0
+        let _ = Unix.close(fd)
+    }
+}
+
+test "sockets: a door that does not cut leaves open connections alone when the VM ends" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        d.door.cuts = false
+        let fd = dial(mut d, v, mut g, 80)?
+        let asked = d.door.begin(81)
+        assert g.say(0, 1000, d.door)? == 1000
+        d.door.close()
+        d.serve(v)
+        // Nobody will answer this call any more.
+        assert returns(asked, 1000) && !takes(d.door, asked)
+        let wrong: u64 = 0
+        assert sip(fd, 80, 0, 65_536, mut wrong) == 1000 && wrong == 0
+        assert !returns(fd, 100)
+        for end in [fd, asked] { let _ = Unix.close(end) }
+    }
+}
+
+test "sockets: the thread sleeps, and a call, a ring and a descriptor each wake it" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        begin(mut g, v)?
+        let .Some(door) = Door.open() else { assert false; return }
+        let result = scope {
+            let device = fork { serve_all(door, v) }
+            let caller = fork { door.connect(42) }
+            let answered = try answer(mut g, door)
+            let fd = std.tasks.Task.join_ok(move caller)
+            let talked = try talk(mut g, door, fd)
+            let _ = Unix.close(fd)
+            door.close()
+            std.tasks.Task.join_ok(move device)
+            answered is .Ok(true) && talked is .Ok(true)
+        }
+        assert result
+    }
+}
+
+/// Waits for a call, at most five seconds.
+priv fn answer(mut g: Guest, door: Door) -> bool needs { hv.Memory, Unix } fails { hv.Broken } {
+    let since = std.perf.now_ns()
+    while g.peers.is_empty() && std.perf.now_ns() - since < 5_000_000_000 { let _ = g.hear(door)? }
+    !g.peers.is_empty()
+}
+
+/// One word each way, again and again, after the thread has had the time to fall asleep.
+priv fn talk(mut g: Guest, door: Door, fd: i32) -> bool needs { hv.Memory, Unix, std.sys.Clock } fails { hv.Broken } {
+    let wrong: u64 = 0
+    let before = g.rings
+    for i in 0u64..20 {
+        std.sys.Clock.sleep(std.time.millis(1))
+        let _ = g.say(0, 100, door)?
+        // This read waits.
+        if sip(fd, 42, i * 100, 100, mut wrong) != 100 { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+        if blurt(fd, 42, i * 100, 100) != 100 { return false }
+        let since = std.perf.now_ns()
+        while g.peers[0].got < (i + 1) * 100 {
+            let _ = g.hear(door)?
+            if std.perf.now_ns() - since > 5_000_000_000 { return false }
+        }
+    }
+    // On a busy Mac it may still have been awake now and then.
+    wrong == 0 && g.peers[0].wrong == 0 && g.rings > before
+}
+
+priv fn serve_all(door: Door, v: hv.Virtio) needs { hv.Memory, hv.Lines, Unix, std.sys.Stdio } {
+    let d = Device.new(door)
+    d.serve(v)
+}
