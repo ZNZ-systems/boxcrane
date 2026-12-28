@@ -101,7 +101,17 @@ pub fn Disk.kind(d: Disk, cpus: u64) -> Kind {
 priv struct Order { word: u32, sector: u64, verdict: Piece }
 
 /// A request that left the lock of its queue. Or, without one, a queue to take over.
-priv struct Errand { queue: u64, order: Option<Order>, request: Request }
+priv struct Errand {
+    queue: u64
+    order: Option<Order>
+    request: Request
+    /// It has waited for a flush, and does not wait for another one.
+    waited: bool = false
+}
+
+/// Closed while a flush runs: a large write that comes after it must not hold it up. It waits in
+/// here and not in a thread, or six of them would leave no thread for a read.
+priv struct Gate { closed: bool = false, waiting: Vec<Errand> = [] }
 
 /// A disk of a running VM, for its CPUs and its threads.
 pub struct Block {
@@ -129,15 +139,13 @@ pub struct Block {
     priv over: Atomic<bool>
     /// Whoever pushes has one of these meanwhile.
     priv hands: std.sync.Semaphore
-    /// Whoever flushes has this, and large writes wait for it: what comes after a flush must
-    /// not hold it up.
-    priv road: Mutex<()>
+    priv gate: Mutex<Gate>
     /// For each queue, whether a thread has it, or is about to.
     priv taken: Vec<Atomic<bool>>
 }
 
 pub fn Block.new(disk: Disk) -> Block { Block { disk, jobs: std.sync.Channel.new(0), flushes: std.sync.Channel.new(0), lost: Atomic.new(false), doubt: Atomic.new(DOUBT), taken: [Atomic.new(false), Atomic.new(false)],
-    misses: [Atomic.new(NONE), Atomic.new(NONE), Atomic.new(NONE), Atomic.new(NONE)], oldest: Atomic.new(0), backlog: Backlog.new(disk.image.bytes), bell: std.sync.Channel.new(PUSHERS), urgent: Atomic.new(false), still: Atomic.new(false), over: Atomic.new(false), hands: std.sync.Semaphore.new(HANDS), road: Mutex.new(()) } }
+    misses: [Atomic.new(NONE), Atomic.new(NONE), Atomic.new(NONE), Atomic.new(NONE)], oldest: Atomic.new(0), backlog: Backlog.new(disk.image.bytes), bell: std.sync.Channel.new(PUSHERS), urgent: Atomic.new(false), still: Atomic.new(false), over: Atomic.new(false), hands: std.sync.Semaphore.new(HANDS), gate: Mutex.new(Gate {}) } }
 
 /// Its threads finish what was asked for, and end. No CPU may ring any more.
 pub fn Block.stop(b: Block) {
@@ -150,8 +158,8 @@ pub fn Block.stop(b: Block) {
 }
 
 pub fn Block.drop(move b: Block) needs { Mac, Memory } {
-    let Block { disk, jobs, flushes, lost, doubt, taken, misses, oldest, backlog, bell, urgent, still, over, hands, road } = move b
-    let _ = Mutex.into_inner(move road)
+    let Block { disk, jobs, flushes, lost, doubt, taken, misses, oldest, backlog, bell, urgent, still, over, hands, gate } = move b
+    let _ = Mutex.into_inner(move gate)
     std.sync.Channel.release(move bell)
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move flushes)
@@ -212,8 +220,11 @@ pub fn Block.work(b: Block, v: Virtio, thread: u64) needs { Images, Mac, Memory,
     if thread < WORKERS {
         while (try b.jobs.recv()) is .Ok(job) {
             if job.order is .Some(order) {
-                if order.word == WRITE && length(job.request.sent) > SMALL { b.wait_for_room() }
                 let n = length(job.request.sent)
+                if order.word == WRITE && n > SMALL {
+                    b.write_large(v, order, move job)
+                    continue
+                }
                 let written = b.answer(order, mut job.request)
                 finish(v, job, written)
                 if order.word == WRITE && n <= TINY && b.has(order.sector, n / 512) { b.look_ahead(order.sector * 512, n) }
@@ -231,16 +242,55 @@ pub fn Block.work(b: Block, v: Virtio, thread: u64) needs { Images, Mac, Memory,
         let waiting: Vec<Errand> = []
         waiting.push(move first)
         b.backlog.flush_comes()
-        let status = b.road.with { mut _ =>
-            if b.disk.keep { b.clear_the_way() }
-            while b.flushes.try_recv() is .Ok(next) { waiting.push(move next) }
-            let status = b.flush()
-            if b.disk.keep { b.go_on() }
-            status
-        }
+        b.gate.with { mut g => g.closed = true }
+        if b.disk.keep { b.clear_the_way() }
+        while b.flushes.try_recv() is .Ok(next) { waiting.push(move next) }
+        let status = b.flush()
+        if b.disk.keep { b.go_on() }
+        b.gate.with { mut g => g.closed = false }
         for job in waiting {
             if job.order is .Some(order) { let _ = fill([order.verdict], [status]) }
             finish(v, job, 1)
+        }
+        b.let_in(v, WORKERS)
+    }
+}
+
+priv fn Block.write_large(b: Block, v: Virtio, order: Order, move job: Errand) needs { Images, Mac, Memory, Lines, std.sys.Stdio } {
+    b.make_room()
+    let waited = job.waited
+    let mine: Option<Errand> = b.gate.with { mut g =>
+        if g.closed && !waited {
+            g.waiting.push(move job)
+            Option<Errand>.None
+        } else {
+            Option<Errand>.Some(move job)
+        }
+    }
+    let .Some(now) = mine else { return }
+    let written = b.answer(order, mut now.request)
+    finish(v, now, written)
+    if waited { b.let_in(v, 1) }
+}
+
+/// After a flush, gives threads the first of those that waited. Each brings in the next when it is
+/// done, until all are in or another flush comes. So every flush lets some pass, in their order.
+priv fn Block.let_in(b: Block, v: Virtio, most: u64) needs { Images, Mac, Memory, Lines, std.sys.Stdio } {
+    let left = most
+    while left > 0 {
+        let first = b.gate.with { mut g => if g.closed { Option<Errand>.None } else { (try g.waiting.remove(0)).ok() } }
+        let .Some(job) = first else { return }
+        job.waited = true
+        match b.jobs.send(move job) {
+            .Ok(_) => left -= 1,
+            // The VM has ended, and the other threads may have too.
+            .Err(.Closed { item }) | .Err(.Full { item }) => {
+                let last = move item
+                if last.order is .Some(order) {
+                    let written = b.answer(order, mut last.request)
+                    finish(v, last, written)
+                }
+            },
         }
     }
 }
@@ -379,15 +429,13 @@ priv fn Block.push_out(b: Block) needs { Images, Mac } {
 /// Who only looked before taking the permit could begin after stand_still(), while fsync() runs.
 priv fn Block.push_with_permit(b: Block) -> bool needs { Images, Mac } { b.hands.with_permit(1) { => !is_set(b.still) && !is_set(b.over) && b.push_one() } }
 
-/// Before a large write. If the SSD has more to do than it may, help it first. And let a flush
-/// pass.
-priv fn Block.wait_for_room(b: Block) needs { Images, Mac } {
+/// Before a large write: if the SSD has more to do than it may, helps it first.
+priv fn Block.make_room(b: Block) needs { Images, Mac } {
     if !b.disk.keep { return }
     while b.backlog.is_too_long() && !is_set(b.still) {
         let some = b.push_with_permit()
         if !some { break }
     }
-    b.road.with { mut _ => {} }
 }
 
 /// Before a flush: gets out what is waiting, with all hands. Then fsync() has little left. But no
