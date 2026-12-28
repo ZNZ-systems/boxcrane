@@ -48,7 +48,8 @@ pub struct Device {
 }
 
 /// Every kind of device has one line here and one in Machine.tell().
-pub enum Model { Disk { disk: Disk } }
+@derive(Copy)
+pub enum Model { Disk { n: u64 } }
 
 /// What anyone needs to reach the CPUs from outside.
 priv struct Reach {
@@ -64,6 +65,8 @@ priv struct Machine {
     ram: Ram
     cpus: Vec<Cpu>
     devices: Vec<Device>
+    /// What Model.Disk counts.
+    blocks: Vec<Block>
     console: i32
     trace: i32
     reach: Mutex<Reach>
@@ -82,7 +85,7 @@ const LOOK: u64 = 5_000_000_000
 
 /// Runs a VM until it ends, and answers why. When this returns, no CPU of it runs any more
 /// and nothing writes to its disks.
-pub fn run(s: Setup) -> Ending needs { Mac, Memory, Lines, Naps, std.sys.Threads, std.sys.Stdio } {
+pub fn run(s: Setup) -> Ending needs { Images, Mac, Memory, Lines, Naps, std.sys.Threads, std.sys.Stdio } {
     let m = Shared.new(prepare(s) catch { Failed { why } => return .Failed(why) })
     let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
     for i in 0..s.cpus {
@@ -98,12 +101,48 @@ pub fn run(s: Setup) -> Ending needs { Mac, Memory, Lines, Naps, std.sys.Threads
             },
         }
     }
+    // After the CPUs, whose first requests need no thread.
+    let helpers = hire(m)
     Shared.with(m) { m => m.watch_naps() }
     Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+    Shared.with(m) { m => for i in 0..m.blocks.len() { m.blocks[i].stop() } }
+    Vec.drain_with(move helpers) { move t => std.sys.Thread.join(move t) }
     let _ = Mac.vm_destroy()
     let ending = Shared.with(m) { m => m.ending.with { mut e => e.clone() } }
     Shared.release_with(move m) { move m => dismantle(move m) }
     ending ?? .Failed("the VM ended without a reason")
+}
+
+/// One of the threads of a disk.
+priv struct Helper { m: Shared<Machine>, device: u64, thread: u64 }
+
+priv fn hire(m: Shared<Machine>) -> Vec<std.sys.Thread<()>> needs { Images, Mac, Memory, Lines, std.sys.Threads, std.sys.Stdio } {
+    let disks: Vec<u64> = []
+    Shared.with(m) { m => for i in 0..m.devices.len() { if m.devices[i].model is .Disk(_) { disks.push(i) } } }
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    for device in disks {
+        for thread in 0..DISK_THREADS {
+            match move std.sys.Thread.spawn(Helper { m: m.share(), device, thread }, { move h => help(move h) }) {
+                .Ok(t) => threads.push_linear(move t),
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move e
+                    let Helper { m, device, thread } = move arg
+                    Shared.with(m) { m => stop(m, .Failed("no thread for a disk")) }
+                    Shared.release_with(move m) { move m => dismantle(move m) }
+                },
+            }
+        }
+    }
+    threads
+}
+
+priv fn help(move h: Helper) needs { Images, Mac, Memory, Lines, std.sys.Stdio } {
+    let _ = Mac.set_qos(0x21, 0)
+    let Helper { m, device, thread } = move h
+    Shared.with(m) { m =>
+        if m.devices[device].model is .Disk(n) { Shared.with(m.devices[device].virtio) { v => m.blocks[n].work(v, thread) } }
+    }
+    Shared.release_with(move m) { move m => dismantle(move m) }
 }
 
 priv fn prepare(s: Setup) -> Machine needs { Mac, Memory } fails { Failed } {
@@ -143,16 +182,20 @@ priv fn prepare(s: Setup) -> Machine needs { Mac, Memory } fails { Failed } {
     for i in 0..s.cpus { cpus.push_linear(Cpu { on: Atomic.new(i == 0), inside: Atomic.new(false), entries: std.sync.Channel.new(1) }) }
     let _ = cpus[0].entries.send(Entry { pc: files.kernel, x0: files.tree })
     let devices: Vec<Device> = Vec.new_linear<Device>()
-    for d in s.disks { devices.push_linear(Device { virtio: Shared.new(Virtio.new(ram, d.kind(), FIRST_VIRTIO_SPI + devices.len().to_u32())), model: .Disk(d) }) }
+    let blocks: Vec<Block> = Vec.new_linear<Block>()
+    for d in s.disks {
+        devices.push_linear(Device { virtio: Shared.new(Virtio.new(ram, d.kind(s.cpus), FIRST_VIRTIO_SPI + devices.len().to_u32())), model: .Disk(blocks.len()) })
+        blocks.push_linear(Block.new(d))
+    }
     Machine {
-        ram, cpus, devices, console: s.console, trace: s.trace,
+        ram, cpus, devices, blocks, console: s.console, trace: s.trace,
         reach: Mutex.new(Reach { offset: Mac.ticks(), ids: Vec.filled(s.cpus, NONE) }), round: Atomic.new(0), missing: std.sync.Latch.new(s.cpus),
         ending: Mutex.new(Option<Ending>.None), over: Atomic.new(false), ended: std.sync.WaitFlag.new(),
     }
 }
 
-priv fn dismantle(move m: Machine) needs { Mac } {
-    let Machine { ram, cpus, devices, console, trace, reach, round, missing, ending, over, ended } = move m
+priv fn dismantle(move m: Machine) needs { Mac, Memory } {
+    let Machine { ram, cpus, devices, blocks, console, trace, reach, round, missing, ending, over, ended } = move m
     Vec.drain_with(move cpus) { move c =>
         let Cpu { on, inside, entries } = move c
         std.sync.Channel.release(move entries)
@@ -160,8 +203,8 @@ priv fn dismantle(move m: Machine) needs { Mac } {
     Vec.drain_with(move devices) { move d =>
         let Device { virtio, model } = move d
         Shared.release_with(move virtio) { move v => v.drop() }
-        match model { .Disk(disk) => disk.close() }
     }
+    Vec.drain_with(move blocks) { move b => b.drop() }
     let _ = Mutex.into_inner(move reach)
     let _ = Mutex.into_inner(move ending)
     std.sync.WaitFlag.close(move ended)
@@ -303,7 +346,7 @@ priv fn wait_outside(m: Machine) needs { Mac } {
 }
 
 /// An access to an address that is not RAM. Answers what the guest reads.
-priv fn access(m: Machine, at: u64, n: u64, write: bool, value: u64) -> u64 needs { Mac, Memory, Lines, std.sys.Stdio } fails { Failed } {
+priv fn access(m: Machine, at: u64, n: u64, write: bool, value: u64) -> u64 needs { Images, Mac, Memory, Lines, std.sys.Stdio } fails { Failed } {
     if at >= VIRTIO && at < VIRTIO + VIRTIO_STEP * m.devices.len() {
         let i = (at - VIRTIO) / VIRTIO_STEP
         return Shared.with(m.devices[i].virtio) { v =>
@@ -318,10 +361,10 @@ priv fn access(m: Machine, at: u64, n: u64, write: bool, value: u64) -> u64 need
     fail Failed { why: "Linux ${if write { "wrote to" } else { "read from" }} the address 0x${hex(at)}, where there is nothing" }
 }
 
-priv fn Machine.tell(m: Machine, i: u64, v: Virtio, e: Event) needs { Mac, Memory, Lines, std.sys.Stdio } {
+priv fn Machine.tell(m: Machine, i: u64, v: Virtio, e: Event) needs { Images, Mac, Memory, Lines, std.sys.Stdio } {
     let .Ring(queue) = e else { return }
     match m.devices[i].model {
-        .Disk(disk) => disk.ring(v, queue),
+        .Disk(n) => m.blocks[n].ring(v, queue),
     }
 }
 

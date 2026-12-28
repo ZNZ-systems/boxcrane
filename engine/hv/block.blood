@@ -1,54 +1,140 @@
-/// A disk: [virtio 1.2] 5.2. Simple and correct. The CPU that rings does the work itself,
-/// so no thread has to wake up, but that CPU waits for the Mac's disk.
+/// A disk: [virtio 1.2] 5.2. Each CPU of the guest has a queue of its own.
+///
+/// What macOS has in its memory takes less time than it takes to wake a thread. So the CPU
+/// that asks does that itself, and has its answer when it goes on. For all else it would
+/// stand still, so threads do that: large requests, what has to come from the SSD, and
+/// everything that waits for the SSD to finish.
 namespace hv
 
 const SEGMENTS: u64 = 0x4
 const FLUSH: u64 = 0x200
+const MANY_QUEUES: u64 = 0x1000
+const DISCARD: u64 = 0x2000
+const ZEROES: u64 = 0x4000
 
 /// Requests.
 const READ: u32 = 0
 const WRITE: u32 = 1
 const SYNC: u32 = 4
 const NAME: u32 = 8
+const GIVE_BACK: u32 = 11
+const ZERO: u32 = 13
 
 const DONE: u8 = 0
 const FAILED: u8 = 1
 const UNKNOWN: u8 = 2
 
+/// More queues than this only cost Linux memory and time when it starts.
+const MOST_QUEUES: u64 = 16
+/// The largest request that a CPU does itself, and the largest of which it does any number.
+const SMALL: u64 = 65536
+const TINY: u64 = 16384
+/// In ticks, 50 us: how long a CPU may answer requests before threads get all but the tiny ones.
+const PATIENCE: u64 = 1200
+/// In ticks, 30 us: a small request that takes longer had to wait for the SSD.
+const WAITED: u64 = 720
+/// After that, so many have to be in the memory of the Mac before nobody looks any more.
+const DOUBT: u32 = 64
+/// Threads that read and write. One more flushes.
+const WORKERS: u64 = 4
+pub const DISK_THREADS: u64 = WORKERS + 1
+/// In sectors, for one part of a request: 2 GiB, and 16 MiB as we may have to write the zeros.
+const MOST_GIVEN_BACK: u32 = 4_194_304
+const MOST_ZEROES: u32 = 32768
+/// Parts of a request to give blocks back.
+const MOST_PARTS: u64 = 256
+
 @derive(Copy)
 pub struct Disk {
-    priv fd: i32
-    priv bytes: u64
+    priv image: Image
     /// What the guest has flushed must survive the end of this process, and of macOS.
     priv keep: bool
 }
 
-pub fn Disk.open(path: str, keep: bool) -> Disk needs { Mac } fails { Failed } {
-    let (fd, bytes) = open_file(path, true)?
-    Disk { fd, bytes: bytes / 512 * 512, keep }
-}
+pub fn Disk.open(path: str, keep: bool) -> Disk needs { Mac, Memory } fails { Failed } { Disk { image: Image.open(path)?, keep } }
 
-pub fn Disk.close(d: Disk) needs { Mac } { let _ = Mac.close(d.fd) }
+pub fn Disk.close(d: Disk) needs { Mac, Memory } { d.image.close() }
 
 /// A disk that nobody keeps offers no flush, so Linux never waits for one.
-pub fn Disk.kind(d: Disk) -> Kind {
-    let config = std.bytes.Bytes.new()
-    config.push_u64_le(d.bytes / 512)
-    config.push_u32_le(0)
+pub fn Disk.kind(d: Disk, cpus: u64) -> Kind {
+    let queues = std.num.min(cpus, MOST_QUEUES)
+    let hole = (d.image.hole / 512).to_u32()
+    let c = std.bytes.Bytes.new()
+    c.push_u64_le(d.image.bytes / 512)
+    c.push_u32_le(0)
     // Pieces per request, or Linux sends every page in one of its own.
-    config.push_u32_le(126)
-    Kind { id: 2, features: if d.keep { SEGMENTS | FLUSH } else { SEGMENTS }, config: std.bytes.Bytes.into_vec(move config), queues: [256] }
+    c.push_u32_le(254)
+    // Geometry, block size, topology and cache mode, none of which we offer.
+    for _ in 0..18 { c.push_byte(0) }
+    c.push_u16_le(queues.to_u16())
+    // To give blocks back: the most sectors, the most parts, and how they have to be aligned.
+    c.push_u32_le(MOST_GIVEN_BACK)
+    c.push_u32_le(MOST_PARTS.to_u32())
+    c.push_u32_le(hole)
+    // To write zeros: the same, and 1 because that may give blocks back too.
+    c.push_u32_le(MOST_ZEROES)
+    c.push_u32_le(1)
+    c.push_u32_le(1)
+    let features = SEGMENTS | MANY_QUEUES
+    if d.keep { features |= FLUSH }
+    if hole > 0 { features |= DISCARD | ZEROES }
+    Kind { id: 2, features, config: std.bytes.Bytes.into_vec(move c), queues: Vec.filled(queues, 256u32) }
 }
 
-/// Does all that is waiting in a queue.
-pub fn Disk.ring(d: Disk, v: Virtio, queue: u64) needs { Mac, Memory, Lines, std.sys.Stdio } {
+/// What the guest wants, read once.
+@derive(Copy)
+priv struct Order { word: u32, sector: u64, verdict: Piece }
+
+/// A request that left the lock of its queue.
+priv struct Job { queue: u64, order: Order, request: Request }
+
+/// A disk of a running VM, for its CPUs and its threads.
+pub struct Block {
+    pub disk: Disk
+    priv jobs: std.sync.Channel<Job>
+    priv flushes: std.sync.Channel<Job>
+    /// The Mac could not flush once. What the guest wrote before may be lost, although we
+    /// said that it was written. A later flush may succeed without it, so none counts any more.
+    priv lost: Atomic<bool>
+    /// How many small requests still have to be looked up first, see is_quick(). To look costs
+    /// as much as to read, and all CPUs wait for the same lock of macOS.
+    priv doubt: Atomic<u32>
+}
+
+pub fn Block.new(disk: Disk) -> Block { Block { disk, jobs: std.sync.Channel.new(0), flushes: std.sync.Channel.new(0), lost: Atomic.new(false), doubt: Atomic.new(DOUBT) } }
+
+/// Its threads finish what was asked for, and end. No CPU may ring any more.
+pub fn Block.stop(b: Block) {
+    std.sync.Channel.close(b.jobs)
+    std.sync.Channel.close(b.flushes)
+}
+
+pub fn Block.drop(move b: Block) needs { Mac, Memory } {
+    let Block { disk, jobs, flushes, lost, doubt } = move b
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move flushes)
+    disk.close()
+}
+
+/// A CPU of the guest says that there is something in one of its queues.
+pub fn Block.ring(b: Block, v: Virtio, queue: u64) needs { Images, Mac, Memory, Lines, std.sys.Stdio } {
+    let begun = Mac.ticks()
     let r = Request {}
     try {
         v.queue(queue).with { mut q =>
             loop {
                 while q.next(mut r)? {
-                    let written = d.answer(mut r)?
-                    q.hand_back(r, written)?
+                    let order = read_order(mut r)?
+                    let now = Mac.ticks()
+                    if b.is_quick(order, r, now - begun < PATIENCE) {
+                        q.hand_back(r, b.answer(order, mut r))?
+                        if Mac.ticks() - now > WAITED { b.doubt.store(DOUBT, std.sync.Ordering.Relaxed) }
+                        continue
+                    }
+                    v.borrow(queue)?
+                    let job = Job { queue, order, request: std.mem.replace(mut r, Request {}) }
+                    // Both are open for as long as there are CPUs.
+                    let _ = if order.word == SYNC { b.flushes.send(move job) } else { b.jobs.send(move job) }
                 }
                 if q.publish()? { v.raise(QUEUES) }
                 if !q.rest()? { break }
@@ -57,42 +143,157 @@ pub fn Disk.ring(d: Disk, v: Virtio, queue: u64) needs { Mac, Memory, Lines, std
     } catch { Broken { why } => v.complain("queue $queue: $why") }
 }
 
-/// Answers how many bytes were written into the guest. Requests may be cut into pieces
-/// anywhere: only their order counts.
-priv fn Disk.answer(d: Disk, mut r: Request) -> u64 needs { Mac, Memory } fails { Broken } {
+/// For each of the DISK_THREADS, until stop().
+pub fn Block.work(b: Block, v: Virtio, thread: u64) needs { Images, Memory, Lines, std.sys.Stdio } {
+    if thread < WORKERS {
+        while (try b.jobs.recv()) is .Ok(job) {
+            let written = b.answer(job.order, mut job.request)
+            finish(v, job, written)
+        }
+        return
+    }
+    while (try b.flushes.recv()) is .Ok(first) {
+        // One flush is enough for all that wait when it begins: it covers every write that
+        // was answered until then, whatever queue it came from.
+        let waiting: Vec<Job> = []
+        waiting.push(move first)
+        while b.flushes.try_recv() is .Ok(next) { waiting.push(move next) }
+        let status = b.flush()
+        for job in waiting {
+            let _ = fill([job.order.verdict], [status])
+            finish(v, job, 1)
+        }
+    }
+}
+
+/// Tells the guest. Only then may a reset go on.
+priv fn finish(v: Virtio, job: Job, written: u64) needs { Memory, Lines, std.sys.Stdio } {
+    try {
+        let wanted = v.queue(job.queue).with { mut q =>
+            q.hand_back(job.request, written)?
+            q.publish()?
+        }
+        if wanted { v.raise(QUEUES) }
+    } catch { Broken { why } => v.complain("queue ${job.queue}: $why") }
+    v.bring_back(job.queue)
+}
+
+/// Requests may be cut into pieces anywhere: only their order counts.
+priv fn read_order(mut r: Request) -> Order needs { Memory } fails { Broken } {
     let head: [u8; 16] = [0; 16]
     let .Some(verdict) = last_byte(mut r.room) else { fail Broken { why: "a disk request without room for an answer" } }
     if take(mut r.sent, mut head) != 16 { fail Broken { why: "a disk request without a head" } }
-    let word: u32 = 0
-    let sector: u64 = 0
-    for i in 0..4 { word |= head[i].to_u32() << (8 * i).to_u32() }
-    for i in 0..8 { sector |= head[8 + i].to_u64() << (8 * i) }
+    Order { word: number(head, 0, 4).to_u32(), sector: number(head, 8, 8), verdict }
+}
+
+/// Little endian.
+priv fn number(bytes: [u8], at: u64, n: u64) -> u64 {
+    let value: u64 = 0
+    for i in 0..n { value |= bytes[at + i].to_u64() << (8 * i) }
+    value
+}
+
+/// Is all of it on the disk? Without a sum that could overflow.
+priv fn Block.has(b: Block, sector: u64, sectors: u64) -> bool {
+    let all = b.disk.image.bytes / 512
+    sector <= all && sectors <= all - sector
+}
+
+/// Is this done before a thread would be awake?
+priv fn Block.is_quick(b: Block, o: Order, r: Request, patient: bool) -> bool needs { Images } {
+    let n = match o.word {
+        READ => length(r.room),
+        WRITE => length(r.sent),
+        SYNC | GIVE_BACK | ZERO => return false,
+        _ => return true,
+    }
+    if n > (if patient { SMALL } else { TINY }) { return false }
+    let doubt = b.doubt.load(std.sync.Ordering.Relaxed)
+    if doubt == 0 { return true }
+    let at = o.sector.wrapping_mul(512)
+    // Nobody has to read what gets overwritten, if whole pages of the Mac do.
+    if o.word == WRITE && (at | n) % PAGE == 0 { return true }
+    // What is not on the disk is refused at once.
+    if b.has(o.sector, n / 512) && !Images.at_hand(b.disk.image, at, n) {
+        b.doubt.store(DOUBT, std.sync.Ordering.Relaxed)
+        return false
+    }
+    // Others may count at the same time. It does not have to be exact.
+    b.doubt.store(doubt - 1, std.sync.Ordering.Relaxed)
+    true
+}
+
+/// Does the work. Answers how many bytes were written into the guest.
+priv fn Block.answer(b: Block, o: Order, mut r: Request) -> u64 needs { Images, Memory } {
     let filled: u64 = 0
-    let status = match word {
+    let status = match o.word {
         READ => {
-            let s = d.move_data(r.room, sector, true)
+            let s = b.move_data(r.room, o.sector, true)
             if s == DONE { filled = length(r.room) }
             s
         },
-        WRITE => d.move_data(r.sent, sector, false),
-        SYNC => if !d.keep || Mac.flush(d.fd) == 0 { DONE } else { FAILED },
+        WRITE => b.move_data(r.sent, o.sector, false),
         NAME => {
             filled = fill(r.room, "boxcrane\x00")
             DONE
         },
+        GIVE_BACK | ZERO => b.clear(mut r, o.word == ZERO),
         _ => UNKNOWN,
     }
-    let _ = fill([verdict], [status])
+    let _ = fill([o.verdict], [status])
     filled + 1
 }
 
 /// All or nothing: a part would leave the guest with old data that looks new.
-priv fn Disk.move_data(d: Disk, pieces: Vec<Piece>, sector: u64, to_guest: bool) -> u8 needs { Memory } {
+priv fn Block.move_data(b: Block, pieces: Vec<Piece>, sector: u64, to_guest: bool) -> u8 needs { Images } {
     let n = length(pieces)
-    if n % 512 != 0 || sector > d.bytes / 512 || n > d.bytes - sector * 512 { return FAILED }
+    if n % 512 != 0 || !b.has(sector, n / 512) { return FAILED }
     if n == 0 { return DONE }
-    let at = (sector * 512).to_i64()
-    let count = pieces.len().to_i32()
-    let moved = if to_guest { Memory.file_to_guest(d.fd, pieces, count, at) ?? -1 } else { Memory.guest_to_file(d.fd, pieces, count, at) ?? -1 }
-    if moved == n.to_i64() { DONE } else { FAILED }
+    let good = if to_guest { Images.read(b.disk.image, pieces, sector * 512) } else { Images.write(b.disk.image, pieces, sector * 512) }
+    if good { DONE } else { FAILED }
+}
+
+priv fn Block.flush(b: Block) -> u8 needs { Images } {
+    if !b.disk.keep { return DONE }
+    if !b.lost.load(std.sync.Ordering.SeqCst) && Images.flush(b.disk.image) { return DONE }
+    b.lost.store(true, std.sync.Ordering.SeqCst)
+    FAILED
+}
+
+/// Gives blocks back or writes zeros, for each part of the request.
+priv fn Block.clear(b: Block, mut r: Request, zeros: bool) -> u8 needs { Images, Memory } {
+    let hole = b.disk.image.hole
+    let n = length(r.sent)
+    if hole == 0 { return UNKNOWN }
+    if n == 0 || n % 16 != 0 || n / 16 > (if zeros { 1 } else { MOST_PARTS }) { return FAILED }
+    for _ in 0..n / 16 {
+        let part: [u8; 16] = [0; 16]
+        let _ = take(mut r.sent, mut part)
+        let (sector, sectors, flags) = (number(part, 0, 8), number(part, 8, 4), number(part, 12, 4))
+        // The only flag is for zeros: 1 allows us to give the blocks back.
+        if flags > (if zeros { 1 } else { 0 }) { return UNKNOWN }
+        if sectors > (if zeros { MOST_ZEROES } else { MOST_GIVEN_BACK }).to_u64() || !b.has(sector, sectors) { return FAILED }
+        let good = if zeros { b.write_zeros(sector * 512, sectors * 512, flags == 1) } else { b.give_back(sector * 512, sectors * 512) }
+        if !good { return FAILED }
+    }
+    DONE
+}
+
+/// The whole blocks of the Mac in there, from the first to behind the last. What is around
+/// them can belong to a neighbour.
+priv fn Block.whole(b: Block, at: u64, n: u64) -> (u64, u64) {
+    let hole = b.disk.image.hole
+    let from = (at + hole - 1) / hole * hole
+    (from, std.num.max(from, (at + n) / hole * hole))
+}
+
+priv fn Block.give_back(b: Block, at: u64, n: u64) -> bool needs { Images } {
+    let (from, to) = b.whole(at, n)
+    from == to || Images.punch(b.disk.image, from, to - from)
+}
+
+priv fn Block.write_zeros(b: Block, at: u64, n: u64, may_give_back: bool) -> bool needs { Images } {
+    let (from, to) = b.whole(at, n)
+    if !may_give_back || from == to || !Images.punch(b.disk.image, from, to - from) { return Images.zero(b.disk.image, at, n) }
+    Images.zero(b.disk.image, at, from - at) && Images.zero(b.disk.image, to, at + n - to)
 }
