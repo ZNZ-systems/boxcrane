@@ -690,3 +690,56 @@ test "block: small writes that follow each other through cold pages are read ahe
     // Behind each of the two.
     assert expected.contains(6) && expected.contains(43)
 }
+
+/// Large writes and flushes without a pause, on one queue. Answers how many answers came.
+priv fn hammer(r: Rig, queue: u64, rounds: u64, seed: u64) -> u64 needs { Images, Mac, Memory, Lines, std.sys.Stdio } fails { Broken } {
+    let c = client(r, queue)
+    let x = seed * 7907 + queue + 1
+    let free: Vec<u64> = [s for s in 0..SLOTS]
+    let sent: u64 = 0
+    let got: u64 = 0
+    while got < rounds {
+        while sent < rounds && (try free.pop()).ok() is .Some(slot) {
+            // All large ones share their data. Only the answers count here.
+            if scramble(mut x) % 4 == 0 { c.send(slot, SYNC, 0, 0)? } else { c.send(slot, WRITE, x % 8 * 32, 81_920)? }
+            sent += 1
+        }
+        ring(r, queue)
+        let (slot, _) = c.answer()?
+        got += 1
+        free.push(slot)
+    }
+    got
+}
+
+priv struct Hammer { r: Rig, store: Shared<Mutex<Store>>, queue: u64, seed: u64 }
+
+priv fn hammer_beside(move h: Hammer) -> u64 needs { Mac, Memory, Lines, std.sys.Stdio } {
+    let got = provide { Images.Pretended(h.store.share()) } { hammer(h.r, h.queue, 4000, h.seed) ?? 0 }
+    let Hammer { r, store, queue, seed } = move h
+    Shared.release_mutex(move store)
+    Rig.leave(move r)
+    got
+}
+
+test "block: large writes and flushes without a pause all get their answer" (seed: u64) {
+    let store = some_store(seed % 3 * 5000)
+    let got: Vec<u64> = []
+    provide { Memory, Mac, Lines.Loose, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        rig(no_disk(), store) { r =>
+            let threads: Vec<std.sys.Thread<u64>> = Vec.new_linear<std.sys.Thread<u64>>()
+            for queue in 0..2 {
+                match move std.sys.Thread.spawn(Hammer { r: Rig { v: r.v.share(), b: r.b.share() }, store: store.share(), queue, seed }, { move h => hammer_beside(move h) }) {
+                    .Ok(t) => threads.push_linear(move t),
+                    .Err(e) => {
+                        let std.sys.Thread.SpawnError { arg, error } = move e
+                        got.push(hammer_beside(move arg))
+                    },
+                }
+            }
+            Vec.drain_with(move threads) { move t => got.push(std.sys.Thread.join(move t)) }
+        }
+    }
+    Shared.release_mutex(move store)
+    assert got == [4000u64, 4000]
+}
