@@ -308,14 +308,28 @@ for cpu in /sys/devices/system/cpu/cpu[1-9]*/online; do
 done
 [[ $(</sys/devices/system/cpu/online) == "$(</sys/devices/system/cpu/present)" ]] ||
   echo "boxcrane: Linux could not start all CPUs, only $(</sys/devices/system/cpu/online)." >&2
+# Our own VM says so to the kernel, see engine/host/own.blood. Only there the number that people
+# see falls when Linux uses less memory.
+own_vm=
+[[ " $(</proc/cmdline) " != *" boxcrane.own "* ]] || own_vm=1
+# Free pages that each CPU keeps for itself: 8 MB with 4 CPUs and 4 GB. Linux would allow 60, as
+# it derives that from its reserve for huge pages, which are 32 MB here. The Mac never gets them.
+[[ -z $own_vm ]] || echo 128 >/proc/sys/vm/percpu_pagelist_high_fraction || true
 docker_log=/var/log/boxcrane-docker.log
-docker_holder= docker_pid=
+docker_holder= docker_pid= daemons=
 # Docker's socket is there from the start, but dockerd starts with its first client.
 # engine/guest/docker.blood holds the socket. That is the program in /proc/1/exe.
 start_docker() {
   local when=later i
   local containers=(/var/lib/docker/containers/*/)
   : >"$docker_log"
+  # dockerd, containerd and their helpers share a cgroup, so that trim_docker can tell what they
+  # do. Containers are not in it, theirs are below /docker.
+  if [[ -n $own_vm ]]; then
+    daemons=/sys/fs/cgroup/boxcrane-docker
+    mkdir "$daemons" || daemons=
+  fi
+  local group=${daemons:-/sys/fs/cgroup}/cgroup.procs
   # Containers that restart by themselves need dockerd now. So do Swarm services, and
   # everything that does not clearly say no.
   if [[ -e /var/lib/docker/swarm/docker-state.json ]] || { [[ -e ${containers[0]} ]] &&
@@ -326,7 +340,7 @@ start_docker() {
   [[ $when == later ]] || wait "$network"
   # With these settings dockerd must make the socket itself, or keeps containers elsewhere.
   if ! grep -qsE '"(hosts|group|data-root)"' /etc/docker/daemon.json; then
-    (exec -a docker-socket /proc/1/exe "$when" "$(type -P dockerd)" -H fd://) </dev/null >>"$docker_log" 2>&1 &
+    (echo "$BASHPID" >"$group"; exec -a docker-socket /proc/1/exe "$when" "$(type -P dockerd)" -H fd://) </dev/null >>"$docker_log" 2>&1 &
     docker_holder=$!
     for i in {1..200}; do
       [[ ! -S /run/docker.sock ]] && kill -0 "$docker_holder" || break
@@ -339,7 +353,7 @@ start_docker() {
     [[ -z $docker_holder ]] || kill -KILL "$docker_holder"
     docker_holder= when=now
     wait "$network"
-    dockerd </dev/null >>"$docker_log" 2>&1 &
+    (echo "$BASHPID" >"$group"; exec dockerd) </dev/null >>"$docker_log" 2>&1 &
     docker_pid=$!
     for i in {1..1500}; do
       [[ ! -S /run/docker.sock ]] && kill -0 "$docker_pid" || break
@@ -371,16 +385,55 @@ for i in {1..2500}; do
 done
 exec {never}>&-
 if ! kill -0 "$sshd"; then tail /var/log/boxcrane-ssh.log >&2; exit 1; fi
-# Linux keeps every file it has read. The Mac can have that memory once the workspace
-# has been idle for five minutes, except for the eighth of its RAM used last.
+# Linux keeps every file it has read. The Mac can have that memory once nobody needs it.
+#
+# Docker's own programs are 170 MB of files, of which Linux reads far more than ever runs.
+# This gives them back once Docker has been quiet. No other file is touched. What dockerd and
+# containerd still need comes back in small steps, see engine/guest/docker.blood.
+#
+# All but the `docker` command, 29 MB. Every use of Docker begins with it, and reading it again
+# takes 7 ms. The first command after this is 10 to 14 ms slower as it is.
+trim_docker() {
+  local spent used work=0 processes
+  [[ -n $daemons ]] || return 0
+  read -r _ spent <"$daemons/cpu.stat"
+  used=$((spent - docker_spent)) docker_spent=$spent docker_rest=$((docker_rest + 1))
+  # Work is 200 ms of CPU for dockerd and its helpers since the last look, as for the smallest
+  # build, or a container that is new or gone. That takes 55 ms, but it changes this folder.
+  # Checking the health of a container takes 12 ms. Many do that every 30 s, and it is no work.
+  if ((used >= 200000)) || [[ /var/lib/docker/containers -nt $docker_look ]]; then work=1 docker_used=1; fi
+  : >"$docker_look"
+  # Quiet means that the whole VM is.
+  if (($1 && !work)); then docker_quiet=$((docker_quiet + 1)); else docker_quiet=0; fi
+  # Without dockerd only the program is there that holds its socket. Then nothing is quiet yet, and
+  # the next start of dockerd is work, even if it only starts containers that were there before.
+  mapfile -t processes <"$daemons/cgroup.procs"
+  ((${#processes[@]} > 1)) || docker_quiet=0 docker_used=1
+  # Once after some work, when it has been quiet for 40 s. Not again within five minutes.
+  ((docker_used && docker_quiet >= 4 && docker_rest >= 30)) || return 0
+  /proc/1/exe drop "$daemons" $(type -P dockerd containerd containerd-shim-runc-v2 runc)
+  # Each CPU keeps free pages for itself, and the Mac only hears of those that all share.
+  echo 1 >/proc/sys/vm/compact_memory
+  docker_used=0 docker_rest=0
+}
+# A look every 10 s costs less than starting `sleep` once a minute.
+pause() { read -r -t 10 -u "$never" || (($? > 128)) || sleep 10; }
 trim_cache() {
-  local quiet=0 busy=0 last=0 cached keep user nice system rest
-  while sleep 60; do
+  local never looks=0 quiet=0 last=0 minute=0 busy cached keep user nice system rest
+  local docker_spent=0 docker_used=1 docker_quiet=0 docker_rest=30 docker_look=/run/boxcrane/docker-look
+  : >"$docker_look"
+  set +eu
+  exec {never}<> <(:)
+  while pause; do
     read -r _ user nice system rest </proc/stat
     busy=$((user + nice + system))
     # Idle means less than 5% of one CPU, in ticks of 10 ms.
-    if ((busy - last < 300)); then quiet=$((quiet + 1)); else quiet=0; fi
+    trim_docker $((busy - last < 50))
     last=$busy
+    ((++looks % 6 == 0)) || continue
+    if ((busy - minute < 300)); then quiet=$((quiet + 1)); else quiet=0; fi
+    minute=$busy
+    # Everything else goes after five minutes, except for the eighth of the RAM used last.
     ((quiet >= 5)) || continue
     read -r keep cached < <(awk '/^MemTotal/{t=$2} /^(Active|Inactive)\(file/{c+=$2} END{print int(t/8), c}' /proc/meminfo)
     ((cached > keep + 65536)) || continue

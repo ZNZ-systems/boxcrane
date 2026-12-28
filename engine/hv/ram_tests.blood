@@ -155,6 +155,83 @@ test "ram: macOS gets back what is given back, while the hypervisor still has th
     }
 }
 
+/// The same memory at another address, as the hypervisor has it for the guest.
+priv fn second_view(r: Ram, n: u64) -> u64 needs { Memory } {
+    let view: [u64; 1] = [0]
+    let access: [i32; 1] = [0]
+    let most: [i32; 1] = [0]
+    // VM_FLAGS_ANYWHERE, no copy, VM_INHERIT_DEFAULT.
+    if Memory.remap(Memory.myself(), mut view, n, 0, 1, Memory.myself(), r.at, 0, mut access, mut most, 1) != 0 { return 0 }
+    view[0]
+}
+
+test "ram: after we let go, both sides still have the same memory, and we do not count it" {
+    provide { Memory, Mac } {
+        // Three parts, of which the first stays: Linux and the ramdisk are there.
+        let r = Ram.reserve(BASE, 3 * PART) ?? some_ram()
+        let view = second_view(r, 3 * PART)
+        assert view != 0
+        for i in 0..3 * PART / PAGE { r.store64(BASE + i * PAGE, i + 1)? }
+        let before = footprint()
+        let _ = r.let_go(BASE + PAGE) { => false }
+        // Two parts of 8 MiB have left our page table, and are not in the other one yet.
+        let after = footprint()
+        assert before > after + 15 * 1_048_576 && before < after + 17 * 1_048_576
+        for i in 0..3 * PART / PAGE { assert Memory.load64(view + i * PAGE, ACQUIRE) == i + 1 }
+        // What one side writes now, the other one sees. Also behind addresses that we had before.
+        for i in 0..3 * PART / PAGE { if i % 2 == 0 { Memory.store64(view + i * PAGE, i + 7, RELEASE) } else { r.store64(BASE + i * PAGE, i + 7)? } }
+        for i in 0..3 * PART / PAGE { assert r.load64(BASE + i * PAGE)? == i + 7 && Memory.load64(view + i * PAGE, ACQUIRE) == i + 7 }
+        let _ = Memory.unmap(view, 3 * PART)
+    }
+}
+
+test "ram: letting go stops for work after each part, and still comes to an end" {
+    provide { Memory, Mac } {
+        // Five parts, the first of which stays.
+        let r = Ram.reserve(BASE, 5 * PART) ?? some_ram()
+        for i in 0..5 * PART / PAGE { r.store64(BASE + i * PAGE, i + 1)? }
+        let before = footprint()
+        // Work after the second part, and then all the time.
+        let asked: u64 = 0
+        let rest = r.let_go(BASE + PAGE) { => asked += 1; asked == 2 }
+        assert rest == BASE + 3 * PART && asked == 2
+        assert before > footprint() + 15 * 1_048_576 && before < footprint() + 17 * 1_048_576
+        rest = r.let_go(rest) { => true }
+        assert rest == BASE + 4 * PART
+        rest = r.let_go(rest) { => true }
+        // That was the end, and only then it says so.
+        assert rest == BASE + 5 * PART && before > footprint() + 31 * 1_048_576
+        for i in 0..5 * PART / PAGE { assert r.load64(BASE + i * PAGE)? == i + 1 }
+        // Nothing is left to do.
+        assert r.let_go(rest) { => true } == rest
+    }
+}
+
+test "ram: memory comes back and leaves our page table in any order" {
+    provide { Memory, Stage.Elsewhere } {
+        for order in 0..3 {
+            let r = Ram.reserve(BASE, 2 * PART) ?? some_ram()
+            let view = second_view(r, 2 * PART)
+            assert view != 0
+            for i in 0..64 { Memory.store64(view + i * PAGE, i + 1, RELEASE) }
+            if order != 1 { let _ = r.let_go(BASE) { => false } }
+            // Two pieces of 64 KiB and a half one, in the middle of what is in use.
+            assert r.give_back(r.piece(BASE + 16 * PAGE, 10 * PAGE)?)
+            if order != 0 { let _ = r.let_go(BASE) { => false } }
+            // Nothing that was given back returns, and nothing else is lost.
+            for i in 0..64 { assert r.load64(BASE + i * PAGE)? == if i >= 16 && i < 26 { 0 } else { i + 1 } }
+            // macOS has it, and need not compress it.
+            assert modified(view, 16) == 16 && modified(view + 16 * PAGE, 10) == 0 && modified(view + 26 * PAGE, 38) == 38
+            // And again: the pieces are still apart, so the same ones can be replaced once more.
+            for i in 16..26 { r.store64(BASE + i * PAGE, 5)? }
+            let _ = r.let_go(BASE) { => false }
+            assert r.give_back(r.piece(BASE + 16 * PAGE, 8 * PAGE)?)
+            for i in 16..26 { assert r.load64(BASE + i * PAGE)? == if i < 24 { 0 } else { 5 } }
+            let _ = Memory.unmap(view, 2 * PART)
+        }
+    }
+}
+
 test "ram: its parts are 8 MiB, and never more than 512" {
     for (mib, part) in [(64u64, 8u64), (1024, 8), (4096, 8), (4097, 16), (8192, 16), (12_288, 24), (1_048_576, 2048)] {
         let r = Ram { at: 0, base: BASE, size: mib * 1_048_576 }
