@@ -1182,9 +1182,10 @@ while True:
         m = self.machine
         m("start", "dev", "--cpus", "2", "--memory", "512")
         folder = Path(m("config", "dev").decode().strip()).parent
-        # Keeps the server for commands away, and Linux from ending at once.
+        # Keeps the server for commands away, and Linux from ending at once. It counts from the
+        # line "ready", because that one waits for DHCP, which may have to ask twice.
         self.guest("sudo", "bash", "-c", """cd /usr/bin; cp -p su su.real
-            printf '#!/bin/sh\\ntrap "" TERM; sleep 1.5; exec /usr/bin/su.real "$@"\\n' >su.new; chmod 755 su.new; mv su.new su""")
+            printf '#!/bin/sh\\ntrap "" TERM; until test -e /run/boxcrane/init.pid; do sleep .05; done; sleep 1.5; exec /usr/bin/su.real "$@"\\n' >su.new; chmod 755 su.new; mv su.new su""")
         m("stop", "dev")
         with subprocess.Popen([BOX, "machine", "start", "dev"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as start:
             for _ in range(2000):
