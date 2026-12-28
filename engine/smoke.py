@@ -537,12 +537,15 @@ class Linux(unittest.TestCase):
     def test_full_mac_disk(self):
         """What does not fit on the Mac must not replace the saved disk, and the user is told."""
         write = "echo new >/root/state; dd if=/dev/urandom of=/root/big bs=1M count=200 2>/dev/null; "
+        names = "mkdir /root/d; cd /root/d; seq 1000 | xargs touch; sync; sync; "
         for when, left, script in (
             ("in the middle", 80 << 20, write + "sync"),
             ("in the final sync", 80 << 20, write),
             ("for a moment", 80 << 20, write + "sync; echo full; read x; echo more >/root/more; sync"),
             # Names are in the journal. That it failed is known only until somebody asks.
-            ("for a moment, and only names are lost", 0, "mkdir /root/d; cd /root/d; seq 1000 | xargs touch; sync; sync; echo full; read x"),
+            ("for a moment, and only names are lost", 0, names + "echo full; read x"),
+            ("for a moment, and the kernel log is empty", 0, names + "dmesg -c >/dev/null; echo full; read x"),
+            ("for a moment, and the kernel log is no text", 0, names + "printf '\\377\\n' >/dev/kmsg; echo full; read x"),
         ):
             with self.subTest(when), full_disk("500m", "APFS") as disk:
                 self.env["HOME"] = disk

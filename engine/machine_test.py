@@ -1597,7 +1597,22 @@ except OSError as e: print(e.strerror)"""
                 os.unlink(disk + "/ballast")
                 self.assertEqual(bx("start", "dev")[0], 0)
                 self.assertEqual(self.guest("sh", "-c", "sha256sum -c sum && echo new >new"), b"old: OK\n")
+                with self.subTest("a healthy disk, but the home belongs to root"):
+                    self.guest("sudo", "chown", "root:root", ".")
+                    self.assertEqual(bx("fork", "dev", "healthy"), (0, ""))
+                    self.guest("sudo", "chown", "agent:agent", ".")
                 self.assertEqual(bx("stop", "dev"), (0, ""))
+                with self.subTest("only names are lost, and there is space again"):
+                    self.assertEqual(bx("start", "dev")[0], 0)
+                    fill_up(disk, 0)
+                    self.guest("sh", "-c", "mkdir d; cd d; seq 1000 | xargs touch; sync; sync")
+                    os.unlink(disk + "/ballast")
+                    code, said = bx("fork", "dev", "copy")
+                    self.assertEqual(code, 125)
+                    self.assertIn(lost + ", so a copy would lack what was written last", said)
+                    code, said = bx("stop", "dev")
+                    self.assertEqual(code, 125)
+                    self.assertIn("dev has stopped, but data is lost. " + lost, said)
             finally:
                 self.shutdown()
                 self.env["HOME"] = home
