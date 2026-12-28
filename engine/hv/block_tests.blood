@@ -212,6 +212,28 @@ test "block: reads and writes reach their sector, and nothing beyond the end" {
     }
 }
 
+test "block: without a map a disk works, and nothing of it stays open" {
+    let said: Vec<u8> = []
+    let maps: Vec<bool> = []
+    provide { Memory, Mac, Images.Mac, Lines.Loose, std.sys.Threads.Live, std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("disk")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let path = "${folder.path()}/disk"
+        some_disk(folder.path())?.close()
+        std.sys.Fs.write("$path.short", Vec.filled<u8>(512, 1))?
+        // Three times, as the lock of one that stayed open would refuse the next.
+        for again in ["$path.none", "$path.short", path.clone()] {
+            let image = open_image(path, again)?
+            maps.push(image.map != std.u64.MAX)
+            real_rig(Disk { image, keep: true }) { r =>
+                let c = client(r, 0)
+                for (kind, n) in [(WRITE, 512u64), (SYNC, 0), (READ, 512)] { said.push(c.ask(r, kind, 3, n) ?? 9) }
+            }
+        }
+    }
+    assert said == [DONE, DONE, DONE, DONE, DONE, DONE, DONE, DONE, DONE] && maps == [false, false, true]
+}
+
 priv fn check_giving(r: Rig) needs { Images, Mac, Memory, Lines, std.sys.Stdio } fails { Broken } {
     let c = client(r, 0)
     // Not one whole block of the Mac (8 sectors), so nothing happens.
@@ -275,8 +297,11 @@ priv struct Store {
     /// Only what is pushed out fails, and takes so much longer.
     stuck: bool = false
     push_pause: u64 = 0
-    /// What ended, in this order: the block of a write, or 1000 for a flush.
+    /// What ended, in this order: the block of a write, 1000 for a flush, 2000 for a read.
     order: Vec<u64> = []
+    /// Pushes that ran while a flush did.
+    flushing: bool = false
+    overlaps: u64 = 0
     /// Where it was asked to read ahead.
     expected: Vec<u64> = []
 }
@@ -288,6 +313,7 @@ layer Images.Pretended(move store: Shared<Mutex<Store>>): Images needs { Memory 
     fn read(i: Image, pieces: Vec<Piece>, at: u64) -> bool {
         begin(store)
         let _ = fill(pieces, Vec.filled<u8>(length(pieces), 0x55))
+        store.with_mutex { mut s => s.order.push(2000) }
         finished(store)
     }
 
@@ -305,10 +331,14 @@ layer Images.Pretended(move store: Shared<Mutex<Store>>): Images needs { Memory 
 
     fn flush(i: Image) -> bool {
         // What comes from now on is not safe, whenever this ends.
-        let written = store.with_mutex { mut s => s.now.clone() }
+        let written = store.with_mutex { mut s =>
+            s.flushing = true
+            s.now.clone()
+        }
         begin(store)
         store.with_mutex { mut s =>
             s.order.push(1000)
+            s.flushing = false
             if !s.broken { for k in 0..64 { s.safe[k] = std.num.max(s.safe[k], written[k]) } }
         }
         finished(store)
@@ -317,7 +347,9 @@ layer Images.Pretended(move store: Shared<Mutex<Store>>): Images needs { Memory 
     // Nothing is safe by this: only a flush counts.
     fn push(i: Image, at: u64, n: u64) -> bool {
         begin(store)
+        store.with_mutex { mut s => if s.flushing { s.overlaps += 1 } }
         rest_for(store.with_mutex { mut s => s.push_pause })
+        store.with_mutex { mut s => if s.flushing { s.overlaps += 1 } }
         finished(store) && !store.with_mutex { mut s => s.stuck }
     }
     fn punch(i: Image, at: u64, n: u64) -> bool { begin(store); finished(store) }
@@ -742,8 +774,11 @@ test "block: large writes and flushes without a pause all get their answer" (see
             Vec.drain_with(move threads) { move t => got.push(std.sys.Thread.join(move t)) }
         }
     }
+    let overlaps = store.with_mutex { mut s => s.overlaps }
     Shared.release_mutex(move store)
     assert got == [4000u64, 4000]
+    // When a flush begins its fsync, nobody pushes any more.
+    assert overlaps == 0
 }
 
 test "block: a flush waits for a push that began before it, and fails if that fails" {
@@ -767,4 +802,208 @@ test "block: a flush waits for a push that began before it, and fails if that fa
     }
     Shared.release_mutex(move store)
     assert said == [DONE, FAILED]
+}
+
+/// A disk of 4 GB that only exists in a Store. Nobody may write to it, only count.
+priv fn large_disk() -> Disk { Disk { image: Image { fd: -1, bytes: 4_294_967_296, map: std.u64.MAX, hole: 4096 }, keep: true } }
+
+priv struct Dripping { b: Shared<Block>, stop: Shared<Atomic<bool>> }
+
+/// Small writes all over the disk, for as long as it takes. They never wait for a flush.
+priv fn drip(move d: Dripping) needs { Mac, Memory } {
+    let Dripping { b, stop } = move d
+    let x: u64 = 77
+    Shared.with(b) { b =>
+        loop {
+            let over = Shared.with(stop) { s => is_set(s) }
+            if over { break }
+            let _ = b.backlog.note(scramble(mut x) % 1_000_000 * 4096, 4096)
+        }
+    }
+    Shared.release_with(move b) { move b => b.drop() }
+    Shared.release_atomic(move stop)
+}
+
+test "block: a flush ends although small writes go on" {
+    let store = some_store(50_000)
+    let answer: (u8, u64) = (9, 0)
+    provide { Memory, Mac, Images.Pretended(store.share()), Lines.Loose, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        rig(large_disk(), store) { r =>
+            Shared.with(r.b) { b => for i in 0..4 { let _ = b.backlog.note(i * PORTION, PORTION) } }
+            let c = client(r, 0)
+            answer = ask_beside(r, mut c, SYNC, 0)
+        }
+    }
+    Shared.release_mutex(move store)
+    // It gave up waiting after 10 s if not. 16 MB in pieces of 0.1 ms take a few ms.
+    assert answer.0 == DONE && answer.1 < 48_000_000
+}
+
+/// Asks for one request while small writes go on. Answers the verdict and how long it took.
+priv fn ask_beside(r: Rig, mut c: Client, kind: u32, n: u64) -> (u8, u64) needs { Images, Mac, Memory, Lines, std.sys.Threads, std.sys.Stdio } {
+    let stop: Shared<Atomic<bool>> = Shared.new_atomic(false)
+    let writer = std.sys.Thread.spawn(Dripping { b: r.b.share(), stop: stop.share() }) { move d => drip(move d) }
+    rest_for(5_000_000)
+    let begun = Mac.ticks()
+    let said = c.ask(r, kind, 0, n) ?? 9
+    let took = Mac.ticks() - begun
+    Shared.with(stop) { s => put(s, true) }
+    match move writer {
+        .Ok(t) => std.sys.Thread.join(move t),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            drip(move arg)
+        },
+    }
+    Shared.release_atomic(move stop)
+    (said, took)
+}
+
+test "block: a large write ends although small writes go on" {
+    let store = some_store(50_000)
+    let answer: (u8, u64) = (9, 0)
+    provide { Memory, Mac, Images.Pretended(store.share()), Lines.Loose, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        rig(large_disk(), store) { r =>
+            let c = client(r, 0)
+            // While flushes come, large writes help the SSD if more waits than it takes in a moment.
+            let _ = c.ask(r, SYNC, 0, 0) ?? 9
+            Shared.with(r.b) { b => for i in 0..900 { let _ = b.backlog.note(i * PORTION, PORTION) } }
+            answer = ask_beside(r, mut c, WRITE, 81_920)
+        }
+    }
+    Shared.release_mutex(move store)
+    assert answer.0 == DONE && answer.1 < 48_000_000
+}
+
+test "block: the threads of a disk end soon, whatever still waits for the SSD" {
+    let store = some_store(20_000_000)
+    let ended: u64 = 0
+    provide { Memory, Mac, Images.Pretended(store.share()), Lines.Loose, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        rig(large_disk(), store) { r =>
+            Shared.with(r.b) { b =>
+                for i in 0..400 { let _ = b.backlog.note(i * PORTION, PORTION) }
+                call_pushers(b)
+            }
+            rest_for(10_000_000)
+            ended = Mac.ticks()
+        }
+        ended = Mac.ticks() - ended
+    }
+    Shared.release_mutex(move store)
+    // Six threads need 1.3 s and more for all of it.
+    assert ended < 7_200_000
+}
+
+test "block: large writes that wait for a flush do not hold up a read" {
+    let store = some_store(60_000_000)
+    provide { Memory, Mac, Images.Pretended(store.share()), Lines.Loose, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        rig(no_disk(), store) { r =>
+            try {
+                let c = client(r, 0)
+                c.send(0, SYNC, 0, 0)?
+                ring(r, 0)
+                rest_for(10_000_000)
+                store.with_mutex { mut s => s.pause = 1_000_000 }
+                for slot in 1..7 { c.send(slot, WRITE, 0, 81_920)? }
+                ring(r, 0)
+                rest_for(5_000_000)
+                let other = client(r, 1)
+                other.send(0, READ, 320, 4096)?
+                ring(r, 1)
+                let _ = other.answer()?
+                for _ in 0..7 { let _ = c.answer()? }
+            } catch { Broken { .. } => {} }
+        }
+    }
+    let order = store.with_mutex { mut s => s.order.clone() }
+    Shared.release_mutex(move store)
+    assert order.len() == 8 && order[0] == 2000 && order[1] == 1000
+}
+
+test "block: what waits for a flush when the VM ends is still written" {
+    let store = some_store(60_000_000)
+    provide { Memory, Mac, Images.Pretended(store.share()), Lines.Loose, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        rig(no_disk(), store) { r =>
+            try {
+                let c = client(r, 0)
+                c.send(0, SYNC, 0, 0)?
+                ring(r, 0)
+                rest_for(10_000_000)
+                store.with_mutex { mut s => s.pause = 0 }
+                for slot in 1..8 { c.send(slot, WRITE, slot * 8, 81_920)? }
+                ring(r, 0)
+                rest_for(5_000_000)
+            } catch { Broken { .. } => {} }
+        }
+    }
+    let order = store.with_mutex { mut s => s.order.clone() }
+    Shared.release_mutex(move store)
+    // Several threads write, so in any order.
+    assert order.len() == 8 && order[0] == 1000
+    order.sort()
+    assert order == [1u64, 2, 3, 4, 5, 6, 7, 1000]
+}
+
+test "block: a flush waits for the pushes that it asked for" {
+    let store = some_store(300_000)
+    let good: u64 = 0
+    provide { Memory, Mac, Images.Pretended(store.share()), Lines.Loose, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        rig(large_disk(), store) { r =>
+            let c = client(r, 0)
+            for _ in 0..40 {
+                // 32 MB, for the pushers and the flush together. Each ends when it likes.
+                Shared.with(r.b) { b => for part in 0..8 { let _ = b.backlog.note(part * PORTION, PORTION) } }
+                if (c.ask(r, SYNC, 0, 0) ?? 9) == DONE { good += 1 }
+            }
+        }
+    }
+    let overlaps = store.with_mutex { mut s => s.overlaps }
+    Shared.release_mutex(move store)
+    assert good == 40 && overlaps == 0
+}
+
+test "block: after a flush all large writes get their turn, more than there are threads" {
+    let store = some_store(30_000_000)
+    let got: u64 = 0
+    provide { Memory, Mac, Images.Pretended(store.share()), Lines.Loose, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        rig(no_disk(), store) { r =>
+            try {
+                let (c, other) = (client(r, 0), client(r, 1))
+                c.send(0, SYNC, 0, 0)?
+                ring(r, 0)
+                rest_for(10_000_000)
+                store.with_mutex { mut s => s.pause = 0 }
+                for slot in 1..8 { c.send(slot, WRITE, 0, 81_920)? }
+                for slot in 0..8 { other.send(slot, WRITE, 0, 81_920)? }
+                ring(r, 0)
+                ring(r, 1)
+                for _ in 0..8 {
+                    let _ = c.answer()?
+                    let _ = other.answer()?
+                    got += 2
+                }
+            } catch { Broken { .. } => {} }
+        }
+    }
+    Shared.release_mutex(move store)
+    assert got == 16
+}
+
+test "block: who gets a permit while a flush runs, or after the end, does not push" {
+    let store = some_store(0)
+    let pushed: Vec<bool> = []
+    provide { Memory, Mac, Images.Pretended(store.share()) } {
+        let b = Block.new(no_disk())
+        // It looked before, and is about to begin: under load that happens once in 13,000 flushes.
+        for (still, over) in [(true, false), (false, true), (false, false)] {
+            let _ = b.backlog.note(0, PORTION)
+            put(b.still, still)
+            put(b.over, over)
+            pushed.push(push_with_permit(b))
+        }
+        b.drop()
+    }
+    let calls = store.with_mutex { mut s => s.calls }
+    Shared.release_mutex(move store)
+    assert pushed == [false, false, true] && calls > 0
 }

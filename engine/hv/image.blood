@@ -21,7 +21,8 @@ pub shareable service Images {
     /// All that was written before is safe from the end of this process and of macOS.
     fn flush(i: Image) -> bool;
     /// Writes to the SSD what is only in the memory of the Mac, and waits for that. Only a flush
-    /// may promise anything, but if this fails, what was there can be lost.
+    /// may promise anything: on a full volume msync() still says yes, and only the flush after it
+    /// says no. But if this ever fails, what was there can be lost.
     fn push(i: Image, at: u64, n: u64) -> bool;
     /// Gives the blocks back to the Mac. They read as zeros. Only whole holes.
     fn punch(i: Image, at: u64, n: u64) -> bool;
@@ -32,23 +33,29 @@ pub shareable service Images {
     fn at_hand(i: Image, at: u64, n: u64) -> bool;
 }
 
-pub fn Image.open(path: str) -> Image needs { Mac, Memory } fails { Failed } {
+pub fn Image.open(path: str) -> Image needs { Mac, Memory } fails { Failed } { open_image(path, path)? }
+
+/// The second name is for the map. Tests give one that cannot be opened.
+priv fn open_image(path: str, again: str) -> Image needs { Mac, Memory } fails { Failed } {
     let (fd, size) = open_file(path, true)?
     let bytes = size / 512 * 512
-    // Through a descriptor of its own that cannot write: otherwise macOS takes 50 ms instead of
-    // 0.1 for each clone of the file, and that is what a fork of a workspace waits for. If it
-    // were another file, this would be slower, but nothing would be wrong.
-    let map = std.u64.MAX
-    if bytes > 0 {
-        let (reader, _) = open_file(path, false)?
-        // PROT_READ, MAP_SHARED. Without the map, at_hand() says no, and all goes to threads.
-        map = Memory.map(0, bytes, 1, 1, reader, 0)
-        let _ = Mac.close(reader)
-    }
+    let map = if bytes > 0 { map_file(again, size) } else { std.u64.MAX }
     // _PC_MIN_HOLE_SIZE. Anything but a power of two would be useless here.
     let hole = std.num.max(Mac.limit_of(fd, 27), 0).to_u64()
     if hole < 512 || hole > 1_048_576 || (hole & (hole - 1)) != 0 { hole = 0 }
     Image { fd, bytes, map, hole }
+}
+
+/// Through a descriptor of its own that cannot write: otherwise macOS takes 50 ms instead of 0.1
+/// for each clone of the file, and that is what a fork of a workspace waits for. MAX if that does
+/// not work: then at_hand() says no, all goes to threads, and only a flush writes. Slower, but
+/// right. It is the same with another file, unless that is shorter: every push would fail.
+priv fn map_file(path: str, size: u64) -> u64 needs { Mac, Memory } {
+    let .Ok((reader, found)) = try open_file(path, false) else { return std.u64.MAX }
+    // PROT_READ, MAP_SHARED.
+    let map = if found == size { Memory.map(0, size / 512 * 512, 1, 1, reader, 0) } else { std.u64.MAX }
+    let _ = Mac.close(reader)
+    map
 }
 
 pub fn Image.close(i: Image) needs { Mac, Memory } {
@@ -81,8 +88,10 @@ pub layer Images.Mac: Images needs { Mac, Memory } {
         insist({ => try Memory.guest_to_file(i.fd, pieces, pieces.len().to_i32(), at.to_i64()) }) == length(pieces).to_i64()
     }
 
-    // As Apple's framework does with .fsync: into the SSD, but not out of its cache.
-    fn flush(i: Image) -> bool { insist({ => try { Mac.flush(i.fd)?.to_i64() } }) == 0 }
+    // F_BARRIERFSYNC. After fsync() alone, a block that is new in the file is lost if macOS dies:
+    // its data is on the SSD, but not yet where to find it. In a clone, every block is new when it is
+    // first written. The SSD may still keep all of it in its cache, as with fsync().
+    fn flush(i: Image) -> bool { insist({ => try { Mac.control(i.fd, 85, [0])?.to_i64() } }) == 0 }
 
     // MS_SYNC. There is no other call that writes a part of a file.
     fn push(i: Image, at: u64, n: u64) -> bool { i.map == std.u64.MAX || Mac.save(i.map + at, n, 0x10) == 0 }
