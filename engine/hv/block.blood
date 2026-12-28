@@ -106,9 +106,11 @@ pub struct Block {
     /// How many small requests still have to be looked up first, see is_quick(). To look costs
     /// as much as to read, and all CPUs wait for the same lock of macOS.
     priv doubt: Atomic<u32>
+    /// For each queue, whether a thread has it, or is about to.
+    priv taken: Vec<Atomic<bool>>
 }
 
-pub fn Block.new(disk: Disk) -> Block { Block { disk, jobs: std.sync.Channel.new(0), flushes: std.sync.Channel.new(0), lost: Atomic.new(false), doubt: Atomic.new(DOUBT) } }
+pub fn Block.new(disk: Disk) -> Block { Block { disk, jobs: std.sync.Channel.new(0), flushes: std.sync.Channel.new(0), lost: Atomic.new(false), doubt: Atomic.new(DOUBT), taken: [Atomic.new(false), Atomic.new(false)] } }
 
 /// Its threads finish what was asked for, and end. No CPU may ring any more.
 pub fn Block.stop(b: Block) {
@@ -117,7 +119,7 @@ pub fn Block.stop(b: Block) {
 }
 
 pub fn Block.drop(move b: Block) needs { Mac, Memory } {
-    let Block { disk, jobs, flushes, lost, doubt } = move b
+    let Block { disk, jobs, flushes, lost, doubt, taken } = move b
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move flushes)
     disk.close()
@@ -125,10 +127,17 @@ pub fn Block.drop(move b: Block) needs { Mac, Memory } {
 
 /// A CPU of the guest says that there is something in a queue.
 pub fn Block.ring(b: Block, v: Virtio, queue: u64) needs { Images, Mac, Memory, Lines, std.sys.Stdio } {
-    if !b.serve(v, queue, Mac.ticks() + TIRED) { return }
-    // The guest was not asked to ring again, so nobody else looks until a thread does.
-    let _ = b.jobs.send(Errand { queue, order: .None, request: Request {} })
+    while b.serve(v, queue, Mac.ticks() + TIRED) {
+        // The guest was not asked to ring again, so somebody has to go on. One thread for a
+        // queue is enough, or a hostile guest could keep all of them busy, or have them
+        // called without end. If there is one already, this CPU goes on by itself.
+        if swap(b.taken[queue], true) { continue }
+        let _ = b.jobs.send(Errand { queue, order: .None, request: Request {} })
+        return
+    }
 }
+
+priv fn swap(flag: Atomic<bool>, value: bool) -> bool { flag.swap(value, std.sync.Ordering.SeqCst) }
 
 /// Until the queue is empty, or until then. True if there may be more.
 priv fn Block.serve(b: Block, v: Virtio, queue: u64, until: u64) -> bool needs { Images, Mac, Memory, Lines, std.sys.Stdio } {
@@ -137,6 +146,7 @@ priv fn Block.serve(b: Block, v: Virtio, queue: u64, until: u64) -> bool needs {
     try {
         loop {
             let more = v.queue(queue).with { mut q =>
+                errdefer q.close()
                 let left = ROUND
                 while left > 0 && q.next(mut r)? {
                     left -= 1
@@ -169,7 +179,10 @@ pub fn Block.work(b: Block, v: Virtio, thread: u64) needs { Images, Mac, Memory,
             if job.order is .Some(order) {
                 let written = b.answer(order, mut job.request)
                 finish(v, job, written)
-            } else { let _ = b.serve(v, job.queue, std.u64.MAX) }
+            } else {
+                let _ = b.serve(v, job.queue, std.u64.MAX)
+                let _ = swap(b.taken[job.queue], false)
+            }
         }
         return
     }
@@ -187,16 +200,18 @@ pub fn Block.work(b: Block, v: Virtio, thread: u64) needs { Images, Mac, Memory,
     }
 }
 
-/// Tells the guest. Only then may a reset go on.
+/// Tells the guest. The loan goes back first: Linux may send its next request the moment it
+/// sees the answer, and in a full queue that one needs this loan. All of it under the lock of
+/// the queue. A reset that waits for the loan has closed the queue under the same lock before,
+/// so then nothing here touches the guest any more. One that comes later clears the interrupt.
 priv fn finish(v: Virtio, job: Errand, written: u64) needs { Memory, Lines, std.sys.Stdio } {
     try {
-        let wanted = v.queue(job.queue).with { mut q =>
+        v.queue(job.queue).with { mut q =>
+            v.bring_back(job.queue)
             q.hand_back(job.request, written)?
-            q.publish()?
+            if q.publish()? { v.raise(QUEUES) }
         }
-        if wanted { v.raise(QUEUES) }
     } catch { Broken { why } => v.complain("queue ${job.queue}: $why") }
-    v.bring_back(job.queue)
 }
 
 /// Requests may be cut into pieces anywhere: only their order counts.

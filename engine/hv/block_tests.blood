@@ -69,10 +69,12 @@ priv fn data_of(queue: u64, slot: u64) -> u64 { area(queue) + 0x1_0000 + slot * 
 priv fn set(r: Rig, at: u64, word: u64) -> Event needs { Lines, std.sys.Stdio } { Shared.with(r.v) { v => v.write(at, 4, word) } }
 
 /// As Linux begins: status, features, and where its queues are.
-priv fn start(r: Rig) needs { Lines, std.sys.Stdio } {
+priv fn start(r: Rig) needs { Lines, std.sys.Stdio } { start_with(r, PLACES) }
+
+priv fn start_with(r: Rig, places: u64) needs { Lines, std.sys.Stdio } {
     for (at, word) in [(0x70u64, 0u64), (0x70, 1), (0x70, 3), (0x24, 0), (0x20, 0x3000_1004), (0x24, 1), (0x20, 1), (0x70, 11)] { let _ = set(r, at, word) }
     for q in 0..2 {
-        for (at, word) in [(0x30u64, q), (0x38, PLACES), (0x80, area(q)), (0x90, area(q) + 0x1000), (0xA0, area(q) + 0x2000), (0x44, 1)] { let _ = set(r, at, word) }
+        for (at, word) in [(0x30u64, q), (0x38, places), (0x80, area(q)), (0x90, area(q) + 0x1000), (0xA0, area(q) + 0x2000), (0x44, 1)] { let _ = set(r, at, word) }
     }
     let _ = set(r, 0x70, 15)
 }
@@ -524,4 +526,84 @@ test "block: any request, any bytes in the queues, and resets in the middle" (se
         // Nothing was written behind its end.
         assert size == SECTORS * 512
     }
+}
+
+test "block: a call that a signal interrupts is made again, and no other" {
+    let calls: u64 = 0
+    let again = insist({ =>
+        calls += 1
+        if calls < 3 { .Err(std.os.Errno { code: std.os.EINTR }) } else { .Ok(4096) }
+    })
+    assert again == 4096 && calls == 3
+    let full = insist({ =>
+        calls += 1
+        .Err(std.os.Errno { code: std.os.ENOSPC })
+    })
+    assert full == -1 && calls == 4
+}
+
+/// The thread that raises an interrupt is held up there, as on a Mac whose CPUs are busy.
+layer Lines.Slow: Lines {
+    fn set(spi: u32, up: bool) { if up { rest_for(300_000) } }
+}
+
+const FULL: u64 = 256
+
+/// Request `i` of 256, in a table of its own, so that all of them can be under way at once.
+priv fn lay_out(ram: Ram, i: u64) needs { Memory } fails { Broken } {
+    let at = head_of(0, i)
+    let table = area(0) + 0x8000 + 48 * i
+    ram.write(at, Vec.filled<u8>(16, 0))?
+    for (k, start, size, flags) in [(0u64, at, 16u64, 1u64), (1, data_of(0, 0), 4096, 3), (2, at + 32, 1, 2)] {
+        ram.store64(table + 16 * k, start)?
+        ram.store64(table + 16 * k + 8, size | (flags << 32) | ((k + 1) << 48))?
+    }
+    ram.store64(area(0) + 16 * i, table)?
+    ram.store64(area(0) + 16 * i + 8, 48 | (4 << 32))?
+}
+
+/// Sends a new request the moment it sees an answer. Answers how many answers came before the
+/// device gave up.
+priv fn keep_full(r: Rig, wanted: u64) -> u64 needs { Images, Mac, Memory, Lines, std.sys.Stdio } fails { Broken } {
+    let ram = Shared.with(r.v) { v => v.ram() }
+    let (available, used) = (area(0) + 0x1000, area(0) + 0x2000)
+    for i in 0..FULL {
+        lay_out(ram, i)?
+        ram.store16(available + 4 + 2 * i, i.to_u16())?
+    }
+    let sent: u16 = FULL.to_u16()
+    let seen: u16 = 0
+    ram.store16(available + 2, sent)?
+    ring(r, 0)
+    let end = Mac.ticks() + 240_000_000
+    for n in 0..wanted {
+        while ram.load16(used + 2)? == seen {
+            let status = Shared.with(r.v) { v => v.read(0x70, 4) }
+            if (status & 64) != 0 || Mac.ticks() > end { return n }
+        }
+        let id = ram.load32(used + 4 + 8 * (seen.to_u64() % FULL))?
+        seen = seen.wrapping_add(1)
+        ram.store16(available + 4 + 2 * (sent.to_u64() % FULL), id.to_u16())?
+        sent = sent.wrapping_add(1)
+        ram.store16(available + 2, sent)?
+        // An interrupt for the next answer, please, and this one has been seen.
+        ram.store16(available + 4 + 2 * FULL, seen)?
+        let _ = set(r, 0x64, 3)
+        ring(r, 0)
+    }
+    wanted
+}
+
+test "block: Linux may send the next request as soon as it sees an answer, with a full queue" {
+    let store = some_store(0)
+    let answers: u64 = 0
+    provide { Memory, Mac, Images.Pretended(store.share()), Lines.Slow, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        rig(no_disk(), store) { r =>
+            let _ = set(r, 0x70, 0)
+            start_with(r, FULL)
+            answers = keep_full(r, 5000) ?? 0
+        }
+    }
+    Shared.release_mutex(move store)
+    assert answers == 5000
 }
