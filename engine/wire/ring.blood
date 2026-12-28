@@ -76,6 +76,8 @@ const LOOK: u64 = 1_000_000
 /// next waits. In a conversation with pauses, looking would only cost CPU time.
 const MISSES: u64 = 4
 const NO_LOOKS: u64 = 100
+/// After so many small messages in turn, one there and one back, it counts as a conversation.
+const TALK: u64 = 8
 /// How long a side naps, and what is too long for it, see nap(). A nap takes about twice what was
 /// asked for. The Mac has just the 20 us in which the guest empties the ring: with twice that,
 /// uploads have half the speed. The ring to the Mac holds 115 us of data.
@@ -134,12 +136,19 @@ priv struct Slot {
     looks: bool = true
     misses: u64 = 0
     no_looks: u64 = 0
+    /// The last piece was a small message, see SMALL.
+    small: bool = true
+    /// Whether the last piece came out of the ring, and how many came in turn.
+    answered: bool = false
+    talk: u64 = 0
     steps: u64 = 0
     calm: bool = false
     /// The guest: /proc/loadavg, and how many tasks may run at once for it to count as calm.
     load: i32 = -1
     few: u64 = 0
     spin: u64 = 0
+    /// Only looks in a conversation, and only while Linux has CPUs to spare.
+    shy: bool = false
     quiet: u64 = 0
     tried: u64 = 0
     looked: u64 = 0
@@ -218,10 +227,12 @@ pub fn stay(mut st: Stream) -> bool needs { Sockets } {
 }
 
 /// The guest has the slot at this address, and Linux in this huge page of its memory. `load` is
-/// /proc/loadavg, and `few` the number of tasks with which Linux still has CPUs to spare.
-pub fn lend(mut st: Stream, at: u64, page: u64, spin: u64, load: i32 = -1, few: u64 = 0) -> bool needs { std.Unsafe, Sockets } {
+/// /proc/loadavg, and `few` the number of tasks with which Linux still has CPUs to spare. For `shy`
+/// see Slot.
+pub fn lend(mut st: Stream, at: u64, page: u64, spin: u64, load: i32 = -1, few: u64 = 0, shy: bool = false) -> bool needs { std.Unsafe, Sockets } {
     st.slot.load = load
     st.slot.few = few
+    st.slot.shy = shy
     for i in 0..6 { put(at + i * 128, 0) }
     settle_in(mut st.slot, at)
     st.slot.spin = spin
@@ -335,7 +346,7 @@ priv fn awake(st: Stream) needs { std.Unsafe, Sockets } { put(st.slot.sleeps, 0)
 /// only delay them.
 priv fn nap(mut st: Stream) needs { std.sys.Clock } {
     let w = st.slot.tx
-    if !st.slot.fast || st.slot.spin == 0 || !w.on || st.up_eof_sent || has_room(w, w.seen) { return }
+    if !st.slot.fast || patience_of(st.slot) == 0 || !w.on || st.up_eof_sent || has_room(w, w.seen) { return }
     if st.slot.no_naps > 0 { st.slot.no_naps -= 1; return }
     let before = std.sys.Clock.now()
     std.sys.Clock.sleep(std.time.nanos(if st.slot.mac { NAP_MAC } else { NAP_GUEST }))
@@ -355,6 +366,38 @@ priv fn missed(mut s: Slot) {
     s.misses += 1
     if s.misses == MISSES { s.misses = 0; s.no_looks = NO_LOOKS }
 }
+
+/// A small message went one way.
+priv fn note(mut s: Slot, answered: bool) {
+    s.talk = if s.small && s.answered != answered { s.talk + 1 } else { 0 }
+    s.answered = answered
+}
+
+/// In a conversation, the client speaks next once it has its answer. If the Mac's side looked for
+/// that, it would keep its CPU, and macOS would have to wake another one for the client, which
+/// takes longer than all the rest. So it sleeps at once, and the client takes over the CPU. For the
+/// guest's side see SMALL.
+priv fn clients_turn(s: Slot) -> bool { s.mac && s.answered && s.talk >= TALK }
+
+/// How long this side looks now. If several long streams all looked, they would take the CPUs from
+/// their own servers.
+priv fn patience_of(s: Slot) -> u64 { if s.shy && !(s.small && s.calm) { 0 } else { s.spin } }
+
+/// Whether this side has looked long enough in this wait.
+priv fn must_sleep(mut s: Slot, now: u64) -> bool {
+    if clients_turn(s) {
+        // Nobody looks now, so the client's message is no success of looking. If it counted as one, a
+        // server that is always late would never reach MISSES.
+        s.looks = false
+        return true
+    }
+    if s.looks && now - s.quiet < patience_of(s) { return false }
+    missed(mut s)
+    true
+}
+
+/// Something came and ended a wait. If this side still looked, that was worth it.
+priv fn came(mut s: Slot) { if s.looks { s.misses = 0 } }
 
 @derive(Copy, Eq)
 priv enum Turn { Broken, Again, Look, Sleep }
@@ -376,15 +419,12 @@ priv fn turn(mut st: Stream) -> Turn needs { std.Unsafe, Sockets, std.sys.Clock 
             st.slot.quiet = std.sys.Clock.now()
         }
     }
-    if moved && !st.slot.busy && st.slot.looks { st.slot.misses = 0 }
+    if moved && !st.slot.busy { came(mut st.slot) }
     st.slot.busy = moved
     let now = std.sys.Clock.now()
     let look = now - st.slot.looked >= LOOK
     if moved { st.slot.quiet = now } else {
-        if !st.slot.looks || now - st.slot.quiet >= st.slot.spin {
-            missed(mut st.slot)
-            return .Sleep
-        }
+        if must_sleep(mut st.slot, now) { return .Sleep }
         if now - st.slot.tried >= if st.slot.fast { TRY } else { TRY_SMALL } {
             st.slot.tried = now
             st.slot.dry = false
@@ -468,6 +508,8 @@ priv fn empty_ring(mut st: Stream, mut moved: bool) -> bool needs { std.Unsafe, 
             let u = sent.to_u64()
             advance(mut st.slot.rx, u)
             st.slot.full = u < n
+            st.slot.small = n <= SMALL
+            note(mut st.slot, true)
             moved = true
             // Not before the other side can go on.
             head - st.slot.rx.done > st.slot.rx.size - st.slot.rx.piece || wake(mut st, ROOM)
@@ -503,6 +545,8 @@ priv fn fill_ring(mut st: Stream, mut moved: bool) -> bool needs { std.Unsafe, S
             advance(mut st.slot.tx, u)
             st.slot.dry = u < n
             st.slot.fast = u >= n / 8
+            st.slot.small = u <= SMALL
+            note(mut st.slot, false)
             wake(mut st, DATA)
         },
         .Err(e) => {
