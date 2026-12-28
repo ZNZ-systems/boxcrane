@@ -72,6 +72,10 @@ const TRY: u64 = 5_000
 /// The same after a small message. The answer may be there any moment.
 const TRY_SMALL: u64 = 1_000
 const LOOK: u64 = 1_000_000
+/// After so many waits in a row in which nothing came while a side looked, it sleeps at once in the
+/// next waits. In a conversation with pauses, looking would only cost CPU time.
+const MISSES: u64 = 4
+const NO_LOOKS: u64 = 100
 /// How long a side naps, and what is too long for it, see nap(). A nap takes about twice what was
 /// asked for. The Mac has just the 20 us in which the guest empties the ring: with twice that,
 /// uploads have half the speed. The ring to the Mac holds 115 us of data.
@@ -126,6 +130,10 @@ priv struct Slot {
     fast: bool = false
     busy: bool = false
     no_naps: u64 = 0
+    /// Whether this side may look in the present wait, how often that was in vain, and see NO_LOOKS.
+    looks: bool = true
+    misses: u64 = 0
+    no_looks: u64 = 0
     steps: u64 = 0
     calm: bool = false
     /// The guest: /proc/loadavg, and how many tasks may run at once for it to count as calm.
@@ -335,6 +343,19 @@ priv fn nap(mut st: Stream) needs { std.sys.Clock } {
     if took > if st.slot.mac { LATE_MAC } else { LATE_GUEST } { st.slot.no_naps = NO_NAPS }
 }
 
+priv fn begin_wait(mut s: Slot) {
+    s.looks = s.no_looks == 0
+    if !s.looks { s.no_looks -= 1 }
+}
+
+/// Nothing came while this side looked. A wait can get here more than once, and only counts once.
+priv fn missed(mut s: Slot) {
+    if !s.looks { return }
+    s.looks = false
+    s.misses += 1
+    if s.misses == MISSES { s.misses = 0; s.no_looks = NO_LOOKS }
+}
+
 @derive(Copy, Eq)
 priv enum Turn { Broken, Again, Look, Sleep }
 
@@ -347,12 +368,19 @@ priv fn turn(mut st: Stream) -> Turn needs { std.Unsafe, Sockets, std.sys.Clock 
     }
     if st.slot.tx.on && !st.up_eof_sent && !fill_ring(mut st, mut moved) { return .Broken }
     // The first round without work after one with some.
-    if !moved && st.slot.busy { nap(mut st) }
+    if !moved && st.slot.busy {
+        begin_wait(mut st.slot)
+        if st.slot.looks { nap(mut st) }
+    }
+    if moved && !st.slot.busy && st.slot.looks { st.slot.misses = 0 }
     st.slot.busy = moved
     let now = std.sys.Clock.now()
     let look = now - st.slot.looked >= LOOK
     if moved { st.slot.quiet = now } else {
-        if now - st.slot.quiet >= st.slot.spin { return .Sleep }
+        if !st.slot.looks || now - st.slot.quiet >= st.slot.spin {
+            missed(mut st.slot)
+            return .Sleep
+        }
         if now - st.slot.tried >= if st.slot.fast { TRY } else { TRY_SMALL } {
             st.slot.tried = now
             st.slot.dry = false

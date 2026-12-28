@@ -509,6 +509,14 @@ class Linux(unittest.TestCase):
 
     @unittest.skipIf(int(platform.mac_ver()[0].split(".")[0]) < 27, "macOS 27 lets a program see the memory of its VM")
     def test_publish_through_memory(self):
+        self.streams_through_memory(0)
+
+    @unittest.skipIf(int(platform.mac_ver()[0].split(".")[0]) < 27, "macOS 27 lets a program see the memory of its VM")
+    def test_publish_through_memory_spares_huge_pages(self):
+        # What the user sets aside for a program of their own stays free.
+        self.streams_through_memory(3)
+
+    def streams_through_memory(self, aside):
         # Long streams leave the VM socket for a huge page that Linux lends, see wire/ring.blood.
         # If that fails they stay where they are, only slower, so nothing else would notice.
         with socket.socket() as reserved:
@@ -516,11 +524,15 @@ class Linux(unittest.TestCase):
             port = reserved.getsockname()[1]
         pages = "/sys/kernel/mm/hugepages/hugepages-2048kB/"
         p = self.start("--publish", f"{port}:8000", "--", "sh", "-c",
-                       f"echo 'read what; [ $what = echo ] && exec cat; cat {pages}nr_hugepages {pages}nr_overcommit_hugepages' >/tmp/s; "
+                       f"echo 'read what; [ $what = echo ] && exec cat; cat {pages}nr_hugepages {pages}nr_overcommit_hugepages {pages}free_hugepages' >/tmp/s; "
+                       f"echo {aside} >{pages}nr_hugepages; "
                        "nc -lk -p 8000 -e /bin/sh /tmp/s & "
                        "until grep -q ':1F40 ' /proc/net/tcp*; do sleep .02; done; echo ready; wait",
                        stdout=subprocess.PIPE)
         self.assertEqual(p.stdout.readline(), b"ready\n")
+
+        def state(lent):
+            return b"%d\n0\n%d\n" % (aside + lent, aside)
 
         def lent():
             with socket.create_connection(("127.0.0.1", port), timeout=5) as s, s.makefile("rb") as answer:
@@ -546,14 +558,14 @@ class Linux(unittest.TestCase):
 
         echo(1000, True)
         # Linux must not offer such pages to anybody else, so the limit is back at 0.
-        self.assertEqual(lent(), b"0\n0\n")
+        self.assertEqual(lent(), state(0))
         echo(50_000_003, True)
-        self.assertEqual(lent(), b"1\n0\n")
+        self.assertEqual(lent(), state(1))
         # One stream after another uses the same page.
         echo(20_000_001, False)
         echo(20_000_001, True)
         # Two if the end of one was still under way.
-        self.assertIn(lent(), (b"1\n0\n", b"2\n0\n"))
+        self.assertIn(lent(), (state(1), state(2)))
 
     def test_publish_resilience(self):
         with socket.socket() as reserved:

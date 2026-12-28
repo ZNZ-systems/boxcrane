@@ -4,7 +4,7 @@ namespace engine
 /// Which slots are free, and where this process sees those that the guest has lent before.
 /// All of it is one message in a pipe. Whoever takes it out has it alone until it is back.
 @derive(Copy)
-pub struct Slots { memory: Memory, table: i32, back: i32 }
+pub struct Slots { memory: Memory, table: i32, back: i32, count: u64 }
 
 /// Slots at most, and one for each 256 MB of the VM's memory: a slot keeps its 2 MB for good.
 const SLOTS: u64 = 16
@@ -14,12 +14,12 @@ const TABLE: u64 = 272
 
 /// Without slots, table is -1, and every stream stays on the VM socket.
 pub fn open_slots(memory: Memory, ram: u64) -> Slots needs { Mac } {
-    let none = Slots { memory, table: -1, back: -1 }
     let count = std.num.min(ram / MEMORY_EACH, SLOTS)
+    let none = Slots { memory, table: -1, back: -1, count }
     if !memory.known() || count == 0 { return none }
     let ends: [i32; 2] = [-1, -1]
     if Mac.pipe(mut ends) != 0 { return none }
-    let slots = Slots { memory, table: ends[0], back: ends[1] }
+    let slots = Slots { memory, table: ends[0], back: ends[1], count }
     let t: [u64; 34] = [0; 34]
     t[0] = (1u64 << count) - 1
     put_table(slots, t)
@@ -37,6 +37,8 @@ priv fn put_table(s: Slots, t: [u64; 34]) needs { Mac } { let _ = Mac.write_word
 /// Whether the guest knows slots. 0: not known yet.
 const NEW: u64 = 1
 const OLD: u64 = 2
+/// It hung up once when it heard of them. That can have another reason, such as too little memory.
+const MAYBE_OLD: u64 = 3
 
 /// Whether to offer a slot at the start of a stream. An older guest hangs up when it hears that.
 priv fn offers(s: Slots) -> bool needs { Mac } {
@@ -46,22 +48,35 @@ priv fn offers(s: Slots) -> bool needs { Mac } {
     t[1] != OLD
 }
 
-/// The first answer counts. A guest that has once accepted the offer can still fail for a moment.
 priv fn learn(s: Slots, what: u64) needs { Mac } {
     let t = table_of(s)
-    if t[1] == 0 { t[1] = what }
+    t[1] = learned(t[1], what)
     put_table(s, t)
 }
 
-/// The lowest free slot. So a single stream always gets the first, whose memory is warm.
-priv fn take_free(s: Slots) -> Option<u64> needs { Mac } {
+/// A guest is old after two failures in a row. One that has accepted the offer never is, even if
+/// it fails for a moment.
+priv fn learned(known: u64, what: u64) -> u64 {
+    if known == NEW || known == OLD { known } else if what == OLD && known == 0 { MAYBE_OLD } else { what }
+}
+
+priv fn take_free(s: Slots, long: bool) -> Option<u64> needs { Mac } {
     let t = table_of(s)
-    let slot: Option<u64> = .None
-    for i in 0..SLOTS {
-        if t[0] & (1u64 << i) != 0 { slot = .Some(i); t[0] &= ~(1u64 << i); break }
-    }
+    let slot = pick(t[0], s.count, long)
+    if slot is .Some(i) { t[0] &= ~(1u64 << i) }
     put_table(s, t)
     slot
+}
+
+/// The lowest free slot. So a single stream always gets the first, whose memory is warm.
+///
+/// A stream keeps its slot until it ends, and a conversation can be silent for hours. So those only
+/// get every other slot, at most half of them, and a long stream finds one of the others.
+priv fn pick(free: u64, count: u64, long: bool) -> Option<u64> {
+    for i in 0..count {
+        if free & (1u64 << i) != 0 && (long || (i % 2 == 0 && i + 1 < count)) { return .Some(i) }
+    }
+    .None
 }
 
 /// Only once this process does not touch it any more. The guest sees to its own side: it lends
@@ -73,13 +88,13 @@ priv fn put_free(s: Slots, slot: u64) needs { Mac } {
 }
 
 /// Where this process sees the slot, or 0. A slot never moves, so it is mapped once, and a guest
-/// that names another page later gets nothing.
+/// that names another page later gets nothing. If it cannot be mapped now, a later stream tries again.
 priv fn see_slot(s: Slots, slot: u64, page: u64) -> u64 needs { Mac, objc.BlockRuntime } {
     let t = table_of(s)
     let at = 2 + 2 * slot
     if t[at] == 0 && page > 0 {
-        t[at] = page
         t[at + 1] = guest_memory(s.memory, page * wire.SLOT, wire.SLOT)
+        if t[at + 1] > 0 { t[at] = page }
     }
     put_table(s, t)
     if t[at] == page { t[at + 1] } else { 0 }
@@ -94,8 +109,8 @@ priv fn carry(client: i32, peer: i32, size: u8, stop: i32, slots: Slots) -> bool
     let mine: Option<u64> = .None
     loop {
         let fine = match wire.go_on(mut stream) {
-            .Wants => {
-                if mine is .None { mine = take_free(slots) }
+            .Wants(long) => {
+                if mine is .None { mine = take_free(slots, long) }
                 if mine is .Some(slot) { wire.ask(mut stream, slot) } else { wire.stay(mut stream) }
             },
             .Lent(page) => {

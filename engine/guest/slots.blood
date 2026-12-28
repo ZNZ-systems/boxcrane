@@ -1,12 +1,15 @@
 /// Lends the Mac memory for fast streams, see wire/ring.blood.
 ///
-/// Each slot is a huge page: Linux never moves one, and never reports it to the Mac as free. All
-/// slots are one file in memory that the first process of the VM holds open. So a page stays out
+/// Each slot is a huge page: Linux never reports one in use to the Mac as free, and does not move one
+/// to tidy up its memory. By its source it could if root asks for pages of 1 GB, which did not
+/// happen in tests. The Mac would then go on writing to the old place. All slots are one file in memory that the first process of the VM holds open. So a page stays out
 /// of other hands however a forwarder ends, also while the Mac still writes to it.
 /// A page is taken when a stream first asks for its slot, and then kept.
 namespace guest
 
-const HUGE: str = "/sys/kernel/mm/hugepages/hugepages-2048kB/nr_overcommit_hugepages"
+const LIMIT: str = "/sys/kernel/mm/hugepages/hugepages-2048kB/nr_overcommit_hugepages"
+const ALL: str = "/sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages"
+const FREE: str = "/sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages"
 /// More than the Mac ever asks for.
 const SLOTS: u64 = 16
 
@@ -53,24 +56,35 @@ priv fn give_slot(file: i32, lent: Lent) needs { Linux, Pty } {
 
 /// Linux gives a file huge pages only up to a number that is normally 0. Raise it just for this
 /// moment, or other programs would find such pages that did not look for them before.
+///
+/// If the user has set such pages aside, Linux takes one of those first. Then set one more aside, so
+/// that the user's programs still find as many.
 priv fn map_slot(file: i32, slot: u64) -> u64 needs { Linux, Pty, std.sys.Fs } {
+    if !lock(file, SLOTS, 1, true) { return 0 }
+    let free = pages_in(FREE)
+    let at = map_page(file, slot)
+    if at == 0 {
+        let count = pages_in(LIMIT)
+        set_pages(LIMIT, count + SLOTS)
+        at = map_page(file, slot)
+        set_pages(LIMIT, count)
+    } else if pages_in(FREE) < free { set_pages(ALL, pages_in(ALL) + 1) }
+    let _ = lock(file, SLOTS, 2)
+    at
+}
+
+priv fn map_page(file: i32, slot: u64) -> u64 needs { Linux } {
     // PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE. MAP_FAILED is the highest number.
     let at = Linux.map(0, wire.SLOT, 3, 0x8001, file, (slot * wire.SLOT).to_i64())
-    if at < 0xFFFF_FFFF_FFFF_F000 { return at }
-    if !lock(file, SLOTS, 1, true) { return 0 }
-    let before = (std.sys.Fs.read_text(HUGE) ?? "").trim()
-    let count = std.num.parse_u64(before) ?? 0
-    allow_huge(count + SLOTS)
-    at = Linux.map(0, wire.SLOT, 3, 0x8001, file, (slot * wire.SLOT).to_i64())
-    allow_huge(count)
-    let _ = lock(file, SLOTS, 2)
     if at < 0xFFFF_FFFF_FFFF_F000 { at } else { 0 }
 }
 
+priv fn pages_in(file: str) -> u64 needs { std.sys.Fs } { std.num.parse_u64((std.sys.Fs.read_text(file) ?? "").trim()) ?? 0 }
+
 /// std.sys.write_text() would make a new file and rename it, which /sys does not allow.
-priv fn allow_huge(count: u64) needs { Linux, Pty } {
+priv fn set_pages(file: str, count: u64) needs { Linux, Pty } {
     provide { std.mem.Arena } {
-        let fd = Linux.open(std.ffi.CStr.from_str(HUGE) ?? c"", 1)
+        let fd = Linux.open(std.ffi.CStr.from_str(file) ?? c"", 1)
         if fd < 0 { return }
         let text = "$count"
         let _ = Linux.write(fd, text, text.len())
