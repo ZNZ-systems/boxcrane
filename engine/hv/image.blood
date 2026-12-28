@@ -6,7 +6,7 @@ pub struct Image {
     priv fd: i32
     /// Whole sectors.
     pub bytes: u64
-    /// Where the file is mapped. Only at_hand() uses this, and nobody reads there: a file
+    /// Where the file is mapped. at_hand() and push() use this, and nobody reads there: a file
     /// that becomes shorter would end our process.
     priv map: u64
     /// The smallest hole that its file system can make, or 0 if it makes none.
@@ -20,9 +20,14 @@ pub shareable service Images {
     fn write(i: Image, pieces: Vec<Piece>, at: u64) -> bool;
     /// All that was written before is safe from the end of this process and of macOS.
     fn flush(i: Image) -> bool;
+    /// Writes to the SSD what is only in the memory of the Mac, and waits for that. Only a flush
+    /// may promise anything, but if this fails, what was there can be lost.
+    fn push(i: Image, at: u64, n: u64) -> bool;
     /// Gives the blocks back to the Mac. They read as zeros. Only whole holes.
     fn punch(i: Image, at: u64, n: u64) -> bool;
     fn zero(i: Image, at: u64, n: u64) -> bool;
+    /// Asks macOS to read this into its memory, and does not wait.
+    fn expect(i: Image, at: u64, n: u64);
     /// Whether macOS has all of it in its memory, so that nobody waits for the SSD.
     fn at_hand(i: Image, at: u64, n: u64) -> bool;
 }
@@ -30,8 +35,16 @@ pub shareable service Images {
 pub fn Image.open(path: str) -> Image needs { Mac, Memory } fails { Failed } {
     let (fd, size) = open_file(path, true)?
     let bytes = size / 512 * 512
-    // PROT_READ, MAP_SHARED. Without the map, at_hand() says no, and all goes to threads.
-    let map = if bytes > 0 { Memory.map(0, bytes, 1, 1, fd, 0) } else { std.u64.MAX }
+    // Through a descriptor of its own that cannot write: otherwise macOS takes 50 ms instead of
+    // 0.1 for each clone of the file, and that is what a fork of a workspace waits for. If it
+    // were another file, this would be slower, but nothing would be wrong.
+    let map = std.u64.MAX
+    if bytes > 0 {
+        let (reader, _) = open_file(path, false)?
+        // PROT_READ, MAP_SHARED. Without the map, at_hand() says no, and all goes to threads.
+        map = Memory.map(0, bytes, 1, 1, reader, 0)
+        let _ = Mac.close(reader)
+    }
     // _PC_MIN_HOLE_SIZE. Anything but a power of two would be useless here.
     let hole = std.num.max(Mac.limit_of(fd, 27), 0).to_u64()
     if hole < 512 || hole > 1_048_576 || (hole & (hole - 1)) != 0 { hole = 0 }
@@ -71,6 +84,9 @@ pub layer Images.Mac: Images needs { Mac, Memory } {
     // As Apple's framework does with .fsync: into the SSD, but not out of its cache.
     fn flush(i: Image) -> bool { insist({ => try { Mac.flush(i.fd)?.to_i64() } }) == 0 }
 
+    // MS_SYNC. There is no other call that writes a part of a file.
+    fn push(i: Image, at: u64, n: u64) -> bool { i.map == std.u64.MAX || Mac.save(i.map + at, n, 0x10) == 0 }
+
     fn punch(i: Image, at: u64, n: u64) -> bool {
         // struct fpunchhole: flags, reserved, offset, length.
         let hole: [u64; 3] = [0, at, n]
@@ -87,6 +103,9 @@ pub layer Images.Mac: Images needs { Mac, Memory } {
         }
         true
     }
+
+    // F_RDADVISE with struct radvisory: offset, and the count in the lower half of a word.
+    fn expect(i: Image, at: u64, n: u64) { let _ = Mac.control(i.fd, 44, [at, n]) ?? -1 }
 
     fn at_hand(i: Image, at: u64, n: u64) -> bool {
         // A byte for each page of the Mac.

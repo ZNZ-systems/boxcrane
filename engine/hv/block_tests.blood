@@ -272,6 +272,12 @@ priv struct Store {
     pause: u64 = 0
     broken: bool = false
     calls: u64 = 0
+    /// Only what is pushed out fails.
+    stuck: bool = false
+    /// What ended, in this order: the block of a write, or 1000 for a flush.
+    order: Vec<u64> = []
+    /// Where it was asked to read ahead.
+    expected: Vec<u64> = []
 }
 
 priv fn some_store(pause: u64) -> Shared<Mutex<Store>> { Shared.new_mutex(Store { now: Vec.filled<u64>(64, 0), safe: Vec.filled<u64>(64, 0), pause }) }
@@ -289,7 +295,10 @@ layer Images.Pretended(move store: Shared<Mutex<Store>>): Images needs { Memory 
         let rest = pieces.clone()
         let _ = take(mut rest, mut first)
         begin(store)
-        store.with_mutex { mut s => if !s.broken { s.now[at / 4096] = number(first, 0, 8) } }
+        store.with_mutex { mut s =>
+            s.order.push(at / 4096)
+            if !s.broken { s.now[at / 4096] = number(first, 0, 8) }
+        }
         finished(store)
     }
 
@@ -297,12 +306,21 @@ layer Images.Pretended(move store: Shared<Mutex<Store>>): Images needs { Memory 
         // What comes from now on is not safe, whenever this ends.
         let written = store.with_mutex { mut s => s.now.clone() }
         begin(store)
-        store.with_mutex { mut s => if !s.broken { for k in 0..64 { s.safe[k] = std.num.max(s.safe[k], written[k]) } } }
+        store.with_mutex { mut s =>
+            s.order.push(1000)
+            if !s.broken { for k in 0..64 { s.safe[k] = std.num.max(s.safe[k], written[k]) } }
+        }
         finished(store)
     }
 
+    // Nothing is safe by this: only a flush counts.
+    fn push(i: Image, at: u64, n: u64) -> bool {
+        begin(store)
+        finished(store) && !store.with_mutex { mut s => s.stuck }
+    }
     fn punch(i: Image, at: u64, n: u64) -> bool { begin(store); finished(store) }
     fn zero(i: Image, at: u64, n: u64) -> bool { begin(store); finished(store) }
+    fn expect(i: Image, at: u64, n: u64) { store.with_mutex { mut s => s.expected.push(at / 4096) } }
     fn at_hand(i: Image, at: u64, n: u64) -> bool { false }
 }
 
@@ -606,4 +624,69 @@ test "block: Linux may send the next request as soon as it sees an answer, with 
     }
     Shared.release_mutex(move store)
     assert answers == 5000
+}
+
+/// Lets the backlog of a disk look as if 4 MB had been written.
+priv fn pretend_written(r: Rig) needs { Mac } { Shared.with(r.b) { b => let _ = b.backlog.note(0, PORTION) } }
+
+test "block: after a push that failed no flush succeeds, although fsync finds nothing wrong" {
+    let store = some_store(0)
+    let said: Vec<u8> = []
+    provide { Memory, Mac, Images.Pretended(store.share()), Lines.Loose, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        rig(no_disk(), store) { r =>
+            let c = client(r, 0)
+            for stuck in [false, true, false] {
+                store.with_mutex { mut s => s.stuck = stuck }
+                pretend_written(r)
+                for (kind, n) in [(WRITE, 4096u64), (SYNC, 0)] { said.push(c.ask(r, kind, 0, n) ?? 9) }
+            }
+        }
+    }
+    Shared.release_mutex(move store)
+    assert said == [DONE, DONE, DONE, FAILED, DONE, FAILED]
+}
+
+test "block: a large write that comes after a flush does not hold it up, a small one does not wait" {
+    let store = some_store(30_000_000)
+    provide { Memory, Mac, Images.Pretended(store.share()), Lines.Loose, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        rig(no_disk(), store) { r =>
+            try {
+                let c = client(r, 0)
+                c.send(0, SYNC, 0, 0)?
+                ring(r, 0)
+                rest_for(10_000_000)
+                // 128 KB, and 4 KB to another block.
+                c.send(1, WRITE, 0, 114_688)?
+                c.send(2, WRITE, 320, 4096)?
+                ring(r, 0)
+                for _ in 0..3 { let _ = c.answer()? }
+            } catch { Broken { .. } => {} }
+        }
+    }
+    let order = store.with_mutex { mut s => s.order.clone() }
+    Shared.release_mutex(move store)
+    assert order.len() == 3
+    let at: Vec<u64> = [0, 0, 0]
+    for i in 0..3 {
+        let what: u64 = match order[i] { 1000 => 0, 0 => 1, _ => 2 }
+        at[what] = i
+    }
+    // The flush ends before the large write. The small one begins at once.
+    assert at[0] < at[1] && at[2] < at[1]
+}
+
+test "block: small writes that follow each other through cold pages are read ahead, others are not" {
+    let store = some_store(0)
+    provide { Memory, Mac, Images.Pretended(store.share()), Lines.Loose, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        rig(no_disk(), store) { r =>
+            let c = client(r, 0)
+            // Two that write in turn, at blocks 1, 3, 5 and 40, 42, 44, then one far before both.
+            for block in [1u64, 40, 3, 42, 5, 44, 0] { let _ = c.ask(r, WRITE, block * 8, 4096) ?? 9 }
+        }
+    }
+    let expected = store.with_mutex { mut s => s.expected.clone() }
+    Shared.release_mutex(move store)
+    assert expected.len() >= 4 && !expected.contains(2) && !expected.contains(1)
+    // Behind each of the two.
+    assert expected.contains(6) && expected.contains(43)
 }

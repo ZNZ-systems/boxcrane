@@ -41,10 +41,18 @@ const ROUND: u64 = 64
 const WAITED: u64 = 720
 /// After that, so many have to be in the memory of the Mac before nobody looks any more.
 const DOUBT: u32 = 64
+/// How far to read ahead of small writes. Linux writes its journal in pieces of 4 KB, but the
+/// pages of the Mac have 16, so it first has to read each of them from the SSD. After a start none
+/// is in its memory, and that took half of the time of every commit.
+const AHEAD: u64 = 1_048_576
 /// Threads that read and write. One more flushes. With 4, large writes were slower than with
 /// Apple's framework, and 8 only took more time of the Mac's CPUs.
 const WORKERS: u64 = 6
-pub const DISK_THREADS: u64 = WORKERS + 1
+/// Threads that write to the SSD what is in the memory of the Mac. It needs several at once.
+const PUSHERS: u64 = 6
+pub const DISK_THREADS: u64 = WORKERS + 1 + PUSHERS
+/// A worker with a large write pushes too if the SSD is behind.
+const HANDS: u64 = PUSHERS + WORKERS
 /// In sectors, for one part of a request: 2 GiB, and 16 MiB as we may have to write the zeros.
 const MOST_GIVEN_BACK: u32 = 4_194_304
 const MOST_ZEROES: u32 = 32768
@@ -106,20 +114,40 @@ pub struct Block {
     /// How many small requests still have to be looked up first, see is_quick(). To look costs
     /// as much as to read, and all CPUs wait for the same lock of macOS.
     priv doubt: Atomic<u32>
+    /// Where small writes had to wait for the SSD lately, and which of these places is the next to
+    /// be forgotten. More than one, as a program and the journal take turns.
+    priv misses: Vec<Atomic<u64>>
+    priv oldest: Atomic<u64>
+    priv backlog: Backlog
+    /// Something in here: the pushers have to look.
+    priv bell: std.sync.Channel<()>
+    /// A flush waits, so the pushers do not stop before all is out.
+    priv urgent: Atomic<bool>
+    /// It waits for those that push, so they stop and none may begin.
+    priv still: Atomic<bool>
+    /// Whoever pushes has one of these meanwhile.
+    priv hands: std.sync.Semaphore
+    /// Whoever flushes has this, and large writes wait for it: what comes after a flush must
+    /// not hold it up.
+    priv road: Mutex<()>
     /// For each queue, whether a thread has it, or is about to.
     priv taken: Vec<Atomic<bool>>
 }
 
-pub fn Block.new(disk: Disk) -> Block { Block { disk, jobs: std.sync.Channel.new(0), flushes: std.sync.Channel.new(0), lost: Atomic.new(false), doubt: Atomic.new(DOUBT), taken: [Atomic.new(false), Atomic.new(false)] } }
+pub fn Block.new(disk: Disk) -> Block { Block { disk, jobs: std.sync.Channel.new(0), flushes: std.sync.Channel.new(0), lost: Atomic.new(false), doubt: Atomic.new(DOUBT), taken: [Atomic.new(false), Atomic.new(false)],
+    misses: [Atomic.new(NONE), Atomic.new(NONE), Atomic.new(NONE), Atomic.new(NONE)], oldest: Atomic.new(0), backlog: Backlog.new(disk.image.bytes), bell: std.sync.Channel.new(PUSHERS), urgent: Atomic.new(false), still: Atomic.new(false), hands: std.sync.Semaphore.new(HANDS), road: Mutex.new(()) } }
 
 /// Its threads finish what was asked for, and end. No CPU may ring any more.
 pub fn Block.stop(b: Block) {
     std.sync.Channel.close(b.jobs)
     std.sync.Channel.close(b.flushes)
+    std.sync.Channel.close(b.bell)
 }
 
 pub fn Block.drop(move b: Block) needs { Mac, Memory } {
-    let Block { disk, jobs, flushes, lost, doubt, taken } = move b
+    let Block { disk, jobs, flushes, lost, doubt, taken, misses, oldest, backlog, bell, urgent, still, hands, road } = move b
+    let _ = Mutex.into_inner(move road)
+    std.sync.Channel.release(move bell)
     std.sync.Channel.release(move jobs)
     std.sync.Channel.release(move flushes)
     disk.close()
@@ -136,6 +164,8 @@ pub fn Block.ring(b: Block, v: Virtio, queue: u64) needs { Images, Mac, Memory, 
         return
     }
 }
+
+priv fn set_to(a: Atomic<u64>, value: u64) { a.store(value, std.sync.Ordering.Relaxed) }
 
 priv fn swap(flag: Atomic<bool>, value: bool) -> bool { flag.swap(value, std.sync.Ordering.SeqCst) }
 
@@ -177,8 +207,11 @@ pub fn Block.work(b: Block, v: Virtio, thread: u64) needs { Images, Mac, Memory,
     if thread < WORKERS {
         while (try b.jobs.recv()) is .Ok(job) {
             if job.order is .Some(order) {
+                if order.word == WRITE && length(job.request.sent) > SMALL { b.wait_for_room() }
+                let n = length(job.request.sent)
                 let written = b.answer(order, mut job.request)
                 finish(v, job, written)
+                if order.word == WRITE && n <= TINY && b.has(order.sector, n / 512) { b.look_ahead(order.sector * 512, n) }
             } else {
                 let _ = b.serve(v, job.queue, std.u64.MAX)
                 let _ = swap(b.taken[job.queue], false)
@@ -186,18 +219,40 @@ pub fn Block.work(b: Block, v: Virtio, thread: u64) needs { Images, Mac, Memory,
         }
         return
     }
+    if thread > WORKERS { return b.push_out() }
     while (try b.flushes.recv()) is .Ok(first) {
         // One flush is enough for all that wait when it begins: it covers every write that
         // was answered until then, whatever queue it came from.
         let waiting: Vec<Errand> = []
         waiting.push(move first)
-        while b.flushes.try_recv() is .Ok(next) { waiting.push(move next) }
-        let status = b.flush()
+        b.backlog.flush_comes()
+        let status = b.road.with { mut _ =>
+            if b.disk.keep { b.clear_the_way() }
+            while b.flushes.try_recv() is .Ok(next) { waiting.push(move next) }
+            let status = b.flush()
+            if b.disk.keep { b.go_on() }
+            status
+        }
         for job in waiting {
             if job.order is .Some(order) { let _ = fill([order.verdict], [status]) }
             finish(v, job, 1)
         }
     }
+}
+
+/// After a small write whose page was not in the memory of the Mac. If there was one shortly
+/// before it on the disk, more of them will follow.
+priv fn Block.look_ahead(b: Block, at: u64, n: u64) needs { Images } {
+    for i in 0..b.misses.len() {
+        let last = look(b.misses[i])
+        if last == NONE || at < last || at - last > AHEAD + AHEAD / 4 { continue }
+        set_to(b.misses[i], at + n)
+        let from = at + n
+        if from < b.disk.image.bytes { Images.expect(b.disk.image, from, std.num.min(AHEAD, b.disk.image.bytes - from)) }
+        return
+    }
+    let i = b.oldest.fetch_add(1, std.sync.Ordering.Relaxed) % b.misses.len()
+    set_to(b.misses[i], at + n)
 }
 
 /// Tells the guest. The loan goes back first: Linux may send its next request the moment it
@@ -260,7 +315,7 @@ priv fn Block.is_quick(b: Block, o: Order, r: Request, patient: bool) -> bool ne
 }
 
 /// Does the work. Answers how many bytes were written into the guest.
-priv fn Block.answer(b: Block, o: Order, mut r: Request) -> u64 needs { Images, Memory } {
+priv fn Block.answer(b: Block, o: Order, mut r: Request) -> u64 needs { Images, Mac, Memory } {
     let filled: u64 = 0
     let status = match o.word {
         READ => {
@@ -281,12 +336,78 @@ priv fn Block.answer(b: Block, o: Order, mut r: Request) -> u64 needs { Images, 
 }
 
 /// All or nothing: a part would leave the guest with old data that looks new.
-priv fn Block.move_data(b: Block, pieces: Vec<Piece>, sector: u64, to_guest: bool) -> u8 needs { Images } {
+priv fn Block.move_data(b: Block, pieces: Vec<Piece>, sector: u64, to_guest: bool) -> u8 needs { Images, Mac } {
     let n = length(pieces)
     if n % 512 != 0 || !b.has(sector, n / 512) { return FAILED }
     if n == 0 { return DONE }
     let good = if to_guest { Images.read(b.disk.image, pieces, sector * 512) } else { Images.write(b.disk.image, pieces, sector * 512) }
-    if good { DONE } else { FAILED }
+    if !good { return FAILED }
+    if !to_guest { b.note(sector * 512, n) }
+    DONE
+}
+
+priv fn Block.note(b: Block, at: u64, n: u64) needs { Mac } { if b.disk.keep && b.backlog.note(at, n) { b.call_pushers() } }
+
+priv fn Block.call_pushers(b: Block) { for _ in 0..PUSHERS { let _ = b.bell.try_send(()) } }
+
+/// Pushes one part out. False if there was none. What did not get to the SSD may be gone from
+/// the memory too, and then an fsync() finds nothing wrong. So it counts as a failed flush.
+priv fn Block.push_one(b: Block) -> bool needs { Images, Mac } {
+    match b.backlog.push(b.disk.image, b.still) {
+        .Nothing => return false,
+        .Bad => b.lost.store(true, std.sync.Ordering.SeqCst),
+        .Good => {},
+    }
+    true
+}
+
+/// For each of the PUSHERS, until stop().
+priv fn Block.push_out(b: Block) needs { Images, Mac } {
+    while (try b.bell.recv()) is .Ok(_) {
+        while (b.backlog.is_long() || is_set(b.urgent)) && !is_set(b.still) {
+            let some = b.hands.with_permit(1) { => b.push_one() }
+            if !some { break }
+        }
+    }
+}
+
+/// Before a large write. If the SSD has more to do than it may, help it first. And let a flush
+/// pass.
+priv fn Block.wait_for_room(b: Block) needs { Images, Mac } {
+    if !b.disk.keep { return }
+    while b.backlog.is_too_long() && !is_set(b.still) {
+        let some = b.hands.with_permit(1) { => b.push_one() }
+        if !some { break }
+    }
+    b.road.with { mut _ => {} }
+}
+
+/// Before a flush: gets out what is waiting, with all hands. Then fsync() has little left.
+priv fn Block.clear_the_way(b: Block) needs { Images, Mac } {
+    b.stand_still()
+    if b.backlog.bytes() < WORTH { return }
+    put(b.urgent, true)
+    put(b.still, false)
+    b.call_pushers()
+    loop {
+        let some = b.push_one()
+        if !some { break }
+    }
+    put(b.urgent, false)
+    b.stand_still()
+}
+
+/// Until go_on() nobody pushes. All pushes that began before have ended then. Otherwise one of
+/// them could fail after the flush has said yes.
+priv fn Block.stand_still(b: Block) {
+    put(b.still, true)
+    b.hands.acquire(HANDS)
+    b.hands.release(HANDS)
+}
+
+priv fn Block.go_on(b: Block) needs { Mac } {
+    put(b.still, false)
+    if b.backlog.is_long() { b.call_pushers() }
 }
 
 priv fn Block.flush(b: Block) -> u8 needs { Images } {
@@ -297,7 +418,7 @@ priv fn Block.flush(b: Block) -> u8 needs { Images } {
 }
 
 /// Gives blocks back or writes zeros. All parts are looked at before the first is done.
-priv fn Block.clear(b: Block, mut r: Request, zeros: bool) -> u8 needs { Images, Memory } {
+priv fn Block.clear(b: Block, mut r: Request, zeros: bool) -> u8 needs { Images, Mac, Memory } {
     let n = length(r.sent)
     if b.disk.image.hole == 0 { return UNKNOWN }
     if n == 0 || n % 16 != 0 || n / 16 > (if zeros { 1 } else { MOST_PARTS }) { return FAILED }
@@ -331,8 +452,9 @@ priv fn Block.give_back(b: Block, at: u64, n: u64) -> bool needs { Images } {
     from == to || Images.punch(b.disk.image, from, to - from)
 }
 
-priv fn Block.write_zeros(b: Block, at: u64, n: u64, may_give_back: bool) -> bool needs { Images } {
+priv fn Block.write_zeros(b: Block, at: u64, n: u64, may_give_back: bool) -> bool needs { Images, Mac } {
     let (from, to) = b.whole(at, n)
+    b.note(at, n)
     if !may_give_back || from == to || !Images.punch(b.disk.image, from, to - from) { return Images.zero(b.disk.image, at, n) }
     Images.zero(b.disk.image, at, from - at) && Images.zero(b.disk.image, to, at + n - to)
 }
