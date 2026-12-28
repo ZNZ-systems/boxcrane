@@ -584,3 +584,56 @@ test "net: whatever the guest sends, vmnet reads only its RAM and our headers" (
         assert packets > 100 && waits > 0
     }
 }
+
+// ---- Asking macOS for an interface ----
+
+/// Not an answer: the second question.
+const AGAIN: u64 = 99
+
+priv fn has_come(fd: i32) -> bool needs { hv.vsock.Unix } {
+    // struct pollfd: the descriptor, POLLIN, and what poll() answers.
+    let fds: [u64; 1] = [fd.to_u64() | (1 << 32)]
+    hv.vsock.Unix.poll(mut fds, 1, 0) > 0
+}
+
+test "net: the first interface that answers is ours, and nobody leaves while macOS still makes one" {
+    provide { hv.Memory, Vmnet, hv.vsock.Unix, objc.BlockSys, objc.DarwinBlockRuntime } {
+        // What happens one after the other: which interface, and what macOS says. Then which one is
+        // ours, or 9, what the user is told, and with which step nothing is being made any more.
+        let cases: Vec<(Vec<(u64, u64)>, u64, str, u64)> = [
+            ([(0, SUCCESS)], 0, "", 0),
+            // The network was just being shut down: the first question never gets an answer.
+            ([(1, AGAIN), (1, SUCCESS)], 1, "", 1),
+            // The Mac is only slow.
+            ([(1, AGAIN), (0, SUCCESS), (1, SUCCESS)], 0, "", 2),
+            ([(1, AGAIN), (0, SUCCESS), (1, FAILURE)], 0, "", 2),
+            ([(1, AGAIN), (0, FAILURE), (1, SUCCESS)], 1, "", 2),
+            ([(0, FAILURE)], 9, "status 1001", 0),
+            ([(1, AGAIN), (1, SILENCE)], 9, "no answer", 1),
+            // Too late: the user has heard that there is none.
+            ([(1, AGAIN), (1, SILENCE), (0, SUCCESS)], 9, "no answer", 1),
+        ]
+        for (steps, ours, told, done) in cases {
+            let .Some(c) = lay_cable() else { assert false; return }
+            let tell: [i32; 2] = [-1, -1]
+            let settled: [i32; 2] = [-1, -1]
+            assert hv.vsock.Unix.pair(1, 1, 0, mut tell) == 0 && hv.vsock.Unix.pair(1, 1, 0, mut settled) == 0
+            hv.Memory.store64(c.board + ASKED, 1, 3)
+            for i in 0..ASKS { hv.Memory.store64(c.board + PORTS + 8 * i, 100 + i, 3) }
+            for n in 0..steps.len() {
+                let (i, status) = steps[n]
+                if status == AGAIN { hv.Memory.store64(c.board + ASKED, i + 1, 3) } else { hears(c, i, status, 1500 + i, tell[1], settled[1]) }
+                assert has_come(settled[0]) == (n >= done)
+            }
+            assert hv.Memory.load64(c.board + ANSWER, 2) != 0 && c.works() == (ours < 9)
+            if ours < 9 { assert port_of(c).raw == 100 + ours && hv.Memory.load64(c.board + LONGEST_FRAME, 2) == 1500 + ours }
+            assert has_come(tell[0]) == !told.is_empty()
+            if !told.is_empty() {
+                let words: [u8; 32] = [0; 32]
+                let n = hv.vsock.Unix.read(tell[0], mut words, 32)?
+                assert std.text.from_utf8_lossy(words[0..n.to_u64()]) == told
+            }
+            for fd in [tell[0], tell[1], settled[0], settled[1]] { let _ = hv.vsock.Unix.close(fd) }
+        }
+    }
+}
