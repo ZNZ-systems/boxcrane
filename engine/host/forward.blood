@@ -35,10 +35,10 @@ const DESCRIPTORS: u64 = 4096
 
 /// Ends of pipes that hold one byte for each free line, for each command that may still
 /// come and for each place in the pool of idle guest connections, and the descriptors of
-/// those. The last one has a byte for each command whose client has left while it still
-/// holds its place. All forwards and commands share them.
+/// those. `left` has a byte for each command whose client has left while it still holds its
+/// place, and `asked` has one once the workspace shall stop. All forwards and commands share them.
 @derive(Copy)
-priv struct Shared { free: i32, back: i32, calls: i32, done: i32, news: i32, idle_r: i32, idle_w: i32, cap_r: i32, cap_w: i32, left: i32, leaving: i32, slots: Slots }
+priv struct Shared { free: i32, back: i32, calls: i32, done: i32, news: i32, idle_r: i32, idle_w: i32, cap_r: i32, cap_w: i32, left: i32, leaving: i32, asked: i32, ask: i32, slots: Slots }
 
 /// The folder of a machine is private to its user. Its path can be too long for a
 /// socket address, so both sides go there and use the bare name.
@@ -66,13 +66,14 @@ pub fn serve_forwards(vm: Obj, queue: Obj, dir: str, slots: Slots) needs { std.U
     let idle: [i32; 2] = [0, 0]
     let cap: [i32; 2] = [0, 0]
     let leaving: [i32; 2] = [0, 0]
-    if Mac.pipe(mut seats) != 0 || Mac.pipe(mut lines) != 0 || Mac.pipe(mut calls) != 0 || Mac.pipe(mut news) != 0 || Mac.pipe(mut idle) != 0 || Mac.pipe(mut cap) != 0 || Mac.pipe(mut leaving) != 0 { return }
+    let asked: [i32; 2] = [0, 0]
+    if Mac.pipe(mut seats) != 0 || Mac.pipe(mut lines) != 0 || Mac.pipe(mut calls) != 0 || Mac.pipe(mut news) != 0 || Mac.pipe(mut idle) != 0 || Mac.pipe(mut cap) != 0 || Mac.pipe(mut leaving) != 0 || Mac.pipe(mut asked) != 0 { return }
     for fd in [seats[0], lines[0], calls[0], news[1], idle[0], idle[1], cap[0], cap[1], leaving[0], leaving[1]] { if !set_nonblock(fd) { return } }
     for _ in 0..FORWARDS { let _ = Mac.write(seats[1], [0], 1) }
     for _ in 0..LINES { let _ = Mac.write(lines[1], [0], 1) }
     for _ in 0..CALLS { let _ = Mac.write(calls[1], [0], 1) }
     for _ in 0..POOL_LIMIT { let _ = Mac.write(cap[1], [0], 1) }
-    let shared = Shared { free: lines[0], back: lines[1], calls: calls[0], done: calls[1], news: news[1], idle_r: idle[0], idle_w: idle[1], cap_r: cap[0], cap_w: cap[1], left: leaving[0], leaving: leaving[1], slots }
+    let shared = Shared { free: lines[0], back: lines[1], calls: calls[0], done: calls[1], news: news[1], idle_r: idle[0], idle_w: idle[1], cap_r: cap[0], cap_w: cap[1], left: leaving[0], leaving: leaving[1], asked: asked[0], ask: asked[1], slots }
     let addr = door(dir)
     let _ = Mac.unlink(c"forward.sock")
     let listener = Mac.socket(1, 1, 0)
@@ -152,12 +153,16 @@ priv fn admit(vm: Obj, queue: Obj, caller: i32, qos: Obj, free: i32, back: i32, 
     let ports: [u8; 4] = [0, 0, 0, 0]
     if Mac.read(caller, mut ports, 4) != 4 { return }
     if (ports[0] | ports[1] | ports[2] | ports[3]) == 0 {
-        if !command(vm, queue, caller, shared) { let _ = Mac.write(caller, [USE_SSH], 1) }
+        // Linux can also have refused it because the stop has begun only just now.
+        if !over(shared.asked) && command(vm, queue, caller, shared) { return }
+        let _ = Mac.write(caller, [if over(shared.asked) { wire.STOPPING } else { USE_SSH }], 1)
         return
     }
     if (ports[0] | ports[1] | ports[3]) == 0 && ports[2] == 1 {
         let peer = open_peer(vm, queue)
-        let _ = Mac.write(caller, [greet(peer, wire.STOP)], 1)
+        let said = greet(peer, wire.STOP)
+        if said == wire.STOP { let _ = Mac.write(shared.ask, [0], 1) }
+        let _ = Mac.write(caller, [said], 1)
         if peer >= 0 { let _ = Mac.close(peer) }
         return
     }
