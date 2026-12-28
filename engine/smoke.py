@@ -188,11 +188,11 @@ class Linux(unittest.TestCase):
                        check=True, capture_output=True)
         falls_back(unsigned, "no permission to run VMs")
 
-        # A kernel without the driver for our console says nothing there, and works with Apple's.
+        # A kernel that knows our console by another name says nothing there, and works with Apple's.
         silent = self.program("silent")
         kernel = (silent / "kernel").read_bytes()
-        self.assertEqual(kernel.count(b"arm,pl011\0"), 1)
-        (silent / "kernel").write_bytes(kernel.replace(b"arm,pl011\0", b"arm,nothg\0"))
+        self.assertIn(b"ttyAMA\0", kernel)
+        (silent / "kernel").write_bytes(kernel.replace(b"ttyAMA\0", b"ttyXYZ\0"))
         falls_back(silent, "timed out waiting for boot")
 
         # A named disk is the same one, and gets what the command writes, once.
