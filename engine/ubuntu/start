@@ -349,9 +349,9 @@ kill -KILL "$commands" 2>/dev/null || true
 # for all of it, and put half a file in place.
 others() {
   local file pid line up i
-  local -a part last=()
+  local -a part
   local -A parent=() holds=() terminal=()
-  found=() new=() windows=() busy=
+  found=() last=() new=() shells=() busy=
   for file in /proc/[1-9]*/stat; do
     pid=${file//[!0-9]/} line=
     # PID (NAME) STATE PARENT ... The name can hold anything.
@@ -379,31 +379,59 @@ others() {
     # sshd is not told. It would end, and with it the input of its commands.
     [[ ${holds[$pid]-} != sshd && -z ${told[$pid]-} ]] || continue
     told[$pid]=1 new+=("$pid")
-    [[ ${terminal[$pid]} == 0 ]] || windows+=("$pid")
+    [[ ${terminal[$pid]} == 0 ]] || ! is_deaf "$pid" || shells+=("$pid")
   done
-  found+=("${last[@]}")
-  ((${#found[@]}))
+  ((${#found[@]} + ${#last[@]}))
 }
+# Whether a process ignores SIGTERM. Then it has bit 14 in the list of the signals it ignores.
+is_deaf() {
+  local line=
+  { read -r -d '' line <"/proc/$1/status"; } 2>/dev/null || true
+  [[ $line =~ SigIgn:[[:space:]]*([0-9a-f]+) ]] && ((0x${BASH_REMATCH[1]} >> 14 & 1))
+}
+# For a list that may be empty, and processes that may have ended.
+signal() { (($# < 2)) || kill -"$@" 2>/dev/null || true; }
 # Each gets SIGTERM once, also one that begins only now, and then time to finish writing. A
-# shell in a terminal ignores that and wants SIGHUP. What only holds the input of commands is
-# not waited for: ours ignore SIGTERM, and sshd was not told.
+# shell in a terminal ignores that and wants SIGHUP. Others with a terminal may handle only
+# SIGTERM, and SIGHUP would cut them off. What only holds the input of commands is not waited
+# for: ours ignore SIGTERM, and sshd was not told.
 declare -A told=()
-for i in {0..30}; do
+end=
+while :; do
+  # The last word is the number of the newest process.
+  read -r _ _ _ _ newest </proc/loadavg || true
   others && [[ -n $busy ]] || break
-  [[ -z ${new[*]} ]] || kill -TERM "${new[@]}" 2>/dev/null || true
-  [[ -z ${windows[*]} ]] || kill -HUP "${windows[@]}" 2>/dev/null || true
+  # One limit for all of them together, in hundredths of a second: 0.45 s from the first signal.
+  # A look can take longer than that if Linux is very busy.
+  read -r now _ </proc/uptime
+  now=$((10#${now/./}))
+  [[ -z $end ]] || ((now < end)) || break
+  signal TERM "${new[@]}"
+  signal HUP "${shells[@]}"
   # Most have ended by the time of the next look.
-  ((i == 0)) || sleep .01
+  if [[ -z $end ]]; then end=$((now + 45)); else sleep .01; fi
 done
-# In this order, before the loop below ends all that agent has at once. That would leave a
-# command below sudo running without the process that holds its input.
-kill -KILL "${found[@]}" 2>/dev/null || true
+# If sudo ends before the command below it, sshd closes the input of that command. So what holds
+# the input is paused first. It also passes on last words and exit codes, so not earlier. Until
+# now sshd could still start a command. If nothing has begun since the last look, that one holds.
+signal STOP "${last[@]}"
+read -r _ _ _ _ latest </proc/loadavg || true
+[[ $latest == "$newest" ]] || others || true
+# Commands first, until none is left. The loop below ends all that agent has at once. A command
+# below sudo would survive that without the process that holds its input.
+for _ in {1..10}; do
+  [[ -n $busy ]] || break
+  signal STOP "${last[@]}"
+  signal KILL "${found[@]}"
+  others || true
+done
+signal KILL "${found[@]}" "${last[@]}"
 for _ in {1..100}; do
   # All that agent has, in one step: a program that starts itself again and again can get
   # away between a look and a kill.
   setpriv --reuid=agent --regid=agent --clear-groups /usr/bin/kill -KILL -1 2>/dev/null || true
   others || break
-  kill -KILL "${found[@]}" 2>/dev/null || true
+  signal KILL "${found[@]}" "${last[@]}"
   sleep .01
 done
 # Linux keeps a swap file open for writing. The first line of the list is its head.
