@@ -47,7 +47,7 @@ pub fn listen_early(port: u16) -> i32 needs { Mac, std.sys.Stdio } fails { Failu
 
 /// `size` is PLAIN or WIDE. SSH never fills a WIDE window. It would only make the relay
 /// pass on smaller pieces, which cost a quarter more CPU time for uploads.
-pub fn publish(vm: Obj, queue: Obj, listener: i32, size: u8, slots: Slots) needs { std.Unsafe, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } fails { Failure } {
+pub fn publish(vm: Vm, listener: i32, size: u8, slots: Slots) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } fails { Failure } {
     let places: [i32; 2] = [0, 0]
     let idle: [i32; 2] = [0, 0]
     let pool_cap: [i32; 2] = [0, 0]
@@ -73,7 +73,7 @@ pub fn publish(vm: Obj, queue: Obj, listener: i32, size: u8, slots: Slots) needs
     let idle_w = idle[1]
     let cap_r = pool_cap[0]
     let cap_w = pool_cap[1]
-    let work = Mac.once() { accept_clients(vm, queue, listener, qos, size, slots, slots_r, slots_w, idle_r, idle_w, cap_r, cap_w) }
+    let work = Mac.once() { accept_clients(vm, listener, qos, size, slots, slots_r, slots_w, idle_r, idle_w, cap_r, cap_w) }
     Mac.submit(acceptor, work)
     objc.once_block_release(move work)
 }
@@ -119,13 +119,13 @@ priv fn return_peer(peer: i32, idle_w: i32, cap_r: i32, cap_w: i32) needs { Mac 
 /// While the Mac or Linux is very busy, a call is refused now and then, a few in a row, also when
 /// hardly any others wait. It is not known why. The client would lose its connection for that, so
 /// call again, for 1.4 s in total.
-priv fn open_peer(vm: Obj, queue: Obj) -> i32 needs { Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock } {
+priv fn open_peer(vm: Vm) -> i32 needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock } {
     let pauses: [i32; 6] = [0, 5, 20, 80, 300, 1000]
     for pause in pauses {
         let none: [u64; 1] = [0]
         if pause > 0 { let _ = Mac.poll(mut none, 0, pause) }
         let before = std.sys.Clock.now()
-        let peer = connect_port(vm, queue, wire.FORWARD) ?? -1
+        let peer = connect_port(vm, wire.FORWARD) ?? -1
         if peer >= 0 {
             if Mac.option(peer, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4) == 0 { return peer }
             let _ = Mac.close(peer)
@@ -137,9 +137,9 @@ priv fn open_peer(vm: Obj, queue: Obj) -> i32 needs { Mac, objc.BlockRuntime, st
 }
 
 priv fn accept_clients(
-    vm: Obj, queue: Obj, listener: i32, qos: Obj, size: u8, slots: Slots,
+    vm: Vm, listener: i32, qos: Obj, size: u8, slots: Slots,
     slots_r: i32, slots_w: i32, idle_r: i32, idle_w: i32, cap_r: i32, cap_w: i32,
-) needs { std.Unsafe, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
     loop {
         if !take_slot(slots_r) { break }
         let client: i32 = -1
@@ -156,7 +156,7 @@ priv fn accept_clients(
         }
         let cached = pop_peer(idle_r, cap_w)
         let worker = Mac.queue(c"boxcrane.forward", .Some(qos))
-        let work = Mac.once() { serve_client(vm, queue, client, cached, size, slots, idle_w, cap_r, cap_w, slots_w, 0, -1) }
+        let work = Mac.once() { serve_client(vm, client, cached, size, slots, idle_w, cap_r, cap_w, slots_w, 0, -1) }
         Mac.submit(worker, work)
         objc.once_block_release(move work)
         Mac.release(worker)
@@ -164,9 +164,9 @@ priv fn accept_clients(
 }
 
 priv fn serve_client(
-    vm: Obj, queue: Obj, client: i32, initial_peer: i32, wanted: u8, slots: Slots,
+    vm: Vm, client: i32, initial_peer: i32, wanted: u8, slots: Slots,
     idle_w: i32, cap_r: i32, cap_w: i32, slots_w: i32, port: u16, stop: i32,
-) needs { std.Unsafe, Mac, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
     defer {
         let tok: [u8; 1] = [0]
         let _ = Mac.write(slots_w, tok, 1)
@@ -186,20 +186,20 @@ priv fn serve_client(
     let peer = initial_peer
     let from_pool = peer >= 0
     if peer < 0 {
-        peer = open_peer(vm, queue)
+        peer = open_peer(vm)
         if peer < 0 { let _ = Mac.close(client); return }
     }
     let size = if wanted != wire.PLAIN && offers(slots) { wanted | wire.RINGS } else { wanted }
     let said = greet(peer, size, port, stop)
     if said == 0 && from_pool && !over(stop) {
         let _ = Mac.close(peer)
-        peer = open_peer(vm, queue)
+        peer = open_peer(vm)
         said = greet(peer, size, port, stop)
     }
     if said == 0 && peer >= 0 && size != wanted && !over(stop) {
         // The guest's program may be older than slots. Then the next streams need not try.
         let _ = Mac.close(peer)
-        peer = open_peer(vm, queue)
+        peer = open_peer(vm)
         size = wanted
         said = greet(peer, size, port, stop)
         if said == size { learn(slots, OLD) }
@@ -207,7 +207,7 @@ priv fn serve_client(
     if said == 0 && peer >= 0 && size == wire.WIDE {
         // The guest's program is older than WIDE.
         let _ = Mac.close(peer)
-        peer = open_peer(vm, queue)
+        peer = open_peer(vm)
         size = wire.PLAIN
         said = greet(peer, size)
     }

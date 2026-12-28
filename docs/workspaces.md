@@ -63,11 +63,13 @@ Use a MacBook on battery to drive heavy Linux workspaces on an always-on Apple s
 ```sh
 bx remote add mini user@mac-mini.ts.net
 bx remote default mini
-bx start dev --cpus 12 --memory 16384 --docker
+bx start dev --cpus 8 --memory 16384 --docker
 bx import dev .
 bx run dev -- npm test
 bx forward dev 8080:3000
 ```
+
+Leave about a third of the CPUs to macOS. On a 12-core Mac that was also busy itself, builds in a VM with 12 or 10 CPUs sometimes stood still for seconds. With 8 they did not.
 
 Override per command with `bx --host local ...` or `BX_HOST=mini`.
 

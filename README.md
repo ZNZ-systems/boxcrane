@@ -121,7 +121,7 @@ Drive a remote Apple silicon Mac over SSH or Tailscale from your MacBook:
 ```sh
 bx remote add mini user@mac-mini.ts.net
 bx remote default mini
-bx start dev --cpus 12 --memory 16384 --docker
+bx start dev --cpus 8 --memory 16384 --docker
 bx import dev . && bx run dev -- npm test
 ```
 
@@ -135,10 +135,10 @@ You can also boot disposable Alpine VMs in ~180 ms with `boxcrane vm` (see [engi
 
 ## Written 100% in Blood
 
-Everything in this repository — the CLI, native VM backend, Virtualization.framework host (`boxcrane-vm`), arm64 Linux PID 1 (`ramdisk`), wire/vsock relay, live TUI, the Yard, Compose runner, MCP server, and static site builder — is written in [Blood](https://github.com/anomalyco/blood).
+Everything in this repository — the CLI, native VM backend, the host for Apple's Hypervisor.framework and Virtualization.framework (`boxcrane-vm`), arm64 Linux PID 1 (`ramdisk`), wire/vsock relay, live TUI, the Yard, Compose runner, MCP server, and static site builder — is written in [Blood](https://github.com/anomalyco/blood).
 
 On an Apple M6:
-- **4.3 MB** CLI (`798 KB` signed VM host, `402 KB` Linux PID 1 ramdisk) and **0** background daemons when stopped.
+- **4.3 MB** CLI (`1.2 MB` signed VM host, `402 KB` Linux PID 1 ramdisk) and **0** background daemons when stopped.
 - **11.8 ms** `boxcrane ps --json` (zero external binaries), **7.1 ms** `bx exec`, **827 MB/s** vsock port-forward relay, and **0.29 ms** stderr wake.
 - **Automatic APFS TRIM** on VM exit (100% of deleted guest disk blocks reclaimed to macOS) and **396 ms** guest panic/reboot detection.
 - **3.4 MB** MCP server RSS at **855k JSON-RPC pings/sec**, with **0.11 ms** non-blocking quick-lane responses while slow probes run.

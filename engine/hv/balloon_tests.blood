@@ -1,0 +1,172 @@
+namespace hv
+
+/// A step of the hypervisor, and how many reports the guest had an answer to at that moment.
+@derive(Copy, Eq, Show)
+struct Step { set: bool, at: u64, n: u64, answered: u16 }
+
+/// Writes down what happens to the RAM of the guest, and refuses to map a block at `refuse`.
+layer Stage.Watched(ram: Ram, refuse: u64, move steps: Shared<Mutex<Vec<Step>>>): Stage needs { Memory } {
+    fn set(host: u64, at: u64, n: u64) -> bool {
+        let right = (ram.host(at, n) ?? 0) == host
+        note(steps, Step { set: true, at: if right { at } else { 0 }, n, answered: ram.load16(USED + 2) ?? 999 })
+        at != refuse
+    }
+    fn clear(at: u64, n: u64) { note(steps, Step { set: false, at, n, answered: ram.load16(USED + 2) ?? 999 }) }
+}
+
+priv fn note(steps: Shared<Mutex<Vec<Step>>>, s: Step) { Shared.with_mutex(steps) { mut v => v.push(s) } }
+
+const PAGES: u64 = 40
+
+/// Every page is full of its own number, from 1.
+priv fn paint(r: Ram) needs { Memory } {
+    for i in 0..PAGES {
+        let page = Vec.filled<u8>(PAGE, (i + 1).to_u8())
+        r.write(DATA + i * PAGE, page) ?? ()
+    }
+}
+
+/// 0 for a page that is empty now, 1 for one that kept every byte, 2 for anything else.
+priv fn states(r: Ram) -> Vec<u8> needs { Memory } {
+    let out: Vec<u8> = []
+    for i in 0..PAGES {
+        let page = Vec.filled<u8>(PAGE, 9)
+        r.read(DATA + i * PAGE, mut page.items.slice_mut(0, PAGE)) ?? ()
+        let empty: u64 = 0
+        let kept: u64 = 0
+        for b in page {
+            if b == 0 { empty += 1 }
+            if b.to_u64() == i + 1 { kept += 1 }
+        }
+        out.push(if empty == PAGE { 0 } else if kept == PAGE { 1 } else { 2 })
+    }
+    out
+}
+
+/// What the pages must be if exactly these are given back: from, how many.
+priv fn without(gone: [(u64, u64)]) -> Vec<u8> {
+    let out = Vec.filled<u8>(PAGES, 1)
+    for (from, n) in gone { for i in from..from + n { out[i] = 0 } }
+    out
+}
+
+struct Seen { pages: Vec<u8>, steps: Vec<Step>, answered: u16, whole: bool, status: u64 }
+
+/// One request with these blocks (address, length, flags) in a queue of the balloon.
+priv fn report(queue: u64, blocks: [(u64, u64, u64)], refuse: u64 = 0) -> Seen needs { Memory } {
+    let d = driver(32)
+    let steps: Shared<Mutex<Vec<Step>>> = Shared.new_mutex([])
+    let v = Virtio.new(d.ram, balloon(), 7)
+    v.queue(queue).with { mut q => q = Queue.open(d.ram, d.place(), 0) ?? Queue.closed(d.ram) }
+    paint(d.ram)
+    for i in 0..blocks.len() {
+        let (at, n, flags) = blocks[i]
+        d.describe(DESCRIPTORS, i, at, n, if i + 1 < blocks.len() { flags | 1 } else { flags }, i + 1) ?? ()
+    }
+    d.send(0) ?? ()
+    let whole = provide { Stage.Watched(d.ram, refuse, steps.share()), Lines.Loose, std.sys.Stdio.Null } { give_back(v) }
+    let seen = Seen { pages: states(d.ram), steps: Shared.with_mutex(steps) { mut s => s.clone() }, answered: d.ram.load16(USED + 2) ?? 999, whole, status: v.read(0x70, 4) }
+    v.drop()
+    Shared.release_mutex(move steps)
+    seen
+}
+
+test "balloon: Linux finds one that has no size and offers only reports" {
+    provide { Memory, Lines.Loose, std.sys.Stdio.Null } {
+        let v = Virtio.new(some_ram(), balloon(), 7)
+        let _ = v.write(0x14, 4, 0)
+        let offered = v.read(0x10, 4)
+        let size = [v.read(0x100, 4), v.read(0x104, 4)]
+        let _ = v.write(0x30, 4, 2)
+        let most = v.read(0x34, 4)
+        let _ = v.write(0x30, 4, 3)
+        let none = v.read(0x34, 4)
+        v.drop()
+        // Linux reports 32 blocks at once, and does without if there are fewer places.
+        assert offered & 0xFFFF == 32 && size == [0u64, 0] && most == 32 && none == 0
+    }
+}
+
+test "balloon: whole pages go, and their neighbours keep every byte" {
+    provide { Memory } {
+        // Where the block begins, its length, and the pages that must be gone.
+        for (at, n, from, gone) in [
+            (0u64, PAGE, 0u64, 1u64), (2 * PAGE, 4 * PAGE, 2, 4), (PAGE + 8192, 3 * PAGE, 2, 2), (PAGE - 1, PAGE + 1, 1, 1), (3 * PAGE + 1, 2 * PAGE - 1, 4, 1),
+            (8, PAGE - 8, 0, 0), (0, PAGE - 1, 0, 0), (8192, 8192, 0, 0), (8192, PAGE, 0, 0), (PAGE - 1, 1, 0, 0), (PAGE, 0, 0, 0), (1, 2 * PAGE - 2, 0, 0),
+        ] {
+            let s = report(REPORTS, [(DATA + at, n, 0)])
+            assert s.pages == without([(from, gone)])
+            assert s.answered == 1 && s.whole && s.status == 0
+            // It goes in one step, and comes back in pieces that never cross a border of 64 KB.
+            let steps: Vec<Step> = if gone == 0 { [] } else { [Step { set: false, at: DATA + from * PAGE, n: gone * PAGE, answered: 0 }] }
+            let i = from
+            while i < from + gone {
+                let to = std.num.min(from + gone, (i / 4 + 1) * 4)
+                steps.push(Step { set: true, at: DATA + i * PAGE, n: (to - i) * PAGE, answered: 0 })
+                i = to
+            }
+            assert s.steps == steps
+        }
+    }
+}
+
+test "balloon: many blocks, the same one twice, and with either mark" {
+    provide { Memory } {
+        let s = report(REPORTS, [(DATA, 2 * PAGE, 0), (DATA + 8 * PAGE, PAGE, 0), (DATA + PAGE, 2 * PAGE, 0), (DATA, 2 * PAGE, 0), (DATA + 20 * PAGE, PAGE, 2), (DATA + 20 * PAGE, 3 * PAGE, 2)])
+        assert s.pages == without([(0, 3), (8, 1), (20, 3)])
+        assert s.answered == 1 && s.whole && s.steps.len() == 12
+        // The answer comes when all is back in its place, not before.
+        for i in 0..12 { assert s.steps[i].set == (i % 2 == 1) && s.steps[i].answered == 0 }
+    }
+}
+
+test "balloon: one block that is not RAM, and nothing of the report happens" {
+    provide { Memory } {
+        for (at, n) in [(BASE - PAGE, PAGE), (BASE + SIZE, PAGE), (BASE + SIZE - PAGE, 2 * PAGE), (0u64, 0xFFFF_FFFFu64), (std.u64.MAX - PAGE + 1, 2 * PAGE), (GIC, PAGE), (VIRTIO, PAGE)] {
+            let s = report(REPORTS, [(DATA, PAGE, 0), (at, n, 0)])
+            assert s.pages == without([]) && s.steps == [] && s.answered == 0
+            // The guest is asked to reset the device, and the VM goes on.
+            assert s.whole && s.status == 64
+        }
+    }
+}
+
+test "balloon: the queues to inflate and deflate get an answer and do nothing" {
+    provide { Memory } {
+        for queue in 0..2 {
+            let s = report(queue, [(DATA, 4 * PAGE, 0)])
+            assert s.pages == without([]) && s.steps == [] && s.answered == 1 && s.whole
+        }
+    }
+}
+
+test "balloon: RAM that cannot be put back ends the VM" {
+    provide { Memory } {
+        let s = report(REPORTS, [(DATA, PAGE, 0), (DATA + 4 * PAGE, PAGE, 0), (DATA + 8 * PAGE, PAGE, 0)], DATA + 4 * PAGE)
+        assert !s.whole
+        assert report(REPORTS, [(DATA, PAGE, 0)], DATA + 4 * PAGE).whole
+    }
+}
+
+test "balloon: any blocks at all" (seed: u64) {
+    provide { Memory } {
+        let x = seed * 104729 + 1
+        for _ in 0..6 {
+            let blocks: Vec<(u64, u64, u64)> = []
+            let gone: Vec<(u64, u64)> = []
+            for _ in 0..1 + scramble(mut x) % 8 {
+                // Half of them begin and end with a page, as Linux's do.
+                let fine: u64 = if scramble(mut x) % 2 == 0 { PAGE } else { 1 }
+                let at = scramble(mut x) % (20 * PAGE) / fine * fine
+                let n = scramble(mut x) % (6 * PAGE) / fine * fine
+                blocks.push((DATA + at, n, if scramble(mut x) % 2 == 0 { 0 } else { 2 }))
+                // Counted page by page, not calculated as the device does it.
+                for i in 0..PAGES { if i * PAGE >= at && (i + 1) * PAGE <= at + n { gone.push((i, 1)) } }
+            }
+            // The driver sends what the device may read first.
+            blocks.sort_by { a, b => a.2.cmp(b.2) }
+            let s = report(REPORTS, blocks)
+            assert s.pages == without(gone) && s.answered == 1 && s.whole
+        }
+    }
+}

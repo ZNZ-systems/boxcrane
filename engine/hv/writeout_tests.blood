@@ -1,0 +1,128 @@
+namespace hv
+
+const MB: u64 = 1_048_576
+
+test "writeout: what is written counts once for each part, until it is pushed" {
+    provide { Mac } {
+        let g = Backlog.new(64 * MB)
+        let first = g.note(0, 65536)
+        let _ = g.note(4 * MB - 4096, 8192)
+        let two_parts = g.bytes()
+        // The same place again and again: never more than the part has.
+        for _ in 0..200 { let _ = g.note(8 * MB, 65536) }
+        let full = g.bytes()
+        let taken = take_part(g, PORTION)
+        let left = g.bytes()
+        let others = [take_part(g, 1) is .Some(_), take_part(g, 1) is .Some(_), take_part(g, 1) is .Some(_)]
+        assert !first && two_parts == 65536 + 8192
+        assert full == two_parts + 4 * MB
+        assert taken is .Some((2, 4_194_304)) && left == two_parts
+        assert others == [true, true, false] && g.bytes() == 0
+    }
+}
+
+test "writeout: somebody is called once when enough waits, and early while flushes come" {
+    provide { Mac } {
+        for (watched, enough) in [(false, 32u64), (true, 1)] {
+            let g = Backlog.new(256 * MB)
+            if watched { g.flush_comes() }
+            let calls: Vec<u64> = []
+            for i in 0..256 { if g.note(i * MB, MB) { calls.push(i) } }
+            // Not again while it stays above that.
+            assert calls == [enough] && g.is_long()
+        }
+    }
+}
+
+test "writeout: large writes wait only while somebody flushes" {
+    provide { Mac } {
+        let g = Backlog.new(4096 * MB)
+        for i in 0..512 { let _ = g.note(i * MB, MB) }
+        // As slow as an SSD after long writes: 0.3 GB/s.
+        g.speed.store(300_000, std.sync.Ordering.Relaxed)
+        let nobody = g.is_too_long()
+        g.flush_comes()
+        let database = g.is_too_long()
+        g.speed.store(6_000_000, std.sync.Ordering.Relaxed)
+        let fast = g.is_too_long()
+        g.speed.store(300_000, std.sync.Ordering.Relaxed)
+        g.flushed.store(Mac.ticks() - LATELY, std.sync.Ordering.Relaxed)
+        let long_ago = g.is_too_long()
+        // A flush on another CPU can seem to come from the future.
+        g.flushed.store(Mac.ticks() + 24_000_000, std.sync.Ordering.Relaxed)
+        assert g.is_too_long()
+        g.flushed.store(Mac.ticks() - LATELY, std.sync.Ordering.Relaxed)
+        for i in 512..2100 { let _ = g.note(i * MB, MB) }
+        let memory = g.is_too_long()
+        assert [nobody, database, fast, long_ago, memory] == [false, true, false, false, true]
+    }
+}
+
+/// Counts the pushes, and asks to stop during the second one.
+layer Images.Stopping(move count: Shared<Atomic<u64>>, move stop: Shared<Atomic<bool>>): Images {
+    fn push(i: Image, at: u64, n: u64) -> bool {
+        let before = Shared.with(count) { c => c.fetch_add(1, std.sync.Ordering.SeqCst) }
+        if before == 1 { Shared.with(stop) { s => put(s, true) } }
+        n == MB
+    }
+    fn read(i: Image, pieces: Vec<Piece>, at: u64) -> bool { false }
+    fn write(i: Image, pieces: Vec<Piece>, at: u64) -> bool { false }
+    fn flush(i: Image) -> bool { false }
+    fn punch(i: Image, at: u64, n: u64) -> bool { false }
+    fn zero(i: Image, at: u64, n: u64) -> bool { false }
+    fn expect(i: Image, at: u64, n: u64) {}
+    fn at_hand(i: Image, at: u64, n: u64) -> bool { false }
+}
+
+test "writeout: a push stops for a flush, and what it left counts again" {
+    let count: Shared<Atomic<u64>> = Shared.new_atomic(0)
+    let stop: Shared<Atomic<bool>> = Shared.new_atomic(false)
+    let left: u64 = 0
+    let said = Push.Nothing
+    provide { Mac, Images.Stopping(count.share(), stop.share()) } {
+        let g = Backlog.new(64 * MB)
+        g.flush_comes()
+        let _ = g.note(8 * MB, 4 * MB)
+        let never: Atomic<bool> = Atomic.new(false)
+        said = Shared.with(stop) { s => g.push(Image { fd: -1, bytes: 64 * MB, map: std.u64.MAX, hole: 4096 }, s, never) }
+        left = g.bytes()
+    }
+    let pushes = Shared.with(count) { c => c.load(std.sync.Ordering.SeqCst) }
+    Shared.release_atomic(move count)
+    Shared.release_atomic(move stop)
+    assert said == .Good && pushes == 2 && left == 2 * MB
+}
+
+test "writeout: threads that write and push never count wrong for long" {
+    provide { Mac, std.sys.Threads.Live } {
+        let g = Shared.new(Backlog.new(64 * MB))
+        let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+        for n in 0..4 {
+            match move std.sys.Thread.spawn((g.share(), n), { move p => scribble(move p) }) {
+                .Ok(t) => threads.push_linear(move t),
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move e
+                    scribble(move arg)
+                },
+            }
+        }
+        Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+        let left = Shared.with(g) { g =>
+            while take_part(g, 1) is .Some(_) {}
+            g.total.load(std.sync.Ordering.SeqCst)
+        }
+        Shared.release(move g)
+        assert left == 0
+    }
+}
+
+priv fn scribble(move p: (Shared<Backlog>, u64)) needs { Mac } {
+    let (g, n) = move p
+    let x = n * 7919 + 1
+    Shared.with(g) { g =>
+        for _ in 0..50_000 {
+            if scramble(mut x) % 8 < 5 { let _ = g.note(x % (60 * MB), (x >> 40) % (3 * MB)) } else { let _ = take_part(g, if x % 3 == 0 { PORTION } else { 1 }) }
+        }
+    }
+    Shared.release(move g)
+}

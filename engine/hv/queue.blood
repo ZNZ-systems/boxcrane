@@ -1,0 +1,191 @@
+/// A split virtqueue, seen from the device: [virtio 1.2] 2.7.
+///
+/// The guest lays out three areas in its RAM: descriptors, the ring of requests that are
+/// available, and the ring of those that were used. It may write anything there at any
+/// moment. So every index and descriptor is read once and checked as a copy, and what a
+/// right driver never does closes the queue, until the guest resets the device.
+///
+/// One thread at a time. A device takes what there is, publishes, and then asks for a bell:
+///
+///     loop {
+///         while q.next(mut request)? { ...; q.hand_back(request, written)? }
+///         if q.publish()? { device.raise(QUEUE) }
+///         if !q.rest()? { break }
+///     }
+namespace hv
+
+/// Features of the queue, to be offered by every device.
+pub const INDIRECT: u64 = 0x1000_0000
+pub const EVENT_INDEX: u64 = 0x2000_0000
+
+/// Bits of a descriptor: another one follows, the device writes there, it holds a table.
+const FOLLOWED: u16 = 1
+const FOR_DEVICE: u16 = 2
+const TABLE: u16 = 4
+
+/// Pieces in one request. Linux may use more of them than the queue has places, if they
+/// are in a table. This is also as many as preadv() takes.
+const LONGEST: u64 = 1024
+
+/// Where the guest says that the areas are.
+@derive(Copy)
+pub struct Place {
+    pub size: u32 = 0
+    pub descriptors: u64 = 0
+    pub available: u64 = 0
+    pub used: u64 = 0
+}
+
+/// Keep one and use it again, then no request allocates memory.
+pub struct Request {
+    priv head: u16 = 0
+    /// What the guest sends.
+    pub sent: Vec<Piece> = []
+    /// Where the answer goes.
+    pub room: Vec<Piece> = []
+}
+
+pub fn Request.empty() -> Request { Request {} }
+
+/// Enough of a request to hand it back later, when its pieces are kept elsewhere.
+@derive(Copy)
+pub struct Ticket { priv head: u16 }
+
+pub fn Request.ticket(r: Request) -> Ticket { Ticket { head: r.head } }
+
+pub struct Queue {
+    priv ram: Ram
+    priv place: Place
+    /// 0 while the queue is closed.
+    priv size: u16 = 0
+    priv events: bool = false
+    priv tables: bool = false
+    /// Requests taken, and requests written into the used ring. Both count on past 65535.
+    priv taken: u16 = 0
+    priv done: u16 = 0
+    /// How much of `done` the guest knows.
+    priv published: u16 = 0
+    /// Somebody has asked is_new().
+    priv met: bool = false
+}
+
+pub fn Queue.closed(ram: Ram) -> Queue { Queue { ram, place: Place {} } }
+
+pub fn Queue.open(ram: Ram, place: Place, features: u64) -> Queue fails { Broken } {
+    let n = place.size.to_u64()
+    if n == 0 || n > 32768 || (n & (n - 1)) != 0 { fail Broken { why: "a queue of $n places" } }
+    if place.descriptors % 16 != 0 || place.available % 2 != 0 || place.used % 4 != 0 { fail Broken { why: "its areas are not aligned" } }
+    let _ = ram.host(place.descriptors, 16 * n)?
+    // Flags, index, the ring, and the index at which the other side wants a signal.
+    let _ = ram.host(place.available, 6 + 2 * n)?
+    let _ = ram.host(place.used, 6 + 8 * n)?
+    Queue { ram, place, size: place.size.to_u16(), events: (features & EVENT_INDEX) != 0, tables: (features & INDIRECT) != 0 }
+}
+
+pub fn Queue.is_open(q: Queue) -> bool { q.size != 0 }
+
+/// True once after the guest has opened the queue. A device that keeps requests must then
+/// drop those from before, and never touch their pieces again.
+pub fn Queue.is_new(mut q: Queue) -> bool {
+    let new = !q.met
+    q.met = true
+    new
+}
+
+/// Requests that were handed back, and that the guest does not know of yet.
+pub fn Queue.unseen(q: Queue) -> u64 { q.done.wrapping_sub(q.published).to_u64() }
+
+/// How many places of the queue one request takes, and how many there are.
+pub fn Queue.cost(q: Queue, pieces: u64) -> u64 { if q.tables { 1 } else { pieces } }
+pub fn Queue.places(q: Queue) -> u64 { q.size.to_u64() }
+
+pub fn Queue.close(mut q: Queue) { q.size = 0 }
+
+/// The next request, or false if there is none.
+pub fn Queue.next(mut q: Queue, mut r: Request) -> bool needs { Memory } fails { Broken } {
+    if q.size == 0 { return false }
+    errdefer q.close()
+    let waiting = q.ram.load16(q.place.available + 2)?.wrapping_sub(q.taken)
+    if waiting == 0 { return false }
+    if waiting > q.size { fail Broken { why: "$waiting requests in a queue of ${q.size}" } }
+    r.head = q.ram.load16(q.place.available + 4 + 2 * q.slot(q.taken))?
+    r.sent.clear()
+    r.room.clear()
+    q.taken = q.taken.wrapping_add(1)
+
+    let table = q.place.descriptors
+    let size = q.size.to_u64()
+    let at = r.head.to_u64()
+    let in_table = false
+    // No chain is longer than its table, so this also ends one that goes in circles.
+    let left = size
+    loop {
+        if at >= size { fail Broken { why: "descriptor $at of $size" } }
+        if left == 0 { fail Broken { why: "a request without an end" } }
+        left -= 1
+        let start = q.ram.load64(table + 16 * at)?
+        let rest = q.ram.load64(table + 16 * at + 8)?
+        let n = rest & 0xFFFF_FFFF
+        let flags = (rest >> 32).to_u16()
+        if (flags & TABLE) != 0 {
+            if !q.tables || in_table || (flags & FOLLOWED) != 0 || r.sent.len() + r.room.len() > 0 { fail Broken { why: "a table where none may be" } }
+            if n == 0 || n % 16 != 0 || n / 16 > LONGEST { fail Broken { why: "a table of $n bytes" } }
+            let _ = q.ram.host(start, n)?
+            table = start
+            size = n / 16
+            left = size
+            at = 0
+            in_table = true
+            continue
+        }
+        let piece = q.ram.piece(start, n)?
+        if (flags & FOR_DEVICE) != 0 {
+            r.room.push(piece)
+        } else {
+            if r.room.len() > 0 { fail Broken { why: "a request that goes on behind its answer" } }
+            r.sent.push(piece)
+        }
+        if r.sent.len() + r.room.len() > LONGEST { fail Broken { why: "a request in more than $LONGEST pieces" } }
+        if (flags & FOLLOWED) == 0 { return true }
+        at = rest >> 48
+    }
+}
+
+/// Done with it. `written` is how many bytes of its room were filled. The guest learns of it
+/// with publish(). In any order, also after requests that came later.
+pub fn Queue.hand_back(mut q: Queue, r: Request, written: u64) needs { Memory } fails { Broken } { q.redeem(r.ticket(), written)? }
+
+pub fn Queue.redeem(mut q: Queue, t: Ticket, written: u64) needs { Memory } fails { Broken } {
+    if q.size == 0 { return }
+    errdefer q.close()
+    let at = q.place.used + 4 + 8 * q.slot(q.done)
+    q.ram.store32(at, t.head.to_u32())?
+    q.ram.store32(at + 4, written.to_u32())?
+    q.done = q.done.wrapping_add(1)
+}
+
+/// Shows the guest all that was handed back. True if it wants an interrupt for that.
+pub fn Queue.publish(mut q: Queue) -> bool needs { Memory } fails { Broken } {
+    if q.size == 0 || q.done == q.published { return false }
+    errdefer q.close()
+    let fresh = q.done.wrapping_sub(q.published)
+    q.ram.store16(q.place.used + 2, q.done)?
+    q.published = q.done
+    full_fence()
+    if !q.events { return (q.ram.load16(q.place.available)? & 1) == 0 }
+    // It wants one when this place is used. Is that among the fresh ones?
+    let wanted = q.ram.load16(q.place.available + 4 + 2 * q.size.to_u64())?
+    q.done.wrapping_sub(wanted).wrapping_sub(1) < fresh
+}
+
+/// Asks the guest to ring for the next request. True if one came in the meantime, for
+/// which it may not have rung: then look again.
+pub fn Queue.rest(mut q: Queue) -> bool needs { Memory } fails { Broken } {
+    if q.size == 0 { return false }
+    errdefer q.close()
+    if q.events { q.ram.store16(q.place.used + 4 + 8 * q.size.to_u64(), q.taken)? }
+    full_fence()
+    q.ram.load16(q.place.available + 2)? != q.taken
+}
+
+priv fn Queue.slot(q: Queue, index: u16) -> u64 { (index & (q.size - 1)).to_u64() }

@@ -16,31 +16,48 @@ const PAGE: u64 = 16384
 const MADV_FREE: i32 = 5
 const MADV_FREE_REUSABLE: i32 = 7
 
-/// How this process reaches the memory of the VM. `device` is a pipe in which macOS puts the
-/// address of the balloon when it makes the VM, and whoever reads it puts it back. -1: it cannot.
+/// How this process reaches the memory of the VM. Each kind has a pipe with one message, and
+/// whoever takes that out puts it back. For a VM of Apple's it is the address of the balloon, which
+/// macOS puts there when it makes the VM. For one of ours it is where the RAM lies, see hv.Ram.
 @derive(Copy)
-pub struct Memory { queue: Obj, device: i32, back: i32 }
+pub enum Memory { Unknown, Apple { queue: Obj, device: i32, back: i32 }, Own { ram: i32, back: i32 } }
 
-pub fn Memory.known(m: Memory) -> bool { m.device >= 0 }
+pub fn Memory.known(m: Memory) -> bool { !(m is .Unknown) }
 
 /// Where this process sees `n` bytes of the VM's memory, which Linux knows by the address `at`.
 /// 0 if that is no memory of the VM. This is the only place that knows how it is done.
 /// The view stays for as long as the process, and so does the memory below it.
 pub fn guest_memory(m: Memory, at: u64, n: u64) -> u64 needs { Mac, objc.BlockRuntime } {
-    let fds: [u64; 1] = [watch(m.device)]
-    let device: [u64; 1] = [0]
-    if Mac.poll(mut fds, 1, 0) != 1 || Mac.read_words(m.device, mut device, 8) != 8 { return 0 }
-    let _ = Mac.write_words(m.back, device, 8)
+    match m {
+        .Unknown => 0,
+        .Apple { queue, device, back } => {
+            let balloon: [u64; 1] = [0]
+            if peek(device, back, mut balloon, 8) { apple_view(queue, Obj { raw: balloon[0] }, at, n) } else { 0 }
+        },
+        .Own { ram, back } => {
+            let words: [u64; 3] = [0; 3]
+            if !peek(ram, back, mut words, 24) { return 0 }
+            hv.Ram.of(words).host(at, n) catch { hv.Broken { .. } => 0 }
+        },
+    }
+}
+
+/// The message in the pipe, if it has come.
+priv fn peek(pipe: i32, back: i32, mut words: [u64], n: u64) -> bool needs { Mac } {
+    let fds: [u64; 1] = [watch(pipe)]
+    Mac.poll(mut fds, 1, 0) == 1 && Mac.read_words(pipe, mut words, n) == n.to_i64() && Mac.write_words(back, words, n) == n.to_i64()
+}
+
+priv fn apple_view(queue: Obj, balloon: Obj, at: u64, n: u64) -> u64 needs { Mac, objc.BlockRuntime } {
     let answer: [i32; 2] = [-1, -1]
     if Mac.pipe(mut answer) != 0 { return 0 }
-    let balloon = Obj { raw: device[0] }
     let tell = answer[1]
     let look = Mac.once() {
         let view = Mac.guest_view(balloon, at, n)
         let found: u64 = if view is .Some(v) && Mac.length(v) >= n { Mac.view_bytes(Mac.retain(v)) } else { 0 }
         let _ = Mac.write_words(tell, [found], 8)
     }
-    Mac.sync(m.queue, look)
+    Mac.sync(queue, look)
     objc.once_block_release(move look)
     let found: [u64; 1] = [0]
     let _ = Mac.read_words(answer[0], mut found, 8)
@@ -55,7 +72,7 @@ pub fn return_memory(config: Obj) -> Memory needs { Mac, objc.BlockRuntime } {
     // Its own queue, so connections to the VM never wait for it. Linux cannot use
     // the reported blocks until the answer, so it runs at the priority of the VM.
     let queue = Mac.queue(c"boxcrane.memory", .Some(Mac.queue_attr_qos(.None, 0x21, 0)))
-    let none = Memory { queue, device: -1, back: -1 }
+    let none = Memory.Unknown
     let .Some(kind) = Mac.find_class(c"VZCustomVirtioDeviceConfiguration") else { return none }
     let .Some(kind_of_provider) = Mac.find_class(c"VZCustomVirtioDeviceDelegateProvider") else { return none }
     let .Some(kind_of_settings) = Mac.find_class(c"VZVirtioDeviceSpecificConfiguration") else { return none }
@@ -85,7 +102,7 @@ pub fn return_memory(config: Obj) -> Memory needs { Mac, objc.BlockRuntime } {
     Mac.set_settings(balloon, Mac.settings(Mac.alloc(kind_of_settings), Mac.zeroes(Mac.c_data(), 16)))
     Mac.set_provider(balloon, Mac.provider(Mac.alloc(kind_of_provider), queue, Mac.new(class)))
     Mac.set_custom_devices(config, list(balloon))
-    Memory { queue, device: address[0], back: tell }
+    .Apple { queue, device: address[0], back: tell }
 }
 
 /// Linux may use the blocks again once a report is returned, so that comes last.

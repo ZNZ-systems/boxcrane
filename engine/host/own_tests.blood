@@ -1,0 +1,141 @@
+namespace engine
+
+const TODAY: u64 = 27
+
+priv fn asked(line: str, wish: str = "", macos: u64 = TODAY, networks: bool = true) -> Option<bool> fails { Failure } {
+    suits(line.split(" "), wish, macos, networks)?
+}
+
+test "own: every VM but one with a folder of the Mac is for our own program" {
+    assert asked("--vm -- true")? == .Some(false)
+    assert asked("--vm --name lab --cpus 2")? == .Some(false)
+    assert asked("--vm --publish 80:80 --net -- true")? == .Some(true)
+    assert asked("--serve start dev")? == .Some(true)
+    assert asked("--install kernel ramdisk disk")? == .Some(false)
+    assert asked("--provision kernel ramdisk disk")? == .Some(true)
+    assert asked("kernel ramdisk disk -- true")? == .Some(false)
+    assert asked("--vm --share /project -- true")? == .None
+    assert asked("--vm --net --share /project -- true")? == .None
+}
+
+test "own: BOXCRANE_VM decides, and otherwise macOS 27 and later" {
+    for line in ["--vm -- true", "--vm --net -- true", "--serve start dev"] {
+        for old in [0u64, 15, 26] {
+            assert asked(line, "", old)? == .None
+            assert asked(line, "hv", old)? is .Some(_)
+        }
+        assert asked(line, "", 28)? is .Some(_)
+        assert asked(line, "vz")? == .None
+        assert asked(line, "hv")? is .Some(_)
+    }
+}
+
+test "own: whoever asks for ours gets it, or hears why not" {
+    for (line, networks, why) in [("--vm --share /project -- true", true, "--share"), ("--vm --net --share /project -- true", true, "--share"), ("--vm --net -- true", false, "macOS 26"),
+        ("--serve start dev", false, "macOS 26"), ("--machine start dev", false, "macOS 26"), ("--provision kernel ramdisk disk", false, "macOS 26")] {
+        let answer = try asked(line, "hv", 15, networks)
+        assert answer is .Err(f) && f.message.contains("BOXCRANE_VM") && f.message.contains(why)
+        // Without that wish Apple's framework does it, as the README says.
+        assert asked(line, "", 15, networks)? == .None && asked(line, "vz", 15, networks)? == .None
+    }
+    assert asked("--vm -- echo --share", "hv")? == .Some(false)
+}
+
+test "own: without a network from macOS, only VMs that need none are ours" {
+    assert asked("--vm -- true", "hv", 15, false)? == .Some(false)
+    for line in ["--vm --net -- true", "--serve start dev", "--provision kernel ramdisk disk"] { assert asked(line, "", TODAY, false)? == .None }
+}
+
+test "own: a word that BOXCRANE_VM does not know is a mistake, wherever a VM would start" {
+    for wrong in ["VZ", "apple", "vz ", "1"] {
+        for line in ["--vm -- true", "--vm --share /project -- true", "--serve start dev", "--machine start dev"] {
+            let answer = try asked(line, wrong)
+            assert answer is .Err(f) && f.message.contains("\"$wrong\"") && f.message.contains("vz") && f.message.contains("hv")
+        }
+        // It must not keep anybody from the rest.
+        for line in ["--machine stop dev", "--machine list", "--vm list"] { assert asked(line, wrong)? == .None }
+    }
+}
+
+test "own: what belongs to the command in Linux does not count" {
+    assert asked("--vm -- echo --share --net")? == .Some(false)
+    assert asked("--vm --name lab -- echo --net")? == .Some(false)
+}
+
+test "own: commands that need no VM start none" {
+    assert suits([], "", TODAY, true)? == .None
+    for line in ["--machine list", "--machine start dev", "--vm list", "--vm rm lab --yes", "--vm clone lab copy"] { assert asked(line)? == .None }
+}
+
+test "own: this Mac says what it is" {
+    provide { Mac } {
+        assert macos() >= 15 && macos() < 100
+        assert ram() >= 1 << 32
+    }
+}
+
+test "own: both kinds of VM know whether these arguments ask for a network" {
+    for line in ["--serve start dev", "--provision kernel ramdisk disk", "--vm --net -- true", "--vm --share /project --net"] { assert wants_network(line.split(" ")) }
+    for line in ["--vm -- true", "--vm -- echo --net", "--install kernel ramdisk disk", "--machine start dev"] { assert !wants_network(line.split(" ")) }
+    assert !wants_network([])
+}
+
+test "own: only a reason keeps a VM from its network, the rest is for the log" {
+    let none: Vec<str> = []
+    assert read_word("status 1001") == (none, "$REFUSED (status 1001)")
+    assert read_word(hv.net.SECOND) == ([SECOND_ONE.clone()], "") && read_word(hv.net.HELD) == ([IN_THE_WAY.clone()], "")
+    assert read_word("${hv.net.HELD}${hv.net.SECOND}no answer") == ([IN_THE_WAY.clone(), SECOND_ONE.clone()], "$REFUSED (no answer)")
+}
+
+test "gate: two VMs find the same one, and it is there from then on" {
+    provide { Mac, hv.net.Vmnet, std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("gate")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let (a, b) = (gate_at("${folder.path()}/network"), gate_at("${folder.path()}/network"))
+        assert a.fd >= 0 && b.fd >= 0 && a.lets_in() && !b.leave(0)
+        a.done()
+        assert b.leave(0) && !a.lets_in()
+        for g in [a, b] { let _ = Mac.close(g.fd) }
+    }
+}
+
+priv fn nap(ms: i32) needs { Mac } { let none: [u64; 1] = [0]; let _ = Mac.poll(mut none, 0, ms) }
+
+test "gate: nobody leaves until the interface of Apple's framework has had time to come" {
+    provide { Mac, hv.net.Vmnet, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
+        let folder = std.r#test.TempDir.with_prefix("gate")?
+        defer std.r#test.TempDir.close_quiet(move folder)
+        let (leaving, next) = (gate_at(folder.path()), gate_at(folder.path()))
+        // Also if somebody else is still leaving when it starts, for 20 ms.
+        for busy in [false, true] {
+            // It ends when Linux hears from its network, or when the VM ends, or after its limit.
+            for (there, over) in [(true, false), (false, true), (true, true), (false, false)] {
+                if busy { assert leaving.leave(0) }
+                let a = Arrival { limit: if there || over { NEVER } else { 100 }, ..arrival_at(gate_at(folder.path())) }
+                a.begin(true)
+                if busy { nap(20); leaving.done() }
+                nap(20)
+                assert !next.leave(0)
+                let begun = std.perf.now_ns()
+                if there { a.there() }
+                if over { a.over(); a.over() }
+                assert next.leave(1000)
+                assert !(there || over) || std.perf.now_ns() - begun < 50_000_000
+                next.done()
+                // It stays that way.
+                nap(20)
+                assert next.leave(0)
+                next.done()
+            }
+        }
+        // The VM is over before the gate was free.
+        assert leaving.leave(0)
+        let a = arrival_at(gate_at(folder.path()))
+        a.begin(true)
+        a.over()
+        nap(20)
+        leaving.done()
+        nap(20)
+        assert next.leave(0)
+    }
+}

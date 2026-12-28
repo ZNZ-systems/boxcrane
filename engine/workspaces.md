@@ -147,11 +147,13 @@ Run `bx` from a MacBook against an always-on Apple silicon Mac over SSH or Tails
 ```sh
 bx remote add mini user@mac-mini.ts.net
 bx remote default mini
-bx start dev --cpus 12 --memory 16384 --docker
+bx start dev --cpus 8 --memory 16384 --docker
 bx import dev .
 bx run dev -- npm test
 bx forward dev 8080:3000    # private Unix-socket chain to localhost:8080
 ```
+
+Leave about a third of the CPUs to macOS. On a 12-core Mac that was also busy itself, builds in a VM with 12 or 10 CPUs sometimes stood still for seconds. With 8 they did not.
 
 Override the default host per command with `bx --host local ...` or `BX_HOST=mini`.
 
@@ -169,7 +171,7 @@ The path stays the same when the port and host key change after reboot. The Mac 
 
 `exec` and `run` do not use SSH either. The process that owns the VM passes them on to a small server in Linux, which runs as the same user, with the same groups, limits and environment as an SSH login. SSH takes over if that server does not answer within one second (two for calls without input), for calls beyond 64 at once, in workspaces that an older version started, and if one of these files exists, because only sshd understands them: `~/.pam_environment`, `~/.ssh/rc`, `/etc/ssh/sshrc`, `/etc/nologin`. It is always one or the other: no command runs twice. Up to 250 of the further calls share one SSH connection.
 
-`start` returns once Linux runs commands. The first SSH login follows in the background. If it fails, the workspace keeps running, `boot.log` has the reason, and `ssh`, `shell`, `import` and `diff` say it at once.
+`start` returns once Linux runs commands. If no other VM on the Mac has a network, macOS needs about another tenth of a second to build one. Nothing fails meanwhile: Linux has its address already, and what programs send waits until macOS is ready. Names take longer than addresses then, up to three seconds, because the DNS server of macOS begins last. Questions to it wait too. The first SSH login follows in the background. If it fails, the workspace keeps running, `boot.log` has the reason, and `ssh`, `shell`, `import` and `diff` say it at once.
 
 `forward` does not use SSH. The process that owns the VM listens on `127.0.0.1` and closes the port when the command ends. `bx forward dev --list` shows the running forwards of a workspace, `bx forward dev --stop 8080` ends one that runs in the background. All forwards of a workspace together take 96 connections at once, further ones wait. After 16 forwards, and in workspaces that an older version started, `forward` goes through SSH as before.
 
@@ -195,11 +197,13 @@ Stopping ends all processes, whoever owns them, including detached agents. Conta
 
 What a program in Linux has synced survives a crash of Linux, of Boxcrane and of macOS. After a power cut it is all there too if Apple's framework runs the VM. With our own VM program the last moments before a power cut can be missing, but older synced files are whole. A stopped workspace survives both. A fork survives a crash of macOS once `bx fork` has returned, and only then does its name appear. After a power cut right after that it can be missing, but the original is whole. If the disk of a workspace is missing, `bx start` says so and does not make a new, empty one.
 
+Databases and other programs that sync after every small change wait for this. With Apple's framework each flush of the disk takes about 4 ms on an M6. Writing 4 KB to the end of a file and calling `fsync` needs two of them, and so does a sqlite commit in WAL mode. With our own VM program, which macOS 27 and later use, a flush is much shorter: a program that saves a small file now and then waits about 5 ms each time, and about 18 ms with Apple's framework. Most other work hardly notices: installing packages with pnpm took 2 % longer with Apple's framework than without these flushes. A VM that `boxcrane vm` throws away, one without `--name`, does not flush its disk at all, so `fsync` there costs almost nothing and saves nothing.
+
 If the Mac's disk runs full, Linux cannot write to its own disk any more. It then becomes read-only at once, and programs report `Read-only file system`. What was written from then on and in about the three minutes before is lost. Older files stay whole. `bx stop` ends with an error that says how much is missing, even if that is only a file of Linux itself, and `bx fork` refuses to make a copy. Free some space on the Mac, then run `bx stop` and `bx start`. `bx start` warns if less than 2 GB are free.
 
-Each workspace keeps its MAC address, so it normally gets the same IP address at the next start. Forks and copies get their own. If macOS gives no address, for example because other VMs use all 253, the workspace starts after about 5 seconds and says so. `shell`, `exec` and `forward` work without one, and the network comes up by itself later. `/run/dhcp.log` in the guest shows the attempts.
+Each workspace keeps its MAC address, so it normally gets the same IP address at the next start. Forks and copies get their own. A name that you use again after `bx rm` gets the old one back. The next start uses that address at once if no other VM has a network and macOS still keeps the address for this workspace. Otherwise it waits for macOS to name one, which takes a few milliseconds when a network is there already. If macOS gives no address, for example because other VMs use all 253, the workspace starts after about 5 seconds and says so. If it had started with its last address and nothing answers there, programs that need the network get an error after those 5 seconds, and the next `exec`, `run`, `shell` or `status` says why. `shell`, `exec` and `forward` work without one, and the network comes up by itself later. `/run/dhcp.log` in the guest shows the attempts.
 
-macOS can make about 250 network interfaces for the VMs of all apps. It never removes one if the VM ended while the interface was still being made. Boxcrane avoids that, but a VM that is killed in its first moment can still leave one behind. If none is left, `bx start` says so. Restart the Mac, or run `sudo killall InternetSharing`, which also cuts off the network of every running VM until you stop and start that VM. `ifconfig -l` lists the interfaces as `vmenet`.
+macOS can make about 250 network interfaces for the VMs of all apps. It never removes one if the VM ended while the interface was still being made. Boxcrane avoids that, but a VM that is killed in its first moment can still leave one behind. So can a VM that starts or stops at the same moment as one of another app, or of an older Boxcrane. If none is left, `bx start` says so. Restart the Mac, or run `sudo killall InternetSharing`, which also cuts off the network of every running VM until you stop and start that VM. `ifconfig -l` lists the interfaces as `vmenet`.
 
 Docker containers get their stop signal and up to 10 seconds, or their own stop timeout. A container that has run for more than 30 seconds and has no handler for the signal would never notice it, so it is ended as soon as the other containers have stopped. Restart policies apply again at the next start.
 
