@@ -73,6 +73,8 @@ On an M6 running macOS 27.2 with Boxcrane's 16 KB-page Linux 6.18.71 kernel (`en
 
 **This moves work into our process.** Apple emulates the devices of a VM in a sandboxed process of its own. Here they run in the process that started the VM, with the rights of your user. So everything that Linux says to a device counts as hostile: `ram.blood` is the only file that touches the memory of the guest, and it refuses every address that is not part of it.
 
+**Network.** A VM gets an interface of macOS's vmnet with NAT (`wire.blood`), and Linux sees a virtio network card (`net.blood`). As with Apple's framework, VMs reach the Mac and the internet but not each other. This needs macOS 26, because before that only root or a program with a permission from Apple gets an interface. macOS needs 7 ms for an interface if another VM has one, 0.1 s for the first, and 0.2 s if no VM had a network for a minute. So it is asked for first, Linux starts meanwhile, and packets wait until the interface is there.
+
 ## Scope
 
 The lightweight `vm` command boots Alpine as root. It has no OCI registry or image-layer support, Docker API, detached VM service, live terminal resizing or graphical desktop. The separate `machine` command runs detached Ubuntu guests with optional Docker Engine. The guest is experimental. Use trusted workloads and keep important data backed up.

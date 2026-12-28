@@ -1,0 +1,308 @@
+/// The cable from the guest's network card to macOS: an interface of vmnet with NAT.
+///
+/// macOS needs up to 100 ms for the first interface on a Mac, and 10 to 30 ms for more. So
+/// plug it in before anything else, and Linux starts meanwhile. Until the interface is there,
+/// packets wait in the queue of the guest, so that its first question for an address is not
+/// lost.
+namespace hv.net
+
+/// Something of macOS that lives as long as this process.
+@repr(transparent) @derive(Copy)
+pub struct Handle { priv raw: u64 }
+
+pub shareable extern service Vmnet {
+    fn start(want: Handle, queue: Handle, done: objc.ObjcBlock<fn(u32, Option<Handle>) -> ()>) -> Option<Handle> = "vmnet_start_interface";
+    fn on_packets(port: Handle, events: u32, queue: Handle, call: u64) -> u32 = "vmnet_interface_set_event_callback";
+    fn read(port: Handle, @ptr mut packets: [Packet], @ptr mut count: [i32]) -> u32 = "vmnet_read";
+    fn write(port: Handle, @ptr mut packets: [Packet], @ptr mut count: [i32]) -> u32 = "vmnet_write";
+    fn stop(port: Handle, queue: Handle, done: u64) -> u32 = "vmnet_stop_interface";
+
+    fn copy_spans(to: u64, @ptr from: [Span], n: u64) -> u64 = "memcpy";
+
+    // The names of its settings are variables of the library, and newer ones may be missing.
+    fn symbol(where: i64, name: std.ffi.CStr) -> u64 = "dlsym";
+    fn dictionary(keys: u64, values: u64, count: u64) -> Handle = "xpc_dictionary_create";
+    fn set_number(d: Handle, key: u64, value: u64) = "xpc_dictionary_set_uint64";
+    fn set_flag(d: Handle, key: u64, value: bool) = "xpc_dictionary_set_bool";
+    fn number(d: Handle, key: u64) -> u64 = "xpc_dictionary_get_uint64";
+
+    fn queue(name: std.ffi.CStr, attributes: Option<Handle>) -> Handle = "dispatch_queue_create";
+    fn quality(attributes: Option<Handle>, class: u32, less: i32) -> Handle = "dispatch_queue_attr_make_with_qos_class";
+    fn bell(count: i64) -> Handle = "dispatch_semaphore_create";
+    fn ring(bell: Handle) -> i64 = "dispatch_semaphore_signal";
+    fn wait(bell: Handle, until: u64) -> i64 = "dispatch_semaphore_wait";
+    fn time(from: u64, plus: i64) -> u64 = "dispatch_time";
+    fn sleep(microseconds: u32) -> i32 = "usleep";
+    fn suspend(queue: Handle) = "dispatch_suspend";
+    fn resume(queue: Handle) = "dispatch_resume";
+    fn swap(at: u64, value: u64, order: i32) -> u64 = "__atomic_exchange_8";
+
+    @objc_block("repeatable") fn on_answer(f: (u32, Option<Handle>) -> ()) -> objc.ObjcBlock<fn(u32, Option<Handle>) -> ()>
+    // A block for as long as this process lives. Only plug() can make blocks, but any thread
+    // may hand over the address of one.
+    fn keep(block: objc.ObjcBlock<fn(u32, Option<Handle>) -> ()>) -> u64 = "_Block_copy";
+}
+
+const SHARED: u64 = 1001
+const SUCCESS: u64 = 1000
+const EXHAUSTED: u64 = 1007
+/// Words of the board: what macOS has answered, 0 until then. The longest frame, as it says.
+/// How often the guest has reset the card. Whether the VM is over. Packets that macOS did not
+/// take. Whether the queue of vmnet is suspended.
+const ANSWER: u64 = 0
+const LONGEST_FRAME: u64 = 8
+const RESETS: u64 = 16
+const OVER: u64 = 24
+const REFUSED: u64 = 32
+const SUSPENDED: u64 = 40
+const PACKETS_AVAILABLE: u32 = 1
+/// Any library that is loaded (RTLD_DEFAULT).
+const ANYWHERE: i64 = -2
+const NOW: u64 = 0
+const FOREVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+/// As the vCPUs: interactive.
+const QUALITY: u32 = 0x21
+
+/// An interface of vmnet. It is there from the start, but works only once macOS has answered.
+@derive(Copy)
+pub struct Cable {
+    priv port: Handle
+    priv queue: Handle
+    /// Words that several threads look at, and behind them room for what goes to vmnet with one
+    /// call, for each direction.
+    priv board: u64
+    priv answered: Handle
+    /// Rung when there may be packets for the guest, and from it.
+    priv arrived: Handle
+    priv leaving: Handle
+    priv ended: Handle
+    /// Blocks: packets have arrived, and the interface has ended.
+    priv on_arrival: u64
+    priv on_end: u64
+}
+
+/// Headers and spans of one direction.
+const SHELF: u64 = 65536 + 16 * (SPANS + 1)
+const HEADERS: u64 = 65536
+
+priv fn setting(name: std.ffi.CStr) -> u64 needs { Vmnet, hv.Memory } {
+    let at = Vmnet.symbol(ANYWHERE, name)
+    if at == 0 { 0 } else { hv.Memory.load64(at, 2) }
+}
+
+/// Before macOS 26 only root or a program with a permission from Apple gets an interface.
+pub fn offered() -> bool needs { Vmnet } {
+    Vmnet.symbol(ANYWHERE, c"vmnet_network_create") != 0 && Vmnet.symbol(ANYWHERE, c"vmnet_enable_virtio_header_key") != 0
+}
+
+/// Asks macOS for an interface and does not wait. None if it has none for us.
+///
+/// VMs with NAT from Apple's own framework cannot reach each other, only the Mac and the
+/// internet. That is what isolation means here, and it also gets us onto their bridge.
+pub fn Cable.plug() -> Option<Cable> needs { Vmnet, hv.Memory, objc.BlockRuntime } {
+    if !offered() { return .None }
+    let board = hv.Memory.map(0, hv.PAGE + 2 * SHELF, 3, 0x1002, -1, 0)
+    if board == std.u64.MAX { return .None }
+    let want = Vmnet.dictionary(0, 0, 0)
+    Vmnet.set_number(want, setting(c"vmnet_operation_mode_key"), SHARED)
+    for name in [c"vmnet_enable_tso_key", c"vmnet_enable_virtio_header_key", c"vmnet_enable_isolation_key"] { Vmnet.set_flag(want, setting(name), true) }
+    let longest = setting(c"vmnet_max_packet_size_key")
+
+    let queue = Vmnet.queue(c"boxcrane.network", .Some(Vmnet.quality(.None, QUALITY, 0)))
+    let answered = Vmnet.bell(0)
+    let arrived = Vmnet.bell(0)
+    let leaving = Vmnet.bell(0)
+    let done = Vmnet.on_answer() { status, got =>
+        if got is .Some(facts) { hv.Memory.store64(board + LONGEST_FRAME, Vmnet.number(facts, longest), 0) }
+        hv.Memory.store64(board + ANSWER, status.to_u64(), 3)
+        for bell in [answered, arrived, leaving] { let _ = Vmnet.ring(bell) }
+    }
+    let ended = Vmnet.bell(0)
+    // vmnet says so again and again for as long as packets are there. The one that reads them
+    // is another thread, so vmnet has to be quiet until it has. That saves a quarter of a CPU.
+    let arrival = Vmnet.on_answer() { _, _ =>
+        if hv.Memory.load64(board + OVER, 2) == 0 {
+            Vmnet.suspend(queue)
+            hv.Memory.store64(board + SUSPENDED, 1, 3)
+        }
+        let _ = Vmnet.ring(arrived)
+    }
+    let end = Vmnet.on_answer() { _, _ => let _ = Vmnet.ring(ended) }
+    let on_arrival = Vmnet.keep(arrival)
+    let on_end = Vmnet.keep(end)
+    objc.block_release(move arrival)
+    objc.block_release(move end)
+    let port = Vmnet.start(want, queue, done)
+    objc.block_release(move done)
+    let .Some(port) = port else { return .None }
+    .Some(Cable { port, queue, board, answered, arrived, leaving, ended, on_arrival, on_end })
+}
+
+/// Whether macOS has answered, and with an interface.
+pub fn Cable.works(c: Cable) -> bool needs { hv.Memory } { c.word(ANSWER) == SUCCESS }
+priv fn Cable.waits(c: Cable) -> bool needs { hv.Memory } { c.word(ANSWER) == 0 }
+priv fn Cable.word(c: Cable, at: u64) -> u64 needs { hv.Memory } { hv.Memory.load64(c.board + at, 2) }
+
+/// The VM is over: receive() and send() of its card return. Takes no time.
+pub fn Cable.quiet(c: Cable) needs { Vmnet, hv.Memory } {
+    hv.Memory.store64(c.board + OVER, 1, 3)
+    for bell in [c.arrived, c.leaving] { let _ = Vmnet.ring(bell) }
+}
+
+/// Ends the interface, and waits until macOS says so, which takes 30 to 90 ms. If a program
+/// ends while macOS still makes its interface, macOS may keep that, and with about 250 of
+/// them no VM gets a network. So never leave without this, but do it last: nobody else has
+/// to wait. After quiet(), and when the threads of the card have ended.
+pub fn Cable.unplug(c: Cable) needs { Vmnet, hv.Memory } {
+    if c.waits() { let _ = Vmnet.wait(c.answered, Vmnet.time(NOW, 15_000_000_000)) }
+    if !c.works() { return }
+    c.listen()
+    if Vmnet.stop(c.port, c.queue, c.on_end) != SUCCESS { return }
+    // The answer comes on the queue of vmnet. A last packet may have suspended that just now.
+    for _ in 0..100 {
+        if Vmnet.wait(c.ended, Vmnet.time(NOW, 50_000_000)) == 0 { return }
+        c.listen()
+    }
+}
+
+/// The guest rings.
+pub fn Cable.ring(c: Cable, queue: u64) needs { Vmnet } {
+    let _ = Vmnet.ring(if queue == TO_GUEST { c.arrived } else { c.leaving })
+}
+
+/// The longest packet with its header. vmnet says 65550 bytes for a frame, because it cuts TCP
+/// itself. Whatever a later macOS says must at least hold an ordinary packet.
+priv fn Cable.longest(c: Cable) -> u64 needs { hv.Memory } { HEADER + std.num.clamp(c.word(LONGEST_FRAME), 1514, 131072) }
+
+/// Packets that macOS did not take, for lack of room or because it did not like them.
+pub fn Cable.refused(c: Cable) -> u64 needs { hv.Memory } { c.word(REFUSED) }
+
+priv fn Cable.count_refused(c: Cable, n: u64) needs { hv.Memory } { hv.Memory.store64(c.board + REFUSED, c.refused().wrapping_add(n), 3) }
+
+/// Fills the packets on the desk, and answers how many there were.
+pub fn Cable.receive(c: Cable, mut d: Desk) -> u64 needs { Vmnet, hv.Memory } {
+    if !c.works() { return 0 }
+    place(d)
+    let count: [i32; 1] = [d.packets.len().to_i32()]
+    let status = Vmnet.read(c.port, mut d.packets.items.slice_mut(0, d.packets.len()), mut count)
+    if status != SUCCESS || count[0] < 0 { 0 } else { count[0].to_u64() }
+}
+
+/// Sends what is on the desk. If macOS has no room for it, this waits a little, then drops
+/// packets, as a cable does.
+pub fn Cable.send(c: Cable, mut d: Desk) needs { Vmnet, hv.Memory } {
+    if !c.works() { return }
+    place(d)
+    let n = d.packets.len()
+    let from: u64 = 0
+    let tries: u64 = 0
+    while from < n {
+        let count: [i32; 1] = [(n - from).to_i32()]
+        let status = Vmnet.write(c.port, mut d.packets.items.slice_mut(from, n), mut count)
+        if count[0] > 0 && status == SUCCESS {
+            from += std.num.min(count[0].to_u64(), n - from)
+            tries = 0
+            continue
+        }
+        // Not for lack of room: then the first packet is one that vmnet refuses.
+        if status != SUCCESS && status != EXHAUSTED {
+            c.count_refused(1)
+            from += 1
+            continue
+        }
+        if tries == 100 {
+            c.count_refused(n - from)
+            return
+        }
+        tries += 1
+        let _ = Vmnet.sleep(50)
+    }
+}
+
+priv fn place(d: Desk) needs { Vmnet } {
+    let _ = Vmnet.copy_spans(d.table, d.spans, 16 * d.spans.len())
+}
+
+/// Waits until macOS has answered, or the VM is over. Answers the bell of this direction.
+priv fn Cable.begin(c: Cable, queue: u64) -> Handle needs { Vmnet, hv.Memory } {
+    let bell = if queue == TO_GUEST { c.arrived } else { c.leaving }
+    while c.waits() && c.word(OVER) == 0 { let _ = Vmnet.wait(bell, FOREVER) }
+    bell
+}
+
+/// vmnet may say again that packets are there. To resume a queue twice would end the process,
+/// so only one thread can take the note that it is suspended.
+priv fn Cable.listen(c: Cable) needs { Vmnet } {
+    if Vmnet.swap(c.board + SUSPENDED, 0, 4) == 1 { Vmnet.resume(c.queue) }
+}
+
+/// Runs `step` whenever the bell rings, and again until it says to wait. Ends with quiet().
+priv fn Cable.serve(c: Cable, bell: Handle, step: () -> Step from { step }) needs { Vmnet, hv.Memory } {
+    while c.word(OVER) == 0 {
+        // One round is enough for all that rang before it.
+        while Vmnet.wait(bell, NOW) == 0 {}
+        let last = step()
+        while last.again && c.word(OVER) == 0 { last = step() }
+        // If more came after this look, vmnet says so now. If the guest has no room, it stays
+        // quiet until the guest has rung.
+        if last.empty { c.listen() }
+        let _ = Vmnet.wait(bell, FOREVER)
+    }
+}
+
+/// Places in each queue, as in Apple's card.
+const PLACES: u32 = 256
+
+/// The card of one VM with its cable.
+@derive(Copy)
+pub struct Card { pub cable: Cable, pub mac: [u8; 6] }
+
+pub fn Card.kind(c: Card) -> hv.Kind { hv.Kind { id: 1, features: FEATURES, config: config(c.mac), queues: [PLACES, PLACES] } }
+
+/// The guest has done something with the registers of the card.
+pub fn Card.tell(c: Card, e: hv.Event) needs { Vmnet, hv.Memory } {
+    match e {
+        .Ring(queue) => c.cable.ring(queue),
+        .Start => { for queue in [TO_GUEST, FROM_GUEST] { c.cable.ring(queue) } },
+        // Only one CPU at a time gets here, or the guest does not care what happens.
+        .Reset => hv.Memory.store64(c.cable.board + RESETS, c.resets().wrapping_add(1), 3),
+        .Nothing => {},
+    }
+}
+
+priv fn Card.resets(c: Card) -> u64 needs { hv.Memory } { c.cable.word(RESETS) }
+
+/// Two threads run one of these each, until quiet().
+pub fn Card.receive(c: Card, v: hv.Virtio) needs { Vmnet, hv.Memory, hv.Lines, std.sys.Stdio } {
+    let bell = c.cable.begin(TO_GUEST)
+    let shelf = c.cable.board + hv.PAGE
+    let r = Receiver.new(PLACES.to_u64(), c.cable.longest(), shelf + HEADERS, shelf)
+    let known = c.resets()
+    if c.cable.works() { let _ = Vmnet.on_packets(c.cable.port, PACKETS_AVAILABLE, c.cable.queue, c.cable.on_arrival) }
+    c.cable.serve(bell) { =>
+        let s = try {
+            v.queue(TO_GUEST).with { mut q =>
+                // After a reset, the buffers from before it are no longer ours.
+                let now = c.resets()
+                if now != known { r.forget() }
+                known = now
+                r.step(mut q) { mut d => c.cable.receive(mut d) }?
+            }
+        } catch { hv.Broken { why } => { v.complain("packets to the guest: $why"); Step {} } }
+        if s.wake { v.raise(hv.QUEUES) }
+        s
+    }
+}
+
+pub fn Card.send(c: Card, v: hv.Virtio) needs { Vmnet, hv.Memory, hv.Lines, std.sys.Stdio } {
+    let bell = c.cable.begin(FROM_GUEST)
+    let shelf = c.cable.board + hv.PAGE + SHELF
+    let sender = Sender.new(c.cable.longest(), shelf + HEADERS, shelf)
+    c.cable.serve(bell) { =>
+        let s = try {
+            v.queue(FROM_GUEST).with { mut q => sender.step(mut q) { mut d => c.cable.send(mut d) }? }
+        } catch { hv.Broken { why } => { v.complain("packets from the guest: $why"); Step {} } }
+        if s.wake { v.raise(hv.QUEUES) }
+        s
+    }
+}

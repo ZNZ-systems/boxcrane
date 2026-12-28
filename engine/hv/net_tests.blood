@@ -1,0 +1,300 @@
+namespace hv.net
+
+const BASE: u64 = 0x7000_0000
+const DESCRIPTORS: u64 = 0x7000_0000
+const AVAILABLE: u64 = 0x7000_8000
+const USED: u64 = 0x7000_C000
+const DATA: u64 = 0x7002_0000
+const MOST: u64 = 65562
+
+/// A guest with one queue of up to 2048 places. RAM behind the queue is for its buffers.
+struct Guest { ram: hv.Ram, size: u64, sent: u16 = 0 }
+
+priv fn guest(size: u64) -> Guest needs { hv.Memory } {
+    let .Some(ram) = hv.Ram.reserve(BASE, 0x100_0000) else { assert false; return guest(size) }
+    Guest { ram, size }
+}
+
+priv fn Guest.queue(g: Guest) -> hv.Queue fails { hv.Broken } {
+    hv.Queue.open(g.ram, hv.Place { size: g.size.to_u32(), descriptors: DESCRIPTORS, available: AVAILABLE, used: USED }, 0)?
+}
+
+/// A request that begins at descriptor `i`: address and length of each piece.
+priv fn Guest.offer(mut g: Guest, i: u64, pieces: [(u64, u64)], for_us: bool) needs { hv.Memory } fails { hv.Broken } {
+    for k in 0..pieces.len() {
+        let more: u64 = if k + 1 < pieces.len() { 1 } else { 0 }
+        let flags = more | (if for_us { 2 } else { 0 })
+        g.ram.store64(DESCRIPTORS + 16 * (i + k), pieces[k].0)?
+        g.ram.store64(DESCRIPTORS + 16 * (i + k) + 8, pieces[k].1 | (flags << 32) | ((i + k + 1) << 48))?
+    }
+    g.ram.store16(AVAILABLE + 4 + 2 * (g.sent.to_u64() % g.size), i.to_u16())?
+    g.sent = g.sent.wrapping_add(1)
+    g.ram.store16(AVAILABLE + 2, g.sent)?
+}
+
+/// The guest's view: which request came back as number `i`, and with how many bytes.
+priv fn Guest.back(g: Guest, i: u64) -> (u32, u32) needs { hv.Memory } fails { hv.Broken } {
+    (g.ram.load32(USED + 4 + 8 * i)?, g.ram.load32(USED + 8 + 8 * i)?)
+}
+
+priv fn Guest.returned(g: Guest) -> u64 needs { hv.Memory } fails { hv.Broken } { g.ram.load16(USED + 2)?.to_u64() }
+
+/// Host memory for headers.
+priv fn shelf() -> u64 needs { hv.Memory } { hv.Memory.map(0, 65536, 3, 0x1002, -1, 0) }
+
+/// As vmnet does it: writes a packet of `size` bytes, each of them `with`, into packet `k`.
+priv fn deliver(mut d: Desk, k: u64, size: u64, with: u8) needs { hv.Memory } {
+    let first = (d.packets[k].spans - d.table) / 16
+    let left = size
+    for j in first..first + d.packets[k].count.to_u64() {
+        let n = std.num.min(left, d.spans[j].n)
+        let bytes = Vec.filled(n, with)
+        let _ = hv.Memory.copy_out(d.spans[j].at, bytes, n)
+        left -= n
+    }
+    assert left == 0
+    d.packets[k].size = size
+}
+
+priv fn bytes_at(g: Guest, at: u64, n: u64) -> Vec<u8> needs { hv.Memory } fails { hv.Broken } {
+    let b = Vec.filled<u8>(n, 0)
+    g.ram.read(at, mut b.items.slice_mut(0, n))?
+    b
+}
+
+test "net: a long packet fills several buffers, and the rest waits for the next" {
+    provide { hv.Memory } {
+        let g = guest(64)
+        let q = g.queue()?
+        let r = Receiver.new(64, MOST, 0, 0)
+        // 34 buffers of 4 KB are room for two of the longest packets.
+        for i in 0..34 { g.offer(i, [(DATA + 4096 * i, 4096)], true)? }
+        let step = r.step(mut q) { mut d =>
+            assert d.packets.len() == 2 && d.packets[0].size == MOST && d.packets[0].count == 17
+            assert d.packets[1].spans == 16 * 17
+            deliver(mut d, 0, 5000, 7)
+            1
+        }?
+        assert step == Step { wake: true, again: true }
+        assert g.returned()? == 2
+        assert g.back(0)? == (0, 4096) && g.back(1)? == (1, 904)
+        // The header says that there are two.
+        assert bytes_at(g, DATA, 14)? == [7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 2, 0, 7, 7]
+        assert bytes_at(g, DATA + 4096 + 903, 2)? == [7, 0]
+
+        // 32 are left: room for one, and no buffer is lost or used twice.
+        let seen: Vec<u32> = []
+        for round in 0..32 {
+            let left = 32 - round
+            let _ = r.step(mut q) { mut d =>
+                assert d.packets.len() == left / 17
+                if d.packets.is_empty() { return 0 }
+                deliver(mut d, 0, 60, 9)
+                1
+            }?
+        }
+        for i in 2..g.returned()? {
+            let b = g.back(i)?
+            assert b.1 == 60 && !seen.contains(b.0) && b.0 >= 2 && b.0 < 34
+            seen.push(b.0)
+        }
+        // Below 17 buffers the longest packet no longer fits, so 16 stay.
+        assert seen.len() == 16
+        assert r.step(mut q) { mut _d => assert false; 0 }? == Step {} // not empty: vmnet may have more
+        // One more, and there is room again.
+        g.offer(40, [(DATA + 4096 * 40, 4096)], true)?
+        let once = r.step(mut q) { mut d => deliver(mut d, 0, MOST, 5); 1 }?
+        assert once.wake && g.returned()? == 2 + 16 + 17
+    }
+}
+
+test "net: many packets with one call" {
+    provide { hv.Memory } {
+        let g = guest(256)
+        let q = g.queue()?
+        let r = Receiver.new(256, MOST, 0x1000, 0)
+        for i in 0..100 { g.offer(2 * i, [(DATA + 65600 * i, 12), (DATA + 65600 * i + 12, 65550)], true)? }
+        let sizes: [u64; 5] = [60, 65562, 1526, 12, 100]
+        let step = r.step(mut q) { mut d =>
+            assert d.packets.len() == BATCH
+            for k in 0..5 { deliver(mut d, k, sizes[k], (k + 1).to_u8()) }
+            5
+        }?
+        assert step.again && g.returned()? == 5
+        for k in 0..5 {
+            assert g.back(k)? == ((2 * k).to_u32(), sizes[k].to_u32())
+            assert bytes_at(g, DATA + 65600 * k + 9, 3)? == [(k + 1).to_u8(), 1, 0]
+        }
+        // Nothing came: no interrupt, and wait for the bell of vmnet.
+        assert r.step(mut q) { mut _d => 0 }? == Step { empty: true }
+        assert g.returned()? == 5
+    }
+}
+
+test "net: a reset takes all buffers back" {
+    provide { hv.Memory } {
+        let g = guest(64)
+        let q = g.queue()?
+        let r = Receiver.new(64, MOST, 0, 0)
+        for i in 0..20 { g.offer(i, [(DATA + 4096 * i, 4096)], true)? }
+        let _ = r.step(mut q) { mut _d => 0 }?
+        assert r.count == 20
+        q.close()
+        assert r.step(mut q) { mut _d => assert false; 0 }? == Step {}
+        assert r.count == 0
+    }
+}
+
+test "net: strange buffers for packets break only the queue" {
+    provide { hv.Memory } {
+        // Nothing to write into, and too small for any packet.
+        let g = guest(256)
+        let q = g.queue()?
+        g.offer(0, [(DATA, 100)], false)?
+        let r = Receiver.new(256, MOST, 0, 0)
+        assert (try r.step(mut q) { mut _d => assert false; 0 }) is .Err(_)
+        assert !q.is_open()
+
+        let tiny = guest(2048)
+        let p = tiny.queue()?
+        for i in 0..2000 { tiny.offer(i, [(DATA + i, 1)], true)? }
+        let more = Receiver.new(2048, MOST, 0, 0)
+        assert (try more.step(mut p) { mut _d => assert false; 0 }) is .Err(_)
+        assert !p.is_open()
+
+        // vmnet says more than any packet has: the guest still gets only as much as one.
+        let full = guest(64)
+        let f = full.queue()?
+        for i in 0..17 { full.offer(i, [(DATA + 4096 * i, 4096)], true)? }
+        let one = Receiver.new(64, MOST, 0, 0)
+        let _ = one.step(mut f) { mut d => d.packets[0].size = std.u64.MAX; 1 }?
+        assert full.returned()? == 17 && full.back(15)? == (15, 4096) && full.back(16)? == (16, 26)
+
+        // The header lies in pieces, some of them empty, and vmnet says more than there was room for.
+        let cut = guest(64)
+        let o = cut.queue()?
+        cut.offer(0, [(DATA, 0), (DATA, 11), (DATA + 100, 0), (DATA + 200, 1), (DATA + 300, 65550)], true)?
+        let last = Receiver.new(64, MOST, 0, 0)
+        let _ = last.step(mut o) { mut d => deliver(mut d, 0, MOST, 3); d.packets[0].size = std.u64.MAX; 9 }?
+        assert cut.back(0)? == (0, 65562)
+        assert bytes_at(cut, DATA + 9, 2)? == [3, 1] && bytes_at(cut, DATA + 200, 1)? == [0]
+    }
+}
+
+test "net: packets from the guest go out with a header of ours" {
+    provide { hv.Memory } {
+        let g = guest(64)
+        let q = g.queue()?
+        let shelf = shelf()
+        let s = Sender.new(MOST, 0, shelf)
+        // Cut as TCP in IPv4: 1448 bytes each behind 66, and garbage in the last field.
+        g.ram.write(DATA, [1, 1, 66, 0, 0xA8, 5, 34, 0, 16, 0, 9, 9])?
+        g.offer(0, [(DATA, 12), (DATA + 4096, 66), (DATA + 8192, 30000)], false)?
+        g.offer(8, [(DATA + 100, 12 + 60)], false)?
+        let calls: u64 = 0
+        let step = s.step(mut q) { mut d =>
+            calls += 1
+            assert d.packets.len() == 2 && d.packets[0].size == 30078 && d.packets[0].count == 3 && d.packets[1].count == 2
+            assert d.packets[1].spans == 48 && d.packets[1].size == 72
+            assert d.spans[0].at == shelf && d.spans[0].n == 12 && d.spans[2].n == 30000 && d.spans[3].at == shelf + 12
+            let h: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            let _ = hv.Memory.copy_in(mut h, shelf, 12)
+            assert h == [1, 1, 66, 0, 0xA8, 5, 34, 0, 16, 0, 0, 0]
+        }?
+        assert calls == 1 && step == Step { wake: true, again: true }
+        assert g.back(0)? == (0, 0) && g.back(1)? == (8, 0)
+        assert s.step(mut q) { mut _d => assert false }? == Step {}
+        assert s.dropped == 0
+    }
+}
+
+test "net: what is no packet is dropped, and the guest gets it back" {
+    provide { hv.Memory } {
+        let g = guest(64)
+        let q = g.queue()?
+        let s = Sender.new(MOST, 0, shelf())
+        g.offer(0, [(DATA, 25)], false)?                         // shorter than a frame
+        g.offer(1, [(DATA, 65563)], false)?                      // longer than any
+        g.offer(2, [(DATA, 100)], true)?                         // for answers
+        g.offer(3, [(DATA, 0)], false)?
+        g.ram.write(DATA + 4096, [0, 1, 66, 0, 0, 5, 34, 0, 16, 0, 0, 0])?
+        g.offer(4, [(DATA + 4096, 2000)], false)?                // cut without a sum
+        g.offer(5, [(DATA + 8192, 12), (DATA + 8192, 60)], false)?
+        g.offer(8, [(DATA + 8192, 100), (DATA + 8292, 100)], false)?
+        g.ram.store64(DESCRIPTORS + 16 * 9 + 8, 100 | (2 << 32))? // a packet, and room for an answer
+        let step = s.step(mut q) { mut d => assert d.packets.len() == 1 && d.packets[0].size == 72 }?
+        assert step.wake && s.dropped == 6 && g.returned()? == 7
+        for i in 0..5 { assert g.back(i)? == (i.to_u32(), 0) }
+    }
+}
+
+test "net: a full batch leaves the rest for the next step" {
+    provide { hv.Memory } {
+        let g = guest(256)
+        let q = g.queue()?
+        let s = Sender.new(MOST, 0, shelf())
+        for i in 0..150 { g.offer(i, [(DATA + 128 * i, 100)], false)? }
+        let sent: u64 = 0
+        for _ in 0..3 { assert s.step(mut q) { mut d => sent += d.packets.len() }?.again }
+        assert sent == 150 && g.returned()? == 150
+        assert !s.step(mut q) { mut _d => assert false }?.again
+    }
+}
+
+test "net: only headers that make sense reach macOS" {
+    let good: [[u8; 12]; 5] = [
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [1, 0, 0, 0, 0, 0, 34, 0, 16, 0, 0, 0],             // a sum for TCP
+        [1, 1, 66, 0, 0xA8, 5, 34, 0, 16, 0, 0, 0],         // IPv4 in pieces of 1448
+        [1, 4, 86, 0, 0x94, 5, 54, 0, 16, 0, 0, 0],         // IPv6
+        [1, 0x81, 66, 0, 0xA8, 5, 34, 0, 16, 0, 0, 0],      // with a congestion mark
+    ]
+    for h in good {
+        let copy = h
+        assert header_is_right(mut copy, 1000) && copy == h
+    }
+    let bad: [[u8; 12]; 9] = [
+        [1, 0, 0, 0, 0, 0, 34, 0, 0xFF, 0xFF, 0, 0],        // the sum lies behind the packet
+        [1, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0],
+        [1, 0, 0, 0, 0, 0, 0xD7, 3, 16, 0, 0, 0],           // by one byte: 983 + 16 + 2
+        [1, 0, 0, 0, 0, 0, 13, 0, 16, 0, 0, 0],             // in the Ethernet header
+        [0, 1, 66, 0, 0xA8, 5, 34, 0, 16, 0, 0, 0],         // pieces without a sum
+        [1, 1, 66, 0, 0, 0, 34, 0, 16, 0, 0, 0],            // pieces of nothing
+        [1, 1, 0xE9, 3, 0xA8, 5, 34, 0, 16, 0, 0, 0],       // headers longer than the packet
+        [1, 3, 66, 0, 0xA8, 5, 34, 0, 6, 0, 0, 0],          // UDP, which we did not offer
+        [1, 0x7F, 66, 0, 0xA8, 5, 34, 0, 16, 0, 0, 0],
+    ]
+    for h in bad {
+        let copy = h
+        assert !header_is_right(mut copy, 1000)
+    }
+    // Fields that do not count are cleared: other flags, and how to cut if nothing is cut.
+    let odd: [u8; 12] = [0xFE, 0x80, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    assert header_is_right(mut odd, 60) && odd == [0, 0, 0, 0, 0, 0, 5, 6, 7, 8, 0, 0]
+}
+
+test "net: any header is refused or safe" (seed: u64) {
+    let x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1
+    for _ in 0..20000 {
+        let h: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        for i in 0..12 {
+            x ^= x << 13
+            x ^= x >> 7
+            x ^= x << 17
+            // Small numbers more often, or nearly all would be refused at once.
+            h[i] = if (x & 0x300) == 0 { x.to_u8() } else { x.to_u8() & 7 }
+        }
+        let size = 14 + (x >> 20) % 3000
+        if !header_is_right(mut h, size) { continue }
+        assert h[0] <= 1 && h[10] == 0 && h[11] == 0
+        if h[0] == 1 { assert half_word(h, 6) >= 14 && half_word(h, 6) + half_word(h, 8) + 2 <= size }
+        if h[1] != 0 { assert h[0] == 1 && half_word(h, 4) > 0 && half_word(h, 2) <= size }
+    }
+}
+
+test "net: MAC addresses in both of the forms that macOS uses" {
+    assert mac_from("a:bc:0:0:0:1") == Option.Some([10, 188, 0, 0, 0, 1])
+    assert mac_from("0A:bC:00:00:00:fF") == Option.Some([10, 188, 0, 0, 0, 255])
+    for text in ["", "a:bc:0:0:0", "a:bc:0:0:0:1:2", "a:bc:0:0::1", "a:bc:0:0:0:100", "a:bc:0:0:0:g", "1:0:0:0:0:0", "0:0:0:0:0:0", " a:bc:0:0:0:1"] { assert mac_from(text) is .None }
+    assert config([10, 188, 0, 0, 0, 1]) == [10, 188, 0, 0, 0, 1, 1, 0, 1, 0, 0xDC, 5]
+}
