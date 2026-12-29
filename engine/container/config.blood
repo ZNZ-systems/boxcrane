@@ -1,0 +1,253 @@
+/// What a client asks for, as Docker's API says it, and what becomes of that. A wish that this engine cannot
+/// fulfil is an error, never left out without a word.
+namespace container
+
+// Clients leave fields out, or send null for them. Both are the empty value here.
+
+pub fn txt(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+pub fn flag(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false } }
+pub fn num(v: std.json.Value, key: str) -> i64 { if v.get_view(key) is .Some(x) { x.as_i64() ?? 0 } else { 0 } }
+pub fn texts(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(x) { for i in 0..x.len() { if x.at_view(i) is .Some(y) { if y.as_str() is .Some(s) { out.push(s) } } } }
+    out
+}
+priv fn one_of(word: str, all: Vec<str>) -> bool { all.contains(word) }
+
+/// Something is there that is not empty.
+priv fn asks_for(v: std.json.Value, key: str) -> bool {
+    let .Some(x) = v.get_view(key) else { return false }
+    match x.kind() {
+        .Null => false,
+        .Bool => x.as_bool() ?? false,
+        .Number => (x.as_i64() ?? 1) != 0,
+        .Str => !(x.as_str() ?? "").is_empty(),
+        .Array => x.len() > 0,
+        .Object => x.len() > 0,
+    }
+}
+
+const TOO_LONG: u64 = 2_097_152
+const PATH: str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+/// Files for the cgroup of the container, and what goes into them.
+@derive(Copy, Eq)
+pub enum Net { Bridge, Alone, Host }
+
+pub struct Setup {
+    pub plan: Plan
+    pub net: Net = .Bridge
+    pub limits: Vec<(str, str)> = []
+    pub open_input: bool = false
+    pub input_once: bool = false
+    pub remove: bool = false
+    pub stop_signal: u64 = 15
+    pub stop_seconds: i64 = 10
+    pub hosts: Vec<str> = []
+    /// Both halves of what the client has sent, for docker inspect.
+    pub config: str = "{}"
+    pub host_config: str = "{}"
+}
+
+/// The later value of a variable wins, at the place of the first.
+priv fn merge(mut env: Vec<str>, more: Vec<str>) {
+    for e in more {
+        let at = e.find("=") catch { NotFound => continue }
+        let name: view str = e[0..at + 1]
+        if env.find_index({ o => o.starts_with(name) }) is .Some(i) { env[i] = e.clone() } else { env.push(e.clone()) }
+    }
+}
+
+const SIGNALS: [str; 31] = [
+    "HUP", "INT", "QUIT", "ILL", "TRAP", "ABRT", "BUS", "FPE", "KILL", "USR1", "SEGV", "USR2", "PIPE", "ALRM", "TERM", "STKFLT",
+    "CHLD", "CONT", "STOP", "TSTP", "TTIN", "TTOU", "URG", "XCPU", "XFSZ", "VTALRM", "PROF", "WINCH", "IO", "PWR", "SYS",
+]
+
+/// 15, TERM or SIGTERM. None if there is no such signal.
+pub fn signal_of(s: str) -> Option<u64> {
+    let n = std.num.parse_u64(s) ?? 0
+    if n > 0 { return if n <= 64 { .Some(n) } else { .None } }
+    let word = upper(s)
+    let bare: view str = if word.starts_with("SIG") { word[3..word.len()] } else { word[0..word.len()] }
+    for i in 0..SIGNALS.len() { if SIGNALS[i] == bare { return .Some(i + 1) } }
+    .None
+}
+
+/// Linux wants no names here that lead elsewhere, and overlayfs no commas and colons.
+priv fn is_absolute(path: str) -> bool { path.starts_with("/") && !path.contains("\0") && !path.split("/").contains("..") }
+
+/// /from:/to or /from:/to:ro
+priv fn bind_of(s: str) -> Result<Bind, str> {
+    let parts = s.split(":")
+    if parts.len() < 2 || parts.len() > 3 { return .Err("invalid volume specification: '$s'") }
+    if !parts[0].starts_with("/") { return .Err("volume \"${parts[0]}\": this engine has no named volumes yet") }
+    if !is_absolute(parts[0]) || !is_absolute(parts[1]) || parts[1] == "/" { return .Err("invalid volume specification: '$s'") }
+    let read_only = false
+    if parts.len() == 3 {
+        for word in parts[2].split(",") {
+            if word == "ro" { read_only = true } else if !one_of(word, ["rw", "z", "Z", "cached", "delegated", "consistent", "rprivate", "private"]) { return .Err("invalid mode: ${parts[2]}") }
+        }
+    }
+    .Ok(Bind { from: parts[0].clone(), to: parts[1].clone(), read_only })
+}
+
+/// What Docker can do and this engine cannot yet, by the field of HostConfig.
+const NOT_YET: [str; 21] = [
+    "PortBindings", "PublishAllPorts", "VolumesFrom", "Devices", "DeviceRequests", "DeviceCgroupRules", "Links", "Sysctls", "UsernsMode", "PidMode", "UTSMode",
+    "CpusetCpus", "CpusetMems", "BlkioWeight", "BlkioDeviceReadBps", "BlkioDeviceWriteBps", "Ulimits", "StorageOpt", "CgroupParent", "VolumeDriver", "KernelMemory",
+]
+
+/// Both have to fit into an Area, and Linux ends a text at its first 0.
+priv fn is_too_much(args: Vec<str>, env: Vec<str>) -> Option<str> {
+    let size: u64 = 0
+    for s in args { size += s.len() + 16; if s.contains("\0") { return .Some("a 0 in the command") } }
+    for s in env { size += s.len() + 16; if s.contains("\0") { return .Some("a 0 in the environment") } }
+    if size > TOO_LONG { .Some("the command and its environment are too long") } else { .None }
+}
+
+/// The body of POST /containers/create, for an image with this configuration.
+pub fn setup_of(body: std.json.Value, image: str) -> Result<Setup, str> {
+    let whole = std.json.Value.parse(image) catch { std.json.Bad { .. } => return .Err("the configuration of the image cannot be read") }
+    let nothing = std.json.Value.Null
+    let from: view std.json.Value = if whole.get_view("config") is .Some(c) { c } else { nothing }
+    let host: view std.json.Value = if body.get_view("HostConfig") is .Some(h) { h } else { nothing }
+
+    let first = texts(body, "Entrypoint")
+    let rest = texts(body, "Cmd")
+    if first.is_empty() { first = texts(from, "Entrypoint"); if rest.is_empty() { rest = texts(from, "Cmd") } }
+    // --entrypoint "" takes that of the image away.
+    if first.len() == 1 && first[0].is_empty() { first = [] }
+    let args = first.clone()
+    for r in rest { args.push(r.clone()) }
+    if args.is_empty() { return .Err("no command specified") }
+
+    let env: Vec<str> = [PATH.clone()]
+    if flag(body, "Tty") { env.push("TERM=xterm") }
+    merge(mut env, texts(from, "Env"))
+    merge(mut env, texts(body, "Env"))
+    if is_too_much(args, env) is .Some(why) { return .Err(why) }
+
+    for key in NOT_YET { if asks_for(host, key) { return .Err("this engine does not know HostConfig.$key yet. BOXCRANE_DOCKER=moby starts the workspace with Docker's own engine") } }
+    let restart = if host.get_view("RestartPolicy") is .Some(r) { txt(r, "Name") } else { "" }
+    if !restart.is_empty() && restart != "no" { return .Err("this engine does not know --restart yet. BOXCRANE_DOCKER=moby starts the workspace with Docker's own engine") }
+    let ipc = txt(host, "IpcMode")
+    if !one_of(ipc, ["", "private", "shareable"]) { return .Err("this engine does not know --ipc $ipc yet") }
+
+    let net = match txt(host, "NetworkMode") {
+        "" => Net.Bridge,
+        "default" => Net.Bridge,
+        "bridge" => Net.Bridge,
+        "none" => Net.Alone,
+        "host" => Net.Host,
+        other => return .Err("network $other not found"),
+    }
+    let privileged = flag(host, "Privileged")
+    let caps = match caps_of(texts(host, "CapAdd"), texts(host, "CapDrop")) {
+        .Ok(c) => if privileged { ALL_CAPS } else { c },
+        .Err(name) => return .Err("invalid capability: \"$name\""),
+    }
+    let no_new_rights = !privileged
+    let filtered = !privileged
+    for o in texts(host, "SecurityOpt") {
+        if o == "no-new-privileges" || o == "no-new-privileges=true" || o == "no-new-privileges:true" { no_new_rights = true }
+        else if o == "no-new-privileges=false" || o == "no-new-privileges:false" { no_new_rights = false }
+        else if o == "seccomp=unconfined" || o == "seccomp:unconfined" { filtered = false }
+        // Both need something in the kernel that ours does not have, so there is nothing to switch off.
+        else if o.starts_with("apparmor") || o.starts_with("label") {}
+        else { return .Err("this engine does not know --security-opt $o yet") }
+    }
+
+    let binds: Vec<Bind> = []
+    for s in texts(host, "Binds") {
+        match bind_of(s) { .Ok(b) => binds.push(b.clone()), .Err(why) => return .Err(why.clone()) }
+    }
+    let tmpfs: Vec<(str, str)> = []
+    if host.get_view("Tmpfs") is .Some(t) { if t is std.json.Value.Object { keys, .. } { for i in 0..keys.len() { let k = keys.get(i).clone(); if !is_absolute(k) { return .Err("invalid tmpfs: $k") }; tmpfs.push((k.clone(), txt(t, k))) } } }
+    if host.get_view("Mounts") is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(m) = all.at_view(i) else { continue }
+            let to = txt(m, "Target")
+            if !is_absolute(to) || to == "/" { return .Err("invalid mount target: $to") }
+            match txt(m, "Type") {
+                "bind" => {
+                    let source = txt(m, "Source")
+                    if !is_absolute(source) { return .Err("invalid mount path: '$source' mount path must be absolute") }
+                    binds.push(Bind { from: source, to, read_only: flag(m, "ReadOnly") })
+                },
+                "tmpfs" => tmpfs.push((to, "")),
+                kind => return .Err("this engine does not know mounts of the type $kind yet"),
+            }
+        }
+    }
+
+    let limits: Vec<(str, str)> = []
+    let memory = num(host, "Memory")
+    if memory > 0 {
+        if memory < 6_291_456 { return .Err("Minimum memory limit allowed is 6MB") }
+        limits.push(("memory.max", "$memory"))
+        let swap = num(host, "MemorySwap")
+        if swap >= 0 { limits.push(("memory.swap.max", "${if swap > memory { swap - memory } else if swap == 0 { memory } else { 0 }}")) }
+    }
+    if num(host, "MemoryReservation") > 0 { limits.push(("memory.low", "${num(host, "MemoryReservation")}")) }
+    let period = if num(host, "CpuPeriod") > 0 { num(host, "CpuPeriod") } else { 100_000 }
+    if num(host, "NanoCpus") > 0 { limits.push(("cpu.max", "${num(host, "NanoCpus") / 10_000} 100000")) }
+    else if num(host, "CpuQuota") > 0 { limits.push(("cpu.max", "${num(host, "CpuQuota")} $period")) }
+    let shares = num(host, "CpuShares")
+    // From 2 to 262144 onto 1 to 10000.
+    if shares > 1 { limits.push(("cpu.weight", "${1 + (std.num.min(shares, 262_144) - 2) * 9999 / 262_142}")) }
+    if num(host, "PidsLimit") > 0 { limits.push(("pids.max", "${num(host, "PidsLimit")}")) }
+
+    let stop = if txt(body, "StopSignal").is_empty() { txt(from, "StopSignal") } else { txt(body, "StopSignal") }
+    let stop_signal: u64 = 15
+    if !stop.is_empty() { let .Some(n) = signal_of(stop) else { return .Err("invalid stop signal: $stop") }; stop_signal = n }
+    let cwd = if txt(body, "WorkingDir").is_empty() { txt(from, "WorkingDir") } else { txt(body, "WorkingDir") }
+    if !cwd.is_empty() && !is_absolute(cwd) { return .Err("the working directory '$cwd' is invalid, it needs to be an absolute path") }
+    let shm = num(host, "ShmSize")
+    .Ok(Setup {
+        plan: Plan {
+            throwaway: flag(host, "AutoRemove"), hostname: txt(body, "Hostname"), args, env, cwd,
+            user: if txt(body, "User").is_empty() { txt(from, "User") } else { txt(body, "User") }, groups: texts(host, "GroupAdd"),
+            caps, no_new_rights, filtered, privileged, read_only: flag(host, "ReadonlyRootfs"), tty: flag(body, "Tty"), init: flag(host, "Init"),
+            binds, tmpfs, shm: if shm > 0 { shm.to_u64() } else { 67_108_864 },
+        },
+        net, limits, open_input: flag(body, "OpenStdin"), input_once: flag(body, "StdinOnce"), remove: flag(host, "AutoRemove"), stop_signal,
+        stop_seconds: if asks_for(body, "StopTimeout") { num(body, "StopTimeout") } else { 10 }, hosts: texts(host, "ExtraHosts"),
+        config: without_host(body), host_config: host.encode(),
+    })
+}
+
+/// The request without the two parts that inspect shows elsewhere.
+priv fn without_host(body: std.json.Value) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if body is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == "HostConfig" || keys.get(i) == "NetworkingConfig" { continue }
+            w.key(keys.get(i))
+            w.value(values.get(i))
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// The body of POST /containers/ID/exec, in a container with this setup.
+pub fn command_of(body: std.json.Value, s: Setup) -> Result<Setup, str> {
+    let args = texts(body, "Cmd")
+    if args.is_empty() || args[0].is_empty() { return .Err("No exec command specified") }
+    let env = s.plan.env.clone()
+    let tty = flag(body, "Tty")
+    if tty { merge(mut env, ["TERM=xterm"]) }
+    merge(mut env, texts(body, "Env"))
+    if is_too_much(args, env) is .Some(why) { return .Err(why) }
+    let all = flag(body, "Privileged")
+    let cwd = if txt(body, "WorkingDir").is_empty() { s.plan.cwd.clone() } else { txt(body, "WorkingDir") }
+    if !cwd.is_empty() && !is_absolute(cwd) { return .Err("the working directory '$cwd' is invalid, it needs to be an absolute path") }
+    .Ok(Setup {
+        plan: Plan {
+            args, env, cwd, user: if txt(body, "User").is_empty() { s.plan.user.clone() } else { txt(body, "User") }, groups: s.plan.groups.clone(),
+            caps: if all { ALL_CAPS } else { s.plan.caps }, no_new_rights: s.plan.no_new_rights && !all, filtered: s.plan.filtered && !all, tty,
+        },
+        open_input: flag(body, "AttachStdin"), input_once: true, config: body.encode(),
+    })
+}

@@ -1,0 +1,102 @@
+/// Two processes beside the engine do what nobody should wait for: one makes networks before they are
+/// needed, the other one clears away what a container leaves behind. Both are this program, after a fork.
+///
+/// They talk in messages of 8 bytes and descriptors that travel with them. If one of them is slow or
+/// gone, the engine does the work itself: it takes longer, and nothing else changes.
+namespace container
+
+/// Networks that wait for a container. Each takes 0.1 MB. A client that starts one container after the
+/// other uses one in half a millisecond, and Linux needs 0.4 ms to make one.
+pub const READY: u64 = 8
+
+priv fn word_of(data: [u8], at: u64) -> u32 { if data.len() >= at + 4 { std.bytes.load_i32_le(data, at).to_u32() } else { 0 } }
+
+priv fn two(x: u32, y: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(x)
+    b.push_u32_le(y)
+    b
+}
+
+/// The name of the end of a cable at the bridge.
+pub fn cable(count: u32) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("veth")
+    b.push_hex(count.to_u64(), 7, .Lower)
+    b.into_str_lossy()
+}
+
+/// Forks, and gives both sides their end. The child runs `work` until the engine is gone.
+priv fn helper(mut a: Area, work: (i32, mut Area) -> ()) -> i32 needs { Kernel, std.Unsafe } {
+    let ends = new_pair(mut a)
+    if ends.from < 0 { return -1 }
+    let child = ask(220, 17)
+    if child == 0 {
+        // PR_SET_PDEATHSIG: ends with the engine, however that ends.
+        let _ = ask(PRCTL, 1, 9)
+        let _ = Kernel.close(ends.from)
+        work(ends.to, mut a)
+        Kernel.exit(0)
+    }
+    let _ = Kernel.close(ends.to)
+    ends.from
+}
+
+/// Each message asks for one network: the last two bytes of its address, and a number for its cable. The
+/// answer has the address, an error or 0, and the network.
+pub fn network_maker(mut a: Area, bridge: u32) -> i32 needs { Kernel, std.Unsafe } {
+    helper(mut a) { from, mut a =>
+        let home = open_file(mut a, "/proc/self/ns/net", 0)
+        let route = open_netlink(0)
+        loop {
+            let note = receive_with(mut a, from, true)
+            if note.over { return }
+            if note.data.len() != 8 { continue }
+            let host = word_of(note.data, 0)
+            let net = make_network(mut a, home, route, bridge, host, cable(word_of(note.data, 4)))
+            let answer = two(host, if net < 0 { (-net).to_u32() } else { 0 })
+            // Waits, so that no network is lost.
+            while !send_with(mut a, from, answer.view_of(), if net < 0 { -1 } else { net.to_i32() }) { let _ = ask(101, words(mut a, [0, 1_000_000]), 0); a.used = 0 }
+            if net >= 0 { let _ = Kernel.close(net.to_i32()) }
+            a.used = 0
+        }
+    }
+}
+
+/// Each message names a container, with 1 in front if its files go too. The descriptor that comes with it
+/// is the last hold on its mounts, so they end here. The answer is the name.
+pub fn undertaker(mut a: Area) -> i32 needs { Kernel, std.Unsafe, std.sys.Fs } {
+    helper(mut a) { from, mut a =>
+        loop {
+            let note = receive_with(mut a, from, true)
+            if note.over { return }
+            if note.data.len() != 65 { continue }
+            let id = std.text.from_utf8_lossy(note.data.view_of()[1..65])
+            bury(mut a, id, note.fd, note.data[0] == '1')
+            while !send_with(mut a, from, id) { let _ = ask(101, words(mut a, [0, 1_000_000]), 0); a.used = 0 }
+            a.used = 0
+        }
+    }
+}
+
+pub fn group_of(id: str) -> str { "/sys/fs/cgroup/docker/$id" }
+pub fn folder_of(id: str) -> str { "$STORE/containers/$id" }
+/// For what is made anew at each start. In memory, because nobody has to find it again.
+pub fn notes_of(id: str) -> str { "/run/boxcrane/containers/$id" }
+
+/// What is left of a container after its last process.
+pub fn bury(mut a: Area, id: str, mounts: i32, files: bool) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let hold = mounts
+    close(mut hold)
+    let group = group_of(id)
+    // A command that was just being started can still be in there.
+    for i in 0..200 {
+        let r = ask(UNLINKAT, HERE, text(mut a, group), 0x200)
+        a.used = 0
+        if r != -16 { break }
+        if i == 0 { let _ = tell(mut a, "$group/cgroup.kill", "1") }
+        let _ = ask(101, words(mut a, [0, 1_000_000]), 0)
+    }
+    std.sys.Fs.remove_tree(notes_of(id)) ?? ()
+    if files { std.sys.Fs.remove_tree(folder_of(id)) ?? () }
+}

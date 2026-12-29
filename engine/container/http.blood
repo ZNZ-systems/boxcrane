@@ -1,0 +1,119 @@
+/// Just enough of HTTP/1.1 for clients of Docker: requests with a body of known length or in chunks,
+/// several one after the other, and connections that turn into a stream.
+namespace container
+
+pub struct Request {
+    pub method: str = ""
+    /// The parts of the path, without the version in front.
+    pub path: Vec<str> = []
+    pub query: Vec<(str, str)> = []
+    pub body: Vec<u8> = []
+    /// The client wants no other request on this connection.
+    pub last: bool = false
+    /// It wants a stream after the answer.
+    pub upgrade: bool = false
+}
+
+pub enum Parsed { More, Bad { why: str }, Whole { request: Request, used: u64 } }
+
+const HEAD_LIMIT: u64 = 65536
+const BODY_LIMIT: u64 = 4_194_304
+
+/// %41 is A. A + stays one in a path.
+priv fn decoded(s: str, plus: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let data: [u8] = s
+    let i: u64 = 0
+    while i < data.len() {
+        if data[i] == '%' && i + 2 < data.len() {
+            let v = hex_value(data[i + 1]) * 16 + hex_value(data[i + 2])
+            if v < 256 { out.push_byte(v.to_u8()); i += 3; continue }
+        }
+        out.push_byte(if plus && data[i] == '+' { ' ' } else { data[i] })
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// 256 for what is no digit.
+priv fn hex_value(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 } else { 256 }
+}
+
+priv fn is_version(s: str) -> bool { s.len() >= 4 && s.byte(0) == 'v' && s.byte(1) >= '0' && s.byte(1) <= '9' && s.contains(".") }
+
+/// Where the empty line is that ends the head, or how far there is none.
+priv fn head_end(b: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 3 < b.len() {
+        if b[i] == '\r' && b[i + 1] == '\n' && b[i + 2] == '\r' && b[i + 3] == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// The first request in what has arrived.
+pub fn parse_request(b: [u8]) -> Parsed {
+    let .Some(end) = head_end(b) else { return if b.len() > HEAD_LIMIT { .Bad("the head of the request is too long") } else { .More } }
+    let lines = std.text.from_utf8_lossy(b[0..end]).split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || !first[2].starts_with("HTTP/1.") || !first[1].starts_with("/") { return .Bad("this is no HTTP request") }
+    let r = Request { method: first[0].clone(), last: first[2] == "HTTP/1.0" }
+    let length: u64 = 0
+    let chunked = false
+    for i in 1..lines.len() {
+        let at = lines[i].find(":") catch { NotFound => continue }
+        let name = std.text.lower(lines[i][0..at])
+        let value = "${lines[i][at + 1..lines[i].len()]}".trim()
+        if name == "content-length" { length = std.num.parse_u64(value) ?? std.u64.MAX }
+        else if name == "transfer-encoding" { chunked = std.text.lower(value).contains("chunked") }
+        else if name == "connection" { let v = std.text.lower(value); if v.contains("close") { r.last = true }; if v.contains("upgrade") { r.upgrade = true } }
+    }
+    let target = first[1].clone()
+    let query = ""
+    if (try target.find("?")) is .Ok(at) { query = "${target[at + 1..target.len()]}"; target = "${target[0..at]}" }
+    for p in target.split("/") { if !p.is_empty() { r.path.push(decoded(p, false)) } }
+    if !r.path.is_empty() && is_version(r.path[0]) { let _ = r.path.remove(0) ?? "" }
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let at = pair.find("=") catch { NotFound => pair.len() }
+        r.query.push((decoded("${pair[0..at]}", true), if at < pair.len() { decoded("${pair[at + 1..pair.len()]}", true) } else { "" }))
+    }
+    let from = end + 4
+    if !chunked {
+        if length > BODY_LIMIT { return .Bad("the body of the request is too long") }
+        if b.len() < from + length { return .More }
+        for i in from..from + length { r.body.push(b[i]) }
+        return .Whole { request: r, used: from + length }
+    }
+    loop {
+        // A length in hex, a line end, so many bytes, a line end. 0 is the last.
+        let n: u64 = 0
+        let digits: u64 = 0
+        while from < b.len() && hex_value(b[from]) < 16 && digits < 8 { n = n * 16 + hex_value(b[from]); from += 1; digits += 1 }
+        while from < b.len() && b[from] != '\n' { from += 1 }
+        if from >= b.len() { return .More }
+        if digits == 0 { return .Bad("a chunk without a length") }
+        if r.body.len() + n > BODY_LIMIT { return .Bad("the body of the request is too long") }
+        from += 1
+        if b.len() < from + n + 2 { return .More }
+        for i in from..from + n { r.body.push(b[i]) }
+        from += n + 2
+        if n == 0 { return .Whole { request: r, used: from } }
+    }
+}
+
+pub fn Request.ask(r: Request, name: str) -> str {
+    for (k, v) in r.query { if k == name { return v.clone() } }
+    ""
+}
+
+/// 1, true and so on, as Docker reads them.
+pub fn Request.wants(r: Request, name: str) -> bool { let v = std.text.lower(r.ask(name)); !(v.is_empty() || v == "0" || v == "false" || v == "no" || v == "none") }
+
+pub fn reason(code: u64) -> str {
+    match code {
+        200 => "OK", 201 => "Created", 204 => "No Content", 304 => "Not Modified", 400 => "Bad Request", 404 => "Not Found",
+        409 => "Conflict", 500 => "Internal Server Error", 501 => "Not Implemented", 503 => "Service Unavailable", _ => "Status",
+    }
+}

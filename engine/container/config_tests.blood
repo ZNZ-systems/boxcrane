@@ -1,0 +1,70 @@
+namespace container
+
+const ALPINE: str = "{\"config\":{\"Cmd\":[\"/bin/sh\"],\"Env\":[\"PATH=/bin\",\"A=1\"],\"WorkingDir\":\"/\"}}"
+
+priv fn setup_from(body: str, image: str = ALPINE) -> Result<Setup, str> { setup_of(std.json.Value.parse(body) ?? std.json.Value.Null, image) }
+
+priv fn plan_from(body: str, image: str = ALPINE) -> Plan {
+    match setup_from(body, image) { .Ok(s) => s.plan.clone(), .Err(why) => Plan { args: ["refused", why.clone()] } }
+}
+
+priv fn refusal(body: str) -> str { match setup_from(body) { .Ok(_) => "", .Err(why) => why.clone() } }
+
+test "a request, with what the image says" {
+    let p = plan_from("{\"Cmd\":[\"true\"],\"Env\":[\"A=2\",\"B=3\"],\"Entrypoint\":null,\"HostConfig\":{\"AutoRemove\":true,\"NetworkMode\":\"none\"}}")
+    assert p.args == ["true"] && p.env == ["PATH=/bin", "A=2", "B=3"] && p.cwd == "/" && p.throwaway
+    assert p.caps == USUAL_CAPS && p.no_new_rights && p.filtered && !p.privileged
+    assert plan_from("{}").args == ["/bin/sh"]
+    assert setup_from("{\"HostConfig\":{\"NetworkMode\":\"none\"}}") is .Ok(s) && s.net == Net.Alone && !s.remove
+    assert setup_from("{}") is .Ok(s) && s.net == Net.Bridge
+}
+
+test "entrypoint and command" {
+    let image = "{\"config\":{\"Entrypoint\":[\"run\"],\"Cmd\":[\"a\"]}}"
+    assert plan_from("{}", image).args == ["run", "a"]
+    assert plan_from("{\"Cmd\":[\"b\"]}", image).args == ["run", "b"]
+    assert plan_from("{\"Entrypoint\":[\"x\"]}", image).args == ["x"]
+    assert plan_from("{\"Entrypoint\":[\"\"],\"Cmd\":[\"b\"]}", image).args == ["b"]
+    assert plan_from("{\"Entrypoint\":[\"\"]}", image).args == ["refused", "no command specified"]
+}
+
+test "nothing is left out without a word" {
+    assert refusal("{\"HostConfig\":{\"PortBindings\":{\"80/tcp\":[{\"HostPort\":\"8080\"}]}}}").contains("PortBindings")
+    assert refusal("{\"HostConfig\":{\"PortBindings\":{},\"Devices\":[],\"PidMode\":\"\"}}") == ""
+    assert refusal("{\"HostConfig\":{\"PidMode\":\"host\"}}").contains("PidMode")
+    assert refusal("{\"HostConfig\":{\"RestartPolicy\":{\"Name\":\"always\"}}}").contains("--restart")
+    assert refusal("{\"HostConfig\":{\"SecurityOpt\":[\"seccomp={}\"]}}").contains("--security-opt")
+    assert refusal("{\"HostConfig\":{\"NetworkMode\":\"mine\"}}") == "network mine not found"
+    assert refusal("{\"HostConfig\":{\"CapAdd\":[\"WHAT\"]}}").contains("WHAT")
+    assert refusal("{\"HostConfig\":{\"Binds\":[\"data:/data\"]}}").contains("named volumes")
+    assert refusal("{\"HostConfig\":{\"Binds\":[\"/a/../..:/data\"]}}").contains("invalid volume")
+    assert refusal("{\"WorkingDir\":\"../x\"}").contains("absolute")
+}
+
+test "rights" {
+    let p = plan_from("{\"HostConfig\":{\"Privileged\":true}}")
+    assert p.caps == ALL_CAPS && !p.filtered && p.privileged
+    let q = plan_from("{\"HostConfig\":{\"SecurityOpt\":[\"no-new-privileges=false\",\"seccomp=unconfined\"],\"CapDrop\":[\"ALL\"]}}")
+    assert q.caps == 0 && !q.no_new_rights && !q.filtered
+}
+
+test "limits" {
+    assert setup_from("{\"HostConfig\":{\"Memory\":67108864,\"NanoCpus\":1500000000,\"PidsLimit\":50,\"CpuShares\":1024}}") is .Ok(s)
+        && s.limits == [("memory.max", "67108864"), ("memory.swap.max", "67108864"), ("cpu.max", "150000 100000"), ("cpu.weight", "39"), ("pids.max", "50")]
+    assert refusal("{\"HostConfig\":{\"Memory\":1000}}").contains("6MB")
+}
+
+test "signals by name and number" {
+    assert signal_of("SIGTERM") == .Some(15) && signal_of("kill") == .Some(9) && signal_of("2") == .Some(2) && signal_of("WINCH") == .Some(28)
+    assert signal_of("NOPE") is .None && signal_of("65") is .None && signal_of("") is .None
+}
+
+priv fn full(s: str) -> str { if name_of(s) is .Some(n) { n.full() } else { "none" } }
+
+test "names of images" {
+    assert full("alpine") == "docker.io/library/alpine:latest" && full("alpine:3.21") == "docker.io/library/alpine:3.21"
+    assert full("docker.io/library/alpine:3.21") == "docker.io/library/alpine:3.21"
+    assert full("a/b") == "docker.io/a/b:latest" && full("ghcr.io/a/b:c") == "ghcr.io/a/b:c" && full("localhost:5000/x") == "localhost:5000/x:latest"
+    assert full("a b") == "none" && full("a\"b") == "none" && full("") == "none" && full("a/../b") == "none"
+    assert short("docker.io/library/alpine:3.21") == "alpine:3.21" && short("ghcr.io/a/b:c") == "ghcr.io/a/b:c"
+}

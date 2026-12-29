@@ -1,0 +1,416 @@
+/// From a new process to a program in a container. All of this runs in the child, which the engine has
+/// made with clone3(): it is alone in new namespaces and in the cgroup of its container already. It gets
+/// everything ready, waits for the word to begin, and becomes the program.
+///
+/// The image is hostile. Its root is switched to before anything is mounted or read by a name in it, so
+/// that a link in the image leads to a place in the image. What comes from outside is opened before.
+namespace container
+
+pub struct Bind { from: str, to: str, read_only: bool = false }
+
+/// All that is decided about a container, or a command in one, before its process exists.
+pub struct Plan {
+    /// The folders of the image, as overlayfs wants them, and the folder of this container.
+    pub lower: str = ""
+    pub dir: str = ""
+    /// hosts, hostname and resolv.conf of this run.
+    pub notes: str = ""
+    /// Nobody needs its files after its end.
+    pub throwaway: bool = false
+    pub hostname: str = ""
+    pub args: Vec<str> = []
+    pub env: Vec<str> = []
+    pub cwd: str = ""
+    pub user: str = ""
+    pub groups: Vec<str> = []
+    pub caps: u64 = USUAL_CAPS
+    /// No program can get more rights than it began with (PR_SET_NO_NEW_PRIVS).
+    pub no_new_rights: bool = true
+    pub filtered: bool = true
+    pub privileged: bool = false
+    pub read_only: bool = false
+    pub tty: bool = false
+    pub init: bool = false
+    pub binds: Vec<Bind> = []
+    pub tmpfs: Vec<(str, str)> = []
+    pub shm: u64 = 67_108_864
+    /// A network that is ready, or -1 for the one that the process has.
+    pub network: i32 = -1
+    /// For a command: the container's first process.
+    pub inside: i32 = -1
+}
+
+/// The child's ends. `go` gives the word to begin, `ready` hears what is wrong, and ends when the program runs.
+@derive(Copy)
+pub struct Wires { pub go: i32, pub ready: i32, pub input: i32, pub output: i32, pub errors: i32 }
+
+pub struct Trouble { what: str, code: i32 = 126 }
+
+/// Where every container's root is, each in a mount namespace of its own.
+pub const ROOT: str = "/run/boxcrane/root"
+
+const PRIVATE: u64 = 0x4_0000
+const RECURSIVE: u64 = 0x4000
+const BIND_MOUNT: u64 = 0x1000
+const REMOUNT: u64 = 0x20
+const READ_ONLY: u64 = 1
+const NO_SUID: u64 = 2
+const NO_DEVICES: u64 = 4
+const NO_PROGRAMS: u64 = 8
+const QUIET: u64 = NO_SUID | NO_DEVICES | NO_PROGRAMS
+
+priv fn mount(mut a: Area, from: str, to: str, kind: str, flags: u64, data: str = "") -> i64 needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let r = ask(MOUNT, text(mut a, from), text(mut a, to), text(mut a, kind), flags, if data.is_empty() { 0 } else { text(mut a, data) })
+    a.used = before
+    r
+}
+
+priv fn must(r: i64, what: str) -> i64 fails { Trouble } { if r < 0 { fail Trouble { what: "$what: ${error_name(-r)}" } } else { r } }
+
+pub fn error_name(code: i64) -> str {
+    match code {
+        1 => "operation not permitted",
+        2 => "no such file or directory",
+        8 => "exec format error",
+        12 => "cannot allocate memory",
+        13 => "permission denied",
+        20 => "not a directory",
+        21 => "is a directory",
+        22 => "invalid argument",
+        28 => "no space left on device",
+        40 => "too many levels of symbolic links",
+        n => "error $n",
+    }
+}
+
+/// The child of clone3(). Never returns.
+pub fn become_program(p: Plan, w: Wires, mut a: Area) needs { Kernel, std.Unsafe } {
+    only_keep([w.go, w.ready, w.input, w.output, w.errors, p.network, p.inside])
+    let _ = ask(SETSID)
+    // The engine holds signals back and ignores SIGPIPE. A program must not inherit that.
+    let zero = words(mut a, [0, 0, 0, 0])
+    let _ = ask(SIGPROCMASK, 2, zero, 0, 8)
+    let _ = ask(SIGACTION, 13, zero, 0, 8)
+    try {
+        if p.inside >= 0 { join(p, mut a)? } else { build(p, mut a)? }
+        let stdio = w
+        if p.tty { stdio = open_terminal(p, w, mut a)? }
+        let who = find_user(p, mut a)?
+        limit(p, who, stdio, mut a)?
+        let word: [u8; 1] = [0]
+        // The engine has changed its mind.
+        if (Kernel.read(w.go, mut word, 1) ?? 0) != 1 { Kernel.exit(0) }
+        start(p, who, stdio, mut a)?
+    } catch {
+        Trouble { what, code } => {
+            let _ = Kernel.write(w.ready, what, what.len()) ?? 0
+            Kernel.exit(code)
+        },
+    }
+}
+
+/// Closes all that the engine has open. While a process waits here, a client would never see the end of a
+/// connection of which this process has a copy, and in a container nothing of the engine may be open.
+priv fn only_keep(fds: [i32; 7]) needs { Kernel } {
+    let from: u64 = 3
+    loop {
+        let next = std.u64.MAX
+        for fd in fds { if fd >= 0 && arg(fd) >= from { next = std.num.min(next, arg(fd)) } }
+        if next == std.u64.MAX { break }
+        if next > from { let _ = ask(CLOSE_RANGE, from, next - 1, 0) }
+        from = next + 1
+    }
+    let _ = ask(CLOSE_RANGE, from, 0xFFFF_FFFF, 0)
+}
+
+/// A command goes where the container's first process is. It is among its processes already.
+priv fn join(p: Plan, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
+    // New mounts, network, names, IPC, cgroup
+    let _ = must(ask(SETNS, arg(p.inside), 0x2_0000 | 0x4000_0000 | 0x400_0000 | 0x800_0000 | 0x200_0000), "cannot enter the container")?
+    let _ = ask(CHDIR, text(mut a, "/"))
+}
+
+/// Everything around a new container's program.
+priv fn build(p: Plan, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
+    // Only now, so that its cgroup is the root of what it sees.
+    let _ = must(ask(UNSHARE, 0x200_0000), "cannot make a cgroup namespace")?
+    if p.network >= 0 { let _ = must(ask(SETNS, arg(p.network), NEW_NETWORK), "cannot enter the network")? }
+    let _ = ask(SETHOSTNAME, text(mut a, p.hostname), p.hostname.len())
+    // Keys of its own (KEYCTL_JOIN_SESSION_KEYRING), or it would share those of the engine.
+    let _ = ask(KEYCTL, 1, text(mut a, "boxcrane"))
+    let _ = must(mount(mut a, "", "/", "", PRIVATE | RECURSIVE), "cannot separate the mounts")?
+    // volatile: the end of a mount otherwise waits until the disk has everything, 2 ms and more. After a
+    // crash such a folder may lack data, so only for files that nobody keeps.
+    let options = "lowerdir=${p.lower},upperdir=${p.dir}/upper,workdir=${p.dir}/work,index=off,metacopy=off,redirect_dir=off${if p.throwaway { ",volatile" } else { "" }}"
+    let _ = must(mount(mut a, "overlay", ROOT, "overlay", 0, options), "cannot mount the image")?
+
+    // From outside, as copies that hang nowhere yet.
+    let trees: Vec<i32> = []
+    let targets: Vec<str> = []
+    for (file, to) in [("hosts", "/etc/hosts"), ("hostname", "/etc/hostname"), ("resolv.conf", "/etc/resolv.conf")] {
+        trees.push(open_tree(mut a, "${p.notes}/$file", false)?)
+        targets.push(to.clone())
+    }
+    for b in p.binds {
+        trees.push(open_tree(mut a, b.from, b.read_only)?)
+        targets.push(b.to.clone())
+    }
+    let _ = must(ask(CHDIR, text(mut a, ROOT)), "cannot enter the root")?
+    // The new root over the old one, and then away with what is below.
+    let here = text(mut a, ".")
+    let _ = must(ask(PIVOT_ROOT, here, here), "cannot switch the root")?
+    let _ = must(ask(UMOUNT, here, 2), "cannot leave the old root")?
+    let _ = must(ask(CHDIR, text(mut a, "/")), "cannot enter the new root")?
+
+    let _ = ask(UMASK, 0)
+    for dir in ["/proc", "/sys", "/dev"] { own_folder(mut a, dir)? }
+    let _ = must(mount(mut a, "proc", "/proc", "proc", QUIET), "cannot mount /proc")?
+    let _ = must(mount(mut a, "sysfs", "/sys", "sysfs", QUIET | if p.privileged { 0 } else { READ_ONLY }), "cannot mount /sys")?
+    let _ = must(mount(mut a, "cgroup", "/sys/fs/cgroup", "cgroup2", QUIET | if p.privileged { 0 } else { READ_ONLY }), "cannot mount /sys/fs/cgroup")?
+    make_devices(p, mut a)?
+    for (to, how) in p.tmpfs {
+        make_path(mut a, to)
+        let _ = must(mount(mut a, "tmpfs", to, "tmpfs", NO_SUID | NO_DEVICES, how), "cannot mount $to")?
+    }
+    for i in 0..trees.len() { attach(mut a, trees[i], targets[i])? }
+    if !p.privileged { hide(mut a) }
+    if !p.cwd.is_empty() { make_path(mut a, p.cwd) }
+    if p.read_only { let _ = must(mount(mut a, "", "/", "", REMOUNT | BIND_MOUNT | READ_ONLY), "cannot make the root read-only")? }
+    let _ = ask(UMASK, 0o22)
+}
+
+/// open_tree() with a copy of the mount, and all below it.
+priv fn open_tree(mut a: Area, from: str, read_only: bool) -> i32 needs { Kernel, std.Unsafe } fails { Trouble } {
+    let fd = must(ask(428, HERE, text(mut a, from), 1 | CLOEXEC | 0x8000), "cannot open $from")?.to_i32()
+    if read_only {
+        // mount_setattr() with MOUNT_ATTR_RDONLY
+        let how = words(mut a, [1, 0, 0, 0])
+        let _ = must(ask(442, arg(fd), text(mut a, ""), 0x9000, how, 32), "cannot make $from read-only")?
+    }
+    fd
+}
+
+/// Puts such a copy at a place in the container, which gets a file or folder there if it has none.
+priv fn attach(mut a: Area, tree: i32, to: str) needs { Kernel, std.Unsafe } fails { Trouble } {
+    let folder = is_folder(tree, mut a)
+    if folder { make_path(mut a, to) } else {
+        make_path(mut a, std.path.parent(to) ?? "/")
+        let fd = open_file(mut a, to, 0x40 | NONBLOCK, 0o644) // O_CREAT
+        close(mut fd)
+    }
+    // move_mount() from an open file, following links at the target
+    let r = ask(429, arg(tree), text(mut a, ""), HERE, text(mut a, to), 4 | 0x10)
+    if r == -2 && !folder {
+        // A link to a file that the image does not have, as resolv.conf often is.
+        let _ = ask(UNLINKAT, HERE, text(mut a, to), 0)
+        let fd = open_file(mut a, to, 0x40, 0o644)
+        close(mut fd)
+        r = ask(429, arg(tree), text(mut a, ""), HERE, text(mut a, to), 4)
+    }
+    let _ = must(r, "cannot mount at $to")?
+    let _ = Kernel.close(tree)
+}
+
+priv fn is_folder(fd: i32, mut a: Area) -> bool needs { Kernel, std.Unsafe } {
+    // fstat(): the mode is at 16, in the lower half
+    let info = room(mut a, 144)
+    ask(80, arg(fd), info) == 0 && word(info + 16) & 0o170000 == 0o040000
+}
+
+/// A folder right in the root. A link there would send /proc, and what hides parts of it, elsewhere.
+priv fn own_folder(mut a: Area, dir: str) needs { Kernel, std.Unsafe } fails { Trouble } {
+    let _ = make_dir(mut a, dir)
+    // O_PATH | O_DIRECTORY | O_NOFOLLOW, which have other values on arm64 than on Intel
+    let fd = open_file(mut a, dir, 0x20_0000 | 0x4000 | 0x8000)
+    let _ = must(fd.to_i64(), "$dir of the image is no folder")?
+    close(mut fd)
+}
+
+priv fn make_path(mut a: Area, path: str) needs { Kernel, std.Unsafe } {
+    let at: u64 = 1
+    while at <= path.len() {
+        if at == path.len() || path.byte(at) == '/' { let _ = make_dir(mut a, path[0..at]) }
+        at += 1
+    }
+}
+
+priv fn make_devices(p: Plan, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
+    let _ = must(mount(mut a, "tmpfs", "/dev", "tmpfs", NO_SUID | NO_PROGRAMS, "mode=755,size=65536k"), "cannot mount /dev")?
+    for (name, major, minor) in [("null", 1u64, 3u64), ("zero", 1, 5), ("full", 1, 7), ("random", 1, 8), ("urandom", 1, 9), ("tty", 5, 0)] {
+        let _ = must(ask(MKNODAT, HERE, text(mut a, "/dev/$name"), 0o020666, major << 8 | minor), "cannot make /dev/$name")?
+    }
+    for (to, name) in [("/proc/self/fd", "fd"), ("/proc/self/fd/0", "stdin"), ("/proc/self/fd/1", "stdout"), ("/proc/self/fd/2", "stderr"), ("pts/ptmx", "ptmx")] {
+        let _ = ask(SYMLINKAT, text(mut a, to), HERE, text(mut a, "/dev/$name"))
+    }
+    for dir in ["/dev/pts", "/dev/shm", "/dev/mqueue"] { let _ = make_dir(mut a, dir) }
+    let _ = must(mount(mut a, "devpts", "/dev/pts", "devpts", NO_SUID | NO_PROGRAMS, "newinstance,ptmxmode=0666,mode=0620,gid=5"), "cannot mount /dev/pts")?
+    let _ = must(mount(mut a, "shm", "/dev/shm", "tmpfs", QUIET, "mode=1777,size=${p.shm}"), "cannot mount /dev/shm")?
+    let _ = must(mount(mut a, "mqueue", "/dev/mqueue", "mqueue", QUIET), "cannot mount /dev/mqueue")?
+}
+
+/// What of /proc and /sys is about the whole workspace: unreadable, or not to be changed.
+priv fn hide(mut a: Area) needs { Kernel, std.Unsafe } {
+    for path in ["/proc/acpi", "/proc/asound", "/proc/interrupts", "/proc/kcore", "/proc/keys", "/proc/latency_stats", "/proc/timer_list", "/proc/timer_stats", "/proc/sched_debug", "/proc/scsi", "/sys/firmware", "/sys/devices/virtual/powercap"] {
+        // A file gets /dev/null, a folder (ENOTDIR) an empty one.
+        if mount(mut a, "/dev/null", path, "", BIND_MOUNT) == -20 { let _ = mount(mut a, "tmpfs", path, "tmpfs", READ_ONLY | QUIET, "size=0") }
+    }
+    for path in ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"] {
+        if mount(mut a, path, path, "", BIND_MOUNT | RECURSIVE) == 0 { let _ = mount(mut a, "", path, "", BIND_MOUNT | REMOUNT | READ_ONLY | QUIET) }
+    }
+}
+
+/// A terminal of the container. The engine gets the other end.
+priv fn open_terminal(p: Plan, w: Wires, mut a: Area) -> Wires needs { Kernel, std.Unsafe } fails { Trouble } {
+    let boss = open_file(mut a, "/dev/pts/ptmx", 2 | 0x100) // O_RDWR | O_NOCTTY
+    let _ = must(boss.to_i64(), "cannot open a terminal")?
+    let number = words(mut a, [0])
+    let _ = must(ask(IOCTL, arg(boss), 0x4004_5431, number), "cannot unlock the terminal")?
+    let _ = must(ask(IOCTL, arg(boss), 0x8004_5430, number), "cannot number the terminal")?
+    let name = "/dev/pts/${word(number) & 0xFFFF_FFFF}"
+    let tty = open_file(mut a, name, 2 | 0x100)
+    let _ = must(tty.to_i64(), "cannot open the terminal")?
+    let _ = ask(IOCTL, arg(tty), 0x540E, 0) // TIOCSCTTY
+    if p.inside < 0 {
+        let fd = open_file(mut a, "/dev/console", 0x40, 0o600)
+        close(mut fd)
+        let _ = mount(mut a, name, "/dev/console", "", BIND_MOUNT)
+    }
+    if !send_with(mut a, w.ready, b"T", boss) { fail Trouble { what: "cannot hand over the terminal" } }
+    close(mut boss)
+    Wires { input: tty, output: tty, errors: tty, ..w }
+}
+
+pub struct User { id: u32 = 0, group: u32 = 0, others: Vec<u32> = [], home: str = "/" }
+
+priv fn number(s: str) -> Option<u32> { let n = std.num.parse_u64(s) ?? std.u64.MAX; if n <= 0xFFFF_FFFE { .Some(n.to_u32()) } else { .None } }
+
+/// NAME or NUMBER, with :GROUP or not, by the container's own files.
+pub fn user_of(wanted: str, extra: Vec<str>, passwd: str, groups: str) -> Result<User, str> {
+    let parts = wanted.split(":")
+    let name = if parts[0].is_empty() { "0" } else { parts[0].clone() }
+    let u = User {}
+    let known = ""
+    for line in passwd.split("\n") {
+        let f = line.split(":")
+        if f.len() < 6 || f[0] != name && f[2] != name { continue }
+        u.id = number(f[2]) ?? 0
+        u.group = number(f[3]) ?? 0
+        if !f[5].is_empty() { u.home = f[5].clone() }
+        known = f[0].clone()
+        break
+    }
+    if known.is_empty() {
+        let .Some(n) = number(name) else { return .Err("unable to find user $name: no matching entries in passwd file") }
+        u.id = n
+    }
+    let wanted_group = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let named = extra.clone()
+    if !wanted_group.is_empty() { named.push(wanted_group.clone()) }
+    for g in named {
+        let found = number(g)
+        for line in groups.split("\n") { let f = line.split(":"); if f.len() >= 3 && f[0] == g { found = number(f[2]) } }
+        let .Some(n) = found else { return .Err("unable to find group $g: no matching entries in group file") }
+        if g == wanted_group { u.group = n } else { u.others.push(n) }
+    }
+    if wanted_group.is_empty() && !known.is_empty() {
+        for line in groups.split("\n") {
+            let f = line.split(":")
+            if f.len() >= 4 && f[3].split(",").contains(known) { if number(f[2]) is .Some(n) { if !u.others.contains(n) { u.others.push(n) } } }
+        }
+    }
+    .Ok(u)
+}
+
+priv fn find_user(p: Plan, mut a: Area) -> User needs { Kernel, std.Unsafe } fails { Trouble } {
+    let files: Vec<str> = []
+    for name in ["/etc/passwd", "/etc/group"] { files.push(get_file(mut a, name)) }
+    match user_of(p.user, p.groups, files[0], files[1]) {
+        .Ok(u) => u.clone(),
+        .Err(why) => fail Trouble { what: why.clone() },
+    }
+}
+
+/// From here on it has only the rights of the container.
+priv fn limit(p: Plan, who: User, w: Wires, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
+    if who.id != 0 && !p.tty { for fd in [w.input, w.output, w.errors] { if fd >= 0 { let _ = ask(FCHOWN, arg(fd), who.id.to_u64(), std.u64.MAX) } } }
+    // Open files: 1024, and up to 524288 for programs that ask, as with Docker.
+    let files = words(mut a, [1024, 524_288])
+    let _ = ask(PRLIMIT, 0, 7, files, 0)
+    if p.no_new_rights { let _ = must(ask(PRCTL, 38, 1), "cannot give up new rights")? }
+    // While it still has CAP_SYS_ADMIN, which a filter needs without the line above.
+    if p.filtered {
+        let f = filter(p.caps)
+        let steps = words(mut a, f)
+        let program = words(mut a, [f.len(), steps])
+        let _ = must(ask(SECCOMP, 1, 0, program), "cannot filter calls")?
+    }
+    for cap in 0..CAPABILITIES.len() { if !has(p.caps, cap) { let _ = must(ask(PRCTL, 24, cap), "cannot drop a capability")? } }
+    let ids = std.bytes.Bytes.new()
+    for g in who.others { ids.push_u32_le(g) }
+    let _ = must(ask(SETGROUPS, who.others.len(), bytes(mut a, ids.view_of())), "cannot set groups")?
+    let _ = must(ask(SETGID, who.group.to_u64()), "cannot set the group")?
+    let _ = must(ask(SETUID, who.id.to_u64()), "cannot set the user")?
+    // Another user than root begins without any, but its programs may still get those of the container.
+    let caps = if who.id == 0 { p.caps } else { 0 }
+    let head = words(mut a, [0x2008_0522]) // the third version, this process
+    let low = caps & 0xFFFF_FFFF
+    let high = caps >> 32
+    let sets = words(mut a, [low | (low << 32), high << 32, high])
+    let _ = must(ask(CAPSET, head, sets), "cannot set capabilities")?
+}
+
+priv fn start(p: Plan, who: User, w: Wires, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
+    for (fd, to) in [(w.input, 0u64), (w.output, 1), (w.errors, 2)] {
+        if fd < 0 {
+            let nothing = open_file(mut a, "/dev/null", 2)
+            let _ = must(ask(DUP3, arg(nothing), to, 0), "cannot open /dev/null")?
+        } else { let _ = must(ask(DUP3, arg(fd), to, 0), "cannot connect input and output")? }
+    }
+    // All others end with execve(), also those that this program knows nothing of.
+    let _ = ask(CLOSE_RANGE, 3, 0xFFFF_FFFF, 4)
+    if !p.cwd.is_empty() { let _ = must(ask(CHDIR, text(mut a, p.cwd)), "chdir to cwd (\"${p.cwd}\") set in config.json failed")? }
+    let env = p.env.clone()
+    if !env.any({ e => e.starts_with("HOME=") }) { env.push("HOME=${who.home}") }
+    if p.init && p.inside < 0 {
+        // The first process only looks after the others.
+        let child = must(ask(220, 17), "cannot start the program")?
+        if child > 0 { look_after(child, w.ready, mut a) }
+    }
+    let name = p.args[0].clone()
+    let argv = list(mut a, p.args)
+    let envp = list(mut a, env)
+    let error: i64 = -2
+    if name.contains("/") { error = ask(EXECVE, text(mut a, name), argv, envp) } else {
+        let path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        for e in env { if e.starts_with("PATH=") { path = "${e[5..e.len()]}" } }
+        for dir in path.split(":") {
+            let r = ask(EXECVE, text(mut a, "${if dir.is_empty() { "." } else { dir }}/$name"), argv, envp)
+            // Something is there but cannot run: say so, unless a later folder has a better one.
+            if r != -2 && r != -20 { error = r }
+        }
+        if error == -2 { fail Trouble { what: "exec: \"$name\": executable file not found in $$PATH", code: 127 } }
+    }
+    fail Trouble { what: "exec: \"$name\": ${error_name(-error)}", code: if error == -2 { 127 } else { 126 } }
+}
+
+/// docker run --init: passes signals on, buries whoever has no parent left, and ends as the program does.
+priv fn look_after(child: i64, ready: i32, mut a: Area) needs { Kernel, std.Unsafe } {
+    let _ = Kernel.close(ready)
+    let all = words(mut a, [std.u64.MAX])
+    let _ = ask(SIGPROCMASK, 2, all, 0, 8)
+    let status = words(mut a, [0])
+    loop {
+        // rt_sigtimedwait() without a limit
+        let signal = ask(137, all, 0, 0, 8)
+        if signal > 0 && signal != 17 { let _ = ask(129, child.to_u64(), signal.to_u64()); continue }
+        loop {
+            let gone = ask(WAIT, std.u64.MAX, status, 1, 0)
+            if gone <= 0 { break }
+            if gone == child { Kernel.exit(exit_code(word(status) & 0xFFFF_FFFF).to_i32()); return }
+        }
+    }
+}
+
+/// As shells and Docker count: 128 and the signal for a program that was killed.
+pub fn exit_code(status: u64) -> i64 { if status & 127 != 0 { 128 + (status & 127).to_i64() } else { (status >> 8 & 255).to_i64() } }
