@@ -100,6 +100,8 @@ boxcrane sandbox exec NAME --json -- 'apt-get update && apt-get install -y jq'
 boxcrane sandbox write NAME /tmp/input.txt < local.txt
 boxcrane sandbox read NAME /tmp/output.txt
 boxcrane sandbox rm NAME
+boxcrane sandbox run --image node:22 --mount . --env CI=1 -- npm test   # Docker image; folder is copied to /workspace
+boxcrane sandbox snapshot NAME ready              # then: sandbox create --image ready
 ```
 
 ## 4. Inspect, wait, diagnose, Compose, and MCP

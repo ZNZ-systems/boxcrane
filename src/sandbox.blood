@@ -1,17 +1,17 @@
 /// Throwaway Linux VMs for running code you do not want on your Mac. A sandbox is
-/// an ordinary container with labels, so every other tool sees it too. It removes
-/// itself when its time is up: its main process is a timer, and when that ends the
-/// CLI deletes the container.
+/// an ordinary workspace with labels, so every other tool sees it too. When its time is
+/// up, a timer in it stops it, and boxcrane deletes it the next time it looks.
 namespace boxcrane
 
-pub const DEFAULT_IMAGE: str = "debian:stable-slim"
+/// The plain Ubuntu of a workspace. Every other image is one of Docker, or a snapshot.
+pub const DEFAULT_IMAGE: str = "boxcrane/ubuntu:24.04"
 const WORKSPACE: str = "/workspace"
 const DAY_MS: u64 = 86_400_000
 
 pub struct SandboxRequest {
     pub name: str = ""
     pub image: str = ""
-    /// `host[:guest][:ro]`; the first one goes to /workspace.
+    /// `host[:guest][:ro]`; the first one goes to /workspace. They are copies.
     pub mounts: Vec<str> = []
     pub env: Vec<str> = []
     pub cpus: u64 = 0
@@ -329,6 +329,7 @@ priv fn boot(request: SandboxRequest, owner: str) -> Sandbox needs { Cli, Halt, 
     if request.offline { fail always_online() }
     let mounts = resolve_mounts(request.mounts)?
     check_env(request.env)?
+    if !request.memory.is_empty() && parse_memory_mib(request.memory) < 512 { fail invalid("the memory must be at least 512M, such as 2G, not \"${request.memory}\"") }
     if !request.name.is_empty() && !valid_name(request.name) {
         fail invalid("sandbox names use lowercase letters, digits and dashes, not \"${request.name}\"")
     }
@@ -357,27 +358,23 @@ priv fn start_vm(request: SandboxRequest, mounts: Mounts, ttl_ms: u64, owner: st
     for entry in request.env { options.append_move(["--env", entry.clone()]) }
     if request.cpus > 0 { options.append_move(["--cpus", "${request.cpus}"]) }
     if !request.memory.is_empty() { options.append_move(["--memory", request.memory.clone()]) }
-    if request.offline { options.append_move(["--network", "none"]) }
-    options.append_move([
-        "--entrypoint", "/bin/sh", image.clone(), "-c",
-        "trap \"exit 0\" TERM INT; sleep ${ttl_ms / 1000} & wait $$!",
-    ])
+    options.append_move(["--ttl", "${ttl_ms / 1000}", image.clone()])
 
     for attempt in 0..5u64 {
         let name = if request.name.is_empty() { random_name(attempt)? } else { request.name.clone() }
-        let args: Vec<str> = ["run", "--detach", "--rm", "--name", name.clone()]
+        let args: Vec<str> = ["run", "--detach", "--name", name.clone()]
         args.append_cloned(options)
         if (try ask(Call { args, timeout_ms: IMAGE_MS })) is .Err(f) {
             // A name already in use is not ours to clean up. A made up one is worth
             // another try.
-            if f.message.contains("exists") {
+            if f.message.ends_with("already exists") {
                 if request.name.is_empty() { continue }
                 fail f.clone()
             }
             // Interrupted halfway, the CLI leaves a container that never ran, and so
             // has no timer to remove it.
             discard(name)
-            if f.code == "timeout" { fail Failure { hint: "A large image can take longer than this to download. Get it first with: container image pull $image", ..f.clone() } }
+            if f.code == "timeout" { fail Failure { hint: "A large image can take longer than this to download. Try again with a smaller one, or make a snapshot of a sandbox that has it", ..f.clone() } }
             fail f.clone()
         }
         return Sandbox {
@@ -634,21 +631,22 @@ pub fn read_file(name: str, path: str, limit: u64) -> FileText needs { Cli, Halt
     FileText { content: ran.out[0..ran.out.floor_char_boundary(most)].clone(), truncated: true }
 }
 
-/// Saves a sandbox's filesystem as an image, so that new ones can start from this
-/// exact point.
+/// Saves the disk of a sandbox, so that new ones can start from this exact point. It is a
+/// stopped workspace, and its name works as an image.
 pub fn snapshot_sandbox(name: str, image: str) -> str needs { Cli, Halt, std.sys.Clock } fails { Failure } {
     running_sandbox(name)?
     let target = image.clone()
+    if !target.is_empty() && !valid_vm_name(target) { fail invalid("snapshot names use lowercase letters, digits and dashes, at most 48, not \"$target\"") }
     if target.is_empty() {
         // 2026-12-26T16:27:15Z becomes 20261226-162715, in local time.
         let now = std.sys.Clock.wall()
         let local = std.time.Timestamp { ns: now.ns + (std.sys.Clock.zone_offset(now) ?? 0) * 1_000_000_000 }
         let written = std.time.format_rfc3339(local)
         let stamp = written[0..19].clone().replace("-", "").replace(":", "").replace("T", "-").clone()
-        target = "sandbox/$name:$stamp"
+        target = "${name[0..std.num.min(name.len(), 32)]}-$stamp"
     }
     if Cli.run(Call { args: ["image", "inspect", target.clone()], timeout_ms: QUICK_MS })?.code == 0 {
-        fail invalid("there already is an image called $target", "Pick another name")
+        fail invalid("there already is something called $target", "Pick another name")
     }
     let _ = ask(Call { args: ["commit", name.clone(), target.clone()], timeout_ms: IMAGE_MS })?
     target

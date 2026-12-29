@@ -14,6 +14,8 @@ test "parse_memory_mib handles G, GiB, M, MiB, and bare numbers" {
     assert parse_memory_mib("4096MiB") == 4096
     assert parse_memory_mib("1024") == 1024
     assert parse_memory_mib("") == 0
+    assert parse_memory_mib("1.5G") == 1536 && parse_memory_mib("0.5gb") == 512
+    for bad in ["lots", "1.5", "1.5M", ".", "-1.5G"] { assert parse_memory_mib(bad) == 0 }
 }
 
 test "parse_guest_stats_line parses /proc counters into JSON decodable by both RawLoad and RawUsage" {
@@ -215,7 +217,7 @@ test "a sandbox never takes over a workspace, and a new workspace no labels of a
             assert !std.sys.Fs.exists("$home/orders")? && !std.sys.Fs.exists("$root/dev/sandbox.json")?
             assert std.sys.Fs.read_text("$root/dev/root.img")? == "work"
 
-            let _ = ask(Call { args: ["run", "--detach", "--name", "gone", "image"] })?
+            let _ = ask(Call { args: ["run", "--detach", "--name", "gone", DEFAULT_IMAGE.clone()] })?
             assert std.sys.Fs.read_text("$home/orders")? == "--machine start gone\n"
             assert !std.sys.Fs.exists("$root/gone/sandbox.json")?
 
@@ -225,8 +227,8 @@ test "a sandbox never takes over a workspace, and a new workspace no labels of a
             forget_labels(home, made_by(["fork", "dev", "lost"]))
             assert misses_disk(home, "lost") && !misses_disk(home, "gone") && !misses_disk(home, "dev")
             assert std.sys.Fs.exists("$root/lost/sandbox.json")?
-            // Compose replaces its services by name, also next to a VM.
-            assert ask(Call { args: ["run", "--detach", "--name", "box", "--label", "project=shop", "image"] })?.code == 0
+            // Only a sandbox is deleted by its name, so an ordinary one may be next to a VM.
+            assert ask(Call { args: ["run", "--detach", "--name", "box", "--label", "project=shop", DEFAULT_IMAGE.clone()] })?.code == 0
             assert std.sys.Fs.read_text("${vms_root(home)}/box/root.img")? == "work"
         }
     }
@@ -269,6 +271,88 @@ test "the workspace of a Compose project survives a prune, and a new one with it
             std.sys.Fs.remove("$root/compose-shop/root.img")?
             forget_labels(home, "compose-shop")
             assert read_note("$root/compose-shop").is_none()
+        }
+    }
+}
+
+test "run refuses what it cannot do instead of dropping it" {
+    let (r, wrong) = read_run(["run", "--detach", "--name", "a", "--label", "x=1=2", "--env", "A=b c", "--volume", "/m:/w:ro", "--workdir", "/w", "--cpus", "2", "--memory", "1.5G", "--ttl", "60", "python:3", "--", "sh", "-c", "ls --all"])
+    assert wrong.is_empty() && r.name == "a" && r.detach && r.image == "python:3" && r.command == ["sh", "-c", "ls --all"]
+    assert r.labels.lookup("x") == .Some("1=2") && r.env == ["A=b c"] && r.volumes == ["/m:/w:ro"] && r.workdir == "/w"
+    assert r.cpus == 2 && r.memory == 1536 && r.ttl == 60
+    for (line, why) in [("run --publish 80:80 x", "--publish"), ("run --network none x", "--network"), ("run --gpus all x", "--gpus"), ("run --name", "needs a value"), ("run --cpus two x", "no number"), ("run --memory 64M x", "at least 512M")] {
+        assert read_run(line.split(" ")).1.contains(why)
+    }
+}
+
+/// An engine that only writes down what it is asked. A start and a fork make a disk.
+priv fn engine_stub(home: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let engine = "$home/.local/share/boxcrane/agents/boxcrane-vm"
+    std.sys.Fs.make_dir_all(std.path.parent(engine) ?? "")?
+    std.sys.write_text(engine, "#!/bin/bash\nm='${machines_root(home)}'\ncase $$2 in start) mkdir -p \"$$m/$$3\"; echo d >\"$$m/$$3/root.img\";; fork) mkdir -p \"$$m/$$4\"; echo d >\"$$m/$$4/root.img\";; exec) cat >/dev/null;; esac\nprintf %s \"$$*\" | tr '\\n' ' ' >>'$home/orders'\necho >>'$home/orders'\n")?
+    let chmod = std.sys.command("/bin/chmod")
+    chmod.args = ["+x", engine.clone()]
+    let _ = std.sys.Process.run(chmod)?
+    engine
+}
+
+test "a sandbox gets its image and variables, and a snapshot starts others" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = "/tmp/boxcrane-boxed-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let _ = engine_stub(home)?
+        let root = machines_root(home)
+        provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+            let made = create_sandbox(SandboxRequest { name: "a", image: "python:3", env: ["KEY=secret value"], ttl_ms: 60_000 }, "me")?
+            assert made.image == "python:3" && made.workdir == "/"
+            let orders = std.sys.Fs.read_text("$home/orders")?
+            assert orders.contains("--machine start a --docker\n") && orders.contains("docker pull --quiet python:3")
+            assert orders.contains("--name sandbox --workdir / --network host --entrypoint /bin/sh --env KEY python:3")
+            // Everybody on the Mac can read the arguments of a program.
+            assert !orders.contains("secret value") && orders.contains(" sh 60 / /run/sandbox-env")
+            assert find("a")?.configuration.image.reference == "python:3"
+
+            std.sys.Fs.remove("$home/orders")?
+            // A VM holds its folder for as long as it runs.
+            let held = std.sys.Fs.open("$root/a", .ReadNonBlockNoFollow)?
+            let locked = (try std.sys.Fs.lock(held, .ExclusiveNonBlocking)).is_ok()
+            let saved = try snapshot_sandbox("a", "saved")
+            std.sys.Fs.close_quiet(move held)
+            assert locked && saved? == "saved"
+            let copy = create_sandbox(SandboxRequest { name: "b", image: "saved" }, "me")?
+            assert copy.image == "saved" && std.sys.Fs.read_text("$home/orders")?.contains("--machine fork saved b\n--machine start b --docker\n")
+            assert std.sys.Fs.read_text("$home/orders")?.contains("boxcrane-snapshot -c") && !std.sys.Fs.read_text("$home/orders")?.contains("pull")
+            // It is no sandbox, so neither its time nor a prune ends it.
+            assert (try delete_sandbox("saved")) is .Err(f) && f.code == "not_a_sandbox"
+            std.sys.Fs.remove("$home/orders")?
+            let _ = ask(Call { args: ["prune"] })?
+            assert !std.sys.Fs.read_text("$home/orders")?.contains("rm saved")
+
+            // A plain one needs no Docker, and an ordinary workspace takes no folder.
+            std.sys.Fs.remove("$home/orders")?
+            create_sandbox(SandboxRequest { name: "c" }, "me")?
+            assert !std.sys.Fs.read_text("$home/orders")?.contains("docker")
+            assert (try ask(Call { args: ["run", "--detach", "--name", "d", "--volume", "/x:/y", DEFAULT_IMAGE.clone()] })) is .Err(f) && f.message.contains("takes no image, folder or variables")
+        }
+    }
+}
+
+// Packing a folder takes the tar of macOS. The one of Linux does not know its options.
+@target(os: "macos")
+test "the folders of a sandbox go into its container" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = "/tmp/boxcrane-folders-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let _ = engine_stub(home)?
+        std.sys.Fs.make_dir_all("$home/work")?
+        std.sys.write_text("$home/work/f", "1")?
+        provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+            let made = create_sandbox(SandboxRequest { name: "a", image: "python:3", mounts: ["$home/work:/w:ro", "$home/work/f:/etc/f"] }, "me")?
+            assert made.workdir == "/w"
+            let orders = std.sys.Fs.read_text("$home/orders")?
+            // A file needs its mode, a folder brings its own.
+            assert orders.contains(" sh /srv/sandbox/0 \n") && orders.contains(" sh /srv/sandbox/1 6")
+            assert orders.contains("--workdir /w --network host --entrypoint /bin/sh --volume /srv/sandbox/0:/w:ro --volume /srv/sandbox/1:/etc/f python:3")
         }
     }
 }
