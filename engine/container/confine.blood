@@ -117,52 +117,63 @@ priv fn step(code: u64, value: u32, yes: u64 = 0, no: u64 = 0) -> u64 { code | (
 
 const LOAD: u64 = 0x20
 const EQUAL: u64 = 0x15
-const ABOVE: u64 = 0x25
+const FROM: u64 = 0x35
 const ANY_BIT: u64 = 0x45
 const ANSWER: u64 = 0x06
 
-/// The filter for a container with these capabilities. Linux runs it once for each call at the start and
-/// remembers those that are always allowed, so only the few that look at arguments cost anything later.
-pub fn filter(caps: u64) -> Vec<u64> {
+/// What to do with a call, as the steps of the filter from there on.
+priv fn verdict(call: u32, caps: u64) -> Vec<u64> {
     let admin = has(caps, CAP_SYS_ADMIN)
+    if call > NEWEST || call.to_u64() == NFSSERVCTL { return [step(ANSWER, MISSING)] }
+    for (guarded, cap) in GUARDED {
+        if guarded != call.to_u64() { continue }
+        let may = cap != NOBODY && (has(caps, cap) || admin && (cap == CAP_BPF || cap == CAP_PERFMON || cap == CAP_SYSLOG))
+        return [step(ANSWER, if may { ALLOW } else { REFUSE })]
+    }
+    // Sockets of the VM lead out of it, to the program on the Mac that runs it. Linux only looks at the
+    // lower half of the argument.
+    if call == SOCKET_CALL { return [step(LOAD, 16), step(EQUAL, VSOCK, 0, 1), step(ANSWER, NO_FAMILY), step(ANSWER, ALLOW)] }
+    if admin { return [step(ANSWER, ALLOW)] }
+    // The flags of clone3() are in memory, where a filter cannot look. Everybody then uses clone().
+    if call == 435 { return [step(ANSWER, MISSING)] }
+    if call == CLONE { return [step(LOAD, 16), step(ANY_BIT, NAMESPACES, 0, 1), step(ANSWER, REFUSE), step(ANSWER, ALLOW)] }
+    // Only the usual ones, and the question which one it is. Others switch off protections.
+    if call == PERSONALITY {
+        return [step(LOAD, 16), step(EQUAL, 0, 4, 0), step(EQUAL, 0x8, 3, 0), step(EQUAL, 0x2_0000, 2, 0), step(EQUAL, 0xFFFF_FFFF, 1, 0), step(ANSWER, REFUSE), step(ANSWER, ALLOW)]
+    }
+    [step(ANSWER, ALLOW)]
+}
+
+/// A search that halves what is left with each step. `from` has the first call of each range.
+priv fn search(from: Vec<u32>, what: Vec<Vec<u64>>, a: u64, b: u64) -> Vec<u64> {
+    if b - a == 1 { return what[a].clone() }
+    let middle = (a + b) / 2
+    let left = search(from, what, a, middle)
+    // A jump is at most 255 steps long.
+    assert left.len() < 256
+    let out: Vec<u64> = [step(FROM, from[middle], left.len(), 0)]
+    out.append_copy(left)
+    out.append_copy(search(from, what, middle, b))
+    out
+}
+
+/// The filter for a container with these capabilities.
+///
+/// When it is installed, Linux tries it for each of its calls and remembers those that are always allowed. So
+/// only the few that look at arguments cost anything later. But as a plain list of comparisons that took
+/// 0.1 ms, a quarter of a whole `docker exec`. Hence the search.
+pub fn filter(caps: u64) -> Vec<u64> {
+    let from: Vec<u32> = [0]
+    let what: Vec<Vec<u64>> = [verdict(0, caps)]
+    for call in 1..=NEWEST + 1 {
+        let v = verdict(call, caps)
+        if v == what[what.len() - 1] { continue }
+        from.push(call)
+        what.push(v)
+    }
     // struct seccomp_data: the call at 0, the kind of CPU at 4, the arguments from 16, 8 bytes each.
-    let f: Vec<u64> = [step(LOAD, 4), step(EQUAL, ARM64, 1, 0), step(ANSWER, KILL), step(LOAD, 0), step(ABOVE, NEWEST, 0, 1), step(ANSWER, MISSING)]
-    for (call, cap) in GUARDED {
-        if cap != NOBODY && (has(caps, cap) || admin && (cap == CAP_BPF || cap == CAP_PERFMON || cap == CAP_SYSLOG)) { continue }
-        f.push(step(EQUAL, call.to_u32(), 0, 1))
-        f.push(step(ANSWER, REFUSE))
-    }
-    f.push(step(EQUAL, NFSSERVCTL.to_u32(), 0, 1))
-    f.push(step(ANSWER, MISSING))
-    if !admin {
-        // The flags of clone3() are in memory, where a filter cannot look. Everybody then uses clone().
-        f.push(step(EQUAL, 435, 0, 1))
-        f.push(step(ANSWER, MISSING))
-        f.push(step(EQUAL, CLONE, 0, 4))
-        f.push(step(LOAD, 16))
-        f.push(step(ANY_BIT, NAMESPACES, 0, 1))
-        f.push(step(ANSWER, REFUSE))
-        f.push(step(ANSWER, ALLOW))
-    }
-    // Sockets of the VM lead out of it, to the program on the Mac that runs it. Both halves of the
-    // argument, as Linux only looks at the lower one.
-    f.push(step(EQUAL, SOCKET_CALL, 0, 4))
-    f.push(step(LOAD, 16))
-    f.push(step(EQUAL, VSOCK, 0, 1))
-    f.push(step(ANSWER, NO_FAMILY))
-    f.push(step(ANSWER, ALLOW))
-    if !admin {
-        // Only the usual ones, and the question which one it is. Others switch off protections.
-        f.push(step(EQUAL, PERSONALITY, 0, 7))
-        f.push(step(LOAD, 16))
-        f.push(step(EQUAL, 0, 4, 0))
-        f.push(step(EQUAL, 0x8, 3, 0))
-        f.push(step(EQUAL, 0x2_0000, 2, 0))
-        f.push(step(EQUAL, 0xFFFF_FFFF, 1, 0))
-        f.push(step(ANSWER, REFUSE))
-        f.push(step(ANSWER, ALLOW))
-    }
-    f.push(step(ANSWER, ALLOW))
+    let f: Vec<u64> = [step(LOAD, 4), step(EQUAL, ARM64, 1, 0), step(ANSWER, KILL), step(LOAD, 0)]
+    f.append_copy(search(from, what, 0, from.len()))
     f
 }
 

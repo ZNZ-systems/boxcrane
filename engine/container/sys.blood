@@ -218,42 +218,58 @@ priv fn new_pair(mut a: Area) -> Ends needs { Kernel, std.Unsafe } {
     Ends { from: (both & 0xFFFF_FFFF).to_i32(), to: (both >> 32).to_i32() }
 }
 
-/// struct msghdr with one piece of data and room for one descriptor. Answers its address.
-priv fn message(mut a: Area, data: u64, n: u64, fd: i32) -> u64 needs { std.Unsafe } {
+/// struct msghdr with one piece of data and room for so many descriptors. Answers its address.
+priv fn message(mut a: Area, data: u64, n: u64, fds: [i32], places: u64) -> u64 needs { std.Unsafe } {
     let piece = words(mut a, [data, n])
-    // struct cmsghdr: length, SOL_SOCKET and SCM_RIGHTS, then the descriptor.
-    let extra = words(mut a, [20, 1 | (1 << 32), arg(fd) & 0xFFFF_FFFF])
-    words(mut a, [0, 0, piece, 1, extra, if fd == -1 { 0 } else { 24 }, 0])
+    // struct cmsghdr: length, SOL_SOCKET and SCM_RIGHTS, then the descriptors.
+    let head = std.bytes.Bytes.new()
+    head.push_u64_le(16 + 4 * places)
+    head.push_u32_le(1)
+    head.push_u32_le(1)
+    for fd in fds { head.push_u32_le(fd.to_u32()) }
+    while head.len() < 16 + 4 * places || head.len() % 8 != 0 { head.push_byte(0) }
+    let extra = bytes(mut a, head.view_of())
+    words(mut a, [0, 0, piece, 1, extra, if places == 0 { 0 } else { head.len() }, 0])
 }
 
-/// Sends a message and perhaps a descriptor. Never waits. False if the other side is slow or gone.
-priv fn send_with(mut a: Area, to: i32, data: [u8], fd: i32 = -1) -> bool needs { Kernel, std.Unsafe } {
+/// The most descriptors in one message.
+const MANY: u64 = 8
+
+/// Sends a message and perhaps descriptors. Never waits. False if the other side is slow or gone.
+priv fn send_with(mut a: Area, to: i32, data: [u8], fds: [i32]) -> bool needs { Kernel, std.Unsafe } {
     let before = a.used
     let at = bytes(mut a, data)
-    let m = message(mut a, at, data.len(), fd)
+    let m = message(mut a, at, data.len(), fds, fds.len())
     // MSG_DONTWAIT | MSG_NOSIGNAL
     let n = ask(SENDMSG, arg(to), m, 0x4040)
     a.used = before
     n == data.len().to_i64()
 }
 
-priv struct Note { data: Vec<u8> = [], fd: i32 = -1, over: bool = false }
+priv struct Note { data: Vec<u8> = [], fds: Vec<i32> = [], over: bool = false }
 
 /// The next message. No data: there is none for now, or, if `over`, the other side is gone.
 priv fn receive_with(mut a: Area, from: i32, wait: bool = false) -> Note needs { Kernel, std.Unsafe } {
     let before = a.used
-    let at = room(mut a, 4096)
-    let m = message(mut a, at, 4096, -2)
+    let at = room(mut a, LONGEST)
+    let m = message(mut a, at, LONGEST, [], MANY)
     // MSG_CMSG_CLOEXEC, MSG_DONTWAIT
     let n = ask(RECVMSG, arg(from), m, 0x4000_0000 | (if wait { 0 } else { 0x40 }))
     let note = Note { over: n == 0 || n < 0 && n != EAGAIN && n != EINTR }
     if n > 0 {
         note.data = copy_out(at, n.to_u64())
-        if word(m + 40) >= 20 { note.fd = (word(word(m + 32) + 16) & 0xFFFF_FFFF).to_i32() }
+        let extra = word(m + 32)
+        // How much of the room Linux has used, and the length of what is there.
+        if word(m + 40) >= 20 {
+            for i in 0..std.num.min((word(extra) - 16) / 4, MANY) { note.fds.push((word(extra + 16 + i / 2 * 8) >> (32 * (i % 2)) & 0xFFFF_FFFF).to_i32()) }
+        }
     }
     a.used = before
     note
 }
+
+/// The longest message between processes of this program.
+const LONGEST: u64 = 65536
 
 // ---- Waiting
 

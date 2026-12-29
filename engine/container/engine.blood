@@ -2,8 +2,8 @@
 /// first process of each container and of each command in one, so nothing has to run beside them.
 ///
 /// A client asks for a container in three steps: create it, wait for its end, start it. The answer to the
-/// first goes out at once, and while the client sends the others, the process is already made and gets
-/// its mounts, network and rights, up to the moment before the program would begin (prepare). The start
+/// first goes out at once, and while the client sends the others, a sandbox that was there before gets the
+/// image and its rights, up to the moment before the program would begin (prepare). The start
 /// is then one byte. The same goes for commands. If the start does not come soon, all that is undone,
 /// and done again when it comes, so nobody can tell.
 namespace container
@@ -93,6 +93,10 @@ pub struct Task {
     typed: std.bytes.Bytes = std.bytes.Bytes.new()
     typed_all: bool = false
     held: bool = false
+    /// Its sandbox knows by now what it is for.
+    ordered: bool = false
+    /// What it says comes in messages.
+    talks: bool = false
 }
 
 pub struct Container {
@@ -127,9 +131,6 @@ pub struct Container {
     start_time: u64 = 0
 }
 
-@derive(Copy)
-pub struct Spare { net: i32, host: u32 }
-
 pub struct Pull { fd: i32 = -1, turn: u64 = 0, conn: u64 = NONE, pid: i64 = 0, rest: std.bytes.Bytes = std.bytes.Bytes.new() }
 
 pub struct Engine {
@@ -140,15 +141,18 @@ pub struct Engine {
     boxes: Vec<Container> = []
     pulls: Vec<Pull> = []
     images: Vec<Image> = []
-    /// Of this process: networks and process numbers.
-    home: i32
+    /// The process numbers of this process.
     numbers: i32
-    route: i32
-    bridge: u32 = 0
+    at: Place
     maker: i32 = -1
     digger: i32 = -1
     spares: Vec<Spare> = []
-    asked: u64 = 0
+    /// Sandboxes that are being made, with a network and without.
+    asked: [u64; 2] = [0, 0]
+    /// Somebody has used a container since the start, so it is worth to have more than one ready.
+    busy: bool = false
+    /// The filters for calls that were made until now, by the capabilities that they are for.
+    filters: Vec<(u64, Vec<u64>)> = []
     /// The last address and cable that were given out.
     host: u32 = 1
     cables: u32 = 0
@@ -320,19 +324,6 @@ priv fn new_task(mut e: Engine, move setup: Setup, owner: u64, id: str, command:
     i
 }
 
-/// A new network for a container: one that is ready, or, if they are all in use, one made now.
-priv fn take_network(mut e: Engine) -> Result<Spare, str> needs { Kernel, std.Unsafe } {
-    if e.bridge == 0 { return .Err(e.no_bridge.clone()) }
-    let ready: Option<Spare> = if e.spares.is_empty() { .None } else { .Some(e.spares.remove(0) ?? Spare { net: -1, host: 0 }) }
-    ask_for_networks(mut e)
-    if ready is .Some(s) { return .Ok(s) }
-    let host = next_host(mut e)
-    e.cables += 1
-    let name = cable(e.cables)
-    let net = make_network(mut e.area, e.home, e.route, e.bridge, host, name)
-    if net < 0 { .Err("cannot make a network: ${error_name(-net)}") } else { .Ok(Spare { net: net.to_i32(), host }) }
-}
-
 /// In turn, so that an address rests for long before it is used again.
 priv fn next_host(mut e: Engine) -> u32 {
     for _ in FIRST..=LAST {
@@ -343,112 +334,161 @@ priv fn next_host(mut e: Engine) -> u32 {
     e.host
 }
 
-priv fn ask_for_networks(mut e: Engine) needs { Kernel, std.Unsafe } {
-    while e.maker >= 0 && e.spares.len() + e.asked < READY && !e.leaving {
-        let host = next_host(mut e)
-        e.cables += 1
-        if !send_with(mut e.area, e.maker, two(host, e.cables).view_of()) { return }
-        e.asked += 1
+/// A sandbox that is ready, if there is one of this kind.
+priv fn take_spare(mut e: Engine, net: Net) -> Option<Spare> needs { Kernel, std.Unsafe } {
+    e.busy = true
+    let .Some(i) = e.spares.find_index({ s => s.net == net }) else { return .None }
+    .Some(e.spares.remove(i) ?? Spare {})
+}
+
+priv fn ask_for_spares(mut e: Engine) needs { Kernel, std.Unsafe } {
+    if e.maker < 0 || e.leaving { return }
+    for kind in 0u64..2 {
+        let net = if kind == 0 { Net.Bridge } else { Net.Alone }
+        let wanted = if !e.busy { 1 - kind } else if kind == 0 { READY } else { READY_ALONE }
+        if kind == 0 && e.at.bridge == 0 { continue }
+        while e.spares.filter({ s => s.net == net }).len() + e.asked[kind] < wanted {
+            let host: u32 = if kind == 0 { next_host(mut e) } else { 0 }
+            e.cables += 1
+            if !send_with(mut e.area, e.maker, two(host, e.cables).view_of(), []) { return }
+            e.asked[kind] += 1
+        }
     }
 }
 
 priv fn hear_maker(mut e: Engine) needs { Kernel, std.Unsafe } {
     loop {
         let note = receive_with(mut e.area, e.maker)
-        if note.over { close(mut e.maker); e.asked = 0; return }
-        if note.data.len() != 8 { return }
-        e.asked -= std.num.min(e.asked, 1)
-        if note.fd >= 0 { e.spares.push(Spare { net: note.fd, host: word_of(note.data, 0) }) }
+        if note.over { close(mut e.maker); e.asked = [0, 0]; return }
+        if note.data.len() < 8 { return }
+        let kind: u64 = if word_of(note.data, 0) == 0 { 1 } else { 0 }
+        e.asked[kind] -= std.num.min(e.asked[kind], 1)
+        if spare_from(note) is .Some(s) { e.spares.push(s) } else { for fd in note.fds { let _ = Kernel.close(fd) } }
     }
 }
 
-/// /etc/hosts and its neighbours, as they are right now.
-priv fn write_notes(mut e: Engine, c: u64) needs { Kernel, std.Unsafe } {
-    let dir = notes_of(e.boxes[c].id)
-    let _ = make_dir(mut e.area, dir)
-    let t = e.boxes[c].task
-    let name = e.tasks[t].setup.plan.hostname.clone()
-    let net = e.tasks[t].setup.net
-    let hosts = if net == Net.Host { get_file(mut e.area, "/etc/hosts") } else { "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n" }
-    if net == Net.Bridge { hosts.push("${address(e.boxes[c].host)}\t$name\n") }
-    for h in e.tasks[t].setup.hosts {
-        let at = h.find(":") catch { NotFound => continue }
-        let to = "${h[at + 1..h.len()]}"
-        hosts.push("${if to == "host-gateway" { address(1) } else { to }}\t${h[0..at]}\n")
-    }
-    let _ = put_file(mut e.area, "$dir/hosts", hosts)
-    let _ = put_file(mut e.area, "$dir/hostname", "$name\n")
-    let _ = put_file(mut e.area, "$dir/resolv.conf", if net == Net.Alone { "" } else { get_file(mut e.area, "/etc/resolv.conf") })
+priv fn rules_for(mut e: Engine, caps: u64) -> Vec<u64> {
+    for (known, rules) in e.filters { if known == caps { return rules.clone() } }
+    let rules = filter(caps)
+    // Few are ever in use, unless somebody plays with them.
+    if e.filters.len() >= 16 { e.filters.clear() }
+    e.filters.push((caps, rules.clone()))
+    rules
 }
 
-/// Makes the process of a task, which then gets everything ready by itself and waits.
-priv fn prepare(mut e: Engine, t: u64) -> Option<str> needs { Kernel, std.Unsafe } {
-    e.area.used = 0
-    let c = e.tasks[t].owner
-    let command = e.tasks[t].command
-    let id = e.boxes[c].id.clone()
-    let flags: u64 = 0x2_0000_0000 | 0x1000 // CLONE_INTO_CGROUP, CLONE_PIDFD
-    let plan = e.tasks[t].setup.plan.clone()
-    let group = group_of(id)
-    if command {
-        plan.inside = e.tasks[e.boxes[c].task].fd
-        // Its number shall be one of the container's. This only counts for the next children.
-        if ask(SETNS, arg(plan.inside), 0x2000_0000) < 0 { return .Some("container $id is not running") }
-    } else {
-        // Processes, mounts, names, IPC
-        flags |= 0x2000_0000 | 0x2_0000 | 0x400_0000 | 0x800_0000
-        let _ = make_dir(mut e.area, group)
-        for (file, value) in e.tasks[t].setup.limits {
-            let r = tell(mut e.area, "$group/$file", value)
-            if r < 0 { return .Some("cannot set $file to $value: ${error_name(-r)}") }
-        }
-        if plan.privileged { let _ = attach_rules(mut e.area, group, all_devices(), 0) }
-        if e.tasks[t].setup.net == Net.Alone { flags |= NEW_NETWORK }
-        if e.tasks[t].setup.net == Net.Bridge {
-            match take_network(mut e) { .Ok(s) => { plan.network = s.net; e.boxes[c].host = s.host }, .Err(why) => return .Some(why.clone()) }
-        }
-        write_notes(mut e, c)
-        plan.lower = e.boxes[c].lower.clone()
-        plan.dir = folder_of(id)
-        plan.notes = notes_of(id)
-    }
-    let folder = open_file(mut e.area, group, 0x20_0000) // O_PATH
-    let go = new_pipe(mut e.area)
-    let spoke = if plan.tty { new_pair(mut e.area) } else { new_pipe(mut e.area) }
-    let input = if e.tasks[t].setup.open_input && !plan.tty { new_pipe(mut e.area) } else { Ends {} }
-    let output = if plan.tty { Ends {} } else { new_pipe(mut e.area) }
-    let errors = if plan.tty { Ends {} } else { new_pipe(mut e.area) }
-    let wires = Wires { go: go.from, ready: spoke.to, input: input.from, output: output.to, errors: errors.to }
-    let process = words(mut e.area, [0])
-    // struct clone_args: flags, where the pidfd goes, two more places, SIGCHLD, stack, its size, TLS, two for set_tid, cgroup
-    let how = words(mut e.area, [flags, process, 0, 0, 17, 0, 0, 0, 0, 0, arg(folder)])
-    let pid = if folder < 0 || errors.to < 0 && !plan.tty || spoke.to < 0 { -24 } else { ask(CLONE3, how, 88) }
-    if pid == 0 {
-        become_program(plan, wires, mut e.area)
-        Kernel.exit(127)
-    }
-    if command { let _ = ask(SETNS, arg(e.numbers), 0x2000_0000) }
-    for fd in [folder, go.from, spoke.to, input.from, output.to, errors.to, plan.network] { if fd >= 0 { let _ = Kernel.close(fd) } }
-    if pid < 0 {
-        for fd in [go.to, spoke.from, input.to, output.from, errors.from] { if fd >= 0 { let _ = Kernel.close(fd) } }
-        return .Some("cannot make a process: ${error_name(-pid)}")
-    }
-    let fd = (word(process) & 0xFFFF_FFFF).to_i32()
+/// The ends of a new process become those of the task.
+priv fn adopt(mut e: Engine, t: u64, s: Spare, talks: bool) needs { Kernel, std.Unsafe } {
     let turn = e.tasks[t].turn + 1
-    e.tasks[t] = Task {
-        pid, fd, go: go.to, spoke: spoke.from, input: input.to, output: output.from, errors: errors.from, turn, since: std.perf.now_ns(),
-        begun: false, running: false, trouble: "", held: false, ..e.tasks[t].clone()
-    }
-    for (end, kind) in [(spoke.from, SPOKE), (output.from, OUTPUT), (errors.from, ERRORS), (input.to, INPUT)] {
+    let plan: view Plan = e.tasks[t].setup.plan
+    let (tty, typing) = (plan.tty, plan.has_input)
+    let ends = s.clone()
+    // The terminal takes the place of all three.
+    if tty || !typing { close(mut ends.input) }
+    if tty { close(mut ends.output); close(mut ends.errors) }
+    e.tasks[t].turn = turn
+    e.tasks[t].pid = ends.pid
+    e.tasks[t].fd = ends.fd
+    e.tasks[t].go = ends.go
+    e.tasks[t].spoke = ends.spoke
+    e.tasks[t].input = ends.input
+    e.tasks[t].output = ends.output
+    e.tasks[t].errors = ends.errors
+    e.tasks[t].since = std.perf.now_ns()
+    e.tasks[t].begun = false
+    e.tasks[t].running = false
+    e.tasks[t].trouble = ""
+    e.tasks[t].held = false
+    e.tasks[t].ordered = false
+    e.tasks[t].talks = talks
+    for (end, kind) in [(ends.spoke, SPOKE), (ends.output, OUTPUT), (ends.errors, ERRORS), (ends.input, INPUT)] {
         if end < 0 { continue }
         let _ = ask(FCNTL, arg(end), 4, NONBLOCK | (if kind == INPUT { 1 } else { 0 }))
         watch(mut e.area, e.epoll, end, (if kind == INPUT { WRITABLE } else { READABLE }) | ONCE, tag(kind, turn, t))
     }
-    watch(mut e.area, e.epoll, fd, READABLE | ONCE, tag(ENDED, turn, t))
-    if !command {
-        // PIDFD_GET_MNT_NAMESPACE
-        e.boxes[c].mounts = ask(IOCTL, arg(fd), 0xFF03, 0).to_i32()
+    watch(mut e.area, e.epoll, ends.fd, READABLE | ONCE, tag(ENDED, turn, t))
+}
+
+priv fn adopt_box(mut e: Engine, c: u64, s: Spare) needs { Kernel, std.Unsafe } {
+    let t = e.boxes[c].task
+    adopt(mut e, t, s, true)
+    e.boxes[c].host = s.host
+    e.boxes[c].mounts = s.mounts
+}
+
+/// Tells a sandbox what it is for. From there on it gets ready by itself, up to the word to begin.
+priv fn give_orders(mut e: Engine, t: u64) -> Option<str> needs { Kernel, std.Unsafe } {
+    let c = e.tasks[t].owner
+    let id = e.boxes[c].id.clone()
+    for (file, value) in e.tasks[t].setup.limits {
+        let r = tell(mut e.area, "${group_of(id)}/$file", value)
+        if r < 0 { return .Some("cannot set $file to $value: ${error_name(-r)}") }
     }
+    let plan = e.tasks[t].setup.plan.clone()
+    plan.lower = e.boxes[c].lower.clone()
+    plan.dir = folder_of(id)
+    plan.notes = notes_of(id)
+    plan.rules = rules_for(mut e, plan.caps)
+    let (net, more) = (e.tasks[t].setup.net, e.tasks[t].setup.hosts.clone())
+    if plan.hostname != id[0..12] || !more.is_empty() { write_hosts(mut e.area, id, plan.hostname, net, e.boxes[c].host, more) }
+    let _ = put_file(mut e.area, "${plan.notes}/resolv.conf", if net == Net.Alone { "" } else { get_file(mut e.area, "/etc/resolv.conf") })
+    let order = std.json.encode(plan)
+    if order.len() > LONGEST - 1024 {
+        let file = "${plan.notes}/plan"
+        let r = put_file(mut e.area, file, order, 0o600)
+        if r < 0 { return .Some("cannot write the plan of the container: ${error_name(-r)}") }
+        order = file
+    }
+    e.tasks[t].ordered = true
+    if send_with(mut e.area, e.tasks[t].go, order, []) { .None } else { .Some("the sandbox of the container has ended") }
+}
+
+/// Makes the process of a task, unless it is there, and lets it get ready.
+priv fn prepare(mut e: Engine, t: u64) -> Option<str> needs { Kernel, std.Unsafe } {
+    e.area.used = 0
+    if e.tasks[t].command { return if e.tasks[t].fd < 0 { prepare_command(mut e, t) } else { .None } }
+    let c = e.tasks[t].owner
+    if e.tasks[t].fd < 0 {
+        let net = e.tasks[t].setup.net
+        if net == Net.Bridge && e.at.bridge == 0 { return .Some(e.no_bridge.clone()) }
+        let host: u32 = if net == Net.Bridge { next_host(mut e) } else { 0 }
+        e.cables += 1
+        let (name, id, privileged) = (cable(e.cables), e.boxes[c].id.clone(), e.tasks[t].setup.plan.privileged)
+        match make_spare(mut e.area, e.at, id, net, host, name, privileged, false) { .Ok(s) => adopt_box(mut e, c, s), .Err(why) => return .Some(why.clone()) }
+    }
+    if e.tasks[t].ordered { .None } else { give_orders(mut e, t) }
+}
+
+/// A command in a container needs no sandbox of its own.
+priv fn prepare_command(mut e: Engine, t: u64) -> Option<str> needs { Kernel, std.Unsafe } {
+    let c = e.tasks[t].owner
+    let plan = e.tasks[t].setup.plan.clone()
+    plan.inside = e.tasks[e.boxes[c].task].fd
+    plan.rules = rules_for(mut e, plan.caps)
+    // Its number shall be one of the container's. This only counts for the next children.
+    if ask(SETNS, arg(plan.inside), 0x2000_0000) < 0 { return .Some("container ${e.boxes[c].id} is not running") }
+    let folder = open_file(mut e.area, group_of(e.boxes[c].id), 0x20_0000)
+    let go = new_pipe(mut e.area)
+    let spoke = if plan.tty { new_pair(mut e.area) } else { new_pipe(mut e.area) }
+    let input = if plan.has_input && !plan.tty { new_pipe(mut e.area) } else { Ends {} }
+    let output = if plan.tty { Ends {} } else { new_pipe(mut e.area) }
+    let errors = if plan.tty { Ends {} } else { new_pipe(mut e.area) }
+    let process = words(mut e.area, [0])
+    // CLONE_INTO_CGROUP, CLONE_PIDFD
+    let how = words(mut e.area, [0x2_0000_1000, process, 0, 0, 17, 0, 0, 0, 0, 0, arg(folder)])
+    let pid = if folder < 0 || errors.to < 0 && !plan.tty || spoke.to < 0 { -24 } else { ask(CLONE3, how, 88) }
+    if pid == 0 {
+        become_command(plan, Wires { go: go.from, ready: spoke.to, input: input.from, output: output.to, errors: errors.to }, mut e.area)
+        Kernel.exit(127)
+    }
+    let _ = ask(SETNS, arg(e.numbers), 0x2000_0000)
+    for fd in [folder, go.from, spoke.to, input.from, output.to, errors.to] { if fd >= 0 { let _ = Kernel.close(fd) } }
+    if pid < 0 {
+        for fd in [go.to, spoke.from, input.to, output.from, errors.from] { if fd >= 0 { let _ = Kernel.close(fd) } }
+        return .Some("cannot make a process: ${error_name(-pid)}")
+    }
+    let talks = plan.tty
+    adopt(mut e, t, Spare { pid, fd: (word(process) & 0xFFFF_FFFF).to_i32(), go: go.to, spoke: spoke.from, input: input.to, output: output.from, errors: errors.from }, talks)
+    e.tasks[t].ordered = true
     .None
 }
 
@@ -476,7 +516,7 @@ priv fn release_task(mut e: Engine, t: u64) needs { Kernel } {
 /// Gives the word to begin. The answer goes to `conn` once the program runs, or cannot.
 priv fn begin_task(mut e: Engine, t: u64, conn: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     e.tasks[t].starter = conn
-    if e.tasks[t].fd < 0 && prepare(mut e, t) is .Some(why) { e.tasks[t].trouble = why; not_started(mut e, t); return }
+    if prepare(mut e, t) is .Some(why) { e.tasks[t].trouble = why; not_started(mut e, t); return }
     e.tasks[t].begun = true
     let _ = Kernel.write(e.tasks[t].go, "g", 1) ?? 0
     close(mut e.tasks[t].go)
@@ -488,12 +528,12 @@ priv fn begin_task(mut e: Engine, t: u64, conn: u64) needs { Kernel, std.Unsafe,
 priv fn hear_task(mut e: Engine, t: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let piece: [u8; 1024] = [0; 1024]
     while e.tasks[t].spoke >= 0 {
-        if e.tasks[t].setup.plan.tty {
+        if e.tasks[t].talks {
             let note = receive_with(mut e.area, e.tasks[t].spoke)
             if note.over { close(mut e.tasks[t].spoke); break }
             if note.data.is_empty() { return }
-            if note.fd >= 0 {
-                let boss = note.fd
+            if !note.fds.is_empty() {
+                let boss = note.fds[0]
                 let _ = ask(FCNTL, arg(boss), 4, NONBLOCK | 2)
                 e.tasks[t].output = boss
                 watch(mut e.area, e.epoll, boss, READABLE | WRITABLE | ONCE, tag(OUTPUT, e.tasks[t].turn, t))
@@ -709,7 +749,8 @@ priv fn tell_waiters(mut e: Engine, c: u64, removed: bool) needs { Kernel, std.U
 priv fn give_to_undertaker(mut e: Engine, c: u64, files: bool) needs { Kernel, std.Unsafe, std.sys.Fs } {
     let id = e.boxes[c].id.clone()
     e.boxes[c].host = 0
-    let sent = e.digger >= 0 && send_with(mut e.area, e.digger, "${if files { "1" } else { "0" }}$id", e.boxes[c].mounts)
+    let hold: Vec<i32> = if e.boxes[c].mounts < 0 { [] } else { [e.boxes[c].mounts] }
+    let sent = e.digger >= 0 && send_with(mut e.area, e.digger, "${if files { "1" } else { "0" }}$id", hold)
     if sent {
         close(mut e.boxes[c].mounts)
         e.boxes[c].burying = !files
@@ -885,15 +926,15 @@ priv fn run_engine(group: u64) -> str needs { Kernel, std.Unsafe, std.sys.Fs, st
     let r = attach_rules(mut a, "/sys/fs/cgroup/docker", device_rules(), 1)
     if r < 0 { return "cannot limit the devices of containers: ${error_name(-r)}" }
     let epoll = ask(EPOLL_CREATE, CLOEXEC).to_i32()
-    let home = open_file(mut a, "/proc/self/ns/net", 0)
     let numbers = open_file(mut a, "/proc/self/ns/pid", 0)
-    let e = Engine { area: a, epoll, home, numbers, route: open_netlink(0), boot: stamp() }
+    let at = Place { home: open_file(mut a, "/proc/self/ns/net", 0), route: open_netlink(0), bridge: 0 }
+    let e = Engine { area: a, epoll, numbers, at, boot: stamp() }
     // Clients may call from here on. They wait until the loop below begins.
     e.area.used = 0
     let mac = listen_at(mut e.area, words(mut e.area, [40 | (PORT.to_u64() << 32), 0xFFFF_FFFF]), 16, 40)
-    match build_bridge(mut e.area) { .Ok(b) => e.bridge = b, .Err(why) => e.no_bridge = why.clone() }
+    match build_bridge(mut e.area) { .Ok(b) => e.at = Place { bridge: b, ..e.at }, .Err(why) => e.no_bridge = why.clone() }
     e.digger = undertaker(mut e.area)
-    if e.bridge > 0 { e.maker = network_maker(mut e.area, e.bridge) }
+    e.maker = outfitter(mut e.area, e.at.bridge)
     e.images = load_images()
     load_containers(mut e)
     std.sys.Fs.remove(SOCKET_FILE) ?? ()
@@ -910,12 +951,12 @@ priv fn run_engine(group: u64) -> str needs { Kernel, std.Unsafe, std.sys.Fs, st
     if here >= 0 { watch(mut e.area, epoll, here, READABLE, tag(CALL_HERE, 0, 0)) }
     if e.maker >= 0 { watch(mut e.area, epoll, e.maker, READABLE | ONCE, tag(NETWORK, 0, 0)) }
     if e.digger >= 0 { watch(mut e.area, epoll, e.digger, READABLE | ONCE, tag(BURIED, 0, 0)) }
-    ask_for_networks(mut e)
     // Not in the area, which is emptied in each round.
     let events = new_area()
     let at = room(mut events, 64 * 16)
     loop {
         e.area.used = 0
+        ask_for_spares(mut e)
         let wait = look_at_clock(mut e)
         if e.leaving && !e.boxes.any({ b => b.used && (b.state == State.Running || b.burying) }) { return "" }
         let n = ask(EPOLL_WAIT, arg(epoll), at, 64, wait.to_u64(), 0, 8)
@@ -954,6 +995,11 @@ priv fn leave(mut e: Engine, told: i32) needs { Kernel, std.Unsafe, std.sys.Fs }
     if e.leaving { return }
     e.leaving = true
     for t in 0..e.tasks.len() { undo(mut e, t) }
+    for s in std.mem.take(mut e.spares) {
+        let _ = ask(SIGNAL_OPEN, arg(s.fd), 9, 0, 0)
+        let _ = ask(WAIT, s.pid.to_u64(), 0, 0, 0)
+        bury(mut e.area, s.id, s.mounts, true)
+    }
     for c in 0..e.boxes.len() {
         if !e.boxes[c].used || e.boxes[c].state != State.Running { continue }
         let s = e.tasks[e.boxes[c].task].setup.clone()

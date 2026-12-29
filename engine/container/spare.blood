@@ -1,13 +1,18 @@
-/// Two processes beside the engine do what nobody should wait for: one makes networks before they are
+/// Two processes beside the engine do what nobody should wait for: one makes sandboxes before they are
 /// needed, the other one clears away what a container leaves behind. Both are this program, after a fork.
 ///
-/// They talk in messages of 8 bytes and descriptors that travel with them. If one of them is slow or
-/// gone, the engine does the work itself: it takes longer, and nothing else changes.
+/// A sandbox is a new process in new namespaces, in a cgroup and a network of its own, with /proc, /sys and
+/// /dev in place, see become_spare(). It has a container's name already, and nothing has ever run in it. A
+/// container takes one, adds its image and its rights, and keeps it to the end. None is used twice.
+///
+/// They talk in messages and descriptors that travel with them. If one of the two is slow or gone, the
+/// engine does the work itself: it takes longer, and nothing else changes.
 namespace container
 
-/// Networks that wait for a container. Each takes 0.1 MB. A client that starts one container after the
-/// other uses one in half a millisecond, and Linux needs 0.4 ms to make one.
-pub const READY: u64 = 8
+/// Sandboxes that wait, with the usual network and without one. Each takes about 0.4 MB. Linux needs
+/// 0.5 ms for one, and up to 5 ms while it clears older networks away.
+const READY: u64 = 6
+const READY_ALONE: u64 = 3
 
 priv fn word_of(data: [u8], at: u64) -> u32 { if data.len() >= at + 4 { std.bytes.load_i32_le(data, at).to_u32() } else { 0 } }
 
@@ -42,25 +47,123 @@ priv fn helper(mut a: Area, work: (i32, mut Area) -> ()) -> i32 needs { Kernel, 
     ends.from
 }
 
-/// Each message asks for one network: the last two bytes of its address, and a number for its cable. The
-/// answer has the address, an error or 0, and the network.
-pub fn network_maker(mut a: Area, bridge: u32) -> i32 needs { Kernel, std.Unsafe } {
+/// What it takes to make networks: the own one, a socket to Linux in there, and the bridge.
+@derive(Copy)
+pub struct Place { home: i32, route: i32, bridge: u32 }
+
+/// A sandbox with the engine's ends of all that leads into it.
+pub struct Spare {
+    pub id: str = ""
+    pub net: Net = .Bridge
+    /// The last two bytes of its address.
+    pub host: u32 = 0
+    pub pid: i64 = 0
+    pub fd: i32 = -1
+    pub go: i32 = -1
+    pub spoke: i32 = -1
+    pub input: i32 = -1
+    pub output: i32 = -1
+    pub errors: i32 = -1
+    /// Holds its mounts, so that they do not end with its first process.
+    pub mounts: i32 = -1
+}
+
+/// The folders of a new container.
+pub fn make_folders(mut a: Area, id: str) -> bool needs { Kernel, std.Unsafe } {
+    let dir = folder_of(id)
+    make_dir(mut a, dir, 0o710) == 0 && make_dir(mut a, "$dir/upper") == 0 && make_dir(mut a, "$dir/work", 0o711) == 0
+}
+
+pub fn write_hosts(mut a: Area, id: str, hostname: str, net: Net, host: u32, more: Vec<str>) needs { Kernel, std.Unsafe } {
+    let dir = notes_of(id)
+    let hosts = if net == Net.Host { get_file(mut a, "/etc/hosts") } else { "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n" }
+    if net == Net.Bridge { hosts.push("${address(host)}\t$hostname\n") }
+    for h in more {
+        let at = h.find(":") catch { NotFound => continue }
+        let to = "${h[at + 1..h.len()]}"
+        hosts.push("${if to == "host-gateway" { address(1) } else { to }}\t${h[0..at]}\n")
+    }
+    let _ = put_file(mut a, "$dir/hosts", hosts)
+    let _ = put_file(mut a, "$dir/hostname", "$hostname\n")
+}
+
+/// Makes a sandbox for the container `id`, whose folders exist. `sibling`: it becomes a child of the caller's
+/// parent, so that the engine hears of its end whoever has made it.
+pub fn make_spare(mut a: Area, at: Place, id: str, net: Net, host: u32, cable: str, privileged: bool, sibling: bool) -> Result<Spare, str> needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let group = group_of(id)
+    let _ = make_dir(mut a, group)
+    let _ = make_dir(mut a, notes_of(id))
+    write_hosts(mut a, id, id[0..12], net, host, [])
+    if privileged { let _ = attach_rules(mut a, group, all_devices(), 0) }
+    // Processes, mounts, names, IPC, into its cgroup, with a descriptor for it (CLONE_INTO_CGROUP, CLONE_PIDFD)
+    let flags: u64 = 0x2000_0000 | 0x2_0000 | 0x400_0000 | 0x800_0000 | 0x2_0000_0000 | 0x1000
+    let network: i32 = -1
+    if net == Net.Alone { flags |= NEW_NETWORK }
+    if net == Net.Bridge {
+        let r = make_network(mut a, at.home, at.route, at.bridge, host, cable)
+        if r < 0 { return .Err("cannot make a network: ${error_name(-r)}") }
+        network = r.to_i32()
+    }
+    // CLONE_PARENT. Its signal then is that of the caller.
+    if sibling { flags |= 0x8000 }
+    let folder = open_file(mut a, group, 0x20_0000) // O_PATH
+    let (go, spoke, input, output, errors) = (new_pair(mut a), new_pair(mut a), new_pipe(mut a), new_pipe(mut a), new_pipe(mut a))
+    let process = words(mut a, [0])
+    // struct clone_args: flags, where the pidfd goes, two more places, SIGCHLD, stack, its size, TLS, two for set_tid, cgroup
+    let how = words(mut a, [flags, process, 0, 0, if sibling { 0 } else { 17 }, 0, 0, 0, 0, 0, arg(folder)])
+    let pid = if folder < 0 || errors.to < 0 || output.to < 0 || input.to < 0 || spoke.to < 0 || go.to < 0 { -24 } else { ask(CLONE3, how, 88) }
+    if pid == 0 {
+        become_spare(network, Wires { go: go.from, ready: spoke.to, input: input.from, output: output.to, errors: errors.to }, privileged, mut a)
+        Kernel.exit(127)
+    }
+    for fd in [folder, network, go.from, spoke.to, input.from, output.to, errors.to] { if fd >= 0 { let _ = Kernel.close(fd) } }
+    if pid < 0 {
+        for fd in [go.to, spoke.from, input.to, output.from, errors.from] { if fd >= 0 { let _ = Kernel.close(fd) } }
+        a.used = before
+        return .Err("cannot make a process: ${error_name(-pid)}")
+    }
+    let fd = (word(process) & 0xFFFF_FFFF).to_i32()
+    a.used = before
+    // PIDFD_GET_MNT_NAMESPACE
+    .Ok(Spare { id: id.clone(), net, host, pid, fd, go: go.to, spoke: spoke.from, input: input.to, output: output.from, errors: errors.from, mounts: ask(IOCTL, arg(fd), 0xFF03, 0).to_i32() })
+}
+
+/// Each message asks for a sandbox: the last two bytes of its address, or 0 for one without a network, and a
+/// number for its cable. The answer has the address, 1 if that has failed, the number of its process, its
+/// name, and all descriptors.
+pub fn outfitter(mut a: Area, bridge: u32) -> i32 needs { Kernel, std.Unsafe } {
     helper(mut a) { from, mut a =>
-        let home = open_file(mut a, "/proc/self/ns/net", 0)
-        let route = open_netlink(0)
+        let at = Place { home: open_file(mut a, "/proc/self/ns/net", 0), route: open_netlink(0), bridge }
         loop {
+            a.used = 0
             let note = receive_with(mut a, from, true)
             if note.over { return }
             if note.data.len() != 8 { continue }
             let host = word_of(note.data, 0)
-            let net = make_network(mut a, home, route, bridge, host, cable(word_of(note.data, 4)))
-            let answer = two(host, if net < 0 { (-net).to_u32() } else { 0 })
-            // Waits, so that no network is lost.
-            while !send_with(mut a, from, answer.view_of(), if net < 0 { -1 } else { net.to_i32() }) { let _ = ask(101, words(mut a, [0, 1_000_000]), 0); a.used = 0 }
-            if net >= 0 { let _ = Kernel.close(net.to_i32()) }
-            a.used = 0
+            let id = new_id(mut a)
+            let made: Result<Spare, str> = if make_folders(mut a, id) { make_spare(mut a, at, id, if host == 0 { Net.Alone } else { Net.Bridge }, host, cable(word_of(note.data, 4)), false, true) } else { .Err("") }
+            let s = match made { .Ok(x) => x.clone(), .Err(_) => Spare { id } }
+            let answer = two(host, if s.fd < 0 { 1 } else { 0 })
+            answer.push_u64_le(s.pid.to_u64())
+            answer.push_str(s.id)
+            let all: Vec<i32> = if s.fd < 0 { [] } else { [s.fd, s.go, s.spoke, s.input, s.output, s.errors, s.mounts] }
+            // Waits, so that none is lost.
+            while !send_with(mut a, from, answer.view_of(), all) { let _ = ask(101, words(mut a, [0, 1_000_000]), 0); a.used = 0 }
+            for fd in all { if fd >= 0 { let _ = Kernel.close(fd) } }
         }
     }
+}
+
+/// What the engine gets from that. None if it has failed.
+priv fn spare_from(note: Note) -> Option<Spare> {
+    if note.data.len() != 80 || note.fds.len() != 7 || word_of(note.data, 4) != 0 { return .None }
+    let f: view Vec<i32> = note.fds
+    let host = word_of(note.data, 0)
+    .Some(Spare {
+        id: std.text.from_utf8_lossy(note.data.view_of()[16..80]), net: if host == 0 { Net.Alone } else { Net.Bridge }, host, pid: std.bytes.load_i64_le(note.data, 8),
+        fd: f[0], go: f[1], spoke: f[2], input: f[3], output: f[4], errors: f[5], mounts: f[6],
+    })
 }
 
 /// Each message names a container, with 1 in front if its files go too. The descriptor that comes with it
@@ -72,8 +175,8 @@ pub fn undertaker(mut a: Area) -> i32 needs { Kernel, std.Unsafe, std.sys.Fs } {
             if note.over { return }
             if note.data.len() != 65 { continue }
             let id = std.text.from_utf8_lossy(note.data.view_of()[1..65])
-            bury(mut a, id, note.fd, note.data[0] == '1')
-            while !send_with(mut a, from, id) { let _ = ask(101, words(mut a, [0, 1_000_000]), 0); a.used = 0 }
+            bury(mut a, id, if note.fds.is_empty() { -1 } else { note.fds[0] }, note.data[0] == '1')
+            while !send_with(mut a, from, id, []) { let _ = ask(101, words(mut a, [0, 1_000_000]), 0); a.used = 0 }
             a.used = 0
         }
     }

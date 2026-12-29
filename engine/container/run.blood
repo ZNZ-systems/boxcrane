@@ -6,9 +6,11 @@
 /// that a link in the image leads to a place in the image. What comes from outside is opened before.
 namespace container
 
+@derive(std.Json)
 pub struct Bind { from: str, to: str, read_only: bool = false }
 
-/// All that is decided about a container, or a command in one, before its process exists.
+/// All that is decided about a container, or a command in one. A sandbox that was there before gets it as text.
+@derive(std.Json)
 pub struct Plan {
     /// The folders of the image, as overlayfs wants them, and the folder of this container.
     pub lower: str = ""
@@ -27,15 +29,18 @@ pub struct Plan {
     /// No program can get more rights than it began with (PR_SET_NO_NEW_PRIVS).
     pub no_new_rights: bool = true
     pub filtered: bool = true
+    /// The filter for its calls, see confine.blood. The engine makes each only once.
+    pub rules: Vec<u64> = []
     pub privileged: bool = false
     pub read_only: bool = false
     pub tty: bool = false
     pub init: bool = false
     pub binds: Vec<Bind> = []
-    pub tmpfs: Vec<(str, str)> = []
-    pub shm: u64 = 67_108_864
-    /// A network that is ready, or -1 for the one that the process has.
-    pub network: i32 = -1
+    /// From: how, to: where.
+    pub tmpfs: Vec<Bind> = []
+    pub shm: u64 = USUAL_SHM
+    /// It has an input that is not empty.
+    pub has_input: bool = false
     /// For a command: the container's first process.
     pub inside: i32 = -1
 }
@@ -45,6 +50,9 @@ pub struct Plan {
 pub struct Wires { pub go: i32, pub ready: i32, pub input: i32, pub output: i32, pub errors: i32 }
 
 pub struct Trouble { what: str, code: i32 = 126 }
+
+/// The size of /dev/shm, as Docker has it.
+pub const USUAL_SHM: u64 = 67_108_864
 
 /// Where every container's root is, each in a mount namespace of its own.
 pub const ROOT: str = "/run/boxcrane/root"
@@ -84,30 +92,63 @@ pub fn error_name(code: i64) -> str {
     }
 }
 
-/// The child of clone3(). Never returns.
-pub fn become_program(p: Plan, w: Wires, mut a: Area) needs { Kernel, std.Unsafe } {
-    only_keep([w.go, w.ready, w.input, w.output, w.errors, p.network, p.inside])
+/// What every new process does first.
+priv fn settle_down(mut a: Area) needs { Kernel, std.Unsafe } {
     let _ = ask(SETSID)
+    // PR_SET_PDEATHSIG: nothing may go on without the engine, which alone knows of it.
+    let _ = ask(PRCTL, 1, 9)
     // The engine holds signals back and ignores SIGPIPE. A program must not inherit that.
     let zero = words(mut a, [0, 0, 0, 0])
     let _ = ask(SIGPROCMASK, 2, zero, 0, 8)
     let _ = ask(SIGACTION, 13, zero, 0, 8)
+}
+
+/// The child of clone3() for a command in a container. Never returns.
+pub fn become_command(p: Plan, w: Wires, mut a: Area) needs { Kernel, std.Unsafe } {
+    only_keep([w.go, w.ready, w.input, w.output, w.errors, p.inside, -1])
+    settle_down(mut a)
     try {
-        if p.inside >= 0 { join(p, mut a)? } else { build(p, mut a)? }
-        let stdio = w
-        if p.tty { stdio = open_terminal(p, w, mut a)? }
-        let who = find_user(p, mut a)?
-        limit(p, who, stdio, mut a)?
-        let word: [u8; 1] = [0]
-        // The engine has changed its mind.
-        if (Kernel.read(w.go, mut word, 1) ?? 0) != 1 { Kernel.exit(0) }
-        start(p, who, stdio, mut a)?
-    } catch {
-        Trouble { what, code } => {
-            let _ = Kernel.write(w.ready, what, what.len()) ?? 0
-            Kernel.exit(code)
-        },
-    }
+        join(p, mut a)?
+        go_on(p, w, mut a)?
+    } catch { Trouble { what, code } => give_up(w, what, code) }
+}
+
+/// The child of clone3() for a sandbox that is made before anybody needs it. It gets everything ready that
+/// all containers have in common, and then waits for its orders: a Plan, and after it the word to begin. It
+/// serves one container, or none, and has never run anything else. Never returns.
+pub fn become_spare(network: i32, w: Wires, privileged: bool, mut a: Area) needs { Kernel, std.Unsafe } {
+    only_keep([w.go, w.ready, w.input, w.output, w.errors, network, -1])
+    settle_down(mut a)
+    try {
+        let trees = surround(network, privileged, mut a)?
+        let order = receive_with(mut a, w.go, true)
+        if order.over { Kernel.exit(0) }
+        // One that is too long for a message is in a file of ours.
+        let text = std.text.from_utf8_lossy(order.data)
+        if text.starts_with("/") { text = get_file(mut a, text) }
+        let p = std.json.decode<Plan>(text) catch { std.json.Bad { .. } => fail Trouble { what: "the order for the container cannot be read" } }
+        let mine = w
+        if !p.has_input { mine.input = -1 }
+        build(p, trees, mut a)?
+        go_on(p, mine, mut a)?
+    } catch { Trouble { what, code } => give_up(w, what, code) }
+}
+
+priv fn give_up(w: Wires, what: str, code: i32) needs { Kernel } {
+    let _ = Kernel.write(w.ready, what, what.len()) ?? 0
+    Kernel.exit(code)
+}
+
+/// The rest is the same for a container and for a command in one.
+priv fn go_on(p: Plan, w: Wires, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
+    let stdio = w
+    if p.tty { stdio = open_terminal(p, w, mut a)? }
+    let who = find_user(p, mut a)?
+    limit(p, who, stdio, mut a)?
+    let word: [u8; 1] = [0]
+    // The engine has changed its mind.
+    if (Kernel.read(w.go, mut word, 1) ?? 0) != 1 { Kernel.exit(0) }
+    start(p, who, stdio, mut a)?
 }
 
 /// Closes all that the engine has open. While a process waits here, a client would never see the end of a
@@ -131,29 +172,48 @@ priv fn join(p: Plan, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble 
     let _ = ask(CHDIR, text(mut a, "/"))
 }
 
-/// Everything around a new container's program.
-priv fn build(p: Plan, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
+/// What all containers have, whatever their image: namespaces, /proc, /sys and /dev. The three are made in a
+/// place of their own and come back as copies that hang nowhere yet, so that build() only has to put them
+/// into the root.
+priv fn surround(network: i32, privileged: bool, mut a: Area) -> [i32; 3] needs { Kernel, std.Unsafe } fails { Trouble } {
     // Only now, so that its cgroup is the root of what it sees.
     let _ = must(ask(UNSHARE, 0x200_0000), "cannot make a cgroup namespace")?
-    if p.network >= 0 { let _ = must(ask(SETNS, arg(p.network), NEW_NETWORK), "cannot enter the network")? }
-    let _ = ask(SETHOSTNAME, text(mut a, p.hostname), p.hostname.len())
+    if network >= 0 { let _ = must(ask(SETNS, arg(network), NEW_NETWORK), "cannot enter the network")? }
     // Keys of its own (KEYCTL_JOIN_SESSION_KEYRING), or it would share those of the engine.
     let _ = ask(KEYCTL, 1, text(mut a, "boxcrane"))
     let _ = must(mount(mut a, "", "/", "", PRIVATE | RECURSIVE), "cannot separate the mounts")?
+    let _ = ask(UMASK, 0)
+    let _ = must(mount(mut a, "tmpfs", ROOT, "tmpfs", QUIET, "size=64k"), "cannot make a place for mounts")?
+    let locked = if privileged { 0 } else { READ_ONLY }
+    let (proc, sys, dev) = ("$ROOT/proc", "$ROOT/sys", "$ROOT/dev")
+    for dir in [proc.clone(), sys.clone(), dev.clone()] { let _ = make_dir(mut a, dir) }
+    let _ = must(mount(mut a, "proc", proc, "proc", QUIET), "cannot mount /proc")?
+    let _ = must(mount(mut a, "sysfs", sys, "sysfs", QUIET | locked), "cannot mount /sys")?
+    let _ = must(mount(mut a, "cgroup", "$sys/fs/cgroup", "cgroup2", QUIET | locked), "cannot mount /sys/fs/cgroup")?
+    make_devices(dev, mut a)?
+    if !privileged { hide(proc, sys, mut a) }
+    let trees = [open_tree(mut a, proc, false)?, open_tree(mut a, sys, false)?, open_tree(mut a, dev, false)?]
+    let _ = must(ask(UMOUNT, text(mut a, ROOT), 2), "cannot leave the place for mounts")?
+    trees
+}
+
+/// The image, with everything in it where a program expects it.
+priv fn build(p: Plan, trees: [i32; 3], mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
+    let _ = ask(SETHOSTNAME, text(mut a, p.hostname), p.hostname.len())
     // volatile: the end of a mount otherwise waits until the disk has everything, 2 ms and more. After a
     // crash such a folder may lack data, so only for files that nobody keeps.
     let options = "lowerdir=${p.lower},upperdir=${p.dir}/upper,workdir=${p.dir}/work,index=off,metacopy=off,redirect_dir=off${if p.throwaway { ",volatile" } else { "" }}"
     let _ = must(mount(mut a, "overlay", ROOT, "overlay", 0, options), "cannot mount the image")?
 
     // From outside, as copies that hang nowhere yet.
-    let trees: Vec<i32> = []
+    let own: Vec<i32> = []
     let targets: Vec<str> = []
     for (file, to) in [("hosts", "/etc/hosts"), ("hostname", "/etc/hostname"), ("resolv.conf", "/etc/resolv.conf")] {
-        trees.push(open_tree(mut a, "${p.notes}/$file", false)?)
+        own.push(open_tree(mut a, "${p.notes}/$file", false)?)
         targets.push(to.clone())
     }
     for b in p.binds {
-        trees.push(open_tree(mut a, b.from, b.read_only)?)
+        own.push(open_tree(mut a, b.from, b.read_only)?)
         targets.push(b.to.clone())
     }
     let _ = must(ask(CHDIR, text(mut a, ROOT)), "cannot enter the root")?
@@ -164,17 +224,19 @@ priv fn build(p: Plan, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble
     let _ = must(ask(CHDIR, text(mut a, "/")), "cannot enter the new root")?
 
     let _ = ask(UMASK, 0)
-    for dir in ["/proc", "/sys", "/dev"] { own_folder(mut a, dir)? }
-    let _ = must(mount(mut a, "proc", "/proc", "proc", QUIET), "cannot mount /proc")?
-    let _ = must(mount(mut a, "sysfs", "/sys", "sysfs", QUIET | if p.privileged { 0 } else { READ_ONLY }), "cannot mount /sys")?
-    let _ = must(mount(mut a, "cgroup", "/sys/fs/cgroup", "cgroup2", QUIET | if p.privileged { 0 } else { READ_ONLY }), "cannot mount /sys/fs/cgroup")?
-    make_devices(p, mut a)?
-    for (to, how) in p.tmpfs {
-        make_path(mut a, to)
-        let _ = must(mount(mut a, "tmpfs", to, "tmpfs", NO_SUID | NO_DEVICES, how), "cannot mount $to")?
+    let places = ["/proc", "/sys", "/dev"]
+    for i in 0..3 {
+        own_folder(mut a, places[i])?
+        // move_mount() from an open file. A link at the target is not followed.
+        let _ = must(ask(429, arg(trees[i]), text(mut a, ""), HERE, text(mut a, places[i]), 4), "cannot mount ${places[i]}")?
+        let _ = Kernel.close(trees[i])
     }
-    for i in 0..trees.len() { attach(mut a, trees[i], targets[i])? }
-    if !p.privileged { hide(mut a) }
+    if p.shm != USUAL_SHM { let _ = must(mount(mut a, "", "/dev/shm", "", REMOUNT | QUIET, "size=${p.shm}"), "cannot give /dev/shm its size")? }
+    for t in p.tmpfs {
+        make_path(mut a, t.to)
+        let _ = must(mount(mut a, "tmpfs", t.to, "tmpfs", NO_SUID | NO_DEVICES, t.from), "cannot mount ${t.to}")?
+    }
+    for i in 0..own.len() { attach(mut a, own[i], targets[i])? }
     if !p.cwd.is_empty() { make_path(mut a, p.cwd) }
     if p.read_only { let _ = must(mount(mut a, "", "/", "", REMOUNT | BIND_MOUNT | READ_ONLY), "cannot make the root read-only")? }
     let _ = ask(UMASK, 0o22)
@@ -235,27 +297,30 @@ priv fn make_path(mut a: Area, path: str) needs { Kernel, std.Unsafe } {
     }
 }
 
-priv fn make_devices(p: Plan, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
-    let _ = must(mount(mut a, "tmpfs", "/dev", "tmpfs", NO_SUID | NO_PROGRAMS, "mode=755,size=65536k"), "cannot mount /dev")?
+priv fn make_devices(dev: str, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
+    let _ = must(mount(mut a, "tmpfs", dev, "tmpfs", NO_SUID | NO_PROGRAMS, "mode=755,size=65536k"), "cannot mount /dev")?
     for (name, major, minor) in [("null", 1u64, 3u64), ("zero", 1, 5), ("full", 1, 7), ("random", 1, 8), ("urandom", 1, 9), ("tty", 5, 0)] {
-        let _ = must(ask(MKNODAT, HERE, text(mut a, "/dev/$name"), 0o020666, major << 8 | minor), "cannot make /dev/$name")?
+        let _ = must(ask(MKNODAT, HERE, text(mut a, "$dev/$name"), 0o020666, major << 8 | minor), "cannot make /dev/$name")?
     }
     for (to, name) in [("/proc/self/fd", "fd"), ("/proc/self/fd/0", "stdin"), ("/proc/self/fd/1", "stdout"), ("/proc/self/fd/2", "stderr"), ("pts/ptmx", "ptmx")] {
-        let _ = ask(SYMLINKAT, text(mut a, to), HERE, text(mut a, "/dev/$name"))
+        let _ = ask(SYMLINKAT, text(mut a, to), HERE, text(mut a, "$dev/$name"))
     }
-    for dir in ["/dev/pts", "/dev/shm", "/dev/mqueue"] { let _ = make_dir(mut a, dir) }
-    let _ = must(mount(mut a, "devpts", "/dev/pts", "devpts", NO_SUID | NO_PROGRAMS, "newinstance,ptmxmode=0666,mode=0620,gid=5"), "cannot mount /dev/pts")?
-    let _ = must(mount(mut a, "shm", "/dev/shm", "tmpfs", QUIET, "mode=1777,size=${p.shm}"), "cannot mount /dev/shm")?
-    let _ = must(mount(mut a, "mqueue", "/dev/mqueue", "mqueue", QUIET), "cannot mount /dev/mqueue")?
+    for dir in ["pts", "shm", "mqueue"] { let _ = make_dir(mut a, "$dev/$dir") }
+    let _ = must(mount(mut a, "devpts", "$dev/pts", "devpts", NO_SUID | NO_PROGRAMS, "newinstance,ptmxmode=0666,mode=0620,gid=5"), "cannot mount /dev/pts")?
+    let _ = must(mount(mut a, "shm", "$dev/shm", "tmpfs", QUIET, "mode=1777,size=$USUAL_SHM"), "cannot mount /dev/shm")?
+    let _ = must(mount(mut a, "mqueue", "$dev/mqueue", "mqueue", QUIET), "cannot mount /dev/mqueue")?
 }
 
 /// What of /proc and /sys is about the whole workspace: unreadable, or not to be changed.
-priv fn hide(mut a: Area) needs { Kernel, std.Unsafe } {
-    for path in ["/proc/acpi", "/proc/asound", "/proc/interrupts", "/proc/kcore", "/proc/keys", "/proc/latency_stats", "/proc/timer_list", "/proc/timer_stats", "/proc/sched_debug", "/proc/scsi", "/sys/firmware", "/sys/devices/virtual/powercap"] {
+priv fn hide(proc: str, sys: str, mut a: Area) needs { Kernel, std.Unsafe } {
+    let secret: Vec<str> = [("$proc/$f") for f in ["acpi", "asound", "interrupts", "kcore", "keys", "latency_stats", "timer_list", "timer_stats", "sched_debug", "scsi"]]
+    for f in ["firmware", "devices/virtual/powercap"] { secret.push("$sys/$f") }
+    for path in secret {
         // A file gets /dev/null, a folder (ENOTDIR) an empty one.
         if mount(mut a, "/dev/null", path, "", BIND_MOUNT) == -20 { let _ = mount(mut a, "tmpfs", path, "tmpfs", READ_ONLY | QUIET, "size=0") }
     }
-    for path in ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"] {
+    for f in ["bus", "fs", "irq", "sys", "sysrq-trigger"] {
+        let path = "$proc/$f"
         if mount(mut a, path, path, "", BIND_MOUNT | RECURSIVE) == 0 { let _ = mount(mut a, "", path, "", BIND_MOUNT | REMOUNT | READ_ONLY | QUIET) }
     }
 }
@@ -276,7 +341,7 @@ priv fn open_terminal(p: Plan, w: Wires, mut a: Area) -> Wires needs { Kernel, s
         close(mut fd)
         let _ = mount(mut a, name, "/dev/console", "", BIND_MOUNT)
     }
-    if !send_with(mut a, w.ready, b"T", boss) { fail Trouble { what: "cannot hand over the terminal" } }
+    if !send_with(mut a, w.ready, b"T", [boss]) { fail Trouble { what: "cannot hand over the terminal" } }
     close(mut boss)
     Wires { input: tty, output: tty, errors: tty, ..w }
 }
@@ -340,9 +405,8 @@ priv fn limit(p: Plan, who: User, w: Wires, mut a: Area) needs { Kernel, std.Uns
     if p.no_new_rights { let _ = must(ask(PRCTL, 38, 1), "cannot give up new rights")? }
     // While it still has CAP_SYS_ADMIN, which a filter needs without the line above.
     if p.filtered {
-        let f = filter(p.caps)
-        let steps = words(mut a, f)
-        let program = words(mut a, [f.len(), steps])
+        let steps = words(mut a, p.rules)
+        let program = words(mut a, [p.rules.len(), steps])
         let _ = must(ask(SECCOMP, 1, 0, program), "cannot filter calls")?
     }
     for cap in 0..CAPABILITIES.len() { if !has(p.caps, cap) { let _ = must(ask(PRCTL, 24, cap), "cannot drop a capability")? } }
