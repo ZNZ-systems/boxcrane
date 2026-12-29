@@ -152,6 +152,8 @@ pub struct Engine {
     asked: [u64; 2] = [0, 0]
     /// The image of the last container, and whether that was a throwaway one. Spares are made for the same.
     last: Guess = Guess {}
+    /// When the last container was made.
+    used_at: u64 = 0
     /// Until then new spares wait, so that they take no CPU from a client.
     calm_at: u64 = 0
     /// Until then the engine looks again and again instead of sleeping, see LOOK.
@@ -350,6 +352,7 @@ priv fn next_host(mut e: Engine) -> u32 {
 /// A sandbox that is ready, if there is one for this. One with another root cannot get this one any more, and
 /// one with a root can get no folders of the workspace, because it cannot see them.
 priv fn take_spare(mut e: Engine, net: Net, lower: str, throwaway: bool, binds: bool) -> Option<Spare> needs { Kernel, std.Unsafe } {
+    e.used_at = std.perf.now_ns()
     let same = !binds && e.last.lower == lower && e.last.throwaway == throwaway
     if !same && !binds { e.last = Guess { lower: lower.clone(), throwaway } }
     let exact = e.spares.find_index({ s => s.net == net && s.lower == lower && s.throwaway == throwaway && !binds })
@@ -373,12 +376,17 @@ const FEW: u64 = 2
 /// macOS take 0.1 ms each time to wake a CPU for that. So stay awake for a moment, if there is another CPU
 /// for the container. Only requests and the ends of programs count, not what programs print.
 const LOOK: u64 = 1_000_000
+/// Spares take memory of the Mac, about 1 MB each. So so long after the last container only one is kept. The
+/// next container still gets that one, and the others come back while it runs.
+const RARE: u64 = 20_000_000_000
 /// How long after the last event the engine counts as calm.
 const CALM: u64 = 1_500_000
 
 priv fn ask_for_spares(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs } {
     if e.maker < 0 || e.leaving { return }
-    let calm = std.perf.now_ns() >= e.calm_at
+    let now = std.perf.now_ns()
+    let calm = now >= e.calm_at
+    let rare = e.last.lower.is_empty() || now - e.used_at >= RARE
     // For an image that is not in use any more.
     if calm {
         let (lower, throwaway) = (e.last.lower.clone(), e.last.throwaway)
@@ -386,8 +394,12 @@ priv fn ask_for_spares(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs } {
     }
     for kind in 0u64..2 {
         let net = if kind == 0 { Net.Bridge } else { Net.Alone }
-        // Before the first container, just one.
-        let wanted = if e.last.lower.is_empty() { 1 - kind } else if kind == 0 { READY } else { READY_ALONE }
+        let wanted = if rare { 1 - kind } else if kind == 0 { READY } else { READY_ALONE }
+        while calm && e.spares.filter({ s => s.net == net }).len() > wanted {
+            let .Some(i) = e.spares.find_index({ s => s.net == net }) else { break }
+            let s = e.spares.remove(i) ?? Spare {}
+            discard(mut e, s)
+        }
         if kind == 0 && e.at.bridge == 0 { continue }
         let have = e.spares.filter({ s => s.net == net }).len() + e.asked[kind]
         if !calm && have + FEW > wanted { continue }
@@ -902,6 +914,7 @@ priv fn look_at_clock(mut e: Engine) -> i64 needs { Kernel, std.Unsafe, std.sys.
         if !e.tasks[t].used || e.tasks[t].fd < 0 || e.tasks[t].begun { continue }
         if now - e.tasks[t].since >= PATIENCE { undo(mut e, t) } else { next = std.num.min(next, e.tasks[t].since + PATIENCE) }
     }
+    if e.spares.len() > 1 { next = std.num.min(next, std.num.max(e.used_at + RARE, now + 1_000_000)) }
     for c in 0..e.boxes.len() {
         let at = e.boxes[c].kill_at
         if !e.boxes[c].used || at == 0 { continue }
