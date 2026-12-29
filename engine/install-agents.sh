@@ -17,7 +17,7 @@ if [[ "$(stat -f %d ubuntu.img)" != "$(stat -f %d "$runtime")" ]]; then
 fi
 stage="$(mktemp -d "$runtime/.install.XXXXXXXX")"
 trap 'rm -rf "$stage"' EXIT
-cp -c kernel ramdisk boxcrane boxcrane-vm libboxcrane.dylib ubuntu-start ubuntu.img "$stage/"
+cp -c kernel ramdisk boxcrane boxcrane-vm libboxcrane.dylib ubuntu-start ubuntu.img alpine.img "$stage/"
 codesign --verify "$stage/boxcrane-vm"
 codesign --verify "$stage/libboxcrane.dylib"
 # Called by this name, boxcrane is bx. Some disks know no hard links.

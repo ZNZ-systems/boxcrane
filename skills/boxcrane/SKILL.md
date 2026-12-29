@@ -31,7 +31,7 @@ First check what is already running on the Mac (or target a configured Mac mini 
 bx list --json
 ```
 
-If images or SSH config are missing on first use, run `bx init` (downloads and SHA-256 verifies the 16 KB Linux kernel + Ubuntu 24.04 image, writes `~/.ssh/config.d/boxcrane` for `Host bx-*`, and installs skills).
+If images or SSH config are missing on first use, run `bx init` (downloads and SHA-256 verifies the 16 KB Linux kernel + Ubuntu 24.04 and Alpine images, writes `~/.ssh/config.d/boxcrane` for `Host bx-*`, and installs skills).
 
 - **Existing workspace:** start it only if stopped (`bx start NAME`). Check `bx run NAME -- git status --short --branch` before editing and preserve existing changes. Remember `bx import` is a snapshot, so Mac and guest can diverge.
 - **New workspace:** inspect `git status --short` and `git rev-parse HEAD` in the Mac repo first. `bx import` copies **committed `HEAD` only** (including tracked secrets; excluding local edits, Git history, remotes, submodule contents, and export-ignored files; Git LFS may leave pointers). Resolve missing uncommitted files with the user before proceeding.

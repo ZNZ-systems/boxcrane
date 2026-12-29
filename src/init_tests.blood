@@ -142,7 +142,7 @@ test "bx init copies the VM engine with its library next to the images" {
         defer { std.sys.Fs.remove_tree(root) ?? () }
         std.sys.Fs.make_dir_all("$root/bin")?
         std.sys.Fs.make_dir_all("$root/images")?
-        for file in ["kernel", "ubuntu.img"] { std.sys.write_text("$root/images/$file", "image")? }
+        for file in ["kernel", "ubuntu.img", "alpine.img"] { std.sys.write_text("$root/images/$file", "image")? }
         let engine = ["boxcrane-vm", "libboxcrane.dylib", "ramdisk", "ubuntu-start"]
         for file in engine { std.sys.write_text("$root/bin/$file", "new $file")? }
         // An older version is there already.
@@ -152,5 +152,51 @@ test "bx init copies the VM engine with its library next to the images" {
         // An archive without the library is no reason to fail.
         std.sys.Fs.remove("$root/bin/libboxcrane.dylib")?
         assert run_init(["--no-ssh", "--no-skills", "--images-dir", "$root/images"], "$root/bin", root)? == 0
+    }
+}
+
+test "boxcrane vm finds its image next to the binary or where bx init puts it" {
+    provide { std.sys.Host } {
+        let root = "/tmp/boxcrane-alpine-dir-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let runtime = runtime_dir_default("$root/home")
+        std.sys.Fs.make_dir_all("$root/bin")?
+        std.sys.Fs.make_dir_all(runtime)?
+        // Homebrew's folder has the VM program and no images.
+        std.sys.write_text("$root/bin/boxcrane-vm", "engine")?
+        for file in ["boxcrane-vm", "kernel", "ubuntu.img"] { std.sys.write_text("$runtime/$file", "image")? }
+        // What `bx init` of v0.9.1 left: enough for workspaces, not for `boxcrane vm`.
+        assert alpine_runtime_dir("$root/bin", "$root/home") == .None
+        assert has_ubuntu_runtime("$root/bin", "$root/home")
+        std.sys.write_text("$runtime/alpine.img", "image")?
+        assert alpine_runtime_dir("$root/bin", "$root/home") == .Some(runtime.clone())
+        // A checkout has everything in one folder. It needs no Ubuntu for this.
+        for file in ["kernel", "alpine.img"] { std.sys.write_text("$root/bin/$file", "image")? }
+        assert alpine_runtime_dir("$root/bin", "$root/home") == .Some("$root/bin")
+        assert resolve_vm_runtime_dir("$root/bin", "$root/home") == runtime
+    }
+}
+
+test "bx init fetches only the image that an older version left out" {
+    provide { std.sys.Host } {
+        let root = "/tmp/boxcrane-init-missing-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        for dir in ["bin", "images", "release"] { std.sys.Fs.make_dir_all("$root/$dir")? }
+        for file in ["kernel", "ubuntu.img"] { std.sys.write_text("$root/images/$file", "old $file")? }
+        let hash = "0000000000000000000000000000000000000000000000000000000000000000"
+        let args: Vec<str> = ["--no-ssh", "--no-skills", "--images-dir", "$root/images", "--release-url", "file://$root/release"]
+        let why = ""
+
+        std.sys.write_text("$root/release/SHA256SUMS", "$hash  kernel\n$hash  ubuntu.img.zst\n")?
+        if (try run_init(args, "$root/bin", root)) is .Err(f) { why = f.message.clone() }
+        assert why == "SHA256SUMS is missing an entry for alpine.img.zst"
+
+        // The release has neither the kernel nor Ubuntu, so asking for them would fail differently.
+        std.sys.write_text("$root/release/SHA256SUMS", "$hash  kernel\n$hash  ubuntu.img.zst\n$hash  alpine.img.zst\n")?
+        std.sys.write_text("$root/release/alpine.img.zst", "damaged")?
+        if (try run_init(args, "$root/bin", root)) is .Err(f) { why = f.message.clone() }
+        assert why.starts_with("alpine.img.zst checksum mismatch")
+        assert !(std.sys.Fs.exists("$root/images/alpine.img") ?? false)
+        for file in ["kernel", "ubuntu.img"] { assert std.sys.Fs.read_text("$root/images/$file")? == "old $file" }
     }
 }

@@ -4,7 +4,7 @@
 namespace boxcrane
 
 pub fn init_help() -> str {
-    "Usage: bx init [OPTIONS]\n\nPrepare this Mac for Boxcrane Ubuntu workspaces:\n  1. Download and SHA-256 verify the 16 KB Linux kernel + Ubuntu base image (if missing)\n  2. Configure ~/.ssh/config.d/boxcrane (Host bx-*) and Include in ~/.ssh/config\n  3. Install the Boxcrane agent skill (~/.claude/skills, ~/.agents/skills, plus ~/.cursor/skills & ~/.gemini/skills when present)\n\nOptions:\n  --images-dir DIR    store runtime images in DIR\n  --release-url URL   override release download base URL (or BOXCRANE_RELEASE_URL)\n  --no-images         skip downloading kernel + Ubuntu base image\n  --no-ssh            skip ~/.ssh/config.d/boxcrane setup\n  --no-skills         skip agent skill installation\n  --skills-only       only install or refresh agent skills (implies --no-images --no-ssh)\n  --force             re-download images and overwrite existing skills\n"
+    "Usage: bx init [OPTIONS]\n\nPrepare this Mac for Boxcrane Ubuntu workspaces:\n  1. Download and SHA-256 verify the 16 KB Linux kernel + Ubuntu and Alpine images (if missing)\n  2. Configure ~/.ssh/config.d/boxcrane (Host bx-*) and Include in ~/.ssh/config\n  3. Install the Boxcrane agent skill (~/.claude/skills, ~/.agents/skills, plus ~/.cursor/skills & ~/.gemini/skills when present)\n\nOptions:\n  --images-dir DIR    store runtime images in DIR\n  --release-url URL   override release download base URL (or BOXCRANE_RELEASE_URL)\n  --no-images         skip downloading the kernel and images\n  --no-ssh            skip ~/.ssh/config.d/boxcrane setup\n  --no-skills         skip agent skill installation\n  --skills-only       only install or refresh agent skills (implies --no-images --no-ssh)\n  --force             re-download images and overwrite existing skills\n"
 }
 
 pub const DEFAULT_SKILL_MD: str = """
@@ -41,7 +41,7 @@ First check what is already running on the Mac (or target a configured Mac mini 
 bx list --json
 ```
 
-If images or SSH config are missing on first use, run `bx init` (downloads and SHA-256 verifies the 16 KB Linux kernel + Ubuntu 24.04 image, writes `~/.ssh/config.d/boxcrane` for `Host bx-*`, and installs skills).
+If images or SSH config are missing on first use, run `bx init` (downloads and SHA-256 verifies the 16 KB Linux kernel + Ubuntu 24.04 and Alpine images, writes `~/.ssh/config.d/boxcrane` for `Host bx-*`, and installs skills).
 
 - **Existing workspace:** start it only if stopped (`bx start NAME`). Check `bx run NAME -- git status --short --branch` before editing and preserve existing changes. Remember `bx import` is a snapshot, so Mac and guest can diverge.
 - **New workspace:** inspect `git status --short` and `git rev-parse HEAD` in the Mac repo first. `bx import` copies **committed `HEAD` only** (including tracked secrets; excluding local edits, Git history, remotes, submodule contents, and export-ignored files; Git LFS may leave pointers). Resolve missing uncommitted files with the user before proceeding.
@@ -149,25 +149,35 @@ pub fn runtime_dir_default(home: str) -> str {
     "$home/Library/Application Support/boxcrane/runtime"
 }
 
+/// The folder with the kernel and `disk`: that of the binary, or the one that `bx init` fills.
+/// Homebrew's folder has no images, and `boxcrane-vm` looks for them only next to itself.
+priv fn dir_with_disk(disk: str, bin_dir: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    if (std.sys.Fs.exists("$bin_dir/$disk") ?? false) && (std.sys.Fs.exists("$bin_dir/kernel") ?? false) {
+        return .Some(bin_dir.clone())
+    }
+    let rt = runtime_dir_default(home)
+    if (std.sys.Fs.exists("$rt/boxcrane-vm") ?? false)
+        && (std.sys.Fs.exists("$rt/$disk") ?? false)
+        && (std.sys.Fs.exists("$rt/kernel") ?? false) {
+        return .Some(rt)
+    }
+    .None
+}
+
 /// Resolves which directory holds `boxcrane-vm` alongside `kernel` and `ubuntu.img`.
 /// Prefers `bin_dir` if images are already beside the binary; otherwise checks
 /// `~/Library/Application Support/boxcrane/runtime` (used for read-only Homebrew installs).
 pub fn resolve_vm_runtime_dir(bin_dir: str, home: str) -> str needs { std.sys.Fs } {
-    if (std.sys.Fs.exists("$bin_dir/ubuntu.img") ?? false) && (std.sys.Fs.exists("$bin_dir/kernel") ?? false) {
-        return bin_dir.clone()
-    }
-    let rt = runtime_dir_default(home)
-    if (std.sys.Fs.exists("$rt/boxcrane-vm") ?? false)
-        && (std.sys.Fs.exists("$rt/ubuntu.img") ?? false)
-        && (std.sys.Fs.exists("$rt/kernel") ?? false) {
-        return rt
-    }
-    bin_dir.clone()
+    dir_with_disk("ubuntu.img", bin_dir, home) ?? bin_dir.clone()
 }
 
 pub fn has_ubuntu_runtime(bin_dir: str, home: str) -> bool needs { std.sys.Fs } {
-    let dir = resolve_vm_runtime_dir(bin_dir, home)
-    (std.sys.Fs.exists("$dir/ubuntu.img") ?? false) && (std.sys.Fs.exists("$dir/kernel") ?? false)
+    dir_with_disk("ubuntu.img", bin_dir, home).is_some()
+}
+
+/// The same for `boxcrane vm`, which starts from `alpine.img` and needs no Ubuntu.
+pub fn alpine_runtime_dir(bin_dir: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    dir_with_disk("alpine.img", bin_dir, home)
 }
 
 /// Parses a `SHA256SUMS` file (`<64-hex>  <filename>` or `<64-hex> *<filename>`).
@@ -428,6 +438,19 @@ priv fn copy_runtime_binaries(bin_dir: str, rt_dir: str) needs { std.sys.Fs, std
     }
 }
 
+priv fn unpack_image(packed: str, image: str) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    let zstd = if std.sys.Fs.exists("/opt/homebrew/bin/zstd") ?? false {
+        "/opt/homebrew/bin/zstd"
+    } else if std.sys.Fs.exists("/usr/local/bin/zstd") ?? false {
+        "/usr/local/bin/zstd"
+    } else {
+        "zstd"
+    }
+    let _ = run_cmd(zstd, ["-d", "--sparse", "-f", "-o", image.clone(), packed.clone()]) catch {
+        Failure { message, .. } => fail Failure { code: "failed", message: "failed to decompress $packed ($message)", hint: "Install zstd (brew install zstd) or run engine/agents.sh to build locally" }
+    }
+}
+
 priv fn fetch_runtime_images(bin_dir: str, home: str, target_dir: str, release_url: str, force: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
     let dest = if !target_dir.is_empty() {
         target_dir.clone()
@@ -436,7 +459,16 @@ priv fn fetch_runtime_images(bin_dir: str, home: str, target_dir: str, release_u
     } else {
         runtime_dir_default(home)
     }
-    if !force && (std.sys.Fs.exists("$dest/ubuntu.img") ?? false) && (std.sys.Fs.exists("$dest/kernel") ?? false) {
+    // Only what is not there yet: releases before v0.9.2 had no Alpine image, and Ubuntu is large.
+    let missing: Vec<(str, str, str)> = []
+    for (name, asset, what) in [
+        ("kernel", "kernel", "16 KB Linux kernel"),
+        ("alpine.img", "alpine.img.zst", "Alpine image for boxcrane vm"),
+        ("ubuntu.img", "ubuntu.img.zst", "Ubuntu 24.04 ARM64 workspace image"),
+    ] {
+        if force || !(std.sys.Fs.exists("$dest/$name") ?? false) { missing.push((name.clone(), asset.clone(), what.clone())) }
+    }
+    if missing.is_empty() {
         copy_runtime_binaries(bin_dir, dest)?
         return dest
     }
@@ -464,49 +496,30 @@ priv fn fetch_runtime_images(bin_dir: str, home: str, target_dir: str, release_u
         std.Malformed { .. } => fail failed("downloaded SHA256SUMS is not valid UTF-8"),
     }
     let sums = parse_sha256sums(sums_text)
-    let .Some(want_kernel) = sums.lookup("kernel") else {
-        fail failed("SHA256SUMS is missing an entry for kernel")
+    // Before the first download, which can take minutes.
+    for (_, asset, _) in missing {
+        if !sums.contains(asset) { fail failed("SHA256SUMS is missing an entry for $asset") }
     }
-    let .Some(want_ubuntu) = sums.lookup("ubuntu.img.zst") else {
-        fail failed("SHA256SUMS is missing an entry for ubuntu.img.zst")
+    for (name, asset, what) in missing {
+        say("Downloading $what...\n")?
+        let path = "$stage/$asset"
+        let _ = run_cmd("/usr/bin/curl", ["-fsSL", "--retry", "3", "-o", path.clone(), "$base_url/$asset"])?
+        let want = sums.lookup(asset) ?? ""
+        let got = sha256_file(path)?
+        if got != want { fail failed("$asset checksum mismatch (expected $want, got $got)") }
+        let image = "$stage/$name"
+        if asset != name {
+            say("Decompressing $name...\n")?
+            unpack_image(path, image)?
+        }
+        let _ = run_cmd("/bin/chmod", ["600", image.clone()])?
+        // Every VM starts as a clone of its disk, and nobody checks it again.
+        put_on_drive(image)?
     }
-
-    say("Downloading 16 KB Linux kernel...\n")?
-    let k_path = "$stage/kernel"
-    let _ = run_cmd("/usr/bin/curl", ["-fsSL", "--retry", "3", "-o", k_path.clone(), "$base_url/kernel"])?
-    let got_kernel = sha256_file(k_path)?
-    if got_kernel != want_kernel {
-        fail failed("kernel checksum mismatch (expected $want_kernel, got $got_kernel)")
-    }
-
-    say("Downloading Ubuntu 24.04 ARM64 workspace image...\n")?
-    let zst_path = "$stage/ubuntu.img.zst"
-    let _ = run_cmd("/usr/bin/curl", ["-fsSL", "--retry", "3", "-o", zst_path.clone(), "$base_url/ubuntu.img.zst"])?
-    let got_ubuntu = sha256_file(zst_path)?
-    if got_ubuntu != want_ubuntu {
-        fail failed("ubuntu.img.zst checksum mismatch (expected $want_ubuntu, got $got_ubuntu)")
-    }
-
-    say("Decompressing sparse Ubuntu disk...\n")?
-    let img_path = "$stage/ubuntu.img"
-    let zstd = if std.sys.Fs.exists("/opt/homebrew/bin/zstd") ?? false {
-        "/opt/homebrew/bin/zstd"
-    } else if std.sys.Fs.exists("/usr/local/bin/zstd") ?? false {
-        "/usr/local/bin/zstd"
-    } else {
-        "zstd"
-    }
-    let _ = run_cmd(zstd, ["-d", "--sparse", "-f", "-o", img_path.clone(), zst_path]) catch {
-        Failure { message, .. } => fail Failure { code: "failed", message: "failed to decompress ubuntu.img.zst ($message)", hint: "Install zstd (brew install zstd) or run engine/agents.sh to build locally" }
-    }
-    let _ = run_cmd("/bin/chmod", ["600", k_path.clone(), img_path.clone()])?
-    // Every workspace starts as a clone of this disk, and nobody checks it again.
-    for path in [k_path.clone(), img_path.clone()] { put_on_drive(path)? }
-    std.sys.Fs.rename(k_path, "$dest/kernel") catch {
-        std.sys.IoError { .. } => fail failed("cannot install $dest/kernel")
-    }
-    std.sys.Fs.rename(img_path, "$dest/ubuntu.img") catch {
-        std.sys.IoError { .. } => fail failed("cannot install $dest/ubuntu.img")
+    for (name, _, _) in missing {
+        std.sys.Fs.rename("$stage/$name", "$dest/$name") catch {
+            std.sys.IoError { .. } => fail failed("cannot install $dest/$name")
+        }
     }
     copy_runtime_binaries(bin_dir, dest)?
     dest
