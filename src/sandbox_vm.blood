@@ -1,0 +1,227 @@
+/// How the native backend starts a sandbox: a workspace of its own that stops when its time is
+/// up. Without an image, commands run in its Ubuntu as root. With one, they run in a container of
+/// that image, the only one in the VM. The VM is what keeps the code apart from the Mac.
+namespace boxcrane
+
+/// The Docker image that a sandbox runs, among its labels. A plain one has none.
+pub const LABEL_IMAGE: str = "dev.boxcrane.image"
+/// Marks a stopped workspace that new sandboxes can start from.
+pub const LABEL_SNAPSHOT: str = "dev.boxcrane.snapshot"
+/// The name of the container in the VM, and of the image that a snapshot of it holds.
+const BOX: str = "sandbox"
+const SAVED_BOX: str = "boxcrane-snapshot"
+/// Variables and working folder of a sandbox, as lines for a shell. Only in memory.
+const BOX_ENV: str = "/run/sandbox-env"
+
+/// What `run` was asked for.
+pub struct RunRequest {
+    pub name: str = ""
+    pub image: str = ""
+    pub command: Vec<str> = []
+    pub cpus: u64 = 0
+    pub memory: u64 = 0
+    pub labels: Map<str, str> = Map.new()
+    pub env: Vec<str> = []
+    pub volumes: Vec<str> = []
+    pub workdir: str = ""
+    /// Seconds until the VM stops, 0 for never.
+    pub ttl: u64 = 0
+    pub detach: bool = false
+    pub remove: bool = false
+}
+
+/// Reads the arguments after `run`. The second answer says what is wrong with them: an option
+/// that nobody acts on must not look as if it had worked.
+pub fn read_run(args: Vec<str>) -> (RunRequest, str) {
+    let r = RunRequest {}
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !r.image.is_empty() || !a.starts_with("-") {
+            // Whatever comes after the image is the command.
+            if r.image.is_empty() { r.image = a } else if !(a == "--" && r.command.is_empty()) { r.command.push(a) }
+            continue
+        }
+        match a {
+            "-d" | "--detach" => { r.detach = true; continue },
+            "--rm" => { r.remove = true; continue },
+            "-i" | "-t" | "-it" | "-ti" | "--interactive" | "--tty" | "--" => continue,
+            _ => {},
+        }
+        let known = ["--name", "-c", "--cpus", "-m", "--memory", "-l", "--label", "-e", "--env", "-v", "--volume", "-w", "--workdir", "--ttl"].any({ k => k == a })
+        if !known { return (r, "boxcrane cannot do $a here") }
+        if i >= args.len() { return (r, "$a needs a value") }
+        let value = args[i].clone()
+        i += 1
+        match a {
+            "--name" => r.name = value,
+            "-c" | "--cpus" => {
+                r.cpus = std.num.parse_u64(value) ?? 0
+                if r.cpus == 0 { return (r, "$value is no number of CPUs") }
+            },
+            "-m" | "--memory" => {
+                r.memory = parse_memory_mib(value)
+                if r.memory < 512 { return (r, "the memory must be at least 512M, such as 2G, not $value") }
+            },
+            "-l" | "--label" => {
+                let at = value.find("=") ?? 0
+                if at > 0 { r.labels.insert(value[0..at].clone(), value[at + 1..value.len()].clone()) }
+            },
+            "-e" | "--env" => r.env.push(value),
+            "-v" | "--volume" => r.volumes.push(value),
+            "-w" | "--workdir" => r.workdir = value,
+            _ => r.ttl = std.num.parse_u64(value) ?? 0,
+        }
+    }
+    (r, "")
+}
+
+/// Runs as root in the VM once it is up: keeps variables and folder for the commands to come, and
+/// sets the timer. That stops the VM as `bx stop` does.
+const PREPARE: str = """
+umask 077
+cat >"$$3"
+umask 022
+mkdir -p "$$2"
+[ "$$1" = 0 ] && exit 0
+setsid sh -c 'sleep "$$1"; touch /run/boxcrane/stop; kill -USR1 "$$(cat /run/boxcrane/init.pid)"' sh "$$1" </dev/null >/dev/null 2>&1 &
+"""
+
+/// Its only process while nobody runs a command.
+const IDLE: str = "trap 'exit 0' TERM INT; while :; do sleep 86400 & wait $$!; done"
+
+/// Puts a folder of the Mac at $1. A file cannot be unpacked under another name, so $2 is its mode.
+const PLACE: str = """
+if [ -n "$$2" ]; then mkdir -p "$$(dirname "$$1")" && tar -xOf - >"$$1" && chmod "$$2" "$$1"
+else mkdir -p "$$1" && tar -xf - --no-same-owner -C "$$1"; fi
+"""
+
+/// Starts the VM of a sandbox and prepares it. Whoever asked deletes it if this fails.
+pub fn start_sandbox_vm(vm_bin: str, home: str, r: RunRequest, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let root = machines_root(home)
+    let dir = "$root/${r.name}"
+    let labels = r.labels.clone()
+    let saved = has_disk("$root/${r.image}") && read_sandbox_labels("$root/${r.image}").contains(LABEL_SNAPSHOT)
+    // The image to run in there, and the one to show.
+    let image = r.image.clone()
+    if saved {
+        let from = read_sandbox_labels("$root/${r.image}")
+        image = if from.contains(LABEL_IMAGE) { SAVED_BOX.clone() } else { "" }
+    } else if image == DEFAULT_IMAGE { image = "" }
+    if !image.is_empty() { labels.insert(LABEL_IMAGE.clone(), r.image.clone()) }
+
+    if saved {
+        let copied = engine_call(vm_bin, ["fork", r.image.clone(), r.name.clone()], call, halted)?
+        if copied.code != 0 { return copied }
+    }
+    // Before it runs, or a boxcrane that dies now would leave one behind that nobody deletes.
+    write_sandbox_labels(dir, labels)
+    let start: Vec<str> = ["start", r.name.clone()]
+    if r.cpus > 0 { start.append_move(["--cpus", "${r.cpus}"]) }
+    if r.memory > 0 { start.append_move(["--memory", "${r.memory}"]) }
+    if !image.is_empty() { start.push("--docker") }
+    let started = engine_call(vm_bin, start, call, halted)?
+    if started.code != 0 { return started }
+
+    let workdir = if r.workdir.is_empty() { "/" } else { r.workdir.clone() }
+    let kept = ""
+    for entry in r.env {
+        let at = entry.find("=") ?? entry.len()
+        kept.push("export ${entry[0..at]}=${native_sh_quote(entry[std.num.min(at + 1, entry.len())..entry.len()])}\n")
+    }
+    kept.push("cd ${native_sh_quote(workdir)}\n")
+    let ready = as_root(vm_bin, r.name, ["sh", "-c", PREPARE.clone(), "sh", "${r.ttl}", if image.is_empty() { workdir.clone() } else { "/" }, BOX_ENV.clone()], .Text { text: kept }, call, halted)?
+    if ready.code != 0 { return ready }
+
+    let options: Vec<str> = []
+    for i in 0..r.volumes.len() {
+        let spec = r.volumes[i].clone()
+        let read_only = spec.ends_with(":ro")
+        if read_only { spec = spec[0..spec.len() - 3].clone() }
+        let at = spec.find(":") ?? 0
+        let from = spec[0..at].clone()
+        let to = spec[at + 1..spec.len()].clone()
+        let place = if image.is_empty() { to.clone() } else { "/srv/sandbox/$i" }
+        let put = put_folder(vm_bin, r.name, from, place, call, halted)?
+        if put.code != 0 { return put }
+        if !image.is_empty() { options.append_move(["--volume", "$place:$to${if read_only { ":ro" } else { "" }}"]) } else if read_only {
+            let locked = as_root(vm_bin, r.name, ["sh", "-c", "mount --bind \"$$1\" \"$$1\" && mount -o remount,ro,bind \"$$1\"", "sh", place], .Nothing, call, halted)?
+            if locked.code != 0 { return locked }
+        }
+    }
+    if !image.is_empty() {
+        if image == SAVED_BOX { let _ = as_root(vm_bin, r.name, ["docker", "rm", "--force", BOX.clone()], .Nothing, call, halted)? } else {
+            let pulled = as_root(vm_bin, r.name, ["docker", "pull", "--quiet", image.clone()], .Nothing, call, halted)?
+            if pulled.code != 0 { return pulled }
+        }
+        // The names of the variables only. Docker takes the values from its own environment.
+        for entry in r.env { options.append_move(["--env", entry[0..entry.find("=") ?? entry.len()].clone()]) }
+        let words: Vec<str> = ["sh", "-c", ". $BOX_ENV 2>/dev/null; exec docker run \"$$@\"", "sh", "--detach", "--name", BOX.clone(), "--workdir", workdir]
+        // As in a plain sandbox, its programs listen where `bx forward` finds them.
+        words.append_move(["--network", "host", "--entrypoint", "/bin/sh"])
+        words.append_move(move options)
+        words.append_move([image, "-c", IDLE.clone()])
+        let running = as_root(vm_bin, r.name, words, .Nothing, call, halted)?
+        if running.code != 0 { return running }
+    }
+    Ran { code: 0, out: "${r.name}\n" }
+}
+
+/// Copies a folder or a file of the Mac into a VM.
+priv fn put_folder(vm_bin: str, name: str, from: str, to: str, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let info = std.sys.Fs.stat(from) catch { std.sys.IoError { .. } => return Ran { code: 1, err: "Error: cannot read $from" } }
+    let folder = info.kind == .Dir
+    let base = if folder { from.clone() } else { std.path.parent(from) ?? "/" }
+    let paths = ""
+    for e in survey([Root { path: from.clone() }])? {
+        let path = if e.path == base { "." } else { e.path[base.len()..e.path.len()].clone() }
+        while path.starts_with("/") { path = path[1..path.len()].clone() }
+        paths.push("$path\0")
+    }
+    let mode = if folder { "" } else { octal(info.mode & 0o777u16) }
+    let words: Vec<str> = ["sudo", "-n", "sh", "-c", PLACE.clone(), "sh", to.clone(), mode]
+    told(pack_into(vm_bin, name, base, words, Call { args: [], input: .Text { text: paths }, timeout_ms: call.timeout_ms }, halted)?)
+}
+
+priv fn octal(mode: u16) -> str { "${mode / 64}${mode / 8 % 8}${mode % 8}" }
+
+priv fn engine_call(vm_bin: str, words: Vec<str>, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let args: Vec<str> = ["--machine"]
+    args.append_cloned(words)
+    run_program(vm_bin, Call { args, timeout_ms: call.timeout_ms }, halted) catch { std.sys.IoError { .. } => fail failed("cannot launch $vm_bin") }
+}
+
+priv fn as_root(vm_bin: str, name: str, words: Vec<str>, move input: Input, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let args: Vec<str> = ["--machine", "exec", name.clone(), "--", "sudo", "-n"]
+    args.append_cloned(words)
+    let ran = run_program(vm_bin, Call { args, input, timeout_ms: call.timeout_ms }, halted) catch { std.sys.IoError { .. } => fail failed("cannot launch $vm_bin") }
+    told(move ran)
+}
+
+/// Docker and tar put the reason last, after whatever they did before.
+priv fn told(move ran: Ran) -> Ran {
+    if ran.code == 0 || ran.halted || ran.timed_out { return ran }
+    let lines = ran.err.trim().lines()
+    let why = if lines.is_empty() { "exit status ${ran.code}" } else { lines[lines.len() - 1].trim().clone() }
+    for start in ["docker: ", "Error response from daemon: "] { if why.starts_with(start) { why = why[start.len()..why.len()].clone() } }
+    Ran { code: ran.code, err: "Error: $why" }
+}
+
+/// Copies the disk of a sandbox, for others to start from.
+pub fn save_snapshot(vm_bin: str, home: str, name: str, target: str, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let root = machines_root(home)
+    let labels = read_sandbox_labels("$root/$name")
+    if labels.contains(LABEL_IMAGE) {
+        let saved = as_root(vm_bin, name, ["docker", "commit", BOX.clone(), SAVED_BOX.clone()], .Nothing, call, halted)?
+        if saved.code != 0 { return saved }
+    }
+    forget_labels(home, target)
+    let copied = engine_call(vm_bin, ["fork", name.clone(), target.clone()], call, halted)?
+    if copied.code != 0 { return copied }
+    let kept: Map<str, str> = Map.new()
+    kept.insert(LABEL_SNAPSHOT.clone(), "true")
+    if labels.lookup(LABEL_IMAGE) is .Some(image) { kept.insert(LABEL_IMAGE.clone(), image) }
+    write_sandbox_labels("$root/$target", kept)
+    Ran { code: 0, out: "$target\n" }
+}

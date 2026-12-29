@@ -2523,6 +2523,73 @@ volumes: {{data: {{}}}}
         self.assertEqual(web("ls /data"), "")
         box("down")
 
+    def sandbox(self, *args, code=0, data=None):
+        p = subprocess.run([BOX, "sandbox", *args], input=data, env=self.env, capture_output=True, timeout=180)
+        self.assertEqual(p.returncode, code, p.stdout[-2000:] + p.stderr)
+        return (p.stdout or p.stderr).decode()
+
+    def test_sandbox(self):
+        """A sandbox has the files, variables and memory it was given, and ends by itself."""
+        work = self.home / "work"
+        (work / "sub dir").mkdir(parents=True)
+        (work / "sub dir/file").write_text("one")
+        box = self.sandbox
+        given = ("--mount", str(work), "--mount", f"{work}/sub dir:/ro:ro", "--env", "WORD=it's here", "--memory", "1.5G")
+        self.assertEqual(box("run", *given, "--", "sh", "-c", 'pwd; id -u; echo $WORD; cat "sub dir/file"; echo >new'), "/workspace\n0\nit's here\none")
+        self.assertFalse((work / "new").exists())
+        self.assertIn("Read-only", box("run", *given, "--", "sh", "-c", "echo >/ro/file 2>&1 || true; touch /ro/x", code=1))
+        box("run", "--memory", "64M", "--", "true", code=2)
+        self.assertIn('"not a sandbox"', box("run", "--json", "--", "echo", "not a sandbox").replace("\\n", ""))
+
+        name = box("create", *given, "--ttl", "1h").strip()
+        box("write", name, "/workspace/made/it", data=b"text")
+        self.assertEqual(box("read", name, "/workspace/made/it"), "text")
+        self.assertEqual(box("exec", name, "--env", "MORE=1", "--", "echo $WORD $MORE; pwd"), "it's here 1\n/workspace\n")
+        self.assertEqual(box("exec", name, "--workdir", "/etc", "--", "pwd"), "/etc\n")
+        # Whatever a command that ran out of time has started ends with it.
+        box("exec", name, "--timeout", "1s", "--", "setsid sleep 777 & sleep 778", code=124)
+        self.assertEqual(box("exec", name, "--", "pgrep", "-x", "sleep", "-a").count("77"), 0)
+
+        self.assertEqual(box("snapshot", name, "saved").strip(), "saved")
+        box("snapshot", name, "saved", code=2)
+        self.assertEqual(box("run", "--image", "saved", "--", "cat", "/workspace/made/it"), "text")
+        box("rm", "saved", code=1)
+        box("rm", name)
+        self.assertEqual(self.machine("list").split()[:2], [b"saved", b"stopped"])
+
+        short = box("create", "--ttl", "4s").strip()
+        for _ in range(100):
+            if f"{short}  stopped".encode() in self.machine("list"):
+                break
+            time.sleep(.1)
+        else:
+            self.fail("the sandbox runs on after its time")
+        # boxcrane gives it ten more seconds before it deletes the disk.
+        time.sleep(11)
+        box("list")
+        self.assertNotIn(short.encode(), self.machine("list"))
+
+    @unittest.skipUnless(os.environ.get("TEST_NET"), "needs Docker Hub")
+    def test_sandbox_image(self):
+        """With --image, commands run in that image and nowhere else."""
+        (self.home / "work").mkdir()
+        (self.home / "work/file").write_text("one")
+        box = self.sandbox
+        name = box("create", "--image", "busybox:1.37", "--mount", f"{self.home}/work", "--env", "WORD=a b").strip()
+        self.assertEqual(box("exec", name, "--", 'echo $WORD; pwd; cat file; test -e /etc/os-release || echo busybox'), "a b\n/workspace\nonebusybox\n")
+        self.assertIn("busybox:1.37", box("list"))
+        box("write", name, "/made/it", data=b"text")
+        box("exec", name, "--timeout", "1s", "--", "setsid sleep 777 & sleep 778", code=124)
+        self.assertNotIn("sleep 77", box("exec", name, "--", "ps"))
+        # A server in there is where `bx forward` looks for it.
+        box("exec", name, "--", "httpd -p 8000 -h /workspace")
+        self.assertEqual(self.guest("curl", "-s", "localhost:8000/file", name=name), b"one")
+        box("snapshot", name, "saved")
+        self.assertEqual(box("run", "--image", "saved", "--env", "WORD=c", "--", "sh", "-c", "cat /made/it; echo $WORD; ls /workspace"), "textc\n")
+        self.assertIn("does not exist", box("run", "--image", "nope/does-not-exist:1", "--", "true", code=1))
+        self.assertNotIn(b"sbx-", self.machine("list").replace(name.encode(), b""))
+        box("rm", name)
+
 
 if __name__ == "__main__":
     smoke.main()

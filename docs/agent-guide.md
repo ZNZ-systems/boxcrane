@@ -48,7 +48,18 @@ Several commands in the same VM:
     boxcrane sandbox exec NAME --json -- 'apt-get update && apt-get install -y jq'
     boxcrane sandbox rm NAME
 
-- Sandboxes delete themselves after --ttl (default 1h).
+With an image, a folder and variables, and from a saved state:
+
+    boxcrane sandbox run --image node:22 --mount . --env CI=1 -- npm test
+    boxcrane sandbox snapshot NAME ready     save its disk, then start others with --image ready
+
+- Without --image it is Ubuntu 24.04 with git, python3, node and build tools, and starts at
+  once. An image is downloaded for each sandbox. To skip that, start from a snapshot.
+- --mount HOST[:PATH][:ro] copies a folder in, the first one to /workspace. Changes stay in
+  the sandbox. Get single files back with sandbox read.
+- Commands run as root.
+- Sandboxes stop after --ttl (default 1h), and boxcrane deletes them the next time it looks.
+  A snapshot stays until bx rm NAME --yes.
 - sandbox write NAME PATH and sandbox read NAME PATH move single files.
 - Sandbox commands refuse to touch any workspace that is not a sandbox.
 

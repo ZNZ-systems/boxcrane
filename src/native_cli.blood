@@ -76,6 +76,11 @@ pub fn parse_ssh_port(cfg: str) -> i64 {
 pub fn parse_memory_mib(raw: str) -> u64 {
     let s = raw.trim().lower()
     if s.is_empty() { return 0 }
+    if s.contains(".") {
+        let end = s.find("g") ?? 0
+        let value = std.num.parse_f64(s[0..end].trim()) ?? 0.0
+        return if value > 0.0 && value < 100_000.0 { (value * 1024.0).to_u64() } else { 0 }
+    }
     if s.ends_with("gib") || s.ends_with("gb") || s.ends_with("g") {
         let end = if s.ends_with("gib") { s.len() - 3 } else if s.ends_with("gb") { s.len() - 2 } else { s.len() - 1 }
         return (std.num.parse_u64(s[0..end].trim()) ?? 0) * 1024
@@ -161,7 +166,7 @@ priv fn load_native_containers(home: str) -> Vec<RawContainer> needs { std.sys.F
             }
             nets.push(RawAddress { network: "vz-nat", gateway: "127.0.0.1", ipv4: "127.0.0.1" })
         }
-        let image_ref = if e.settings.docker { "boxcrane/ubuntu:24.04+docker" } else { "boxcrane/ubuntu:24.04" }
+        let image_ref = if labels.lookup(LABEL_IMAGE) is .Some(image) { image } else if e.settings.docker { "boxcrane/ubuntu:24.04+docker" } else { "boxcrane/ubuntu:24.04" }
         out.push(RawContainer {
             id: e.name.clone(),
             configuration: RawConfiguration {
@@ -383,15 +388,19 @@ priv fn handle_native_exec(vm_bin: str, home: str, call: Call, halted: () -> boo
     i += 1
     if i >= args.len() { return Ran { code: 1, err: "Error: exec requires a command" } }
     let cmd_args = args.slice(i, args.len())
-    if find_inside(vm_bin, home, name, halted) is .Some(c) {
+    let boxed = if has_disk("${machines_root(home)}/$name") { read_sandbox_labels("${machines_root(home)}/$name") } else { Map.new() }
+    let behind: Option<(str, str)> = if boxed.contains(LABEL_SANDBOX) {
+        if boxed.contains(LABEL_IMAGE) { .Some((name.clone(), BOX.clone())) } else { .None }
+    } else if find_inside(vm_bin, home, name, halted) is .Some(c) { .Some((c.workspace.clone(), c.name.clone())) } else { .None }
+    if behind is .Some((workspace, container)) {
         let words: Vec<str> = ["docker", "exec"]
         if tty { words.push("--tty") }
         if tty || !(call.input is .Nothing) { words.push("--interactive") }
         if !workdir.is_empty() { words.append_move(["--workdir", workdir.clone()]) }
         for kv in envs { words.append_move(["--env", kv.clone()]) }
-        words.push(c.name.clone())
+        words.push(container.clone())
         words.append_move(move cmd_args)
-        name = c.workspace.clone()
+        name = workspace.clone()
         cmd_args = move words
         workdir = ""
         envs = []
@@ -399,8 +408,10 @@ priv fn handle_native_exec(vm_bin: str, home: str, call: Call, halted: () -> boo
 
     // Build wrapper when workdir or extra env vars are requested.
     let final_guest = cmd_args.clone()
-    if !workdir.is_empty() || !envs.is_empty() {
-        let script = ""
+    let plain_box = boxed.contains(LABEL_SANDBOX) && behind.is_none()
+    if !workdir.is_empty() || !envs.is_empty() || plain_box {
+        // One that an older version made has no such file.
+        let script = if plain_box { "[ ! -r $BOX_ENV ] || . $BOX_ENV; " } else { "" }
         for kv in envs {
             if (try kv.find("=")) is .Ok(eq) && eq > 0 {
                 let k = kv[0..eq].clone()
@@ -414,6 +425,8 @@ priv fn handle_native_exec(vm_bin: str, home: str, call: Call, halted: () -> boo
         script.push("exec")
         for a in cmd_args { script.push(" ${native_sh_quote(a)}") }
         final_guest = ["/bin/sh", "-c", move script]
+        // As in a container, where installing something just works.
+        if plain_box { final_guest = ["sudo", "-n", "-H", "/bin/sh", "-c", final_guest[2].clone()] }
     }
 
     if call.pass && tty {
@@ -440,68 +453,41 @@ priv fn handle_native_exec(vm_bin: str, home: str, call: Call, halted: () -> boo
 }
 
 priv fn handle_native_run(vm_bin: str, home: str, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failure } {
-    let args = call.args
-    let i: u64 = 1
-    let name = ""
-    let cpus: u64 = 0
-    let mem_mib: u64 = 0
-    let detach = false
-    let rm_after = false
-    let labels: Map<str, str> = Map.new()
-    let pos: Vec<str> = []
-    while i < args.len() {
-        let a = args[i].clone()
-        i += 1
-        if a == "--" {
-            for j in i..args.len() { pos.push(args[j].clone()) }
-            break
+    let (r, wrong) = read_run(call.args)
+    if !wrong.is_empty() { return Ran { code: 1, err: "Error: $wrong" } }
+    if r.name.is_empty() { r.name = "vm-${std.sys.Clock.now() % 1_000_000}" }
+    let name = r.name.clone()
+    let boxed = r.labels.contains(LABEL_SANDBOX)
+    if !boxed {
+        // This makes an ordinary workspace, which has no container for them.
+        if !r.env.is_empty() || !r.volumes.is_empty() || !r.workdir.is_empty() || !r.image.is_empty() && r.image != DEFAULT_IMAGE {
+            return Ran { code: 1, err: "Error: a workspace takes no image, folder or variables. Use: boxcrane sandbox create, or Docker in a workspace (`bx start dev --docker`)" }
         }
-        if a == "-d" || a == "--detach" { detach = true; continue }
-        if a == "--rm" { rm_after = true; continue }
-        if a == "-i" || a == "-t" || a == "--interactive" || a == "--tty" || a == "-it" || a == "-ti" || a == "--rosetta" { continue }
-        if a == "--name" && i < args.len() { name = args[i].clone(); i += 1; continue }
-        if (a == "-c" || a == "--cpus") && i < args.len() { cpus = std.num.parse_u64(args[i]) ?? 0; i += 1; continue }
-        if (a == "-m" || a == "--memory") && i < args.len() { mem_mib = parse_memory_mib(args[i]); i += 1; continue }
-        if (a == "-l" || a == "--label") && i < args.len() {
-            let kv = args[i].clone()
-            i += 1
-            if (try kv.find("=")) is .Ok(eq) && eq > 0 {
-                labels.insert(kv[0..eq].clone(), kv[eq + 1..kv.len()].clone())
-            }
-            continue
-        }
-        if (a == "-e" || a == "--env" || a == "-v" || a == "--volume" || a == "--mount" || a == "-p" || a == "--publish" || a == "-w" || a == "--workdir" || a == "--network") && i < args.len() {
-            i += 1
-            continue
-        }
-        pos.push(a)
     }
-    if name.is_empty() { name = "vm-${std.sys.Clock.now() % 1_000_000}" }
     // `start` would take over a workspace, and the labels could get it deleted. A sandbox that does
-    // not start is deleted by its name, which would hit a VM. Compose never does that.
-    if has_disk("${machines_root(home)}/$name") || labels.contains(LABEL_SANDBOX) && has_disk("${vms_root(home)}/$name") {
+    // not start is deleted by its name, which would hit a VM.
+    if has_disk("${machines_root(home)}/$name") || boxed && has_disk("${vms_root(home)}/$name") {
         return Ran { code: 1, err: "Error: $name already exists" }
     }
     forget_labels(home, name)
+    if boxed { return start_sandbox_vm(vm_bin, home, r, call, halted)? }
     let start_args: Vec<str> = ["--machine", "start", name.clone()]
-    if cpus > 0 { start_args.append_move(["--cpus", "$cpus"]) }
-    if mem_mib >= 512 { start_args.append_move(["--memory", "$mem_mib"]) }
+    if r.cpus > 0 { start_args.append_move(["--cpus", "${r.cpus}"]) }
+    if r.memory > 0 { start_args.append_move(["--memory", "${r.memory}"]) }
     let start_res = run_program(vm_bin, Call { args: move start_args, timeout_ms: 60_000 }, halted) catch {
         std.sys.IoError { .. } => fail failed("cannot start $vm_bin")
     }
     if start_res.code != 0 { return start_res }
-    write_sandbox_labels("${machines_root(home)}/$name", labels)
-    if detach || pos.len() <= 1 {
-        return Ran { code: 0, out: "$name\n" }
-    }
+    write_sandbox_labels("${machines_root(home)}/$name", r.labels)
+    if r.detach || r.command.is_empty() { return Ran { code: 0, out: "$name\n" } }
     let exec_args: Vec<str> = ["--machine", "exec", name.clone(), "--"]
-    for j in 1..pos.len() { exec_args.push(pos[j].clone()) }
+    exec_args.append_cloned(r.command)
     let res = run_program(vm_bin, Call {
         args: move exec_args, input: call.input.clone(), pass: call.pass, keep: call.keep, timeout_ms: call.timeout_ms, finish: call.finish,
     }, halted) catch {
         std.sys.IoError { .. } => fail failed("cannot run command in $name")
     }
-    if rm_after {
+    if r.remove {
         let _ = try run_program(vm_bin, Call { args: ["--machine", "stop", name.clone()], timeout_ms: 15_000 }, { => false })
         let _ = try run_program(vm_bin, Call { args: ["--machine", "rm", name.clone(), "--yes"], timeout_ms: 10_000 }, { => false })
     }
@@ -656,7 +642,8 @@ pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs 
         "prune" => {
             let mroot = machines_root(home)
             for e in load_native_entries(home) {
-                if e.state != "running" && (std.sys.Fs.exists("$mroot/${e.name}/sandbox.json") ?? false) && read_note("$mroot/${e.name}").is_none() {
+                // Not a snapshot, and not the workspace of a Compose project.
+                if e.state != "running" && read_sandbox_labels("$mroot/${e.name}").contains(LABEL_SANDBOX) {
                     let _ = try run_program(vm_bin, Call { args: ["--machine", "rm", e.name.clone(), "--yes"], timeout_ms: 15_000 }, halted)
                     std.sys.Fs.remove("$mroot/${e.name}/sandbox.json") ?? ()
                 }
@@ -665,6 +652,7 @@ pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs 
         },
         "exec" => handle_native_exec(vm_bin, home, call, halted)?,
         "run" | "create" => handle_native_run(vm_bin, home, call, halted)?,
+        "commit" => if args.len() == 3 { save_snapshot(vm_bin, home, args[1], args[2], call, halted)? } else { Ran { code: 1, err: "Error: commit needs a sandbox and a name" } },
         "logs" => handle_native_logs(vm_bin, home, args, halted)?,
         "machine" => {
             if args.len() > 1 && args[1] == "list" {
@@ -676,7 +664,7 @@ pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs 
                 return Ran { code: 0, out: "[${std.text.join(rows, ",")}]" }
             }
             if args.len() > 3 && args[1] == "note" { return write_note(home, args[2], args[3])? }
-            if args.len() > 4 && args[1] == "unpack" { return unpack_into(vm_bin, args[2], args.slice(4, args.len()), call, halted)? }
+            if args.len() > 4 && args[1] == "unpack" { return pack_into(vm_bin, args[2], "/", args.slice(4, args.len()), call, halted)? }
             if args.len() == 5 && args[1] == "forward" && args[4] == "--detach" { return keep_forward(vm_bin, args[2], args[3], halted)? }
             if args.len() > 2 && args[1] == "start" && !has_ubuntu_runtime(vm_dir, home) {
                 return Ran { code: 1, err: "Error: the Ubuntu image is not on this Mac yet. Run: bx init" }
@@ -691,6 +679,8 @@ pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs 
             if args.len() > 1 && args[1] == "list" { return Ran { code: 0, out: std.json.encode(list_native_images(vm_dir)) } }
             if args.len() > 1 && args[1] == "inspect" {
                 let target = args[args.len() - 1].clone()
+                // A snapshot is a workspace, so no two of them can have one name.
+                if valid_vm_name(target) && has_disk("${machines_root(home)}/$target") { return Ran { code: 0, out: "{}" } }
                 for img in list_native_images(vm_dir) {
                     if img.configuration.name == target || img.id == target || short_image(img.configuration.name) == target {
                         return Ran { code: 0, out: std.json.encode_pretty(img) }
@@ -740,12 +730,14 @@ priv fn write_note(home: str, name: str, text: str) -> Ran needs { std.sys.Fs } 
 const PACK: str = """
 export COPYFILE_DISABLE=1 LC_ALL=en_US.UTF-8
 set -o pipefail
-/usr/bin/tar -cf - --no-recursion --no-xattrs --no-acls --no-fflags --no-mac-metadata -C / --null -T - | "$$@"
+from="$$1"
+shift
+/usr/bin/tar -cf - --no-recursion --no-xattrs --no-acls --no-fflags --no-mac-metadata -C "$$from" --null -T - | "$$@"
 """
 
-/// Sends the files that the input names to a command in a workspace, as a tar archive.
-priv fn unpack_into(vm_bin: str, name: str, words: Vec<str>, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock } fails { Failure } {
-    let args: Vec<str> = ["-c", PACK.clone(), "boxcrane", vm_bin.clone(), "--machine", "exec", name.clone(), "--"]
+/// Sends the files below `from` that the input names to a command in a workspace, as a tar archive.
+priv fn pack_into(vm_bin: str, name: str, from: str, words: Vec<str>, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let args: Vec<str> = ["-c", PACK.clone(), "boxcrane", from.clone(), vm_bin.clone(), "--machine", "exec", name.clone(), "--"]
     args.append_cloned(words)
     run_program("/bin/bash", Call { args, input: call.input.clone(), timeout_ms: call.timeout_ms }, halted) catch {
         std.sys.IoError { .. } => fail failed("cannot launch /bin/bash")
