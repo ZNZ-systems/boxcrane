@@ -29,7 +29,7 @@ pub fn serve_docker(vm: Vm, dir: str) needs { std.Unsafe, Mac, hv.Own, objc.Bloc
 const DOCKER_CLIENTS: u64 = 24
 
 /// A VM of Apple's framework only answers calls one by one, and gives a descriptor for each. So each client
-/// takes a thread here, which carries its data over.
+/// takes a thread here, which passes its data on.
 priv fn answer_docker(vm: Vm, listener: i32, qos: Obj) needs { std.Unsafe, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
     let places: [i32; 2] = [0, 0]
     if Mac.pipe(mut places) != 0 { return }
@@ -46,31 +46,21 @@ priv fn answer_docker(vm: Vm, listener: i32, qos: Obj) needs { std.Unsafe, Mac, 
     }
 }
 
+/// Never just copies: while one connection of such a VM is full, Apple's process serves none of the others. The
+/// relay lets no more come than somebody takes.
 priv fn carry_docker(vm: Vm, client: i32) needs { std.Unsafe, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
-    defer { let _ = Mac.close(client) }
     let user: [u32; 1] = [0]
     let group: [u32; 1] = [0]
-    if Mac.peer_user(client, mut user, mut group) != 0 || user[0] != Mac.my_user() { return }
+    if Mac.peer_user(client, mut user, mut group) != 0 || user[0] != Mac.my_user() { let _ = Mac.close(client); return }
     let _ = Mac.option(client, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
-    let peer = connect_port(vm, wire.ENGINE) ?? -1
-    if peer < 0 { return }
-    defer { let _ = Mac.close(peer) }
-    let _ = Mac.option(peer, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
-    let piece = Vec.filled<u8>(65536, 0)
-    // Each way ends on its own: `docker run -i` closes its input and goes on reading.
-    let open = [true, true]
-    while open[0] || open[1] {
-        let fds: [u64; 2] = [if open[0] { watch(client) } else { 0xFFFF_FFFF }, if open[1] { watch(peer) } else { 0xFFFF_FFFF }]
-        if Mac.poll(mut fds, 2, -1) < 0 { continue }
-        for k in 0..2 {
-            if fds[k] >> 48 == 0 || !open[k] { continue }
-            let (from, to) = if k == 0 { (client, peer) } else { (peer, client) }
-            let n = Mac.read(from, mut piece.items.slice_mut(0, 65536), 65536)
-            if n > 0 && write_all(to, piece.view_of()[0..n.to_u64()]) { continue }
-            open[k] = false
-            let _ = Mac.shutdown(to, 1)
-            // The engine has said all, so nobody will read what the client still sends.
-            if k == 1 { return }
-        }
+    let _ = Mac.option(client, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [524288], 4)
+    let peer = open_peer(vm)
+    if greet(peer, wire.DOCKER) != wire.DOCKER {
+        let _ = Mac.close(client)
+        if peer >= 0 { let _ = Mac.close(peer) }
+        return
     }
+    // Closes the client's descriptor.
+    let _ = wire.relay(client, peer, wire.DOCKER)
+    let _ = Mac.close(peer)
 }

@@ -425,4 +425,6 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
 if __name__ == "__main__":
     if not DOCKER:
         raise SystemExit("needs a docker command, see DOCKER")
+    # Whoever ends this must not leave the workspace running: a VM keeps one of macOS's network interfaces.
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit("ended by SIGTERM")))
     unittest.main(verbosity=2)
