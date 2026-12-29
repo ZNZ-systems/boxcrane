@@ -36,7 +36,9 @@ fetch alpine.tar.gz https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64
   tar xf "$out/cache/alpine.tar.gz" ./bin/busybox ./lib/ld-musl-aarch64.so.1
   cp "$out/cache/alpine.tar.gz" rootfs.tar.gz
   printf '%s\n' init bin bin/busybox lib lib/ld-musl-aarch64.so.1 rootfs.tar.gz | cpio -o -H newc > installer 2>/dev/null
-  "$mkfs" -q -F -t ext4 -E lazy_itable_init=0,lazy_journal_init=0 alpine.img 4G
+  # Linux reads the orphan file block by block whenever it mounts the disk, and mke2fs makes it large
+  # enough for a server. 32 blocks are the least. With more CPUs than that, some share a block.
+  "$mkfs" -q -F -t ext4 -E lazy_itable_init=0,lazy_journal_init=0,orphan_file_size=128K alpine.img 4G
   "$out/boxcrane-vm" --install "$out/kernel" "$stage/installer" "$stage/alpine.img"
   "${mkfs%/*}/e2fsck" -fn alpine.img
   mv alpine.img "$out/alpine.img"

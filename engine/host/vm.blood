@@ -118,6 +118,7 @@ pub shareable extern service Mac {
     fn interface(name: std.ffi.CStr) -> u32 = "if_nametoindex";
     fn ask_kernel(@ptr name: [i32], parts: u32, @ptr mut into: [u8], @ptr mut size: [u64], new: u64, new_size: u64) -> i32 = "sysctl";
     fn clone_file(src: std.ffi.CStr, dst: std.ffi.CStr, flags: i32) -> i32 = "clonefile";
+    fn clone_open_file(from: i32, folder: i32, dst: std.ffi.CStr, flags: i32) -> i32 = "fclonefileat";
     fn stat(path: std.ffi.CStr, @ptr mut result: [u64]) -> i32 = "stat";
     fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync";
     fn volume(path: std.ffi.CStr, @ptr mut result: [u64]) -> i32 = "statfs";
@@ -186,6 +187,8 @@ pub struct Machine {
     pub ramdisk: str
     /// An ext4 image. The VM writes to it.
     pub disk: str
+    /// What the disk was cloned from just now, for one of our own VMs.
+    pub source: Option<hv.Source> = .None
     pub ssh: bool = false
     pub publish: u16 = 0
     pub folder: str = ""
@@ -297,6 +300,9 @@ priv fn power_on_apple(m: Machine) -> Booting needs { Mac, objc.BlockRuntime, st
 /// How long one of our own VMs may take until its first process speaks, in tenths of a second.
 /// It takes 15 ms.
 const BIRTH: u64 = 50
+/// Linux says its first word after 6 to 15 ms. If it took longer than this, in nanoseconds, the log
+/// says where the time went, see NUDGE in ../hv/machine.blood.
+const LATE_BIRTH: u64 = 100_000_000
 /// After this, in nanoseconds, the user has noticed that something took longer.
 const NOTICED: u64 = 1_000_000_000
 
@@ -358,6 +364,8 @@ priv fn await_linux(b: Booting, m: Machine) -> (Vm, i32, Memory) needs { Mac, hv
             if born { fail Failure { message: "the VM did not start: ${verdict(said)}", early: m.network && vm is .Apple { .. } } }
             born = true
             said = ""
+            let took = std.sys.Clock.now() - begun
+            if vm is .Own(own) && took > LATE_BIRTH { note_down(m.log, "Linux took ${took / 1_000_000} ms to begin: ${own.steps_so_far()}") }
             // Not before: Apple's framework can fail too.
             if !ours.is_empty() { note_apple(m, ours, slow) }
         }
@@ -378,7 +386,13 @@ priv fn speaks(console: i32, steps: u64) -> Option<str> needs { Mac } {
 
 /// Nobody has to know, but whoever wonders can find it. Without a file, with the other messages.
 pub fn note_down(log: str, what: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
-    if log.is_empty() { std.sys.Stdio.eprintln("boxcrane-vm: $what") } else { std.sys.write_text(log, "${std.time.format_rfc3339(std.sys.Clock.wall())} boxcrane-vm: $what\n") ?? () }
+    if log.is_empty() {
+        std.sys.Stdio.eprintln("boxcrane-vm: $what")
+        return
+    }
+    let .Ok(fd) = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(log), .Append, 0o600) else { return }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "${std.time.format_rfc3339(std.sys.Clock.wall())} boxcrane-vm: $what\n") ?? ()
 }
 
 /// For the log. cause() looks for it too.
