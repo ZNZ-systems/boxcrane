@@ -124,7 +124,8 @@ pub struct Container {
     /// The undertaker is at work. A start has to wait for that.
     burying: bool = false
     start_after: u64 = NONE
-    removing: bool = false
+    /// It is removed. Only its waiters still have to hear that.
+    gone: bool = false
     /// When to end it for good, or 0.
     kill_at: u64 = 0
     again: bool = false
@@ -149,8 +150,12 @@ pub struct Engine {
     spares: Vec<Spare> = []
     /// Sandboxes that are being made, with a network and without.
     asked: [u64; 2] = [0, 0]
-    /// Somebody has used a container since the start, so it is worth to have more than one ready.
-    busy: bool = false
+    /// The image of the last container, and whether that was a throwaway one. Spares are made for the same.
+    last: Guess = Guess {}
+    /// Until then new spares wait, so that they take no CPU from a client.
+    calm_at: u64 = 0
+    /// Until then the engine looks again and again instead of sleeping, see LOOK.
+    look_until: u64 = 0
     /// The filters for calls that were made until now, by the capabilities that they are for.
     filters: Vec<(u64, Vec<u64>)> = []
     /// The last address and cable that were given out.
@@ -226,6 +231,13 @@ priv fn flush(mut e: Engine, i: u64) needs { Kernel, std.Unsafe } {
     if t != NONE && e.tasks[t].held { read_task(mut e, t) }
 }
 
+priv fn stay_awake(mut e: Engine) needs { Kernel, std.Unsafe } {
+    let now = std.perf.now_ns()
+    // "0" or "0-3". Asked once for each burst, as Linux may have got more CPUs since.
+    if now > e.look_until + LOOK && get_file(mut e.area, "/sys/devices/system/cpu/online").trim() == "0" { return }
+    e.look_until = now + LOOK
+}
+
 /// Reads all that is there, and does what it asks for.
 priv fn hear(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let piece: [u8; 32768] = [0; 32768]
@@ -264,6 +276,7 @@ priv fn obey(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.
                 e.conns[i].busy = true
                 e.conns[i].head = request.method == "HEAD"
                 e.conns[i].last = request.last
+                stay_awake(mut e)
                 answer(mut e, i, request)
             },
         }
@@ -334,23 +347,58 @@ priv fn next_host(mut e: Engine) -> u32 {
     e.host
 }
 
-/// A sandbox that is ready, if there is one of this kind.
-priv fn take_spare(mut e: Engine, net: Net) -> Option<Spare> needs { Kernel, std.Unsafe } {
-    e.busy = true
-    let .Some(i) = e.spares.find_index({ s => s.net == net }) else { return .None }
+/// A sandbox that is ready, if there is one for this. One with another root cannot get this one any more, and
+/// one with a root can get no folders of the workspace, because it cannot see them.
+priv fn take_spare(mut e: Engine, net: Net, lower: str, throwaway: bool, binds: bool) -> Option<Spare> needs { Kernel, std.Unsafe } {
+    let same = !binds && e.last.lower == lower && e.last.throwaway == throwaway
+    if !same && !binds { e.last = Guess { lower: lower.clone(), throwaway } }
+    let exact = e.spares.find_index({ s => s.net == net && s.lower == lower && s.throwaway == throwaway && !binds })
+    let found = if exact is .Some(_) { exact } else { e.spares.find_index({ s => s.net == net && s.lower.is_empty() }) }
+    let .Some(i) = found else { return .None }
     .Some(e.spares.remove(i) ?? Spare {})
 }
 
-priv fn ask_for_spares(mut e: Engine) needs { Kernel, std.Unsafe } {
+/// Nobody will want it any more.
+priv fn discard(mut e: Engine, s: Spare) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let _ = ask(SIGNAL_OPEN, arg(s.fd), 9, 0, 0)
+    let _ = ask(WAIT, s.pid.to_u64(), 0, 0, 0)
+    for fd in [s.fd, s.go, s.spoke, s.input, s.output, s.errors] { if fd >= 0 { let _ = Kernel.close(fd) } }
+    if e.digger >= 0 && !e.leaving && send_with(mut e.area, e.digger, "1${s.id}", [s.mounts]) { let _ = Kernel.close(s.mounts); return }
+    bury(mut e.area, s.id, s.mounts, true)
+}
+
+/// With so many less than there should be, it cannot wait any longer to make more.
+const FEW: u64 = 2
+/// A client that runs a container comes back several times within a millisecond. After a pause Linux and
+/// macOS take 0.1 ms each time to wake a CPU for that. So stay awake for a moment, if there is another CPU
+/// for the container. Only requests and the ends of programs count, not what programs print.
+const LOOK: u64 = 1_000_000
+/// How long after the last event the engine counts as calm.
+const CALM: u64 = 1_500_000
+
+priv fn ask_for_spares(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs } {
     if e.maker < 0 || e.leaving { return }
+    let calm = std.perf.now_ns() >= e.calm_at
+    // For an image that is not in use any more.
+    if calm {
+        let (lower, throwaway) = (e.last.lower.clone(), e.last.throwaway)
+        while e.spares.find_index({ s => s.lower != lower || s.throwaway != throwaway }) is .Some(i) { let s = e.spares.remove(i) ?? Spare {}; discard(mut e, s) }
+    }
     for kind in 0u64..2 {
         let net = if kind == 0 { Net.Bridge } else { Net.Alone }
-        let wanted = if !e.busy { 1 - kind } else if kind == 0 { READY } else { READY_ALONE }
+        // Before the first container, just one.
+        let wanted = if e.last.lower.is_empty() { 1 - kind } else if kind == 0 { READY } else { READY_ALONE }
         if kind == 0 && e.at.bridge == 0 { continue }
-        while e.spares.filter({ s => s.net == net }).len() + e.asked[kind] < wanted {
+        let have = e.spares.filter({ s => s.net == net }).len() + e.asked[kind]
+        if !calm && have + FEW > wanted { continue }
+        while have < wanted {
+            have += 1
             let host: u32 = if kind == 0 { next_host(mut e) } else { 0 }
             e.cables += 1
-            if !send_with(mut e.area, e.maker, two(host, e.cables).view_of(), []) { return }
+            let order = two(host, e.cables)
+            order.push_str(if e.last.throwaway { "1" } else { "0" })
+            order.push_str(e.last.lower)
+            if !send_with(mut e.area, e.maker, order.view_of(), []) { return }
             e.asked[kind] += 1
         }
     }
@@ -426,14 +474,13 @@ priv fn give_orders(mut e: Engine, t: u64) -> Option<str> needs { Kernel, std.Un
     let plan = e.tasks[t].setup.plan.clone()
     plan.lower = e.boxes[c].lower.clone()
     plan.dir = folder_of(id)
-    plan.notes = notes_of(id)
     plan.rules = rules_for(mut e, plan.caps)
     let (net, more) = (e.tasks[t].setup.net, e.tasks[t].setup.hosts.clone())
-    if plan.hostname != id[0..12] || !more.is_empty() { write_hosts(mut e.area, id, plan.hostname, net, e.boxes[c].host, more) }
-    let _ = put_file(mut e.area, "${plan.notes}/resolv.conf", if net == Net.Alone { "" } else { get_file(mut e.area, "/etc/resolv.conf") })
+    plan.hosts = hosts_text(mut e.area, plan.hostname, net, e.boxes[c].host, more)
+    plan.names = if net == Net.Alone { "" } else { get_file(mut e.area, "/etc/resolv.conf") }
     let order = std.json.encode(plan)
     if order.len() > LONGEST - 1024 {
-        let file = "${plan.notes}/plan"
+        let file = plan_of(id)
         let r = put_file(mut e.area, file, order, 0o600)
         if r < 0 { return .Some("cannot write the plan of the container: ${error_name(-r)}") }
         order = file
@@ -453,7 +500,7 @@ priv fn prepare(mut e: Engine, t: u64) -> Option<str> needs { Kernel, std.Unsafe
         let host: u32 = if net == Net.Bridge { next_host(mut e) } else { 0 }
         e.cables += 1
         let (name, id, privileged) = (cable(e.cables), e.boxes[c].id.clone(), e.tasks[t].setup.plan.privileged)
-        match make_spare(mut e.area, e.at, id, net, host, name, privileged, false) { .Ok(s) => adopt_box(mut e, c, s), .Err(why) => return .Some(why.clone()) }
+        match make_spare(mut e.area, e.at, id, net, host, name, privileged, false, Guess {}) { .Ok(s) => adopt_box(mut e, c, s), .Err(why) => return .Some(why.clone()) }
     }
     if e.tasks[t].ordered { .None } else { give_orders(mut e, t) }
 }
@@ -777,7 +824,6 @@ priv fn hear_digger(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs, std.s
 priv fn remove_container(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let main = e.boxes[c].task
     undo(mut e, main)
-    give_to_undertaker(mut e, c, true)
     close(mut e.boxes[c].log)
     for t in 0..e.tasks.len() {
         if !e.tasks[t].used || e.tasks[t].owner != c { continue }
@@ -785,7 +831,11 @@ priv fn remove_container(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.
         e.tasks[t].used = false
         e.tasks[t].setup = Setup { plan: Plan {} }
     }
+    // Its name is free before anybody hears of the end. The rest nobody can see, so the answer comes first.
+    e.boxes[c].name = ""
+    e.boxes[c].gone = true
     tell_waiters(mut e, c, true)
+    give_to_undertaker(mut e, c, true)
     e.boxes[c] = Container { turn: e.boxes[c].turn + 1 }
 }
 
@@ -958,8 +1008,13 @@ priv fn run_engine(group: u64) -> str needs { Kernel, std.Unsafe, std.sys.Fs, st
         e.area.used = 0
         ask_for_spares(mut e)
         let wait = look_at_clock(mut e)
+        // Come back for what had to wait.
+        let now = std.perf.now_ns()
+        if now < e.calm_at { let rest = ((e.calm_at - now) / 1_000_000 + 1).to_i64(); wait = if wait < 0 { rest } else { std.num.min(wait, rest) } }
         if e.leaving && !e.boxes.any({ b => b.used && (b.state == State.Running || b.burying) }) { return "" }
+        if now < e.look_until { wait = 0 }
         let n = ask(EPOLL_WAIT, arg(epoll), at, 64, wait.to_u64(), 0, 8)
+        if n > 0 && (n > 1 || word(at + 8) >> 56 != NETWORK && word(at + 8) >> 56 != BURIED) { e.calm_at = std.perf.now_ns() + CALM }
         for k in 0..std.num.max(n, 0).to_u64() {
             let what = word(at + 16 * k + 8)
             let how = word(at + 16 * k) & 0xFFFF_FFFF
@@ -995,11 +1050,7 @@ priv fn leave(mut e: Engine, told: i32) needs { Kernel, std.Unsafe, std.sys.Fs }
     if e.leaving { return }
     e.leaving = true
     for t in 0..e.tasks.len() { undo(mut e, t) }
-    for s in std.mem.take(mut e.spares) {
-        let _ = ask(SIGNAL_OPEN, arg(s.fd), 9, 0, 0)
-        let _ = ask(WAIT, s.pid.to_u64(), 0, 0, 0)
-        bury(mut e.area, s.id, s.mounts, true)
-    }
+    for s in std.mem.take(mut e.spares) { discard(mut e, s) }
     for c in 0..e.boxes.len() {
         if !e.boxes[c].used || e.boxes[c].state != State.Running { continue }
         let s = e.tasks[e.boxes[c].task].setup.clone()

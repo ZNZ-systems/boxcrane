@@ -15,8 +15,9 @@ pub struct Plan {
     /// The folders of the image, as overlayfs wants them, and the folder of this container.
     pub lower: str = ""
     pub dir: str = ""
-    /// hosts, hostname and resolv.conf of this run.
-    pub notes: str = ""
+    /// What /etc/hosts and /etc/resolv.conf say.
+    pub hosts: str = ""
+    pub names: str = ""
     /// Nobody needs its files after its end.
     pub throwaway: bool = false
     pub hostname: str = ""
@@ -114,13 +115,15 @@ pub fn become_command(p: Plan, w: Wires, mut a: Area) needs { Kernel, std.Unsafe
 }
 
 /// The child of clone3() for a sandbox that is made before anybody needs it. It gets everything ready that
-/// all containers have in common, and then waits for its orders: a Plan, and after it the word to begin. It
-/// serves one container, or none, and has never run anything else. Never returns.
-pub fn become_spare(network: i32, w: Wires, privileged: bool, mut a: Area) needs { Kernel, std.Unsafe } {
+/// all containers have in common, also the root of the image that it will probably get, and then waits for
+/// its orders: a Plan, and after it the word to begin. It serves one container, or none, and has never run
+/// anything else. Never returns.
+pub fn become_spare(network: i32, w: Wires, privileged: bool, guess: Guess, mut a: Area) needs { Kernel, std.Unsafe } {
     only_keep([w.go, w.ready, w.input, w.output, w.errors, network, -1])
     settle_down(mut a)
     try {
-        let trees = surround(network, privileged, mut a)?
+        let around = surround(network, privileged, mut a)?
+        if !guess.lower.is_empty() { enter(guess, around, mut a)? }
         let order = receive_with(mut a, w.go, true)
         if order.over { Kernel.exit(0) }
         // One that is too long for a message is in a file of ours.
@@ -129,7 +132,8 @@ pub fn become_spare(network: i32, w: Wires, privileged: bool, mut a: Area) needs
         let p = std.json.decode<Plan>(text) catch { std.json.Bad { .. } => fail Trouble { what: "the order for the container cannot be read" } }
         let mine = w
         if !p.has_input { mine.input = -1 }
-        build(p, trees, mut a)?
+        if guess.lower.is_empty() { enter(Guess { lower: p.lower.clone(), throwaway: p.throwaway, dir: p.dir.clone(), binds: p.binds.clone() }, around, mut a)? }
+        furnish(p, around, mut a)?
         go_on(p, mine, mut a)?
     } catch { Trouble { what, code } => give_up(w, what, code) }
 }
@@ -172,10 +176,25 @@ priv fn join(p: Plan, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble 
     let _ = ask(CHDIR, text(mut a, "/"))
 }
 
-/// What all containers have, whatever their image: namespaces, /proc, /sys and /dev. The three are made in a
-/// place of their own and come back as copies that hang nowhere yet, so that build() only has to put them
-/// into the root.
-priv fn surround(network: i32, privileged: bool, mut a: Area) -> [i32; 3] needs { Kernel, std.Unsafe } fails { Trouble } {
+/// The root that a sandbox shall have.
+pub struct Guess {
+    pub lower: str = ""
+    pub throwaway: bool = false
+    pub dir: str = ""
+    pub binds: Vec<Bind> = []
+}
+
+/// Mounts that hang nowhere yet: /proc, /sys, /dev and three files of /etc. And the files themselves, open to
+/// be written once it is known what is in them.
+@derive(Copy)
+priv struct Around { folders: [i32; 3], files: [i32; 3], pens: [i32; 3] }
+
+const FOLDERS: [str; 3] = ["/proc", "/sys", "/dev"]
+const FILES: [str; 3] = ["/etc/hosts", "/etc/hostname", "/etc/resolv.conf"]
+
+/// What all containers have, whatever their image: namespaces, /proc, /sys, /dev and those files. They are
+/// made in a place of their own and come back as copies, so that enter() only has to put them into the root.
+priv fn surround(network: i32, privileged: bool, mut a: Area) -> Around needs { Kernel, std.Unsafe } fails { Trouble } {
     // Only now, so that its cgroup is the root of what it sees.
     let _ = must(ask(UNSHARE, 0x200_0000), "cannot make a cgroup namespace")?
     if network >= 0 { let _ = must(ask(SETNS, arg(network), NEW_NETWORK), "cannot enter the network")? }
@@ -183,7 +202,7 @@ priv fn surround(network: i32, privileged: bool, mut a: Area) -> [i32; 3] needs 
     let _ = ask(KEYCTL, 1, text(mut a, "boxcrane"))
     let _ = must(mount(mut a, "", "/", "", PRIVATE | RECURSIVE), "cannot separate the mounts")?
     let _ = ask(UMASK, 0)
-    let _ = must(mount(mut a, "tmpfs", ROOT, "tmpfs", QUIET, "size=64k"), "cannot make a place for mounts")?
+    let _ = must(mount(mut a, "tmpfs", ROOT, "tmpfs", QUIET, "size=1m,mode=755"), "cannot make a place for mounts")?
     let locked = if privileged { 0 } else { READ_ONLY }
     let (proc, sys, dev) = ("$ROOT/proc", "$ROOT/sys", "$ROOT/dev")
     for dir in [proc.clone(), sys.clone(), dev.clone()] { let _ = make_dir(mut a, dir) }
@@ -192,51 +211,56 @@ priv fn surround(network: i32, privileged: bool, mut a: Area) -> [i32; 3] needs 
     let _ = must(mount(mut a, "cgroup", "$sys/fs/cgroup", "cgroup2", QUIET | locked), "cannot mount /sys/fs/cgroup")?
     make_devices(dev, mut a)?
     if !privileged { hide(proc, sys, mut a) }
-    let trees = [open_tree(mut a, proc, false)?, open_tree(mut a, sys, false)?, open_tree(mut a, dev, false)?]
+    let pens: [i32; 3] = [-1; 3]
+    let files: [i32; 3] = [-1; 3]
+    for i in 0..3 {
+        let path = "$ROOT/file$i"
+        pens[i] = open_file(mut a, path, 0x241, 0o644)
+        files[i] = open_tree(mut a, path, false)?
+    }
+    let folders = [open_tree(mut a, proc, false)?, open_tree(mut a, sys, false)?, open_tree(mut a, dev, false)?]
     let _ = must(ask(UMOUNT, text(mut a, ROOT), 2), "cannot leave the place for mounts")?
-    trees
+    Around { folders, files, pens }
 }
 
-/// The image, with everything in it where a program expects it.
-priv fn build(p: Plan, trees: [i32; 3], mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
-    let _ = ask(SETHOSTNAME, text(mut a, p.hostname), p.hostname.len())
+/// Makes the image the root, with all of that in it. The workspace's files are out of reach from here on.
+priv fn enter(g: Guess, around: Around, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
     // volatile: the end of a mount otherwise waits until the disk has everything, 2 ms and more. After a
     // crash such a folder may lack data, so only for files that nobody keeps.
-    let options = "lowerdir=${p.lower},upperdir=${p.dir}/upper,workdir=${p.dir}/work,index=off,metacopy=off,redirect_dir=off${if p.throwaway { ",volatile" } else { "" }}"
+    let options = "lowerdir=${g.lower},upperdir=${g.dir}/upper,workdir=${g.dir}/work,index=off,metacopy=off,redirect_dir=off${if g.throwaway { ",volatile" } else { "" }}"
     let _ = must(mount(mut a, "overlay", ROOT, "overlay", 0, options), "cannot mount the image")?
-
-    // From outside, as copies that hang nowhere yet.
     let own: Vec<i32> = []
-    let targets: Vec<str> = []
-    for (file, to) in [("hosts", "/etc/hosts"), ("hostname", "/etc/hostname"), ("resolv.conf", "/etc/resolv.conf")] {
-        own.push(open_tree(mut a, "${p.notes}/$file", false)?)
-        targets.push(to.clone())
-    }
-    for b in p.binds {
-        own.push(open_tree(mut a, b.from, b.read_only)?)
-        targets.push(b.to.clone())
-    }
+    for b in g.binds { own.push(open_tree(mut a, b.from, b.read_only)?) }
     let _ = must(ask(CHDIR, text(mut a, ROOT)), "cannot enter the root")?
     // The new root over the old one, and then away with what is below.
     let here = text(mut a, ".")
     let _ = must(ask(PIVOT_ROOT, here, here), "cannot switch the root")?
     let _ = must(ask(UMOUNT, here, 2), "cannot leave the old root")?
     let _ = must(ask(CHDIR, text(mut a, "/")), "cannot enter the new root")?
-
-    let _ = ask(UMASK, 0)
-    let places = ["/proc", "/sys", "/dev"]
     for i in 0..3 {
-        own_folder(mut a, places[i])?
+        own_folder(mut a, FOLDERS[i])?
         // move_mount() from an open file. A link at the target is not followed.
-        let _ = must(ask(429, arg(trees[i]), text(mut a, ""), HERE, text(mut a, places[i]), 4), "cannot mount ${places[i]}")?
-        let _ = Kernel.close(trees[i])
+        let _ = must(ask(429, arg(around.folders[i]), text(mut a, ""), HERE, text(mut a, FOLDERS[i]), 4), "cannot mount ${FOLDERS[i]}")?
+        let _ = Kernel.close(around.folders[i])
+    }
+    for i in 0..3 { attach(mut a, around.files[i], FILES[i])? }
+    // Last, so that a user can put something else in place of any of these.
+    for i in 0..own.len() { attach(mut a, own[i], g.binds[i].to)? }
+}
+
+/// What only this container has.
+priv fn furnish(p: Plan, around: Around, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
+    let _ = ask(SETHOSTNAME, text(mut a, p.hostname), p.hostname.len())
+    let texts = [p.hosts.clone(), "${p.hostname}\n", p.names.clone()]
+    for i in 0..3 {
+        let _ = Kernel.write(around.pens[i], texts[i], texts[i].len()) ?? 0
+        let _ = Kernel.close(around.pens[i])
     }
     if p.shm != USUAL_SHM { let _ = must(mount(mut a, "", "/dev/shm", "", REMOUNT | QUIET, "size=${p.shm}"), "cannot give /dev/shm its size")? }
     for t in p.tmpfs {
         make_path(mut a, t.to)
         let _ = must(mount(mut a, "tmpfs", t.to, "tmpfs", NO_SUID | NO_DEVICES, t.from), "cannot mount ${t.to}")?
     }
-    for i in 0..own.len() { attach(mut a, own[i], targets[i])? }
     if !p.cwd.is_empty() { make_path(mut a, p.cwd) }
     if p.read_only { let _ = must(mount(mut a, "", "/", "", REMOUNT | BIND_MOUNT | READ_ONLY), "cannot make the root read-only")? }
     let _ = ask(UMASK, 0o22)
