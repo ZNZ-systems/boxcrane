@@ -491,14 +491,13 @@ priv fn give_orders(mut e: Engine, t: u64) -> Option<str> needs { Kernel, std.Un
     plan.hosts = hosts_text(mut e.area, plan.hostname, net, e.boxes[c].host, more)
     plan.names = if net == Net.Alone { "" } else { get_file(mut e.area, "/etc/resolv.conf") }
     let order = std.json.encode(plan)
-    if order.len() > LONGEST - 1024 {
-        let file = plan_of(id)
-        let r = put_file(mut e.area, file, order, 0o600)
-        if r < 0 { return .Some("cannot write the plan of the container: ${error_name(-r)}") }
-        order = file
-    }
     e.tasks[t].ordered = true
-    if send_with(mut e.area, e.tasks[t].go, order, []) { .None } else { .Some("the sandbox of the container has ended") }
+    if order.len() <= LONGEST - 1024 { return if send_with(mut e.area, e.tasks[t].go, order, []) { .None } else { .Some("the sandbox of the container has ended") } }
+    let file = unnamed_file(mut e.area, order)
+    if file < 0 { return .Some("no memory for the plan of the container") }
+    let sent = send_with(mut e.area, e.tasks[t].go, "file", [file])
+    let _ = Kernel.close(file)
+    if sent { .None } else { .Some("the sandbox of the container has ended") }
 }
 
 /// Makes the process of a task, unless it is there, and lets it get ready.
@@ -883,13 +882,14 @@ pub fn remember(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.sys.Fs } 
 }
 
 /// Whether Linux would drop this signal for the first process of a container, because nothing in there
-/// handles it, blocks it for later or ignores it on purpose. Docker waits ten seconds in that case.
+/// handles it, blocks it for later or ignores it on purpose. Docker waits ten seconds in that case. Nothing can
+/// come of that: the signal is gone, and no second one follows.
 priv fn is_deaf(mut a: Area, pid: i64, signal: u64) -> bool needs { Kernel, std.Unsafe } {
     let text = get_file(mut a, "/proc/$pid/status")
     if text.is_empty() { return false }
     let bit = 1u64 << (signal - 1)
     for line in text.split("\n") {
-        if !line.starts_with("SigCgt:") && !line.starts_with("SigBlk:") && !line.starts_with("ShdPnd:") { continue }
+        if !line.starts_with("SigCgt:") && !line.starts_with("SigIgn:") && !line.starts_with("SigBlk:") && !line.starts_with("ShdPnd:") { continue }
         let n: u64 = 0
         for b in std.bytes.of_str("${line[7..line.len()]}".trim()) { n = n << 4 | hex_value(b) & 15 }
         if n & bit != 0 { return false }
@@ -980,7 +980,7 @@ priv fn run_engine(group: u64) -> str needs { Kernel, std.Unsafe, std.sys.Fs, st
     let signals = words(mut a, [1 << 14 | 1 << 1])
     let _ = ask(SIGPROCMASK, 0, signals, 0, 8)
     let told = ask(SIGNALFD, std.u64.MAX, signals, 8, CLOEXEC | NONBLOCK).to_i32()
-    for dir in ["/run/boxcrane", "/run/boxcrane/containers", ROOT, "/var/lib/boxcrane", STORE, "$STORE/containers"] { let _ = make_dir(mut a, dir, if dir.starts_with("/var/lib/boxcrane/") { 0o700 } else { 0o755 }) }
+    for dir in ["/run/boxcrane", ROOT, "/var/lib/boxcrane", STORE, "$STORE/containers"] { let _ = make_dir(mut a, dir, if dir.starts_with("/var/lib/boxcrane/") { 0o700 } else { 0o755 }) }
     // Limits only count below a group that hands them down.
     let _ = tell(mut a, "/sys/fs/cgroup/cgroup.subtree_control", "+cpu +memory +pids +io +cpuset")
     let _ = make_dir(mut a, "/sys/fs/cgroup/docker")
@@ -1004,9 +1004,11 @@ priv fn run_engine(group: u64) -> str needs { Kernel, std.Unsafe, std.sys.Fs, st
     let name = std.bytes.Bytes.new()
     name.push_u16_le(1)
     name.push_str(SOCKET_FILE)
+    // The area is not empty any more, so the 0 at the end does not come by itself.
+    name.push_byte(0)
     let old = ask(UMASK, 0o117)
     e.area.used = 0
-    let here = listen_at(mut e.area, bytes(mut e.area, name.view_of()), name.len() + 1, 1)
+    let here = listen_at(mut e.area, bytes(mut e.area, name.view_of()), name.len(), 1)
     let _ = ask(UMASK, old.to_u64())
     let _ = ask(54, HERE, text(mut e.area, SOCKET_FILE), std.u64.MAX, group, 0)
     watch(mut e.area, epoll, told, READABLE, tag(SIGNAL, 0, 0))
