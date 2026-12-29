@@ -18,7 +18,7 @@ Agents work on a copy. You review a patch. Your checkout stays untouched.
 
 https://github.com/user-attachments/assets/302103a3-c4ca-4f2a-bfc3-1072bef16041
 
-<sub>27 seconds, with sound. Every number was measured on one Apple M6: <a href="docs/benchmarks.md">benchmarks</a>.</sub>
+<sub>27 seconds, with sound. Measured on one Apple M6. The race is one live run; the rest is in the <a href="docs/benchmarks.md">benchmarks</a>.</sub>
 
 </div>
 
