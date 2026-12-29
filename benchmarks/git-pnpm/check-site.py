@@ -32,7 +32,15 @@ with (here / "results.csv").open() as source:
     runs = list(csv.DictReader(source))
 
 expected = []
-for name in ("Boxcrane", "Ryzen Linux", "Native macOS"):
+for name in (
+    "Boxcrane",
+    "Colima",
+    "Apple container",
+    "Ryzen Linux",
+    "Docker Desktop",
+    "OrbStack",
+    "Native macOS",
+):
     rows = [r for r in runs if r["machine"] == name]
     assert len(rows) == 7, name
     expected.append([median(float(r[key]) for r in rows)
