@@ -16,9 +16,9 @@ Agents work on a copy. You review a patch. Your checkout stays untouched.
 
 [Website](https://znz-systems.github.io/boxcrane/) · [Get started](#get-started) · [Benchmarks](#how-fast-is-it) · [Workspaces guide](engine/workspaces.md) · [Agent guide](docs/agent-guide.md)
 
-<img src="docs/media/yard.gif" alt="The Yard, a live view in the terminal: a crane stacks coloured chips, and every stack is a workspace" width="100%">
+https://github.com/user-attachments/assets/302103a3-c4ca-4f2a-bfc3-1072bef16041
 
-<sub>The Yard, with demo data. Every stack is a workspace, and every chip is 16 MB of its memory. Try it with <code>boxcrane --demo</code>, no VM needed.</sub>
+<sub>27 seconds, with sound. Every number was measured on one Apple M6: <a href="docs/benchmarks.md">benchmarks</a>.</sub>
 
 </div>
 
