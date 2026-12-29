@@ -132,12 +132,11 @@ priv fn wake_cpus() needs { Linux, Pty, std.sys.Fs } {
 }
 
 /// Begins with that while this process sets up the disk, and answers the child that does it. Each
-/// CPU takes 0.3 ms, and nearly all of that is waiting for it. -1 if the host does not want it: a
-/// workspace has better things to do then, see ubuntu/start.
+/// CPU takes 0.3 ms, and nearly all of that is waiting for it. In a workspace, its shell, SSH and
+/// the first login would share one CPU for as long as they start. -1 if there is no child.
 ///
 /// The child sees the first file system until it ends, whatever settle() moves.
-priv fn wake_early() -> i32 needs { Linux, Pty, std.sys.Fs, std.sys.Env } {
-    if std.sys.Env.var("BOXCRANE_CPUS") is .None { return -1 }
+priv fn wake_early() -> i32 needs { Linux, Pty, std.sys.Fs } {
     let child = Linux.fork_child()
     if child == 0 {
         std.sys.Fs.make_dir_all("/sys") ?? ()
@@ -229,7 +228,8 @@ pub fn print(fd: i32, mut c: Credit, kind: str, data: [u8]) needs { Linux } fail
 /// the descriptor -1, so a mask of 0 is for no answer at all, not even POLLHUP.
 pub fn watch(fd: i32, mask: u64) -> u64 { if mask != 0 && fd >= 0 { fd.to_u64() | (mask << 32) } else { 0xFFFF_FFFF } }
 
-priv fn serve(fd: i32, calls: i32, clients: i32, waker: i32) needs { std.Unsafe, wire.Sockets, std.sys.Fs, Linux, std.sys.ProcSys, Pty, std.sys.Process, std.sys.Clock } fails { Broken } {
+priv fn serve(fd: i32, calls: i32, clients: i32, started: i32) needs { std.Unsafe, wire.Sockets, std.sys.Fs, Linux, std.sys.ProcSys, Pty, std.sys.Process, std.sys.Clock } fails { Broken } {
+    let waker = started
     let head = read_exactly(fd, 5)?
     let len = head[1].to_u64() | (head[2].to_u64() << 8) | (head[3].to_u64() << 16) | (head[4].to_u64() << 24)
     if head[0] != 'R' || len > 1_048_576 { fail Broken { what: "invalid request frame" } }
@@ -262,7 +262,7 @@ priv fn serve(fd: i32, calls: i32, clients: i32, waker: i32) needs { std.Unsafe,
         setup("/sbin/ip", ["link", "set", "lo", "up"])?
     }
     // A workspace does this while its SSH server starts.
-    if !(ubuntu && request.publish > 0) { await_cpus(waker) }
+    if !(ubuntu && request.publish > 0) { await_cpus(waker); waker = -1 }
     if request.publish > 0 {
         publish(clients, request.publish, fd, credit.fd, if ubuntu { "/run/boxcrane/sshd.pid" } else { "" })?
     } else { let _ = Pty.close(clients) }
@@ -271,7 +271,7 @@ priv fn serve(fd: i32, calls: i32, clients: i32, waker: i32) needs { std.Unsafe,
         setup("/sbin/udhcpc", ["-n", "-q", "-t", "4", "-T", "2", "-i", "eth0"])?
         send(fd, "N", [])?
     }
-    let code = run(fd, mut credit, request) catch {
+    let code = run(fd, mut credit, request, waker) catch {
         std.sys.IoError { kind, .. } => {
             let missing = kind is .NotFound
             send(fd, "E", if missing { "${request.args[0]}: not found\n" } else { "${request.args[0]}: cannot be run\n" })?
@@ -413,7 +413,7 @@ priv fn stdin_from(fd: i32) -> i32 needs { Linux, std.sys.ProcSys, Pty } fails {
 }
 
 /// Runs the command and passes on what it prints, as it prints it.
-priv fn run(fd: i32, mut credit: Credit, request: wire.Request) -> i64 needs { wire.Sockets, Linux, std.sys.ProcSys, Pty } fails { std.sys.IoError, Broken } {
+priv fn run(fd: i32, mut credit: Credit, request: wire.Request, waker: i32) -> i64 needs { wire.Sockets, Linux, std.sys.ProcSys, Pty } fails { std.sys.IoError, Broken } {
     if request.tty { return terminal(fd, mut credit, request)? }
     // Before the other pipes. The child would keep them open, and they would never end.
     let stdin = if request.input { stdin_from(fd)? } else { -1 }
@@ -470,7 +470,7 @@ priv fn run(fd: i32, mut credit: Credit, request: wire.Request) -> i64 needs { w
         fail std.sys.io_of(rc, request.args[0])
     }
     // A workspace asks for its address itself. All others have one by now.
-    let failed = try pass_on(fd, mut credit, out_pipe.read, err_pipe.read, if request.network && request.publish > 0 { LISTENS } else { 0 })
+    let failed = try pass_on(fd, mut credit, out_pipe.read, err_pipe.read, if request.network && request.publish > 0 { LISTENS } else { 0 }, waker)
     let _ = Pty.close(out_pipe.read)
     let _ = Pty.close(err_pipe.read)
     if failed is .Err(e) {
@@ -502,13 +502,19 @@ priv fn hears_network() -> bool needs { Linux, Pty } {
 }
 
 /// Without credit it leaves the pipes full, so the command waits as in any pipe. Tells the host
-/// once when the network answers, if that happens in the first `listens` looks.
-priv fn pass_on(fd: i32, mut credit: Credit, out_fd: i32, err_fd: i32, listens: u64) needs { Linux, Pty } fails { Broken } {
+/// once when the network answers, if that happens in the first `listens` looks. `waker` is the child
+/// that starts the CPUs: once it has ended, somebody has to ask for it, or it stays in every list
+/// of processes.
+priv fn pass_on(fd: i32, mut credit: Credit, out_fd: i32, err_fd: i32, listens: u64, waker: i32) needs { Linux, Pty } fails { Broken } {
     let buffer = Vec.filled<u8>(wire.OUTPUT_CHUNK, 0)
     let out_open = true
     let err_open = true
     let looks = listens
+    let child = waker
+    let status: [i32; 1] = [0]
     while out_open || err_open {
+        // WNOHANG
+        if child > 0 && Pty.wait(child, mut status, 1) != 0 { child = -1 }
         let room = enough(credit)
         let fds: [u64; 3] = [
             watch(out_fd, if out_open && room { 1 } else { 0 }),
