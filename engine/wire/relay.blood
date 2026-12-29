@@ -70,7 +70,8 @@ priv struct PeerOut {
     end: u64 = 0
 }
 
-/// A stream between a TCP socket and the VM socket. See open().
+/// A stream between a TCP socket and the VM socket. See open(). No field has a default, so that stream_of()
+/// does not compile if it forgets one.
 pub struct Stream {
     tcp: i32
     peer: i32
@@ -78,21 +79,21 @@ pub struct Stream {
     leaving: i32
     told: bool
     peer_flags: i32
-    slot: Slot = Slot {}
+    slot: Slot
     window: u64
     chunk: u64
-    down: DownBuf = DownBuf {}
+    down: DownBuf
     peer_out: PeerOut
     rx: std.bytes.Bytes
-    hdr: [u8; 4] = [0, 0, 0, 0]
-    hdr_got: u64 = 0
-    frame_rem: u64 = 0
+    hdr: [u8; 4]
+    hdr_got: u64
+    frame_rem: u64
     send_credit: u64
-    down_credits: u64 = 0
-    up_eof_sent: bool = false
-    up_eof_acked: bool = false
-    down_eof_recv: bool = false
-    down_eof_acked: bool = false
+    down_credits: u64
+    up_eof_sent: bool
+    up_eof_acked: bool
+    down_eof_recv: bool
+    down_eof_acked: bool
 }
 
 // A worker reuses its VM socket across TCP connections. Each stream starts
@@ -377,6 +378,13 @@ pub enum Step {
     Asked { slot: u64 }
     /// The guest can take the slot back: left().
     Done
+    /// The Mac: this is a long and fast download, as enter() was told, and the buffers are empty. Once. It may
+    /// never come: if the stream ends before, if it is slow, if it goes up or both ways, or as long as its client
+    /// does not read.
+    ///
+    /// Not half as many bytes may have gone up, because the slot does not know what went up before it. With as many
+    /// as came down, a stream that sends everything back was sometimes taken for a download.
+    Settled
 }
 
 /// Owns tcp. Uses a sliding credit window of the size named at the start over
@@ -408,7 +416,8 @@ pub fn open(tcp: i32, peer: i32, size: u8, stop: i32 = -1, leaving: i32 = -1, ma
     rx.resize(chunk + 4, 0)
     .Some(Stream {
         tcp, peer, stop, leaving, told: leaving < 0, peer_flags, slot: Slot { may: size & RINGS != 0, mac },
-        window, chunk, peer_out: peer_out_new(chunk), rx, send_credit: window,
+        window, chunk, down: DownBuf {}, peer_out: peer_out_new(chunk), rx, send_credit: window,
+        hdr: [0, 0, 0, 0], hdr_got: 0, frame_rem: 0, down_credits: 0, up_eof_sent: false, up_eof_acked: false, down_eof_recv: false, down_eof_acked: false,
     })
 }
 
@@ -429,6 +438,38 @@ priv fn expects_more(st: Stream) -> bool {
     !st.down_eof_recv || !st.up_eof_acked || st.slot.stage == WAITING || (st.slot.mac && st.slot.stage != OUTSIDE)
 }
 
+priv fn buffers_empty(st: Stream) -> bool { st.down.len == 0 && peer_out_len(st.peer_out) == 0 }
+
+/// All of a stream but its buffers: plain numbers, which can go to another thread.
+@derive(Copy)
+pub struct Numbers {
+    tcp: i32, peer: i32, stop: i32, leaving: i32, told: bool, peer_flags: i32, slot: Slot, window: u64, chunk: u64,
+    hdr: [u8; 4], hdr_got: u64, frame_rem: u64, send_credit: u64, down_credits: u64,
+    up_eof_sent: bool, up_eof_acked: bool, down_eof_recv: bool, down_eof_acked: bool,
+}
+
+/// None while its buffers hold something. That may be a BELL whose flag is already gone, so nobody would ring
+/// again. After this only one of the two may be used, the stream or what stream_of() makes of its numbers.
+pub fn numbers_of(st: Stream) -> Option<Numbers> {
+    if !buffers_empty(st) { return .None }
+    .Some(Numbers {
+        tcp: st.tcp, peer: st.peer, stop: st.stop, leaving: st.leaving, told: st.told, peer_flags: st.peer_flags, slot: st.slot, window: st.window, chunk: st.chunk,
+        hdr: st.hdr, hdr_got: st.hdr_got, frame_rem: st.frame_rem, send_credit: st.send_credit, down_credits: st.down_credits,
+        up_eof_sent: st.up_eof_sent, up_eof_acked: st.up_eof_acked, down_eof_recv: st.down_eof_recv, down_eof_acked: st.down_eof_acked,
+    })
+}
+
+pub fn stream_of(n: Numbers) -> Stream {
+    let rx = std.bytes.Bytes.with_capacity(n.chunk + 4)
+    rx.resize(n.chunk + 4, 0)
+    Stream {
+        tcp: n.tcp, peer: n.peer, stop: n.stop, leaving: n.leaving, told: n.told, peer_flags: n.peer_flags, slot: n.slot, window: n.window, chunk: n.chunk,
+        down: DownBuf {}, peer_out: peer_out_new(n.chunk), rx,
+        hdr: n.hdr, hdr_got: n.hdr_got, frame_rem: n.frame_rem, send_credit: n.send_credit, down_credits: n.down_credits,
+        up_eof_sent: n.up_eof_sent, up_eof_acked: n.up_eof_acked, down_eof_recv: n.down_eof_recv, down_eof_acked: n.down_eof_acked,
+    }
+}
+
 /// Runs the stream until it needs something, see Step.
 pub fn go_on(mut st: Stream) -> Step needs { std.Unsafe, Sockets, std.sys.Clock } {
     loop {
@@ -439,6 +480,7 @@ pub fn go_on(mut st: Stream) -> Step needs { std.Unsafe, Sockets, std.sys.Clock 
         if !st.slot.mac && (st.slot.stage == UNUSED || (st.slot.stage == INSIDE && all_passed(st))) { return .Done }
         if all_passed(st) && !expects_more(st) { return .Ended { drained: true } }
         if wants_slot(st) { return .Wants { long: st.slot.moved >= MANY } }
+        if st.slot.settles > 0 && buffers_empty(st) && becomes_fast(mut st.slot, std.sys.Clock.now()) { return .Settled }
 
         let rings = st.slot.rx.on || st.slot.tx.on
         let wait: i32 = -1

@@ -23,17 +23,20 @@ priv fn pair() -> [i32; 2] needs { Test } {
     ends
 }
 
-priv fn mac_side(tcp: i32, peer: i32, slot: u64, mapped: bool) -> bool needs { std.Unsafe, Sockets, std.sys.Clock } {
-    let .Some(st) = open(tcp, peer, WIDE | RINGS, -1, -1, true) else { return false }
+/// Answers whether it ended well, and how often it was taken apart and put together again.
+priv fn mac_side(tcp: i32, peer: i32, slot: u64, mapped: bool, moves: bool) -> (bool, u64) needs { std.Unsafe, Sockets, std.sys.Clock } {
+    let .Some(st) = open(tcp, peer, WIDE | RINGS, -1, -1, true) else { return (false, 0) }
     defer close(mut st)
+    let moved: u64 = 0
     loop {
         let fine = match go_on(mut st) {
             .Wants { .. } => if slot == 0 { stay(mut st) } else { ask(mut st, 3) },
-            .Lent(page) => enter(mut st, if mapped && page == PAGE { slot } else { 0 }, SPIN),
-            .Ended(drained) => return drained,
+            .Lent(page) => enter(mut st, if mapped && page == PAGE { slot } else { 0 }, SPIN, if moves { 1_000_000 } else { 0 }),
+            .Settled => if numbers_of(st) is .Some(n) { st = stream_of(n); moved += 1; true } else { false },
+            .Ended(drained) => return (drained, moved),
             _ => false,
         }
-        if !fine { return false }
+        if !fine { return (false, moved) }
     }
 }
 
@@ -98,23 +101,25 @@ priv fn lie(slot: u64, how: Guest) needs { std.Unsafe } {
     }
 }
 
-priv struct Passed { up: u64, down: u64, mac: bool, guest: bool, used: bool }
+priv struct Passed { up: u64, down: u64, mac: bool, guest: bool, used: bool, moved: u64 }
 
-priv fn stream(up: u64, down: u64, how: Guest = .Honest, slots: bool = true, mapped: bool = true) -> Passed needs { std.Unsafe, Test, Sockets, std.sys.Clock, std.tasks.Tasks } {
+priv fn stream(up: u64, down: u64, how: Guest = .Honest, slots: bool = true, mapped: bool = true, moves: bool = false) -> Passed needs { std.Unsafe, Test, Sockets, std.sys.Clock, std.tasks.Tasks } {
     let slot = new_slot()
     let client = pair()
     let server = pair()
     let vm = pair()
-    let r = Passed { up: 0, down: 0, mac: false, guest: false, used: false }
+    let r = Passed { up: 0, down: 0, mac: false, guest: false, used: false, moved: 0 }
     scope {
-        let a = fork { mac_side(client[1], vm[0], if slots { slot } else { 0 }, mapped) }
+        let a = fork { mac_side(client[1], vm[0], if slots { slot } else { 0 }, mapped, moves) }
         let b = fork { guest_side(server[1], vm[1], slot, how) }
         let c = fork { write_out(client[0], up, 1) }
         let d = fork { write_out(server[0], down, 2) }
         let e = fork { read_in(server[0], 1) }
         let f = fork { read_in(client[0], 2) }
         let liar = fork { lie(slot, how) }
-        r.mac = a.join_ok()
+        let m = a.join_ok()
+        r.mac = m.0
+        r.moved = m.1
         put(slot + 2048, 1)
         liar.join_ok()
         // A guest that lies does not end by itself. The Mac hangs up on it.
@@ -147,6 +152,75 @@ test "each direction may end long before the other" {
         let b = stream(20_000_000, 1)
         assert b.up == 20_000_000 && b.down == 1 && b.mac && b.guest && b.used
     }
+}
+
+test "a long stream can be taken apart into numbers in the middle, once, and loses nothing" {
+    provide { Test, Sockets, std.Unsafe, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for sizes in [(0u64, 20_000_000u64), (100_003, 41_000_003), (20_000_000, 1), (30_000_001, 41_000_003)] {
+            let r = stream(sizes.0, sizes.1, .Honest, true, true, true)
+            assert r.up == sizes.0 && r.down == sizes.1
+            assert r.mac && r.guest && r.used
+            // Only those that go down. With both, it depends on how far up is by then.
+            assert if sizes.0 < 1_000_000 { r.moved == 1 } else { r.moved == 0 || sizes.1 > 1 && r.moved == 1 }
+        }
+        // Never for one that stays on the VM socket, or that nobody wants to move.
+        assert stream(9_000_000, 9_000_000, .Honest, true, false, true).moved == 0
+        assert stream(9_000_000, 9_000_000).moved == 0
+    }
+}
+
+test "every number of a stream comes along, and it stays where it is while a buffer holds something" {
+    // All different from what a new stream has, so a forgotten one shows.
+    let st = Stream {
+        tcp: 11, peer: 12, stop: 13, leaving: 14, told: true, peer_flags: 15, slot: Slot { mac: true, talk: 16, settles: 17, least: 18, since: 19 }, window: 64, chunk: 16,
+        down: DownBuf {}, peer_out: peer_out_new(16), rx: std.bytes.Bytes.new(), hdr: [1, 2, 3, 4], hdr_got: 3, frame_rem: 18, send_credit: 19, down_credits: 20,
+        up_eof_sent: true, up_eof_acked: true, down_eof_recv: true, down_eof_acked: true,
+    }
+    let .Some(n) = numbers_of(st) else { assert false; return }
+    let to = stream_of(n)
+    assert to.tcp == 11 && to.peer == 12 && to.stop == 13 && to.leaving == 14 && to.told && to.peer_flags == 15
+    assert to.slot.mac && to.slot.talk == 16 && to.slot.settles == 17 && to.slot.least == 18 && to.slot.since == 19 && to.window == 64 && to.chunk == 16 && to.rx.len() == 20
+    assert to.hdr[0] == 1 && to.hdr[3] == 4 && to.hdr_got == 3 && to.frame_rem == 18 && to.send_credit == 19 && to.down_credits == 20
+    assert to.up_eof_sent && to.up_eof_acked && to.down_eof_recv && to.down_eof_acked
+    // A BELL that the VM socket did not take yet. Its flag in memory is already gone, so nobody would ring again.
+    assert peer_out_push_hdr(mut st.peer_out, HDR_RING)
+    assert numbers_of(st) is .None
+    st.peer_out = peer_out_new(16)
+    let byte: [u8; 1] = [7]
+    assert down_push(mut st.down, byte, 64)
+    assert numbers_of(st) is .None
+}
+
+/// A download in the Mac's slot: `down` answers how many bytes have come after so many microseconds. When it counts
+/// as a fast one, within a second, or 0. Looked at every 100 us, as the relay does all the time.
+priv fn fast_after(down: fn(u64) -> u64, up: u64 = 0) -> u64 {
+    let start: u64 = 5_000_000_000
+    let s = Slot { mac: true, settles: 33_554_432, least: 1500, since: start }
+    s.rx.on = true
+    s.tx.done = up
+    for i in 1..10_000 {
+        s.rx.done = down(i * 100)
+        if becomes_fast(mut s, start + i * 100_000) {
+            assert !becomes_fast(mut s, start + i * 100_000)
+            return i * 100
+        }
+    }
+    0
+}
+
+test "only a download that is fast on average counts as fast" {
+    // The first 32 MB of one at full speed took up to 9 ms.
+    assert fast_after({ us => us * 3700 }) < 10_000
+    // Each of four at once.
+    let of_four = fast_after({ us => us * 2060 })
+    assert of_four > 0 && of_four < 40_000
+    // A network with 10 Gbit/s, and the buffers on the way have taken 8 MB at once.
+    assert fast_after({ us => 8_000_000 + us * 1250 }) == 0
+    // It pauses for 100 ms and then catches up at 12 GB/s.
+    assert fast_after({ us => if us < 100_000 { us * 1250 } else if us < 200_000 { 125_000_000 } else { std.num.min(us * 1250, 125_000_000 + (us - 200_000) * 12_000) } }) == 0
+    // Half as much goes up.
+    assert fast_after({ us => us * 12_000 }, 16_777_216) == 0
+    assert fast_after({ us => us * 12_000 }, 16_777_215) > 0
 }
 
 test "a short stream stays on the VM socket" {
@@ -182,7 +256,7 @@ test "a client that never reads gets no slot" {
         let slot = new_slot()
         let used = false
         scope {
-            let a = fork { mac_side(client[1], vm[0], slot, true) }
+            let a = fork { mac_side(client[1], vm[0], slot, true, false) }
             let b = fork { guest_side(server[1], vm[1], slot, .Honest) }
             let c = fork { write_out(server[0], 30_000_000, 2) }
             // By then all that fits anywhere has gone out of the server.
