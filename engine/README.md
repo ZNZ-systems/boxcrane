@@ -95,6 +95,25 @@ Two things differ between the two. If you pause `boxcrane-vm`, for example with 
 
 **Network.** A VM gets an interface of macOS's vmnet with NAT (`wire.blood`), and Linux sees a virtio network card (`net.blood`). As with Apple's framework, VMs reach the Mac and the internet but not each other. This needs macOS 26, because before that only root or a program with a permission from Apple gets an interface. macOS needs 7 ms for an interface if another VM has one, 0.1 s for the first, and 0.2 s if no VM had a network for a minute. So it is asked for first, Linux starts meanwhile, and packets wait until the interface is there.
 
+## Who runs the containers
+
+`bx start NAME --docker` starts Docker's own engine in the workspace. There is also an engine of our own, `container/`. It is not finished, so it only runs if you ask for it:
+
+```sh
+BOXCRANE_DOCKER=native bx start dev --docker
+export DOCKER_HOST="unix://$HOME/Library/Application Support/boxcrane/machines/dev/docker.sock"
+docker run --rm alpine echo hello   # on the Mac
+```
+
+- **One process, no daemon on the Mac.** `docker.sock` is there as long as the workspace runs. The VM socket device answers it, so nothing lies between the `docker` command and the engine.
+- **Works:** `run`, `create`, `start`, `stop`, `restart`, `kill`, `rm`, `exec`, `attach`, `logs`, `ps`, `inspect`, `wait`, `rename`, `pull` of public images, `images`, `rmi`. Networks `bridge`, `none` and `host`, folders of the workspace with `-v`, limits for memory, CPUs and processes, `--init`, `--privileged`.
+- **Not yet:** `-p`, volumes, networks of your own, `--restart`, `build`, `compose`, `login`. The engine refuses what it does not know and says so.
+- **It has a store of its own** below `/var/lib/boxcrane/docker`. It does not see the images and containers of Docker's engine, and does not touch them.
+- **`sudo` does not work inside its containers**, because no program in there can get more rights than it began with. `--security-opt no-new-privileges=false` allows it.
+- A workspace does not remember the choice. `BOXCRANE_DOCKER=moby` is Docker's engine, as without the variable.
+
+`DOCKER=/path/to/docker python3 engine/containers_test.py` tests it from the Mac.
+
 ## Scope
 
 The lightweight `vm` command boots Alpine as root. It has no OCI registry or image-layer support, Docker API, detached VM service, live terminal resizing or graphical desktop. The separate `machine` command runs detached Ubuntu guests with optional Docker Engine. The guest is experimental. Use trusted workloads and keep important data backed up.

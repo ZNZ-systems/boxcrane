@@ -406,64 +406,78 @@ priv fn logs(mut e: Engine, i: u64, c: u64, r: Request) needs { Kernel, std.Unsa
     e.conns[i].log_tty = tty
     e.conns[i].follows = if r.wants("follow") { t } else { NONE }
     let tail = r.ask("tail")
-    if !tail.is_empty() && tail != "all" { e.conns[i].log_at = tail_of(mut e.area, log, std.num.parse_u64(tail) ?? 0) }
+    if !tail.is_empty() && tail != "all" { e.conns[i].log_at = tail_of(log, std.num.parse_u64(tail) ?? 0) }
     flush(mut e, i)
 }
 
+/// So much of a log is read at once. More than the longest piece in it, which has 64 KB and a head of 8 bytes.
+const LOG_PART: u64 = 1_048_576
+
+/// How long the piece at `at` is with its head. 0 if not all of it is in `part`.
+priv fn piece_length(part: [u8], at: u64) -> u64 {
+    if at + 8 > part.len() { return 0 }
+    let n = 8 + std.bytes.load_i32_be(part, at + 4).to_u32().to_u64()
+    if n > 65544 || at + n > part.len() { 0 } else { n }
+}
+
 /// Where the last lines of a log begin. Each piece has its length in front, so they can only be found from the
-/// start, and this reads the whole log. TODO before this engine becomes the default: not in one go, and an
-/// index for long logs. Until then a log of 1 GB holds up everybody for about half a second.
-priv fn tail_of(mut a: Area, log: i32, lines: u64) -> u64 needs { Kernel, std.Unsafe } {
-    let ends = std.VecDeque.new<(u64, u64)>()
+/// start, and this reads the whole log, 1 GB in about 0.06 s. An index would save that.
+priv fn tail_of(log: i32, lines: u64) -> u64 needs { Kernel } {
+    let buffer = Vec.filled<u8>(LOG_PART, 0)
+    // The pieces that may be among the last ones: where each is, and how many lines it ends.
+    let last = std.VecDeque.new<(u64, u64)>()
     let kept: u64 = 0
-    let at: u64 = 0
+    let from: u64 = 0
     loop {
-        let piece = piece_at(mut a, log, at)
-        if piece.is_empty() { break }
-        let n = std.bytes.count_byte(piece.view_of()[8..piece.len()], '\n')
-        ends.push_back((at, n))
-        kept += n
-        at += piece.len()
-        while ends.front() is .Some(first) { if kept - first.1 >= lines && ends.len() > 0 { kept -= first.1; let _ = ends.pop_front() } else { break } }
+        let got = Kernel.read_at(log, mut buffer.items.slice_mut(0, LOG_PART), LOG_PART, from.to_i64()) ?? 0
+        let at: u64 = 0
+        loop {
+            let part: [u8] = buffer.view_of()[0..std.num.max(got, 0).to_u64()]
+            let n = piece_length(part, at)
+            if n == 0 { break }
+            let ended = std.bytes.count_byte(part[at + 8..at + n], '\n')
+            last.push_back((from + at, ended))
+            kept += ended
+            at += n
+            while last.front() is .Some(first) {
+                if kept - first.1 < lines { break }
+                kept -= first.1
+                let _ = last.pop_front()
+            }
+        }
+        if at == 0 { break }
+        from += at
     }
-    if ends.front() is .Some(first) { first.0 } else { at }
+    if last.front() is .Some(first) { first.0 } else { from }
 }
 
-/// One piece of a log with its head, or nothing at its end, or if it was only half written.
-priv fn piece_at(mut a: Area, log: i32, at: u64) -> Vec<u8> needs { Kernel, std.Unsafe } {
-    let before = a.used
-    let to = room(mut a, 65544)
-    let got = ask(67, arg(log), to, 65544, at) // pread64
-    let out: Vec<u8> = []
-    if got >= 8 {
-        let head = copy_out(to, 8)
-        let n = std.bytes.load_i32_be(head, 4).to_u32().to_u64()
-        if n <= 65536 && got.to_u64() >= 8 + n { out = copy_out(to, 8 + n) }
-    }
-    a.used = before
-    out
-}
-
+/// The next part of a log, once the client has taken the last one.
 priv fn send_log(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let log = e.conns[i].log
     if log < 0 { return }
-    for _ in 0..16 {
-        let piece = piece_at(mut e.area, log, e.conns[i].log_at)
-        if piece.is_empty() {
-            let t = e.conns[i].follows
-            close(mut e.conns[i].log)
-            // Nothing can have come in between: this process writes the log itself.
-            if t != NONE && e.tasks[t].used && e.tasks[t].running {
-                e.conns[i].task = t
-                e.tasks[t].viewers.push(ticket(e, i))
-            } else { e.conns[i].ending = true }
-            break
-        }
-        e.conns[i].log_at += piece.len()
-        let tty = e.conns[i].log_tty
-        let stream: u64 = if piece[0] == 2 { 1 } else { 0 }
+    let buffer = Vec.filled<u8>(LOG_PART, 0)
+    let got = Kernel.read_at(log, mut buffer.items.slice_mut(0, LOG_PART), LOG_PART, e.conns[i].log_at.to_i64()) ?? 0
+    let part: [u8] = buffer.view_of()[0..std.num.max(got, 0).to_u64()]
+    let (tty, wants) = (e.conns[i].log_tty, e.conns[i].log_wants)
+    let at: u64 = 0
+    loop {
+        let n = piece_length(part, at)
+        if n == 0 { break }
+        let stream: u64 = if part[at] == 2 { 1 } else { 0 }
         let from: u64 = if tty { 8 } else { 0 }
-        if tty || e.conns[i].log_wants[stream] { e.conns[i].to.push_bytes(piece.view_of()[from..piece.len()]) }
+        if tty || wants[stream] { e.conns[i].to.push_bytes(part[at + from..at + n]) }
+        at += n
+    }
+    e.conns[i].log_at += at
+    if at == 0 {
+        // That was all, or the last piece was only half written when the workspace ended.
+        let t = e.conns[i].follows
+        close(mut e.conns[i].log)
+        // Nothing can have come in between: this process writes the log itself.
+        if t != NONE && e.tasks[t].used && e.tasks[t].running {
+            e.conns[i].task = t
+            e.tasks[t].viewers.push(ticket(e, i))
+        } else { e.conns[i].ending = true }
     }
     flush(mut e, i)
 }
