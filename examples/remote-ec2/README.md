@@ -49,4 +49,5 @@ This deletes the server and every workspace on it, the firewall rule and the key
 - Workspaces cannot read each other's files, and they cannot use `sudo`. They share one Linux kernel and its network ports. For code that you do not trust, use a server of its own.
 - **`--docker` gives up that separation.** Whoever can use Docker can become root on the server and read every workspace. To take it away again, run `bx stop NAME` and then `bx start NAME --no-docker`.
 - If your connection drops, a command can keep running. `bx stop NAME` ends everything in a workspace.
+- Builds that touch many small files wait for the disk that EC2 gives you. [A faster one halved the time](../../benchmarks/remote-ec2/README.md#the-disk-is-the-limit-for-builds), for about $114 more per month.
 - `bx exec NAME -- true` took 61 ms over a connection with 17 ms round trips (median of 40), and 2.86 ms in a workspace on an M6.

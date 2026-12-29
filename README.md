@@ -96,6 +96,27 @@ Five Linux runtimes on one Apple M6 Mac mini. The chart also shows macOS itself 
 
 We measured this ourselves. Times are medians, and memory is the lower end of the range. Docker Desktop uses its 1,302 MB while it is open without a container, and nothing once you quit it. [The scripts, the method and all numbers](benchmarks/mac-5way/README.md) are in the repo, also those where others win. Run them on your Mac, and open an issue if you get something else.
 
+## And when the Mac is full?
+
+The same steps, import, run and diff, also work on AWS. These are examples and not part of `bx`, and the machines are AWS's.
+
+| | Your Mac | [Lambda MicroVM](examples/lambda-microvm/README.md) | [EC2 server](examples/remote-ec2/README.md) |
+| --- | --- | --- | --- |
+| Good for | everyday work | short tasks, many at once | a machine that stays on |
+| Each agent gets | a VM, or a workspace in a shared one | a VM of its own | a Linux user of its own |
+| Runs `linux/amd64` | no | yes | no, the example is arm64 |
+| Lasts | as long as you like | up to 8 hours | until you delete it |
+| Can pause with programs running | no | yes | no |
+| Price | your Mac | $0.16 per hour, 1 vCPU | from $0.04 per hour, 2 vCPUs |
+
+Choose by what you need, not by speed. Both take longer than a new Mac, and the reasons have little to do with boxcrane:
+
+- **CPU.** Our test, `git clean` and `pnpm install`, keeps about two CPUs busy. On Lambda, four times the CPUs and memory made it only 18% faster.
+- **Disk.** That of a Mac is built in. That of an EC2 server is on the network and has a limit. A faster one halved the time of our build.
+- **Distance.** Each command travels to AWS and back.
+
+What we measured: [Lambda](benchmarks/lambda-microvm/README.md), [EC2](benchmarks/remote-ec2/README.md).
+
 ## Good to know
 
 - **It copies, it does not mount.** That is why it is fast, and why an agent in a workspace cannot touch your checkout. `bx import` takes your last commit, so commit first. It also takes any secrets that are committed.

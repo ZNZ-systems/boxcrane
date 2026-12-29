@@ -7,6 +7,7 @@ export AWS_PAGER=''
 type=${TYPE:-t4g.medium} disk=${DISK_GB:-30} key=$HOME/.ssh/bx-remote-ec2
 here=$(cd "$(dirname "$0")" && pwd)
 # The name, account, region and address of the server that `up` made. `down` touches nothing without that name.
+# The second line is RUN_ID, with which a script can tell its own server from another one.
 record=$HOME/.local/state/bx-remote-ec2
 fail() { echo "$*" >&2; exit 1; }
 ec2() { aws ec2 "$@" --output text; }
@@ -21,7 +22,7 @@ up() {
   name=bx-remote-ec2-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
   made="$name $(account) $region"
   mkdir -p "$(dirname "$record")"
-  (set -o noclobber; echo "$made" >"$record") 2>/dev/null || fail "This script has made a server already. Delete it with: $0 down"
+  (set -o noclobber; printf '%s\n' "$made" "${RUN_ID:-}" >"$record") 2>/dev/null || fail "This script has made a server already. Delete it with: $0 down"
 
   [[ -e $key ]] || ssh-keygen -q -t ed25519 -N '' -C bx-remote-ec2 -f "$key"
   ec2 import-key-pair --key-name "$name" --public-key-material "fileb://$key.pub" --query KeyName >/dev/null
@@ -48,7 +49,7 @@ EOF
     --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=$name}]" --query 'Instances[0].InstanceId')
   aws ec2 wait instance-running --instance-ids "$id"
   ip=$(server PublicIpAddress)
-  echo "$made $ip" >"$record"
+  printf '%s\n' "$made $ip" "${RUN_ID:-}" >"$record"
   echo "Waiting for $ip to install its tools"
   for _ in {1..100}; do
     ssh -i "$key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 "ubuntu@$ip" test -e /var/lib/bx-ready 2>/dev/null && ready=1 && break
