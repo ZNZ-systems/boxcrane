@@ -40,6 +40,7 @@ pub extern service Linux {
     fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv";
     fn chdir(path: std.ffi.CStr) -> i32 = "chdir";
     fn dup2(fd: i32, to: i32) -> i32 = "dup2";
+    fn give_way() -> i32 = "sched_yield";
     fn sync() = "sync";
     fn sync_disk(fd: i32) -> i32 = "syncfs";
     fn own(fd: i32, user: i32, group: i32) -> i32 = "fchown";
@@ -130,6 +131,31 @@ priv fn wake_cpus() needs { Linux, Pty, std.sys.Fs } {
     }
 }
 
+/// Begins with that while this process sets up the disk, and answers the child that does it. Each
+/// CPU takes 0.3 ms, and nearly all of that is waiting for it. -1 if the host does not want it: a
+/// workspace has better things to do then, see ubuntu/start.
+///
+/// The child sees the first file system until it ends, whatever settle() moves.
+priv fn wake_early() -> i32 needs { Linux, Pty, std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var("BOXCRANE_CPUS") is .None { return -1 }
+    let child = Linux.fork_child()
+    if child == 0 {
+        std.sys.Fs.make_dir_all("/sys") ?? ()
+        if Linux.mount(c"sys", c"/sys", c"sysfs", 0, .None) == 0 { wake_cpus() }
+        Pty.exit(0)
+    }
+    // It only has this CPU until the first of the others is there, and would come last.
+    if child > 0 { let _ = Linux.give_way() }
+    child
+}
+
+/// Once this returns all CPUs run, whatever has become of the child.
+priv fn await_cpus(child: i32) needs { Linux, Pty, std.sys.Fs } {
+    let status: [i32; 1] = [0]
+    if child > 0 { let _ = Pty.wait(child, mut status, 0) }
+    wake_cpus()
+}
+
 /// Waits for the Mac and answers the socket it is on.
 pub fn listen_on(port: u32) -> i32 needs { Linux } fails { Broken } {
     let listener = Linux.socket(VSOCK, STREAM | 0x80000, 0)
@@ -203,7 +229,7 @@ pub fn print(fd: i32, mut c: Credit, kind: str, data: [u8]) needs { Linux } fail
 /// the descriptor -1, so a mask of 0 is for no answer at all, not even POLLHUP.
 pub fn watch(fd: i32, mask: u64) -> u64 { if mask != 0 && fd >= 0 { fd.to_u64() | (mask << 32) } else { 0xFFFF_FFFF } }
 
-priv fn serve(fd: i32, calls: i32, clients: i32) needs { std.Unsafe, wire.Sockets, std.sys.Fs, Linux, std.sys.ProcSys, Pty, std.sys.Process, std.sys.Clock } fails { Broken } {
+priv fn serve(fd: i32, calls: i32, clients: i32, waker: i32) needs { std.Unsafe, wire.Sockets, std.sys.Fs, Linux, std.sys.ProcSys, Pty, std.sys.Process, std.sys.Clock } fails { Broken } {
     let head = read_exactly(fd, 5)?
     let len = head[1].to_u64() | (head[2].to_u64() << 8) | (head[3].to_u64() << 16) | (head[4].to_u64() << 24)
     if head[0] != 'R' || len > 1_048_576 { fail Broken { what: "invalid request frame" } }
@@ -236,7 +262,7 @@ priv fn serve(fd: i32, calls: i32, clients: i32) needs { std.Unsafe, wire.Socket
         setup("/sbin/ip", ["link", "set", "lo", "up"])?
     }
     // A workspace does this while its SSH server starts.
-    if !(ubuntu && request.publish > 0) { wake_cpus() }
+    if !(ubuntu && request.publish > 0) { await_cpus(waker) }
     if request.publish > 0 {
         publish(clients, request.publish, fd, credit.fd, if ubuntu { "/run/boxcrane/sshd.pid" } else { "" })?
     } else { let _ = Pty.close(clients) }
@@ -533,9 +559,10 @@ pub fn main() -> u8 {
             let clients = listen_on(wire.FORWARD)?
             make_room(clients)
             std.sys.Stdio.write_out("${wire.BORN}\n") ?? ()
+            let waker = wake_early()
             settle()?
             let fd = meet(listener)?
-            try { serve(fd, calls, clients)? } catch {
+            try { serve(fd, calls, clients, waker)? } catch {
                 Broken { what } => {
                     send(fd, "E", "boxcrane guest: $what failed\n")?
                     send(fd, "F", "")?
