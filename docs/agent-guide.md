@@ -3,13 +3,38 @@
 Native Linux VMs on Apple silicon, written in Blood directly on Apple's Hypervisor.framework and Virtualization.framework (zero external container CLI).
 Add --json to any command for structured output.
 
+## Install the agent skill
+
+    bx init                                    installs for Claude Code, Codex/OpenCode (.agents/skills), plus Cursor & Gemini when present
+    bx init --skills-only --force              refresh the installed skill without touching images or SSH
+    npx skills add ZNZ-systems/boxcrane        install skills/boxcrane/SKILL.md via the open Agent Skills CLI
+    boxcrane guide --skill                     print this guide as a standalone SKILL.md
+
+## Instant throwaway Linux VMs (`boxcrane vm`)
+
+    boxcrane vm -- uname -a                    boot a fresh Alpine Linux VM (~19 ms), discard on exit
+    boxcrane vm --share . -- ls /workspace     attach a Mac folder read-only at /workspace
+    boxcrane vm --name dev --net -- apk add git  keep a named Alpine disk with NAT networking
+    boxcrane vm --publish 8080:8000 -- ./srv   forward localhost:8080 -> guest :8000
+
 ## Persistent Ubuntu workspaces (`bx` / `boxcrane machine`)
 
-    bx start dev                    boot Ubuntu 24.04 ARM64 in the background
+    bx start dev --docker           boot Ubuntu 24.04 ARM64 in the background
     bx import dev .                 copy committed HEAD into ~/project
-    bx run dev -- npm test          run commands inside Linux
+    bx run dev -- npm test          run commands inside Linux (2.86 ms direct channel)
+    bx forward dev 8080:3000        shared-ring TCP tunnel localhost:8080 -> guest :3000
     bx diff dev                     export a Git patch against the snapshot
     bx fork dev agent2              clone the workspace disk instantly
+    bx --host mini run dev -- test  target a configured remote Mac mini (bx remote)
+
+## Parallel shared-VM workspaces (`bx ws`, 0 MB extra VM RAM)
+
+    bx ws import dev agent-a .
+    bx ws fork dev agent-a agent-b
+    bx ws exec dev agent-a --isolated -- npm test
+    bx ws diff dev agent-b | git apply --check
+
+--isolated hides sibling workspaces, ~/project, and other processes (private /tmp, no sudo); home caches, ports, and Docker remain shared.
 
 ## Run code away from the Mac (`sandbox`)
 
@@ -39,6 +64,7 @@ which run in a sandbox. Take that for code that you do not trust.
     boxcrane ps --json              instant
     boxcrane status --json          with live Linux /proc CPU, memory, net & disk
     boxcrane logs NAME --tail 200 --grep 'error|warn'
+    boxcrane wait NAME --port 5432 --timeout 30s
     boxcrane diagnose NAME --json   check state, errors, memory, and ports
 
 ## Results

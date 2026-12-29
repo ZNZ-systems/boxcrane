@@ -4,26 +4,143 @@
 namespace boxcrane
 
 pub fn init_help() -> str {
-    "Usage: bx init [OPTIONS]\n\nPrepare this Mac for Boxcrane Ubuntu workspaces:\n  1. Download and SHA-256 verify the 16 KB Linux kernel + Ubuntu base image (if missing)\n  2. Configure ~/.ssh/config.d/boxcrane (Host bx-*) and Include in ~/.ssh/config\n  3. Install the Boxcrane skill for Claude Code (~/.claude/skills) and Codex (~/.agents/skills)\n\nOptions:\n  --images-dir DIR    store runtime images in DIR\n  --release-url URL   override release download base URL (or BOXCRANE_RELEASE_URL)\n  --no-images         skip downloading kernel + Ubuntu base image\n  --no-ssh            skip ~/.ssh/config.d/boxcrane setup\n  --no-skills         skip Claude Code + Codex skill installation\n  --force             re-download images and overwrite existing skills\n"
+    "Usage: bx init [OPTIONS]\n\nPrepare this Mac for Boxcrane Ubuntu workspaces:\n  1. Download and SHA-256 verify the 16 KB Linux kernel + Ubuntu base image (if missing)\n  2. Configure ~/.ssh/config.d/boxcrane (Host bx-*) and Include in ~/.ssh/config\n  3. Install the Boxcrane agent skill (~/.claude/skills, ~/.agents/skills, plus ~/.cursor/skills & ~/.gemini/skills when present)\n\nOptions:\n  --images-dir DIR    store runtime images in DIR\n  --release-url URL   override release download base URL (or BOXCRANE_RELEASE_URL)\n  --no-images         skip downloading kernel + Ubuntu base image\n  --no-ssh            skip ~/.ssh/config.d/boxcrane setup\n  --no-skills         skip agent skill installation\n  --skills-only       only install or refresh agent skills (implies --no-images --no-ssh)\n  --force             re-download images and overwrite existing skills\n"
 }
 
-const DEFAULT_SKILL_MD: str = """
+pub const DEFAULT_SKILL_MD: str = """
 ---
 name: boxcrane
-description: Develop, test, or run services in a local Boxcrane Ubuntu workspace on an Apple silicon Mac. Use when the user requests Boxcrane, bx, or a task in an existing Boxcrane VM, including forks and patch review.
+description: Run, build, test, debug, and isolate Linux workloads on Apple silicon Macs using Boxcrane (`bx`, `boxcrane vm`, `boxcrane sandbox`, `bx ws`, `bx remote`, and `boxcrane mcp`). Use when the user mentions Boxcrane or `bx`, asks to run code, builds, tests, or Docker in a Linux VM or sandbox on macOS, wants parallel isolated workspaces (`bx ws`), needs port forwarding, wants to inspect or diagnose running VMs, or asks to review and apply patches from a Linux workspace without touching their Mac checkout.
 ---
 
-# Work inside Boxcrane
+# Boxcrane
 
-Keep the agent and its login on the Mac. Run project tools, edits, builds and tests on the Linux disk. If already inside the intended guest, work directly in `~/project` and leave host commands to the Mac.
+Keep the agent and its credentials on the Mac. Run builds, installs, Docker, and tests on a Linux VM disk. If you are already inside the intended Linux guest, work directly in `~/project` (or `~/workspaces/<ws>`) and leave host commands to the Mac.
 
-## Choose a workspace
+## Pick the right mode
 
-- On the Mac, run `bx list --json` (or `bx init` on first use).
-- Start a workspace with `bx start NAME`, import committed HEAD with `bx import NAME .`, and run commands with `bx run NAME -- CMD`.
-- For parallel agents sharing one VM's RAM, page cache, and package stores, use `bx ws import VM WS .`, `bx ws fork VM SRC DST`, `bx ws exec VM WS [--isolated] -- CMD`, and `bx ws diff VM WS`. With `--isolated`, CMD sees only its own workspace and processes, and `sudo` does not work.
-- For full kernel/disk isolation, use `bx fork FROM TO` then `bx start TO`.
-- Export patches with `bx diff NAME` and verify with `git apply --check` before applying on the Mac.
+| Need | Command | Notes |
+| --- | --- | --- |
+| Quick one-off Linux command (~19 ms) | `boxcrane vm -- CMD` | Throwaway Alpine VM; offline & zero Mac files by default (`--net`, `--share DIR`, `--publish H:G`, `--name NAME`) |
+| Persistent Ubuntu 24.04 + Docker workspace | `bx start NAME [--docker]` + `bx import NAME .` + `bx run NAME -- CMD` | Full crash-safe ext4 disk, `sudo`, tmux, `bx forward`, `bx diff` |
+| Parallel agents sharing RAM, caches & Docker | `bx ws import VM WS .` / `bx ws fork VM A B` / `bx ws exec VM WS --isolated -- CMD` | 0 MB extra VM RAM; `--isolated` hides sibling workspaces & processes |
+| TTL-managed throwaway VM with JSON output | `boxcrane sandbox run --json -- CMD` (or `create`/`exec`/`write`/`read`/`rm`) | Auto-expires (`--ttl`, default `1h`), refuses to touch non-sandboxes |
+
+## Isolation and safety rules
+
+- Every VM boots its own arm64 Linux kernel and sees no Mac files unless explicitly attached (`--share` / `--mount`).
+- **Untrusted code:** on macOS 27+, Boxcrane's pure-Blood HVF VMM emulates virtio devices in `boxcrane-vm` with user rights. Prefix **`BOXCRANE_VM=vz`** when running untrusted code so devices run inside Apple's sandboxed `Virtualization.framework` XPC process (`macOS 15–26` and `--share` select `vz` automatically).
+- **`bx ws --isolated`** prevents accidental interference between sibling agents (hides other workspaces, `~/project`, and other processes; private `/tmp`; disables `sudo`; ends background processes with `CMD`). Home caches, network ports, and Docker remain shared — it is not a security boundary. Use separate VMs (`bx fork` or `BOXCRANE_VM=vz`) when isolation is required.
+- Never auto-commit, stash, or modify the user's Mac checkout unless explicitly asked. Never delete a VM disk (`bx rm`, `boxcrane vm rm`) without authorization.
+
+## 1. Persistent Ubuntu workspaces (`bx` / `boxcrane machine`)
+
+First check what is already running on the Mac (or target a configured Mac mini with `bx --host NAME ...` / `BX_HOST=NAME` after checking `bx remote list --json`):
+
+```sh
+bx list --json
+```
+
+If images or SSH config are missing on first use, run `bx init` (downloads and SHA-256 verifies the 16 KB Linux kernel + Ubuntu 24.04 image, writes `~/.ssh/config.d/boxcrane` for `Host bx-*`, and installs skills).
+
+- **Existing workspace:** start it only if stopped (`bx start NAME`). Check `bx run NAME -- git status --short --branch` before editing and preserve existing changes. Remember `bx import` is a snapshot, so Mac and guest can diverge.
+- **New workspace:** inspect `git status --short` and `git rev-parse HEAD` in the Mac repo first. `bx import` copies **committed `HEAD` only** (including tracked secrets; excluding local edits, Git history, remotes, submodule contents, and export-ignored files; Git LFS may leave pointers). Resolve missing uncommitted files with the user before proceeding.
+- Pick an unused name (1–48 lowercase letters, digits, or hyphens; no leading hyphen). Add `--docker` to `bx start` if Docker Engine / Compose is needed; pass `--cpus N --memory MiB` for large builds.
+
+```sh
+bx start task-1 --docker
+bx import task-1 .
+bx run task-1 -- git status --short --branch
+```
+
+Import once per fresh VM. To branch off a prepared disk, run `bx fork task-1 task-2 && bx start task-2` and skip import (forks copy disk state including prior edits and credentials; live forks are crash-consistent — quiesce databases when a clean snapshot matters).
+
+### Working inside Linux
+
+- Use `bx run NAME -- CMD...` (runs in `~/project`) or `bx exec NAME -- CMD...` (runs in guest `$$HOME`).
+- Keep shell pipelines, redirects, and variable expansion inside Linux with a single-quoted script: `bx run NAME -- bash -lc 'pwd && npm test'`.
+- Host file-edit tools target the Mac; send edits into Linux via stdin or `git apply`:
+
+```sh
+bx run task-1 -- git apply --check < change.patch
+bx run task-1 -- git apply < change.patch
+```
+
+- When running a host shell script read from stdin, redirect unrelated `bx run`/`bx exec` calls from `</dev/null` so SSH does not consume the script.
+- Guest facts: `linux/arm64`, outbound NAT networking, passwordless `sudo`, no `systemd`. Use guest `tmux` (or `bx shell NAME`) for persistent sessions. Only use `bx agent NAME` if the user specifically asks for an interactive Codex session inside Linux.
+- **Port forwarding (shared-ring fast path):**
+
+```sh
+bx forward task-1 8080:3000        # localhost:8080 -> guest :3000
+bx forward task-1 --list
+bx forward task-1 --stop 8080
+```
+
+## 2. Parallel shared-VM workspaces (`bx ws`)
+
+When multiple agents work in parallel and should share one VM's RAM, Linux page cache, pnpm/cargo/uv store, and Docker daemon (0 MB extra VM RAM):
+
+```sh
+bx ws import dev agent-a .
+bx ws fork dev agent-a agent-b
+bx ws exec dev agent-a --isolated -- npm test
+bx ws exec dev agent-b --isolated -- make test
+bx ws list dev --json
+bx ws diff dev agent-b | git apply --check
+```
+
+## 3. Ephemeral Linux VMs (`boxcrane vm`) and sandboxes (`boxcrane sandbox`)
+
+For instant ~19 ms one-off Linux runs (Alpine, offline by default, discarded on exit):
+
+```sh
+boxcrane vm -- uname -a
+boxcrane vm --share . -- ls -la /workspace        # read-only Mac folder at /workspace
+boxcrane vm --name dev --net -- apk add git       # persistent named Alpine VM
+boxcrane vm --publish 8080:8000 -- ./server       # forward TCP port even offline
+BOXCRANE_VM=vz boxcrane vm -- ./untrusted         # Apple XPC sandboxed device process
+```
+
+For structured JSON output, timeouts, and TTL auto-cleanup (`boxcrane sandbox`):
+
+```sh
+boxcrane sandbox run --json --timeout 2m --offline -- uname -a
+boxcrane sandbox create --json --ttl 1h --purpose "repro flaky test"
+boxcrane sandbox exec NAME --json -- 'apt-get update && apt-get install -y jq'
+boxcrane sandbox write NAME /tmp/input.txt < local.txt
+boxcrane sandbox read NAME /tmp/output.txt
+boxcrane sandbox rm NAME
+```
+
+## 4. Inspect, wait, diagnose, Compose, and MCP
+
+Add `--json` to any CLI command for structured output (exit codes: `0` ok, `2` invalid, `3` not_found, `4` timeout, `5` cli_missing, `1` failed; `sandbox run`/`exec` return the guest command's exit code):
+
+```sh
+boxcrane ps --json                                # instant workspace/container list
+boxcrane status --json                            # live Linux /proc CPU, RAM, net & disk
+boxcrane logs NAME --tail 200 --grep 'error|warn' # add --boot for VM boot log
+boxcrane wait NAME --port 5432 --timeout 30s      # or --for running|stopped | --http /health | --log REGEX
+boxcrane diagnose NAME --json                     # state, findings, logs, boot log, ports
+boxcrane up                                       # start compose.yaml in current folder
+boxcrane down                                     # stop & remove compose containers
+boxcrane mcp                                      # MCP server (--sandbox-only | --read-only)
+```
+
+## 5. Return the work cleanly (`bx diff`)
+
+Run on the Mac from the original checkout (use `bx ws diff VM WS` for shared-VM workspaces):
+
+```sh
+patch=$$(mktemp)
+bx diff task-1 > "$$patch" && {
+  if test -s "$$patch"; then
+    git apply --stat "$$patch" && git apply --check "$$patch"
+  fi
+}
+```
+
+Inspect the patch before sharing or applying it — it includes commits, edits, deletions, binary changes, and new non-ignored files since import (including inherited fork changes). Check for generated files or secrets. Only run `git apply "$$patch"` when the user asks and host `git status` is safe; otherwise leave the Mac checkout untouched and report the workspace name, commands/tests run, real exit codes, patch path, and any conflicts. Preserve workspaces with pending work.
 """
 
 pub fn runtime_dir_default(home: str) -> str {
@@ -212,15 +329,22 @@ priv fn load_skill_source(bin_dir: str) -> str needs { std.sys.Fs } {
     DEFAULT_SKILL_MD.clone()
 }
 
-/// Installs the Boxcrane `SKILL.md` for Claude Code (`~/.claude/skills/boxcrane`)
-/// and Codex (`~/.agents/skills/boxcrane`). Refuses to clobber symlinks or
-/// modified files unless `force` is true (checking both targets before writing).
+/// Installs the Boxcrane `SKILL.md` for Claude Code (`~/.claude/skills/boxcrane`),
+/// Codex / universal Agent Skills (`~/.agents/skills/boxcrane`), and — when their
+/// config directories already exist — Cursor (`~/.cursor/skills/boxcrane`) and
+/// Gemini CLI (`~/.gemini/skills/boxcrane`). Refuses to clobber symlinks or
+/// modified files unless `force` is true (checking all targets before writing).
 pub fn install_agent_skills(home: str, bin_dir: str, force: bool) -> Vec<str> needs { std.sys.Fs } fails { Failure } {
     let content = load_skill_source(bin_dir)
     let targets: Vec<str> = [
         "$home/.claude/skills/boxcrane/SKILL.md",
         "$home/.agents/skills/boxcrane/SKILL.md",
     ]
+    for opt_root in ["$home/.cursor", "$home/.gemini"] {
+        if std.sys.Fs.exists(opt_root) ?? false {
+            targets.push("$opt_root/skills/boxcrane/SKILL.md")
+        }
+    }
     // Check both destinations before writing either (refuse symlinks or modified files).
     if !force {
         for dest in targets {
@@ -405,6 +529,11 @@ pub fn run_init(args: Vec<str>, bin_dir: str, home: str) -> u8 needs { std.sys.F
             "--no-images" => do_images = false,
             "--no-ssh" => do_ssh = false,
             "--no-skills" => do_skills = false,
+            "--skills-only" => {
+                do_images = false
+                do_ssh = false
+                do_skills = true
+            },
             "--force" => force = true,
             "--images-dir" => {
                 if i >= args.len() { fail invalid("--images-dir requires a path") }

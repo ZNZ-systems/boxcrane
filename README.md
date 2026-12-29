@@ -128,9 +128,25 @@ bx start dev --cpus 8 --memory 16384 --docker
 bx import dev . && bx run dev -- npm test
 ```
 
-### Claude Code & Codex skills
+### Agent skill (Claude Code, Codex, Cursor, Gemini CLI, OpenCode & MCP)
 
-`bx init` installs `/boxcrane` (Claude Code) and `$boxcrane` (Codex) automatically. Open a session in any Mac Git checkout:
+Boxcrane ships a full agent skill at [`skills/boxcrane/SKILL.md`](skills/boxcrane/SKILL.md) covering `boxcrane vm`, persistent `bx` workspaces, parallel `bx ws --isolated`, `boxcrane sandbox`, `BOXCRANE_VM=vz` untrusted-code isolation, `bx forward`, `bx diff` patch review, and `boxcrane mcp`.
+
+```sh
+# Automatic during setup (installs to ~/.claude/skills, ~/.agents/skills, plus ~/.cursor & ~/.gemini when present)
+bx init
+
+# Refresh just the agent skills anytime
+bx init --skills-only --force
+
+# Or install via the open Agent Skills CLI (Claude Code, Codex, Cursor, Gemini, OpenCode, Windsurf, Cline)
+npx skills add ZNZ-systems/boxcrane
+
+# Or print a standalone SKILL.md for any custom agent
+boxcrane guide --skill
+```
+
+Open a session in any Mac Git checkout:
 
 > `/boxcrane` Run this repo’s tests in a fresh Ubuntu workspace, fix the failure in Linux, and show me the patch. Leave my Mac checkout untouched.
 

@@ -27,3 +27,8 @@ mkdir -p "$project/.agents/skills"
 ln -s "$HOME/$codex" "$project/$codex"
 if "$install" --codex --project "$project"; then exit 1; fi
 if "$install" --project "$project/missing"; then exit 1; fi
+
+"$install" --cursor --project "$project"
+diff -r skills/boxcrane "$project/.cursor/skills/boxcrane"
+"$install" --gemini --project "$project"
+diff -r skills/boxcrane "$project/.gemini/skills/boxcrane"
