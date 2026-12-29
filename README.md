@@ -128,6 +128,22 @@ bx start dev --cpus 8 --memory 16384 --docker
 bx import dev . && bx run dev -- npm test
 ```
 
+### Examples: agent workspaces on AWS
+
+Two examples take the import, run and diff of `bx` to AWS, for when your Mac is full. They are not part of `bx`, and the machines are AWS's.
+
+- [An EC2 server for `bx --host`](examples/remote-ec2/README.md): an arm64 Linux server that stays on, for several agents.
+- [Lambda MicroVMs](examples/lambda-microvm/README.md): a VM for each task, paid by the second, also for `linux/amd64`.
+
+| Measured in `eu-central-1` | Lambda MicroVM | Boxcrane on an M6 |
+| --- | ---: | ---: |
+| Start to first command | 1.41 s | **86.9 ms** |
+| Command in a running VM | 19.6 ms, of which 19.0 ms network | **2.86 ms** |
+| Resume with processes intact | **0.25 s** | not supported |
+| `git clean + pnpm install` | 16.8 to 27.5 s | **6.83 s** |
+
+[Method, limits, prices and raw data](benchmarks/lambda-microvm/README.md)
+
 ### Agent skill (Claude Code, Codex, Cursor, Gemini CLI, OpenCode & MCP)
 
 Boxcrane ships a full agent skill at [`skills/boxcrane/SKILL.md`](skills/boxcrane/SKILL.md) covering `boxcrane vm`, persistent `bx` workspaces, parallel `bx ws --isolated`, `boxcrane sandbox`, `BOXCRANE_VM=vz` untrusted-code isolation, `bx forward`, `bx diff` patch review, and `boxcrane mcp`.

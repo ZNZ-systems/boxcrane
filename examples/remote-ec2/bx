@@ -1,0 +1,53 @@
+#!/bin/bash
+# The other end of `bx --host` on a Linux server, installed there as /usr/local/bin/bx. A workspace
+# is a Linux user with a home folder of its own, so workspaces cannot read or change each other.
+set -euo pipefail
+fail() { echo "bx: $*" >&2; exit 2; }
+cmd=${1:-}; [[ $# == 0 ]] || shift
+
+if [[ $cmd == list ]]; then
+  [[ $# == 0 ]] || fail "this server only knows: bx list"
+  getent passwd | sed -n 's/^bx-\([^:]*\):.*/\1/p'
+  exit
+fi
+
+name=${1:-}; [[ $# == 0 ]] || shift
+[[ $name =~ ^[a-z0-9][a-z0-9-]{0,27}$ ]] || fail "supply a workspace name of 1 to 28 lowercase letters, numbers or hyphens"
+user=bx-$name
+exists() { id "$user" >/dev/null 2>&1; }
+# In the folder $1 of the home folder, as the user of the workspace.
+inside() { sudo -H -u "$user" -- /bin/bash -c 'cd "$HOME/$0" && exec "$@"' "$@"; }
+
+[[ $cmd == start ]] || exists || fail "no workspace \"$name\". Create it with: bx start $name"
+case $cmd in
+  start)
+    for option; do [[ $option == --docker || $option == --no-docker ]] || fail "$option does not work on a server: its workspaces share all CPUs and memory"; done
+    exists || sudo useradd --create-home --shell /bin/bash "$user"
+    sudo chmod 700 "/home/$user"
+    case ${1:-} in
+      --docker) sudo usermod -aG docker "$user" ;;
+      --no-docker) if id -nG "$user" | grep -qw docker; then
+        # What runs already keeps the right to use Docker, for example a shell in tmux.
+        ! pgrep -u "$user" >/dev/null || fail "$name still runs programs that may use Docker. End them first with: bx stop $name"
+        sudo gpasswd -d "$user" docker >/dev/null
+      fi ;;
+    esac
+    echo "$name is ready" ;;
+  exec | run)
+    [[ ${1:-} == -- && $# -gt 1 ]] || fail "usage: bx $cmd NAME -- COMMAND"
+    shift
+    if [[ $cmd == run ]]; then inside project "$@"; else inside . "$@"; fi ;;
+  shell) inside . tmux new-session -A -s main ;;
+  diff)
+    # shellcheck disable=SC2016
+    inside project /bin/bash -euc 'stage=$(mktemp -d); trap "rm -rf -- \"$stage\"" EXIT; export GIT_INDEX_FILE=$stage/index
+      git read-tree HEAD; git add --all; git diff --cached --binary --no-ext-diff --no-textconv boxcrane-base' ;;
+  stop) sudo pkill -KILL -u "$user" || true ;;
+  rm)
+    [[ ${1:-} == --yes ]] || fail "use bx rm $name --yes to delete a workspace and its files"
+    sudo pkill -KILL -u "$user" || true
+    while pgrep -u "$user" >/dev/null; do sleep .1; done
+    sudo userdel --remove "$user" 2>/dev/null
+    echo "Removed $name" ;;
+  *) fail "\"$cmd\" does not work on a server. It knows start, list, import, run, exec, shell, diff, stop and rm" ;;
+esac
