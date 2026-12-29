@@ -872,24 +872,28 @@ class Linux(unittest.TestCase):
             port = reserved.getsockname()[1]
         p = self.start("--publish", f"{port}:8000", "--", "sh", "-c",
                        # No "yes | head" behind nc: there the "yes" runs on for ever and holds the connection.
-                       "yes 0123456789ab | head -c 1300000 >/tmp/m; echo 'read what; [ $what = echo ] && exec cat; "
-                       "while [ $what -gt 1300000 ]; do cat /tmp/m; what=$((what - 1300000)); done; head -c $what /tmp/m' >/tmp/s; "
+                       "yes 0123456789ab | head -c 26000000 >/tmp/m; echo 'read what; [ $what = echo ] && exec cat; "
+                       "while [ $what -gt 26000000 ]; do cat /tmp/m; what=$((what - 26000000)); done; head -c $what /tmp/m' >/tmp/s; "
                        "nc -lk -p 8000 -e /bin/sh /tmp/s & until grep -q ':1F40 ' /proc/net/tcp*; do sleep .02; done; echo ready; wait",
                        stdout=subprocess.PIPE)
         self.assertEqual(p.stdout.readline(), b"ready\n")
         return p, port
 
-    def download(self, port, size, half_way=lambda: None):
-        with socket.create_connection(("127.0.0.1", port), timeout=20) as s:
+    def download(self, port, size, half_way=lambda: None, held=False):
+        """With `held` the first half comes at 1 GB/s at most, as over a network."""
+        data = bytearray(size)
+        with socket.create_connection(("127.0.0.1", port), timeout=20) as s, memoryview(data) as into:
             s.sendall(b"%d\n" % size)
-            got = bytearray()
-            while len(got) < size:
-                got += s.recv(1 << 20) or self.fail(f"the stream ended after {len(got)} of {size} bytes")
-                if half_way and len(got) >= size // 2:
+            got, began = 0, time.monotonic()
+            while got < size:
+                got += s.recv_into(into[got:got + (1 << 20)]) or self.fail(f"the stream ended after {got} of {size} bytes")
+                if half_way and got >= size // 2:
                     half_way()
                     half_way = None
+                elif held and half_way:
+                    time.sleep(max(0, began + got / 1e9 - time.monotonic()))
             self.assertEqual(s.recv(1), b"", "more than asked for")
-        self.assertTrue(got == (b"0123456789ab\n" * (size // 13 + 1))[:size], "the data changed on the way")
+        self.assertTrue(data == (b"0123456789ab\n" * (size // 13 + 1))[:size], "the data changed on the way")
 
     @unittest.skipIf(int(platform.mac_ver()[0].split(".")[0]) < 27, "macOS 27 lets a program see the memory of its VM")
     def test_long_download_steps_ahead(self):
@@ -907,8 +911,9 @@ class Linux(unittest.TestCase):
         self.download(port, 200_000_000, lambda: seen.append(highest()))
         self.assertEqual(seen, [usual + 2])
         self.assertEqual(highest(), usual)
-        # Too short to be worth it, see SETTLED in host/slots.blood.
+        # Too short to be worth it, see SETTLED in host/slots.blood. And too slow, see FAST.
         self.download(port, 20_000_000, lambda: seen.append(highest()))
+        self.download(port, 200_000_000, lambda: seen.append(highest()), held=True)
         # An upload is slower for it, so it stays where it is, also if it comes back.
         with socket.create_connection(("127.0.0.1", port), timeout=20) as s:
             sender = threading.Thread(target=s.sendall, args=(b"echo\n" + bytes(100_000_000),))
@@ -918,7 +923,7 @@ class Linux(unittest.TestCase):
                 left -= len(s.recv(min(left, 1 << 20))) or self.fail("the stream ended")
             sender.join()
             seen.append(highest())
-        self.assertEqual(seen, [usual + 2, usual, usual])
+        self.assertEqual(seen, [usual + 2, usual, usual, usual])
 
     def test_ports_without_new_threads(self):
         """A long download gets a thread of its own. If macOS has none, it stays where it is, and short ones never need one."""
