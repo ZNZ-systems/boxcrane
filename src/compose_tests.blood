@@ -1,25 +1,42 @@
 namespace boxcrane
 
-priv fn parsed(text: str) -> Project needs { std.sys.Fs, Variables, Account } fails { Failure } {
-    let reading = Reading {}
-    let p = parse_project(text, "/work/shop", mut reading)?
-    p.warnings = reading.warnings.clone()
-    p
+/// Puts files into the disk of a test and reads the project in /work/shop.
+priv fn project_with(files: Vec<(str, str)>) -> Project needs { std.sys.Fs, Variables } fails { Failure, std.sys.IoError } {
+    for (path, text) in files {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.write_text(path, text)?
+    }
+    load_project("/work/shop/compose.yaml")?
 }
 
-priv fn first_service(p: Project) -> Service { p.services[0].clone() }
+priv fn paths_of(l: Luggage) -> Vec<str> { [r.path.clone() for r in l.roots] }
 
 test "every spelling of a service" {
     provide { Quiet } {
-        let short = first_service(parsed("services:\n  a:\n    image: x\n    ports: ['8080:80', '3000-3001:4000-4001', '127.0.0.1:53:53/udp']\n    volumes: ['./data:/d:ro', 'named:/n', '/anon/dir']\n    environment: [A=1, B]\n    command: sh -c \"echo 'hi there'\"\n    cpus: 1.2\n    mem_limit: 1gb\n")?)
-        assert short.ports == ["8080:80", "3000:4000", "3001:4001", "127.0.0.1:53:53/udp"]
-        assert short.volumes == ["/work/shop/data:/d:ro", "shop_named:/n", "shop_a_anon_dir:/anon/dir"]
-        assert short.environment == ["A=1", "B"] && short.command == ["sh", "-c", "echo 'hi there'"]
-        assert short.cpus == 2 && short.memory == "1G" && short.networks == ["default"]
-        let long = first_service(parsed("services:\n  a:\n    build: {context: ./app, dockerfile: D, args: {V: 1}, target: t}\n    ports: [{target: 80, published: 8080, host_ip: 0.0.0.0}]\n    volumes: [{type: bind, source: src, target: /s, read_only: true}, {type: tmpfs, target: /t}]\n    environment: {A: 1, B: null, C: ''}\n    network_mode: none\n")?)
-        assert long.build == "/work/shop/app" && long.build_args == ["V=1"] && long.no_network && long.networks.is_empty()
-        assert long.ports == ["0.0.0.0:8080:80"] && long.volumes == ["/work/shop/src:/s:ro"] && long.tmpfs == ["/t"]
-        assert long.environment == ["A=1", "B", "C="]
+        let p = project_with([("/work/shop/compose.yaml", "services:\n  a:\n    image: x\n    ports: ['8080:80', '127.0.0.1:53:53/udp']\n    volumes: ['./data:/d:ro', 'named:/n']\n    environment: [A=1, B]\n    command: sh -c \"echo 'hi there'\"\n  b:\n    build: {context: ./app}\n    ports: [{target: 80, published: 8080, host_ip: 0.0.0.0}, {target: 53, protocol: udp}]\n    volumes: [{type: bind, source: src, target: /s, read_only: true}]\n    environment: {A: 1, B: null, C: ''}\n    depends_on: {a: {condition: service_healthy}}\n")])?
+        assert p.name == "shop" && p.dir == "/work/shop"
+        let a = p.services[0].clone()
+        assert a.ports == ["8080:80", "127.0.0.1:53:53/udp"] && a.volumes == ["./data:/d:ro", "named:/n"]
+        assert a.environment == ["A=1", "B"] && a.command == ["sh", "-c", "echo 'hi there'"]
+        let b = p.services[1].clone()
+        assert b.build == "./app" && b.ports == ["0.0.0.0:8080:80", "53/udp"] && b.volumes == ["src:/s:ro"]
+        assert b.environment == ["A=1", "B", "C="] && b.depends_on == ["a"]
+        assert p.container_of(a) == "shop-a-1"
+    }
+}
+
+test "an override file adds to a project, and may be all that a service needs" {
+    provide { Quiet } {
+        let p = project_with([
+            ("/work/shop/compose.yaml", "name: one\nservices:\n  web: {ports: ['80:80'], environment: {A: 1}}\n"),
+            ("/work/shop/compose.override.yaml", "name: Two\nservices:\n  web: {image: nginx, ports: ['81:81']}\n  more: {image: x}\n"),
+        ])?
+        assert p.name == "two" && p.files == ["/work/shop/compose.yaml", "/work/shop/compose.override.yaml"]
+        assert p.services[0].image == "nginx" && p.services[0].ports == ["80:80", "81:81"] && p.services[0].environment == ["A=1"]
+        assert p.services[1].name == "more"
+        // As in Docker Compose, this one wins.
+        std.sys.write_text("/work/shop/.env", "COMPOSE_PROJECT_NAME=three\n")?
+        assert load_project("/work/shop/compose.yaml")?.name == "three"
     }
 }
 
@@ -41,8 +58,8 @@ test "variables" {
 
 test "aliases, merges and files that refer to themselves" {
     provide { Quiet } {
-        let p = parsed("x-base: &base {image: alpine, environment: {A: 1}}\nservices:\n  a: {<<: *base, user: me}\n  b: {<<: [{image: first}, *base]}\n")?
-        assert p.services[0].image == "alpine" && p.services[0].user == "me" && p.services[0].environment == ["A=1"]
+        let p = project_with([("/work/shop/compose.yaml", "x-base: &base {image: alpine, environment: {A: 1}}\nservices:\n  a: {<<: *base, network_mode: host}\n  b: {<<: [{image: first}, *base]}\n")])?
+        assert p.services[0].image == "alpine" && p.services[0].network_mode == "host" && p.services[0].environment == ["A=1"]
         assert p.services[1].image == "first"
         // Each level stands for ten of the one before: billions in the end.
         let bomb = "a0: &a0 [x, x]\n"
@@ -51,7 +68,7 @@ test "aliases, merges and files that refer to themselves" {
             for _ in 0..9 { bomb.push("*a${i - 1}, ") }
             bomb.push("*a${i - 1}]\n")
         }
-        assert (try parsed(bomb)) is .Err(f) && f.message.contains("too large")
+        assert (try read_yaml(bomb, mut Reading {})) is .Err(f) && f.message.contains("too large")
     }
 }
 
@@ -61,271 +78,297 @@ test ".env files" {
     assert e.len() == 4
 }
 
-test "PostgreSQL gets a folder that is empty" {
+test "a project brings along what it refers to, and nothing else" {
     provide { Quiet } {
-        assert first_service(parsed("services: {db: {image: 'postgres:17', volumes: ['v:/var/lib/postgresql/data']}}")?).environment == ["PGDATA=/var/lib/postgresql/data/pgdata"]
-        assert first_service(parsed("services: {db: {image: 'postgres:17', volumes: ['./v:/var/lib/postgresql/data']}}")?).environment.is_empty()
-        assert first_service(parsed("services: {db: {image: 'postgres:17', environment: {PGDATA: /x}, volumes: ['v:/var/lib/postgresql/data']}}")?).environment == ["PGDATA=/x"]
+        let p = project_with([
+            ("/work/shop/compose.yaml", "include: [more/extra.yaml, {path: gone.yaml}]\nservices:\n  web:\n    build: {context: web, dockerfile: ../web.Dockerfile, additional_contexts: {lib: ./lib, base: 'docker-image://alpine'}}\n    env_file: [web.env, {path: missing.env, required: false}]\n    volumes: ['./conf:/c', 'data:/d', '/var/run/docker.sock:/s', '/etc/hosts:/h:ro', '~/.aws:/a', './not-there:/n']\n    extends: {file: base/base.yaml, service: b}\n  hub: {build: 'https://github.com/a/b.git'}\nsecrets: {pw: {file: ./pw.txt}, other: {environment: PW}}\nvolumes: {data: {driver_opts: {type: none, o: bind, device: ./disk}}}\n"),
+            ("/work/shop/more/extra.yaml", "services: {x: {image: x, volumes: ['./here:/x']}}\n"),
+            ("/work/shop/more/here/f", ""), ("/work/shop/base/base.yaml", "services: {b: {image: b, env_file: b.env}}\n"), ("/work/shop/base/b.env", "B=$$DEEP\n"),
+            ("/work/shop/web/main.c", ""), ("/work/shop/web/.dockerignore", "# c\nnode_modules/\n**/.git\n*.log\n/dist\na/b\n"), ("/work/shop/web.Dockerfile", ""), ("/work/shop/lib/l", ""),
+            ("/work/shop/web.env", "X=1\n"), ("/work/shop/conf/c", ""), ("/work/shop/pw.txt", ""), ("/work/shop/disk/d", ""), ("/work/shop/unused/big", ""),
+            ("/Users/me/.aws/config", ""), ("/etc/hosts", ""), ("/var/run/docker.sock", ""),
+        ])?
+        let l = luggage_of(p)?
+        let found = paths_of(l)
+        for path in ["compose.yaml", "more/extra.yaml", "more/here", "base/base.yaml", "base/b.env", "web", "web.Dockerfile", "web/.dockerignore", "lib", "web.env", "conf", "pw.txt", "disk"] { assert found.contains("/work/shop/$path") }
+        assert found.contains("/Users/me/.aws") && l.foreign == ["/etc/hosts"]
+        assert !found.any({ path => path.contains("unused") || path.contains("not-there") || path.contains("missing") || path.contains("gone") || path.contains("alpine") || path.contains("docker.sock") })
+        let .Some(web) = l.roots.find_index({ r => r.path == "/work/shop/web" }) else { assert false; return }
+        assert l.roots[web].skip == ["node_modules", "dist"] && l.roots[web].skip_anywhere == [".git"]
+        // Next to a project outside of any home folder.
+        let other = project_with([("/work/shop/compose.yaml", "services: {a: {image: x, env_file: ../e.env, volumes: ['../side:/s', '/work/side:/t', '/work/shop/conf:/c']}}\n"), ("/work/e.env", ""), ("/work/side/f", "")])?
+        let more = luggage_of(other)?
+        for path in ["/work/e.env", "/work/side", "/work/shop/conf"] { assert paths_of(more).contains(path) }
+        assert more.foreign == ["/work/side"]
+        // One exception, and the rules are Docker's alone.
+        std.sys.write_text("/work/shop/web/.dockerignore", "node_modules\n!node_modules/mine\n")?
+        assert luggage_of(p)?.roots.all({ r => r.skip.is_empty() })
     }
 }
 
-const SHOP: str = "services:\n  web: {image: nginx, depends_on: {db: {condition: service_healthy}}, ports: ['8080:80']}\n  db: {image: pg, healthcheck: {test: ready, interval: 10ms, timeout: 1s, retries: 1}}\n  tool: {image: t, profiles: [debug]}\n"
-
-test "dependencies come first, and profiles only when named" {
+test "a whole home folder stays on the Mac" {
     provide { Quiet } {
-        let p = parsed(SHOP)?
-        assert [s.name.clone() for s in p.ordered()] == ["db", "web", "tool"]
-        assert [s.name.clone() for s in p.select([])] == ["db", "web"]
-        assert [s.name.clone() for s in p.select(["web"])] == ["db", "web"]
-        assert [s.name.clone() for s in p.select(["tool"])] == ["tool"]
-        let circle = parsed("services: {a: {image: x, depends_on: [b]}, b: {image: x, depends_on: [a]}}")?
-        assert circle.ordered().len() == 2
-    }
-}
-
-test "up starts in order, and again only what changed; down leaves nothing" {
-    let w = world(World {})
-    defer Shared.release_mutex(move w)
-    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Fake(w.share()) } {
-        let plan = Plan { project: parsed(SHOP)?, hosts: "/hosts" }
-        assert up(plan, [])? == [("db", "started"), ("web", "started")]
-        assert std.sys.Fs.read_text("/hosts/shop/web")?.starts_with("127.0.0.1 localhost\n")
-        let before_noop_lists = w.with_mutex { mut x => x.called("list") }
-        let before_noop_nets = w.with_mutex { mut x => x.called("network create") }
-        assert up(plan, [])? == [("db", "already running"), ("web", "already running")]
-        // No-op up fetches container state once and creates no networks.
-        w.with_mutex { mut x =>
-            assert x.called("list") - before_noop_lists == 1
-            assert x.called("network create") == before_noop_nets
+        std.sys.Fs.make_dir_all("/Users/me/x")?
+        for folder in ["~", "/Users/me", "/Users"] {
+            let p = project_with([("/work/shop/compose.yaml", "services: {a: {image: x, volumes: ['$folder:/m']}}\n")])?
+            assert (try luggage_of(p)) is .Err(f) && f.code == "invalid" && f.message.contains("your whole home folder is in it")
         }
-        plan.project = parsed(SHOP.replace("8080", "9090"))?
-        assert up(plan, [])? == [("db", "already running"), ("web", "recreated")]
-        assert down(plan, [], false)? == [("web", "removed"), ("db", "removed")]
-        assert !std.sys.Fs.exists("/hosts/shop")?
-        let _ = up(plan, [])?
-        assert recreate(plan, ["web"])? == [("db", "already running"), ("web", "started")]
-        let _ = down(plan, [], false)?
-    }
-    w.with_mutex { mut x =>
-        assert x.containers.is_empty()
-        assert x.called("volume") == 0
-        // The check runs before web starts (cold start + recreate), skipped on no-op up.
-        assert x.called("exec shop-db /bin/sh -c ready") == 4
+        // Monitoring tools mount the root. That is the one of Linux.
+        assert luggage_of(project_with([("/work/shop/compose.yaml", "services: {a: {image: x, volumes: ['/:/host:ro']}}\n")])?)?.foreign.is_empty()
     }
 }
 
-test "a service without a network is refused before anything changes" {
-    let w = world(World {})
-    defer Shared.release_mutex(move w)
-    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Fake(w.share()) } {
-        let plan = Plan { project: parsed(SHOP)? }
-        let _ = up(plan, [])?
-        // The one that others depend on, so that naming only `web` has to find it.
-        plan.project = parsed(SHOP.replace("db: {image: pg,", "db: {image: pg, network_mode: none,"))?
-        let groups: Vec<Vec<str>> = [[], ["web"]]
-        for names in groups {
-            assert (try up(plan, names)) is .Err(f) && f.code == "invalid" && f.message.starts_with("db: ")
-            assert (try recreate(plan, names)) is .Err(f) && f.code == "invalid" && f.message.starts_with("db: ")
+test "only variables that the files name go to the workspace" {
+    let known: Map<str, str> = Map.new()
+    for (name, value) in [("TAG", "1"), ("SECRET", "s"), ("PATH", "/bin"), ("HOME", "/Users/me"), ("DOCKER_HOST", "unix:///x"), ("COMPOSE_PROFILES", "debug"), ("BARE", "it's"), ("TAGS", "no")] { known.insert(name.clone(), value.clone()) }
+    provide { Variables.Of(move known) } {
+        let found = variables_for(["image: x:$${TAG:-1} $$PATH $$HOME $$DOCKER_HOST", "environment:\n  - BARE\n  - TAG\n"])
+        assert found == [("COMPOSE_PROFILES", "debug"), ("TAG", "1"), ("BARE", "it's")]
+        assert env_text(found) == "export COMPOSE_PROFILES='debug'\nexport TAG='1'\nexport BARE='it'\\''s'\n"
+    }
+}
+
+test "the copy sends what changed on the Mac and spares what containers wrote" {
+    provide { Quiet } {
+        for (path, text) in [("/p/a", "1"), ("/p/sub/b", "22"), ("/p/node_modules/x", "no"), ("/p/sub/.git/y", "no"), ("/p/.DS_Store", "no")] {
+            std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+            std.sys.write_text(path, text)?
         }
-        w.with_mutex { mut x => assert x.containers.len() == 2 && x.called("stop") + x.called("delete") == 0 }
-        assert down(plan, [], false)? == [("web", "removed"), ("db", "removed")]
+        let root = Root { path: "/p", skip: ["node_modules"], skip_anywhere: [".git"] }
+        let first = survey([root.clone(), Root { path: "/p/a" }, Root { path: "/gone" }])?
+        assert [e.path.clone() for e in first] == ["/p/a", "/p", "/p/sub", "/p/sub/b"]
+        let (moves, send) = moves_between(Map.new(), first)
+        assert moves.folders == ["/p", "/p/sub"] && moves.gone.is_empty() && moves.count == 2 && [e.path.clone() for e in send] == ["/p/a", "/p/sub/b"]
+        let kept = read_list(moves.list)
+        assert kept.len() == 4 && kept.lookup("/p") == .Some("d")
+        // The same again: nothing moves, whatever the workspace holds by now.
+        let (again, none) = moves_between(kept, survey([root.clone()])?)
+        assert none.is_empty() && again.folders.is_empty() && again.gone.is_empty()
+        // A build that leaves something out does not take it from a mount of the same folder.
+        assert survey([root, Root { path: "/p" }])?.any({ e => e.path == "/p/node_modules/x" })
+
+        let (after, new) = moves_between(kept, [Entry { path: "/p", mark: "d" }, Entry { path: "/p/a", mark: "f 9 9 420" }, Entry { path: "/p/sub", mark: "l 1 1 511" }])
+        assert [e.path.clone() for e in new] == ["/p/a", "/p/sub"]
+        // What is inside goes before the folder, and the folder makes room for the link.
+        assert after.gone == ["/p/sub/b", "/p/sub"]
     }
 }
 
-test "somebody else's container is left alone" {
-    let w = world(World { containers: [FakeContainer { name: "shop-db" }] })
-    defer Shared.release_mutex(move w)
-    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Fake(w.share()) } {
-        let plan = Plan { project: parsed(SHOP)? }
+test "the Mac is host.docker.internal" {
+    let service = Service { name: "a" }
+    let p = Project { name: "shop", services: [
+        service, Service { name: "b", extra_hosts: ["db:1.2.3.4", "host.docker.internal:host-gateway"] }, Service { name: "c", extra_hosts: ["host.docker.internal=9.9.9.9"] },
+        Service { name: "d", network_mode: "service:a" }, Service { name: "e", extra_hosts: ["mac=host-gateway"] },
+    ] }
+    assert mac_yaml(p, gateway_of("default via 192.168.64.1 dev eth0 \n")) == "services:\n  \"a\": {extra_hosts: [\"host.docker.internal:192.168.64.1\"]}\n  \"b\": {extra_hosts: !override [\"db:1.2.3.4\",\"host.docker.internal:192.168.64.1\"]}\n  \"e\": {extra_hosts: !override [\"mac=192.168.64.1\",\"host.docker.internal:192.168.64.1\"]}\n"
+    assert mac_yaml(p, gateway_of("")) == "services: {}\n"
+}
+
+test "a workspace has a name that boxcrane takes" {
+    assert workspace_of("shop") == "compose-shop" && workspace_of("my_shop") == "compose-my-shop"
+    let long = workspace_of("a-very-long-project-name-that-goes-on-for-evermore-x")
+    assert long.len() <= 48 && valid_vm_name(long)
+}
+
+const API_ANSWER: str = "[{\"Id\":\"2b\",\"Names\":[\"/shop-web-1\"],\"Image\":\"nginx\",\"Command\":\"nginx\",\"Created\":1798559477,\"Ports\":[{\"IP\":\"0.0.0.0\",\"PrivatePort\":80,\"PublicPort\":8080,\"Type\":\"tcp\"},{\"IP\":\"::\",\"PrivatePort\":80,\"PublicPort\":8080,\"Type\":\"tcp\"},{\"PrivatePort\":443,\"Type\":\"tcp\"}],\"Labels\":{\"com.docker.compose.project\":\"shop\",\"com.docker.compose.service\":\"web\"},\"State\":\"running\",\"Status\":\"Up 1 second\",\"NetworkSettings\":{\"Networks\":{\"shop_default\":{\"IPAMConfig\":null,\"Gateway\":\"172.18.0.1\",\"IPAddress\":\"172.18.0.3\"}}},\"Mounts\":[{\"Type\":\"volume\",\"Name\":\"shop_data\",\"Source\":\"/v\",\"Destination\":\"/d\"}]},{\"Id\":\"1a\",\"Names\":[\"/shop-mig-1\"],\"Image\":\"x\",\"Created\":1798559400,\"Ports\":[],\"Labels\":{\"com.docker.compose.project\":\"shop\",\"com.docker.compose.service\":\"mig\"},\"State\":\"exited\",\"Status\":\"Exited (3) 2 seconds ago\",\"NetworkSettings\":{\"Networks\":{}},\"Mounts\":[]},{\"Id\":\"0\",\"Names\":[\"/mine\"],\"Labels\":{},\"State\":\"running\"}]"
+
+test "Docker's answer becomes containers like any other" {
+    let found = read_containers(API_ANSWER, "compose-shop", "shop")
+    assert [c.raw.id.clone() for c in found] == ["shop-mig-1", "shop-web-1"]
+    let web = found[1].raw.clone()
+    assert web.running() && web.configuration.id == "2b" && web.address() == "127.0.0.1" && web.volumes() == ["shop_data"]
+    assert web.configuration.published_ports.len() == 1 && web.summary().ports[0].url == "http://localhost:8080"
+    assert found[0].raw.state() == "stopped" && found[0].raw.status.exit_code == .Some(3)
+    assert read_containers("curl: (7) no", "compose-shop", "shop").is_empty()
+
+    let line = "{\"id\":\"2b\",\"name\":\"/shop-web-1\",\"cpu_stats\":{\"cpu_usage\":{\"total_usage\":12800000}},\"memory_stats\":{\"usage\":700,\"stats\":{\"inactive_file\":200}},\"networks\":{\"eth0\":{\"rx_bytes\":5,\"tx_bytes\":6},\"eth1\":{\"rx_bytes\":1,\"tx_bytes\":1}},\"pids_stats\":{\"current\":2},\"blkio_stats\":{\"io_service_bytes_recursive\":null}}"
+    let .Some(load) = read_stats(line, "shop-web-1") else { assert false; return }
+    assert load.cpu_usage_usec == 12800 && load.memory_usage_bytes == 500 && load.network_rx_bytes == 6 && load.network_tx_bytes == 7 && load.num_processes == 2
+}
+
+test "commands for a container of a service go to Docker" {
+    assert docker_words(["stop", "web"], "shop-web-1") == ["docker", "stop", "shop-web-1"]
+    assert docker_words(["delete", "--force", "a", "b"], "a") == ["docker", "rm", "--force", "a"]
+    let logs = docker_words(["logs", "--follow", "-n", "50", "a"], "a")
+    assert logs[2].contains("--follow --tail") && logs.slice(4, 6) == ["50", "a"]
+    assert docker_words(["logs", "-n", "50", "--boot", "a"], "a") == ["true"]
+}
+
+/// A Mac with one workspace in it, as far as `up` and `down` can tell.
+priv struct Yonder {
+    calls: Vec<str> = []
+    note: str = ""
+    exists: bool = false
+    running: bool = false
+    /// The containers after the next `up`, each as service, state, id and port.
+    next: Vec<(str, str, str, i64)> = []
+    now: Vec<(str, str, str, i64)> = []
+    code: i64 = 0
+    says: str = ""
+    forwards: Vec<str> = []
+    taken: Vec<str> = []
+    list: str = ""
+}
+
+priv fn Yonder.listing(y: Yonder) -> str {
+    let out: Vec<RawContainer> = []
+    if y.exists {
+        let labels: Map<str, str> = Map.new()
+        if (try std.json.decode<ComposeNote>(y.note)) is .Ok(note) {
+            labels.insert(LABEL_PROJECT.clone(), note.project.clone())
+            labels.insert(LABEL_PORTS.clone(), std.text.join(["$p" for p in note.ports], ","))
+        }
+        out.push(RawContainer { id: "compose-shop", configuration: RawConfiguration { labels }, status: RawStatus { state: if y.running { "running" } else { "stopped" } } })
+    }
+    if y.running {
+        for (service, state, id, port) in y.now {
+            let labels: Map<str, str> = Map.new()
+            labels.insert(LABEL_PROJECT.clone(), "shop")
+            labels.insert(LABEL_SERVICE.clone(), service.clone())
+            out.push(RawContainer {
+                id: "shop-$service-1",
+                configuration: RawConfiguration { id: id.clone(), labels, published_ports: if port == 0 { [] } else { [RawPort { container_port: 80, host_port: port, proto: "tcp" }] } },
+                status: RawStatus { state: if state == "running" { "running" } else { "stopped" }, exit_code: if state == "running" { .None } else { (try std.num.parse_i64(state)).ok() } },
+            })
+        }
+    }
+    std.json.encode(out)
+}
+
+priv fn Yonder.answer(mut y: Yonder, call: Call) -> Ran {
+    let line = std.text.join(call.args, " ")
+    // Scripts are long, and what they do needs a real workspace.
+    y.calls.push(if call.args.len() > 4 && call.args[4] == "sh" { "sh ${std.text.join(call.args.slice(std.num.min(call.args.len(), 8), call.args.len()), " ")}" } else if line.contains("python3") { call.args[1].clone() } else { line.clone() })
+    if call.args[0] == "list" { return Ran { code: 0, out: y.listing() } }
+    match call.args[1] {
+        "note" => y.note = call.args[3].clone(),
+        "start" => {
+            y.exists = true
+            y.running = true
+        },
+        "stop" => y.running = false,
+        "forward" => {
+            if call.args[3] == "--list" { return Ran { code: 0, out: std.text.join(["127.0.0.1:$f -> $f\n" for f in y.forwards], "") } }
+            if call.args[3] == "--stop" { y.forwards = y.forwards.filter { f => f != call.args[4] } } else {
+                let port = call.args[3].split(":")[0].clone()
+                if y.taken.contains(port) { return Ran { code: 1, err: "Error: cannot listen on 127.0.0.1:$port, is it in use?" } }
+                y.forwards.push(port)
+            }
+        },
+        "exec" => if line.contains("ip -4 route") { return Ran { code: 0, out: "default via 192.168.64.1 dev eth0\n${y.list}" } }
+            else if line.contains("docker rm") { y.now = y.now.filter { c => !line.ends_with(" ${c.2}") } },
+        _ => {},
+    }
+    if call.input is .Text(text) && (try std.json.decode<Moves>(text)) is .Ok(moves) { y.list = moves.list.clone() }
+    Ran { code: 0 }
+}
+
+priv layer Cli.Yonder(move y: Shared<Mutex<Yonder>>): Cli {
+    fn start(call: Call, halted: () -> bool) -> Ran { y.with_mutex { mut w => w.answer(call) } }
+    fn stream(args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64 {
+        let (code, said) = y.with_mutex { mut w =>
+            w.calls.push("compose ${std.text.join(args.slice(std.num.min(args.len(), 8), args.len()), " ")}")
+            if w.code == 0 { w.now = if args.contains("down") { [] } else { w.next.clone() } }
+            (w.code, w.says.clone())
+        }
+        lines(said.lines())
+        code
+    }
+}
+
+const SHOP: str = "services:\n  web: {image: nginx, depends_on: [db], ports: ['8080:80'], volumes: ['./conf:/c']}\n  db: {image: pg}\n"
+
+priv fn shop() -> Plan needs { std.sys.Fs, Variables } fails { Failure, std.sys.IoError } {
+    Plan { project: project_with([("/work/shop/compose.yaml", SHOP), ("/work/shop/conf/x", "1")])? }
+}
+
+priv fn results(o: Outcome) -> Vec<(str, str)> { [(d.service.clone(), d.result.clone()) for d in o.services] }
+
+test "up makes a workspace, copies once and opens the ports; down closes it all" {
+    let y = Shared.new_mutex<Yonder>(Yonder { next: [("db", "running", "1", 0), ("web", "running", "2", 8080)] })
+    defer Shared.release_mutex(move y)
+    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Yonder(y.share()) } {
+        let plan = shop()?
+        assert results(up(plan, [])?) == [("db", "started"), ("web", "started")]
+        y.with_mutex { mut w =>
+            // The note comes before the workspace, or a failed start would leave a stranger.
+            let note = w.calls.find_index({ c => c.starts_with("machine note") }) ?? 99
+            assert note < (w.calls.find_index({ c => c == "machine start compose-shop --docker" }) ?? 0)
+            assert w.calls.contains("unpack") && w.forwards == ["8080"] && w.note.contains("8080")
+            assert w.calls.any({ c => c.starts_with("compose ") && c.contains("--project-name shop --project-directory /work/shop --file /work/shop/compose.yaml --file /home/agent/.boxcrane/compose/shop/mac.yaml up --detach") })
+            w.calls.clear()
+        }
+        // Again: nothing to copy, start or open.
+        assert results(up(plan, [])?) == [("db", "already running"), ("web", "already running")]
+        y.with_mutex { mut w => assert !w.calls.contains("unpack") && !w.calls.any({ c => c.starts_with("machine start") || c.contains("--detach") && c.starts_with("machine") }) }
+        // Another port and container for web, and db has crashed.
+        y.with_mutex { mut w => w.next = [("db", "7", "1", 0), ("web", "running", "3", 9090)] }
+        let third = up(plan, [])?
+        assert results(third) == [("db", "exited with code 7"), ("web", "recreated")] && third.notes.len() == 1 && third.notes[0].contains("boxcrane logs shop-db-1")
+        y.with_mutex { mut w => assert w.forwards == ["9090"] }
+
+        assert results(down(plan, ["web", "nope"], false)?) == [("nope", "not there"), ("web", "removed")]
+        y.with_mutex { mut w => assert w.forwards.is_empty() && w.running }
+        assert results(down(plan, [], true)?) == [("db", "removed")]
+        y.with_mutex { mut w =>
+            assert !w.running && w.exists && w.calls.any({ c => c.ends_with("--project-name shop down --volumes") })
+        }
+    }
+}
+
+test "a workspace that only has the name of the project's is left alone" {
+    let y = Shared.new_mutex<Yonder>(Yonder { exists: true, running: true })
+    defer Shared.release_mutex(move y)
+    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Yonder(y.share()) } {
+        let plan = shop()?
         assert (try up(plan, [])) is .Err(f) && f.message.contains("this project did not create")
-        assert down(plan, [], false)?.is_empty()
+        assert (try down(plan, [], true)).is_err()
     }
-    w.with_mutex { mut x => assert x.called("stop") == 0 && x.containers.len() == 1 }
+    y.with_mutex { mut w => assert w.running && w.calls.all({ c => c.starts_with("list") }) }
 }
 
-test "a failed migration stops the rest" {
-    let w = world(World { slow_run: true })
-    defer Shared.release_mutex(move w)
-    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Fake(w.share()) } {
-        let p = parsed("services:\n  m: {image: x}\n  w: {image: x, depends_on: {m: {condition: service_completed_successfully}}}\n")?
-        assert (try up(Plan { project: p }, [])) is .Err(f) && f.message.contains("other services need it to succeed")
+test "down without a workspace does nothing" {
+    let y = Shared.new_mutex<Yonder>(Yonder {})
+    defer Shared.release_mutex(move y)
+    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Yonder(y.share()) } {
+        assert down(shop()?, [], false)?.services.is_empty()
+        assert results(down(shop()?, ["web"], false)?) == [("web", "not there")]
     }
-    w.with_mutex { mut x => assert x.called("run") == 1 }
+    y.with_mutex { mut w => assert !w.exists }
 }
 
-test "await_healthy fails fast on a stopped dependency and caches fan-in healthchecks" {
-    let fanin = "services:\n  db: {image: pg, healthcheck: {test: ['CMD', 'pg_isready'], interval: 100ms, timeout: 1s, retries: 2}}\n  w1: {image: app, depends_on: {db: {condition: service_healthy}}}\n  w2: {image: app, depends_on: {db: {condition: service_healthy}}}\n  w3: {image: app, depends_on: {db: {condition: service_healthy}}}\n"
+test "up says what went wrong, and which ports the Mac cannot open" {
+    let y = Shared.new_mutex<Yonder>(Yonder { code: 1, says: "Container x  Starting\nError response from daemon: no space left\n" })
+    defer Shared.release_mutex(move y)
+    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Yonder(y.share()) } {
+        let plan = shop()?
+        assert (try up(plan, [])) is .Err(f) && f.message == "no space left" && f.output.is_empty()
+        plan.quiet = true
+        assert (try up(plan, [])) is .Err(f) && f.output.len() == 2
+        y.with_mutex { mut w => w.says = "no such service: nope" }
+        assert (try up(plan, ["nope"])) is .Err(f) && f.code == "not_found"
 
-    // 1. Dead/stopped dependency fails fast after 1 exec instead of spinning until deadline.
-    let dead_w = world(World { exec: Ran { code: 1, err: "Error: container shop-db is not running" } })
-    defer Shared.release_mutex(move dead_w)
-    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Fake(dead_w.share()) } {
-        let p2 = parsed("services:\n  db: {image: pg, healthcheck: {test: ['CMD', 'pg_isready'], interval: 100ms, timeout: 1s, retries: 2}}\n  w1: {image: app, depends_on: {db: {condition: service_healthy}}}\n")?
-        let idx: Map<str, u64> = Map.new()
-        idx.insert("db", 0)
-        assert (try await_healthy(p2, idx, "db")) is .Err(f) && f.message == "db stopped before becoming healthy"
-    }
-    dead_w.with_mutex { mut x => assert x.called("exec shop-db") == 1 }
-
-    // 2. If container IS still running and probe prints "not found", do NOT false-positive as stopped.
-    let alive_w = world(World {
-        containers: [FakeContainer { name: "shop-db", state: "running" }],
-        exec: Ran { code: 127, err: "pg_isready: not found" },
-    })
-    defer Shared.release_mutex(move alive_w)
-    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Fake(alive_w.share()) } {
-        let p = parsed("services:\n  db: {image: pg, healthcheck: {test: ['CMD', 'pg_isready'], interval: 1s, timeout: 1s, retries: 1}}\n")?
-        let idx: Map<str, u64> = Map.new()
-        idx.insert("db", 0)
-        assert (try await_healthy(p, idx, "db")) is .Err(f) && f.message.contains("did not become healthy")
-    }
-    alive_w.with_mutex { mut x => assert x.called("exec shop-db") > 1 }
-
-    // 3. Fan-in: 3 dependents wait on db; exec runs ONCE on cold up and ZERO times on noop up.
-    let fan_w = world(World {})
-    defer Shared.release_mutex(move fan_w)
-    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Fake(fan_w.share()) } {
-        let plan = Plan { project: parsed(fanin)?, hosts: "/hosts" }
-        assert up(plan, [])? == [("db", "started"), ("w1", "started"), ("w2", "started"), ("w3", "started")]
-        fan_w.with_mutex { mut x => assert x.called("exec shop-db") == 1 }
-        assert up(plan, [])? == [("db", "already running"), ("w1", "already running"), ("w2", "already running"), ("w3", "already running")]
-        fan_w.with_mutex { mut x => assert x.called("exec shop-db") == 1 }
-    }
-}
-
-test "hosts_text matches single-net, multi-net, extra_hosts, and stopped containers" {
-    let p = Project {
-        name: "shop",
-        networks: [
-            Network { key: "front", name: "shop_front" },
-            Network { key: "back", name: "shop_back" },
-        ],
-        services: [
-            Service { name: "web", image: "nginx", networks: ["front"], extra_hosts: ["gw:host-gateway", "ext:1.2.3.4"] },
-            Service { name: "api", image: "app", container_name: "custom-api", networks: ["front", "back"] },
-            Service { name: "db", image: "pg", networks: ["back"] },
-            Service { name: "dead", image: "x", networks: ["front"] },
-        ],
-    }
-    let running: Vec<RawContainer> = [
-        RawContainer {
-            id: "shop-web",
-            status: RawStatus { state: "running", networks: [RawAddress { network: "shop_front", gateway: "10.0.1.1", ipv4: "10.0.1.2/24" }] },
-        },
-        RawContainer {
-            id: "custom-api",
-            status: RawStatus {
-                state: "running",
-                networks: [
-                    RawAddress { network: "shop_front", gateway: "10.0.1.1", ipv4: "10.0.1.3/24" },
-                    RawAddress { network: "shop_back", gateway: "10.0.2.1", ipv4: "10.0.2.3/24" },
-                ],
-            },
-        },
-        RawContainer {
-            id: "shop-db",
-            status: RawStatus { state: "running", networks: [RawAddress { network: "shop_back", gateway: "10.0.2.1", ipv4: "10.0.2.4/24" }] },
-        },
-        RawContainer {
-            id: "shop-dead",
-            status: RawStatus { state: "stopped", networks: [RawAddress { network: "shop_front", gateway: "10.0.1.1", ipv4: "10.0.1.9/24" }] },
-        },
-    ]
-    let web_hosts = p.hosts_text(p.services[0], running)
-    assert web_hosts == "127.0.0.1 localhost\n::1 localhost ip6-localhost\n10.0.1.2 web shop-web\n10.0.1.3 api custom-api\n10.0.1.1 gw\n1.2.3.4 ext\n10.0.1.1 host.docker.internal host.container.internal\n"
-    let api_hosts = p.hosts_text(p.services[1], running)
-    assert api_hosts == "127.0.0.1 localhost\n::1 localhost ip6-localhost\n10.0.1.2 web shop-web\n10.0.1.3 api custom-api\n10.0.2.4 db shop-db\n10.0.1.1 host.docker.internal host.container.internal\n"
-    let db_hosts = p.hosts_text(p.services[2], running)
-    assert db_hosts == "127.0.0.1 localhost\n::1 localhost ip6-localhost\n10.0.2.3 api custom-api\n10.0.2.4 db shop-db\n10.0.2.1 host.docker.internal host.container.internal\n"
-}
-
-test "down skips stop for already-stopped containers and orders reverse DAG waves" {
-    let w = world(World {})
-    defer Shared.release_mutex(move w)
-    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Fake(w.share()) } {
-        let yml = "networks:\n  n1: {}\n  n2: {}\n  ext: {external: true}\nvolumes:\n  v1: {}\n  v2: {}\n  ev: {external: true}\nservices:\n  a: {image: x, networks: [n1], volumes: ['v1:/a']}\n  b: {image: x, networks: [n1], depends_on: [a]}\n  c: {image: x, networks: [n2], volumes: ['v2:/c'], depends_on: [b]}\n"
-        let plan = Plan { project: parsed(yml)? }
-        assert up(plan, [])? == [("a", "started"), ("b", "started"), ("c", "started")]
-        // Mark all containers stopped, then verify down skips `stop` completely and removes c -> b -> a.
-        w.with_mutex { mut x =>
-            for i in 0..x.containers.len() { x.containers[i].state = "stopped" }
-            x.calls.clear()
+        y.with_mutex { mut w =>
+            w.code = 0
+            w.taken = ["8080"]
+            w.next = [("web", "running", "2", 8080), ("api", "running", "3", 8081)]
         }
-        assert down(plan, [], true)? == [("c", "removed"), ("b", "removed"), ("a", "removed")]
-    }
-    w.with_mutex { mut x =>
-        assert x.containers.is_empty()
-        assert x.called("stop") == 0
-        assert x.called("delete --force") == 3
-        assert x.called("network delete shop_n1") == 1
-        assert x.called("network delete shop_n2") == 1
-        assert x.called("network delete ext") == 0
-        assert x.called("volume delete shop_v1") == 1
-        assert x.called("volume delete shop_v2") == 1
-        assert x.called("volume delete ev") == 0
+        assert (try up(plan, [])) is .Err(f) && f.message.contains("web: cannot listen on 127.0.0.1:8080") && !f.message.contains("api")
+        y.with_mutex { mut w => assert w.forwards == ["8081"] && w.note.contains("[8081]") }
+        y.with_mutex { mut w => w.next = [("web", "running", "2", 80)] }
+        let low = up(plan, [])?
+        assert low.notes.len() == 1 && low.notes[0].contains("macOS reserves ports below 1024") && low.notes[0].contains("8080:80")
     }
 }
 
-test "shared env_file fingerprint matches cached fingerprint and detects changes" {
-    let w = world(World {})
-    defer Shared.release_mutex(move w)
-    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Fake(w.share()) } {
-        std.sys.Fs.make_dir_all("/work/shop")?
-        std.sys.Fs.write("/work/shop/shared.env", b"A=1\nB=2\n".to_vec())?
-        let yml = "services:\n  s1: {image: alpine, env_file: [./shared.env]}\n  s2: {image: alpine, env_file: [./shared.env]}\n"
-        let p = parsed(yml)?
-        let cache: Map<str, (u64, [u8; 32])> = Map.new()
-        let net_names: Map<str, str> = Map.new()
-        for n in p.networks { net_names.insert(n.key.clone(), n.name.clone()) }
-        for s in p.services {
-            let opts = p.options_with_nets(s, net_names)
-            let fp1 = p.fingerprint(s)
-            let fp2 = p.fingerprint_with(s, opts, mut cache)
-            assert fp1 == fp2
-        }
-        assert cache.len() == 1
-        let plan = Plan { project: p }
-        let r1 = up(plan, [])?
-        assert r1 == [("s1", "started"), ("s2", "started")]
-        let r2 = up(plan, [])?
-        assert r2 == [("s1", "already running"), ("s2", "already running")]
-        // Modifying the shared env_file changes the fingerprint and recreates both services.
-        std.sys.Fs.write("/work/shop/shared.env", b"A=1\nB=3\n".to_vec())?
-        let r3 = up(plan, [])?
-        assert r3 == [("s1", "recreated"), ("s2", "recreated")]
-    }
-}
-
-test "parse_project deduplicates and sorts warnings once" {
-    provide { Quiet } {
-        let yml = "services:\n  z: {image: alpine, restart: always, privileged: true, pid: host}\n  a: {image: alpine, restart: 'no', privileged: false, gpus: all}\n"
-        let p = parsed(yml)?
-        assert p.warnings == [
-            "a: gpus is not supported",
-            "z: pid is not supported",
-            "z: privileged is not supported",
-            "z: restart is ignored, containers do not come back by themselves",
-        ]
-    }
-}
-
-test "mid-up failure stops remaining services and preserves earlier ones" {
-    let w = world(World {})
-    defer Shared.release_mutex(move w)
-    // Make s3 collide with an unowned container so s1 and s2 start, s3 fails, and s4 never runs.
-    w.with_mutex { mut x => x.containers.push(FakeContainer { name: "shop-s3" }) }
-    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Fake(w.share()) } {
-        let yml = "services:\n  s1: {image: alpine}\n  s2: {image: alpine}\n  s3: {image: alpine}\n  s4: {image: alpine}\n"
-        let plan = Plan { project: parsed(yml)?, hosts: "/hosts" }
-        assert (try up(plan, [])) is .Err(f) && f.message.contains("s3:") && f.message.contains("this project did not create")
-        assert std.sys.Fs.exists("/hosts/shop/s1")?
-        assert std.sys.Fs.exists("/hosts/shop/s2")?
-        assert !std.sys.Fs.exists("/hosts/shop/s4")?
-    }
-    w.with_mutex { mut x =>
-        assert x.called("run --detach --name shop-s1") == 1
-        assert x.called("run --detach --name shop-s2") == 1
-        assert x.called("run --detach --name shop-s3") == 0
-        assert x.called("run --detach --name shop-s4") == 0
-    }
+test "a port of a service is dialled where it is on the Mac" {
+    let web = read_containers(API_ANSWER, "compose-shop", "shop")[1].raw.clone()
+    assert dialled_port(web, 80) == .Some(8080) && dialled_port(web, 443).is_none()
+    web.configuration.published_ports[0].host_port = 81
+    assert dialled_port(web, 80).is_none() && web.summary().ports[0].url.is_empty()
+    let dev = RawContainer { id: "dev", configuration: RawConfiguration { published_ports: [RawPort { container_port: 22, host_port: 50022, proto: "tcp" }] }, status: RawStatus { state: "running", networks: [RawAddress { ipv4: "127.0.0.1" }] } }
+    assert dialled_port(dev, 22) == .Some(50022) && dialled_port(dev, 3000) == .Some(3000)
+    // One with an address of its own.
+    dev.status.networks[0].ipv4 = "10.0.0.2/24"
+    assert dialled_port(dev, 22) == .Some(22)
 }

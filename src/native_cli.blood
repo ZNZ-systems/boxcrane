@@ -39,6 +39,9 @@ pub fn find_vm_engine(self_path: str, home: str) -> Option<str> needs { std.sys.
 
 priv fn require_vm_engine(home: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Failure } {
     let self_path = std.sys.Process.self_path() ?? ""
+    // The one that `bx` starts, or the two would run workspaces with different versions.
+    let own = "${resolve_vm_runtime_dir(std.path.parent(self_path) ?? "", home)}/boxcrane-vm"
+    if std.sys.Fs.exists(own) ?? false { return own }
     let .Some(bin) = find_vm_engine(self_path, home) else {
         fail Failure {
             code: "cli_missing",
@@ -119,10 +122,11 @@ pub fn misses_disk(home: str, name: str) -> bool needs { std.sys.Fs } {
 }
 
 /// `bx rm` leaves the labels of a workspace behind. Whoever makes a new one with that name calls
-/// this first. Otherwise it can count as a sandbox, which boxcrane deletes when its time is over.
+/// this first. Otherwise it can count as a sandbox, which boxcrane deletes when its time is over,
+/// or as the workspace of a Compose project.
 pub fn forget_labels(home: str, name: str) needs { std.sys.Fs } {
     let dir = "${machines_root(home)}/$name"
-    if valid_vm_name(name) && !has_disk(dir) && !misses_disk(home, name) { std.sys.Fs.remove("$dir/sandbox.json") ?? () }
+    if valid_vm_name(name) && !has_disk(dir) && !misses_disk(home, name) { for file in ["sandbox.json", NOTE] { std.sys.Fs.remove("$dir/$file") ?? () } }
 }
 
 /// The names of the folders in `root` that hold a disk.
@@ -144,6 +148,10 @@ priv fn load_native_containers(home: str) -> Vec<RawContainer> needs { std.sys.F
         let dir = "$mroot/${e.name}"
         let running = e.state == "running"
         let labels = read_sandbox_labels(dir)
+        if read_note(dir) is .Some(note) {
+            labels.insert(LABEL_PROJECT.clone(), note.project.clone())
+            labels.insert(LABEL_PORTS.clone(), std.text.join(["$port" for port in note.ports], ","))
+        }
         let ports: Vec<RawPort> = []
         let nets: Vec<RawAddress> = []
         if running {
@@ -355,7 +363,7 @@ priv fn tail_lines_text(text: str, n: u64) -> str {
     std.text.join(kept, "\n")
 }
 
-priv fn handle_native_exec(vm_bin: str, home: str, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failure } {
+priv fn handle_native_exec(vm_bin: str, home: str, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } fails { Failure } {
     let args = call.args
     let i: u64 = 1
     let workdir = ""
@@ -375,6 +383,19 @@ priv fn handle_native_exec(vm_bin: str, home: str, call: Call, halted: () -> boo
     i += 1
     if i >= args.len() { return Ran { code: 1, err: "Error: exec requires a command" } }
     let cmd_args = args.slice(i, args.len())
+    if find_inside(vm_bin, home, name, halted) is .Some(c) {
+        let words: Vec<str> = ["docker", "exec"]
+        if tty { words.push("--tty") }
+        if tty || !(call.input is .Nothing) { words.push("--interactive") }
+        if !workdir.is_empty() { words.append_move(["--workdir", workdir.clone()]) }
+        for kv in envs { words.append_move(["--env", kv.clone()]) }
+        words.push(c.name.clone())
+        words.append_move(move cmd_args)
+        name = c.workspace.clone()
+        cmd_args = move words
+        workdir = ""
+        envs = []
+    }
 
     // Build wrapper when workdir or extra env vars are requested.
     let final_guest = cmd_args.clone()
@@ -531,6 +552,9 @@ pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs 
     let vm_dir = std.path.parent(vm_bin) ?? ""
     let args = call.args
     let sub = args[0].clone()
+    if ["logs", "start", "stop", "kill", "inspect"].any({ verb => verb == sub }) && args.len() > 1 && !args.contains("--all") {
+        if find_inside(vm_bin, home, args[args.len() - 1], halted) is .Some(c) { return run_inside(vm_bin, c.workspace, docker_words(args, c.name), call, halted)? }
+    }
     match sub {
         "system" => {
             let act = if args.len() > 1 { args[1].clone() } else { "" }
@@ -550,7 +574,11 @@ pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs 
                 _ => Ran { code: 0, out: "[]" },
             }
         },
-        "list" => Ran { code: 0, out: std.json.encode(load_native_containers(home)) },
+        "list" => {
+            let all = load_native_containers(home)
+            for one in inside_containers(vm_bin, home, halted) { all.push(one.raw.clone()) }
+            Ran { code: 0, out: std.json.encode(all) }
+        },
         "stats" => {
             let filter_name = ""
             let j: u64 = 1
@@ -560,7 +588,9 @@ pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs 
                 filter_name = args[j].clone()
                 j += 1
             }
-            Ran { code: 0, out: std.json.encode(collect_native_stats(vm_bin, home, filter_name, halted)) }
+            let loads = collect_native_stats(vm_bin, home, filter_name, halted)
+            loads.append_move(inside_stats(vm_bin, home, filter_name, halted))
+            Ran { code: 0, out: std.json.encode(loads) }
         },
         "inspect" => {
             let target = args[args.len() - 1].clone()
@@ -600,7 +630,10 @@ pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs 
             let mroot = machines_root(home)
             let vroot = vms_root(home)
             for t in targets {
-                if std.sys.Fs.exists("$mroot/$t/root.img") ?? false {
+                if find_inside(vm_bin, home, t, halted) is .Some(c) {
+                    let r = run_inside(vm_bin, c.workspace, docker_words(["delete"], c.name), call, halted)?
+                    if r.code != 0 { return r }
+                } else if std.sys.Fs.exists("$mroot/$t/root.img") ?? false {
                     if force {
                         let _ = try run_program(vm_bin, Call { args: ["--machine", "stop", t.clone()], timeout_ms: 15_000 }, halted)
                     }
@@ -623,7 +656,7 @@ pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs 
         "prune" => {
             let mroot = machines_root(home)
             for e in load_native_entries(home) {
-                if e.state != "running" && (std.sys.Fs.exists("$mroot/${e.name}/sandbox.json") ?? false) {
+                if e.state != "running" && (std.sys.Fs.exists("$mroot/${e.name}/sandbox.json") ?? false) && read_note("$mroot/${e.name}").is_none() {
                     let _ = try run_program(vm_bin, Call { args: ["--machine", "rm", e.name.clone(), "--yes"], timeout_ms: 15_000 }, halted)
                     std.sys.Fs.remove("$mroot/${e.name}/sandbox.json") ?? ()
                 }
@@ -641,6 +674,12 @@ pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs 
                     rows.push("{\"name\":${std.json.encode(e.name)},\"state\":${std.json.encode(e.state)},\"cpus\":${e.settings.cpus},\"memory\":${e.settings.memory}}")
                 }
                 return Ran { code: 0, out: "[${std.text.join(rows, ",")}]" }
+            }
+            if args.len() > 3 && args[1] == "note" { return write_note(home, args[2], args[3])? }
+            if args.len() > 4 && args[1] == "unpack" { return unpack_into(vm_bin, args[2], args.slice(4, args.len()), call, halted)? }
+            if args.len() == 5 && args[1] == "forward" && args[4] == "--detach" { return keep_forward(vm_bin, args[2], args[3], halted)? }
+            if args.len() > 2 && args[1] == "start" && !has_ubuntu_runtime(vm_dir, home) {
+                return Ran { code: 1, err: "Error: the Ubuntu image is not on this Mac yet. Run: bx init" }
             }
             let vm_args: Vec<str> = ["--machine"]
             for j in 1..args.len() { vm_args.push(args[j].clone()) }
@@ -679,6 +718,73 @@ pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs 
     }
 }
 
+/// Runs a command in a workspace, for one of its containers.
+priv fn run_inside(vm_bin: str, workspace: str, words: Vec<str>, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let args: Vec<str> = ["--machine", "exec", workspace.clone(), "--"]
+    args.append_cloned(words)
+    run_program(vm_bin, Call { args, input: call.input.clone(), pass: call.pass, keep: call.keep, timeout_ms: call.timeout_ms, finish: call.finish }, halted) catch {
+        std.sys.IoError { .. } => fail failed("cannot run $vm_bin")
+    }
+}
+
+/// Marks a workspace as that of a Compose project. It may not exist yet.
+priv fn write_note(home: str, name: str, text: str) -> Ran needs { std.sys.Fs } fails { Failure } {
+    let root = machines_root(home)
+    std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => fail failed("cannot create $root") }
+    if !(std.sys.Fs.exists("$root/$name") ?? false) { std.sys.Fs.create_dir_mode("$root/$name", 0o700) ?? () }
+    std.sys.write_text("$root/$name/$NOTE", text) catch { std.sys.IoError { .. } => fail failed("cannot write $root/$name/$NOTE") }
+    Ran { code: 0 }
+}
+
+/// Without what only macOS understands. Linux would get it as files with odd names.
+const PACK: str = """
+export COPYFILE_DISABLE=1 LC_ALL=en_US.UTF-8
+set -o pipefail
+/usr/bin/tar -cf - --no-recursion --no-xattrs --no-acls --no-fflags --no-mac-metadata -C / --null -T - | "$$@"
+"""
+
+/// Sends the files that the input names to a command in a workspace, as a tar archive.
+priv fn unpack_into(vm_bin: str, name: str, words: Vec<str>, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let args: Vec<str> = ["-c", PACK.clone(), "boxcrane", vm_bin.clone(), "--machine", "exec", name.clone(), "--"]
+    args.append_cloned(words)
+    run_program("/bin/bash", Call { args, input: call.input.clone(), timeout_ms: call.timeout_ms }, halted) catch {
+        std.sys.IoError { .. } => fail failed("cannot launch /bin/bash")
+    }
+}
+
+/// Opens a port of a workspace on the Mac and leaves it open. The program that holds it ends with
+/// the workspace, or with `bx forward NAME --stop PORT`.
+priv fn keep_forward(vm_bin: str, name: str, spec: str, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let command = std.sys.command(vm_bin)
+    command.args = ["--machine", "forward", name.clone(), spec.clone()]
+    // A session of its own, so that neither Ctrl-C nor a closed terminal ends it.
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: false, reset_sigpipe: false, detached: true }) catch {
+        std.sys.IoError { .. } => fail failed("cannot launch $vm_bin")
+    }
+    let said = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + 20_000_000_000
+    loop {
+        let more: Option<u64> = try { .Some(child.read_stderr_within(mut said, SLICE_NS)?) } catch { std.sys.IoError { kind, .. } => if kind is .TimedOut { .None } else { .Some(0) } }
+        let text = std.text.from_utf8_lossy(said.view_of())
+        if text.contains("Forwarding ") {
+            match move child.detach() {
+                .Ok(_) => {},
+                .Err(e) => {
+                    // Only Windows can refuse.
+                    let std.sys.IoDetachError { child: held, .. } = move e
+                    held.abort()
+                },
+            }
+            return Ran { code: 0 }
+        }
+        let gave_up = halted()
+        if more is .Some(n) && n == 0 || gave_up || std.sys.Clock.now() > end {
+            child.abort()
+            return Ran { code: 1, err: "Error: ${first_of(text.trim().replace("engine: ", ""), "cannot open port $spec")}", halted: gave_up }
+        }
+    }
+}
+
 /// Dispatches a `Cli.stream` request directly against Boxcrane's native Blood VM engine.
 pub fn native_cli_stream(home: str, args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64 needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } fails { Failure } {
     if !args.is_empty() && args[0] == "logs" && args.contains("--follow") && !args.contains("--boot") {
@@ -698,10 +804,25 @@ pub fn native_cli_stream(home: str, args: Vec<str>, lines: (Vec<str>) -> (), hal
             if !a.starts_with("-") { name = a }
         }
         if !name.is_empty() {
+            if find_inside(vm_bin, home, name, halted) is .Some(c) {
+                let words: Vec<str> = ["--machine", "exec", c.workspace.clone(), "--"]
+                words.append_move(docker_words(args, c.name))
+                return stream_program(vm_bin, words, lines, halted) catch {
+                    std.sys.IoError { .. } => fail failed("cannot stream logs from $vm_bin")
+                }
+            }
             let stream_args: Vec<str> = ["--machine", "exec", name, "--", "/bin/sh", "-c", "tail -n $tail_n -F /var/log/boxcrane-ssh.log 2>/dev/null"]
             return stream_program(vm_bin, stream_args, lines, halted) catch {
                 std.sys.IoError { .. } => fail failed("cannot stream logs from $vm_bin")
             }
+        }
+    }
+    if args.len() > 2 && args[0] == "machine" && args[1] == "exec" {
+        let vm_bin = require_vm_engine(home)?
+        let words = args.clone()
+        words[0] = "--machine"
+        return stream_program(vm_bin, words, lines, halted) catch {
+            std.sys.IoError { .. } => fail failed("cannot launch $vm_bin")
         }
     }
     let ran = native_cli_start(home, Call { args: args.clone() }, halted)?
