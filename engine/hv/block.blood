@@ -129,6 +129,10 @@ priv struct Gate { closed: bool = false, waiting: Vec<Errand> = [] }
 pub struct Block {
     pub disk: Disk
     priv fresh: Fresh
+    /// Closed until the first page of a clone has been written once. Linux writes there when it
+    /// mounts the disk, and would wait 0.2 to 0.7 ms: macOS has to read the page, and make room for
+    /// it that the clone does not share. A thread does that while Linux begins.
+    priv opened: std.sync.Latch
     priv jobs: std.sync.Channel<Errand>
     priv flushes: std.sync.Channel<Errand>
     /// The Mac could not flush once. What the guest wrote before may be lost, although we
@@ -157,7 +161,7 @@ pub struct Block {
     priv taken: Vec<Atomic<bool>>
 }
 
-pub fn Block.new(disk: Disk) -> Block { Block { disk, fresh: Fresh.new(disk.source, disk.changed), jobs: std.sync.Channel.new(0), flushes: std.sync.Channel.new(0), lost: Atomic.new(false), doubt: Atomic.new(DOUBT), taken: [Atomic.new(false), Atomic.new(false)],
+pub fn Block.new(disk: Disk) -> Block { Block { disk, fresh: Fresh.new(disk.source, disk.changed), opened: std.sync.Latch.new(if disk.source is .Some(_) { 1 } else { 0 }), jobs: std.sync.Channel.new(0), flushes: std.sync.Channel.new(0), lost: Atomic.new(false), doubt: Atomic.new(DOUBT), taken: [Atomic.new(false), Atomic.new(false)],
     misses: [Atomic.new(NONE), Atomic.new(NONE), Atomic.new(NONE), Atomic.new(NONE)], oldest: Atomic.new(0), backlog: Backlog.new(disk.image.bytes), bell: std.sync.Channel.new(PUSHERS), urgent: Atomic.new(false), still: Atomic.new(false), over: Atomic.new(false), hands: std.sync.Semaphore.new(HANDS), gate: Mutex.new(Gate {}) } }
 
 /// Its threads finish what was asked for, and end. No CPU may ring any more.
@@ -171,7 +175,7 @@ pub fn Block.stop(b: Block) {
 }
 
 pub fn Block.drop(move b: Block) needs { Mac, Memory } {
-    let Block { disk, fresh, jobs, flushes, lost, doubt, taken, misses, oldest, backlog, bell, urgent, still, over, hands, gate } = move b
+    let Block { disk, fresh, opened, jobs, flushes, lost, doubt, taken, misses, oldest, backlog, bell, urgent, still, over, hands, gate } = move b
     let _ = Mutex.into_inner(move gate)
     std.sync.Channel.release(move bell)
     std.sync.Channel.release(move jobs)
@@ -228,8 +232,18 @@ priv fn Block.serve(b: Block, v: Virtio, queue: u64, until: u64) -> bool needs {
     false
 }
 
+/// Instead of the first thread, if there is none.
+pub fn Block.nobody_opens(b: Block) { if b.disk.source is .Some(_) { b.opened.count_down() } }
+
+/// Before the guest changes anything there. Hardly ever waits: Linux needs longer to begin.
+priv fn Block.await_opening(b: Block, at: u64) { if at < PAGE && b.disk.source is .Some(_) { b.opened.wait() } }
+
 /// For each of the DISK_THREADS, until stop().
 pub fn Block.work(b: Block, v: Virtio, thread: u64) needs { Images, Mac, Memory, Lines, std.sys.Stdio } {
+    if thread == 0 && b.disk.source is .Some(_) {
+        Images.open_up(b.disk.image)
+        b.opened.count_down()
+    }
     if thread < WORKERS {
         while (try b.jobs.recv()) is .Ok(job) {
             if job.order is .Some(order) {
@@ -408,7 +422,10 @@ priv fn Block.move_data(b: Block, pieces: Vec<Piece>, sector: u64, to_guest: boo
     let n = length(pieces)
     if n % 512 != 0 || !b.has(sector, n / 512) { return FAILED }
     if n == 0 { return DONE }
-    if !to_guest { b.fresh.mark(sector * 512, n) }
+    if !to_guest {
+        b.await_opening(sector * 512)
+        b.fresh.mark(sector * 512, n)
+    }
     let good = if to_guest { b.fresh.read(pieces, sector * 512) || Images.read(b.disk.image, pieces, sector * 512) } else { Images.write(b.disk.image, pieces, sector * 512) }
     if !good { return FAILED }
     if !to_guest { b.note(sector * 512, n) }
@@ -509,6 +526,7 @@ priv fn Block.clear(b: Block, mut r: Request, zeros: bool) -> u8 needs { Images,
         parts.push((sector * 512, sectors * 512, flags == 1))
     }
     for (at, size, may_give_back) in parts {
+        b.await_opening(at)
         b.fresh.mark(at, size)
         let good = if zeros { b.write_zeros(at, size, may_give_back) } else { b.give_back(at, size) }
         if !good { return FAILED }
