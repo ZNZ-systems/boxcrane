@@ -20,7 +20,7 @@ Press `o` in the app to create and open the config file. Changes apply as soon a
 
 | Setting | Meaning |
 | --- | --- |
-| `gui.theme.name` | `harbor`, `harbor-light`, `catppuccin`, `tokyonight`, `gruvbox`, `nord`, `dracula`, `rosepine`, or `terminal`, which uses your terminal's own colours. Without it, the theme you picked with `ctrl+p` is used, or one that fits a light or dark terminal. |
+| `gui.theme.name` | `blood` (default), `blood-light`, `harbor`, `harbor-light`, `catppuccin`, `tokyonight`, `gruvbox`, `nord`, `dracula`, `rosepine`, or `terminal`, which uses your terminal's own colours. Without it, the theme you picked with `ctrl+p` is used. |
 | `gui.theme.activeBorderColor`, `selectedLineBgColor` | Replace the theme's accent and selection colours. A `#rrggbb` value or a number from 0 to 255. |
 | `gui.sidePanelWidth` | Width of the left side, as a fraction of the screen. |
 | `gui.screenMode` | `normal`, `half` or `fullscreen` at startup. |
