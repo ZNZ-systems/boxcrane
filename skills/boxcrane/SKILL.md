@@ -94,7 +94,7 @@ BOXCRANE_VM=vz boxcrane vm -- ./untrusted         # Apple XPC sandboxed device p
 For structured JSON output, timeouts, and TTL auto-cleanup (`boxcrane sandbox`):
 
 ```sh
-boxcrane sandbox run --json --timeout 2m --offline -- uname -a
+boxcrane sandbox run --json --timeout 2m -- uname -a
 boxcrane sandbox create --json --ttl 1h --purpose "repro flaky test"
 boxcrane sandbox exec NAME --json -- 'apt-get update && apt-get install -y jq'
 boxcrane sandbox write NAME /tmp/input.txt < local.txt
