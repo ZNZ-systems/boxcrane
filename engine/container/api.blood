@@ -219,7 +219,7 @@ priv fn about_command(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Uns
     if what != "start" || r.method != "POST" { refuse(mut e, i, 501, "$what: $OWN"); return }
     let c = e.tasks[t].owner
     if e.boxes[c].state != State.Running { refuse(mut e, i, 409, "container ${e.boxes[c].id} is not running"); return }
-    if e.tasks[t].begun || !e.tasks[t].viewers.is_empty() || e.tasks[t].fd < 0 && e.tasks[t].since == 1 { refuse(mut e, i, 409, "exec command $wanted is already running or has run"); return }
+    if e.tasks[t].started { refuse(mut e, i, 409, "exec command $wanted is already running or has run"); return }
     e.tasks[t].detached = flag(body_of(r), "Detach")
     if !e.tasks[t].detached { hijack(mut e, i, t, r, e.tasks[t].setup.open_input) }
     begin_task(mut e, t, ticket(e, i))
@@ -392,44 +392,79 @@ priv fn filter_words(filters: std.json.Value, key: str) -> Vec<str> {
     texts(filters, key)
 }
 
-/// What the program has printed until now, and with `follow` also what comes.
+/// What the program has printed until now, and with `follow` also what comes. A log can be larger than all
+/// memory, so it goes out in pieces, each once the client has taken the one before.
 priv fn logs(mut e: Engine, i: u64, c: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    if r.wants("timestamps") { refuse(mut e, i, 501, "timestamps in logs: $OWN"); return }
+    for key in ["timestamps", "since", "until"] { if r.wants(key) { refuse(mut e, i, 501, "$key for logs: $OWN"); return } }
     let t = e.boxes[c].task
     let tty = e.tasks[t].setup.plan.tty
-    let (out, errors) = (r.wants("stdout"), r.wants("stderr"))
-    let data = std.sys.Fs.read("${folder_of(e.boxes[c].id)}/log") ?? []
-    // Where each piece begins that is asked for.
-    let pieces: Vec<u64> = []
-    let at: u64 = 0
-    while at + 8 <= data.len() {
-        let n = std.bytes.load_i32_be(data, at + 4).to_u64()
-        if at + 8 + n > data.len() { break }
-        if tty || data[at] == 1 && out || data[at] == 2 && errors { pieces.push(at) }
-        at += 8 + n
-    }
-    let skip: u64 = 0
-    let tail = r.ask("tail")
-    if !tail.is_empty() && tail != "all" {
-        // Counted in lines, from the end. A piece mostly is whole lines.
-        let want = std.num.parse_u64(tail) ?? 0
-        let lines: u64 = 0
-        skip = pieces.len()
-        while skip > 0 && lines < want {
-            skip -= 1
-            let n = std.bytes.load_i32_be(data, pieces[skip] + 4).to_u64()
-            lines += std.bytes.count_byte(data[pieces[skip] + 8..pieces[skip] + 8 + n], '\n')
-        }
-    }
+    let log = open_file(mut e.area, "${folder_of(e.boxes[c].id)}/log", 0)
+    if log < 0 { refuse(mut e, i, 500, "cannot open the log of the container"); return }
     e.conns[i].to.push_str("HTTP/1.1 200 OK\r\n${COMMON}Content-Type: application/vnd.docker.${if tty { "raw-stream" } else { "multiplexed-stream" }}\r\nConnection: close\r\n\r\n")
-    for k in skip..pieces.len() {
-        let n = std.bytes.load_i32_be(data, pieces[k] + 4).to_u64()
-        e.conns[i].to.push_bytes(data[pieces[k] + (if tty { 8 } else { 0 })..pieces[k] + 8 + n])
+    e.conns[i].log = log
+    e.conns[i].log_wants = [r.wants("stdout"), r.wants("stderr")]
+    e.conns[i].log_tty = tty
+    e.conns[i].follows = if r.wants("follow") { t } else { NONE }
+    let tail = r.ask("tail")
+    if !tail.is_empty() && tail != "all" { e.conns[i].log_at = tail_of(mut e.area, log, std.num.parse_u64(tail) ?? 0) }
+    flush(mut e, i)
+}
+
+/// Where the last lines of a log begin. Each piece has its length in front, so they can only be found from the
+/// start, and this reads the whole log. TODO before this engine becomes the default: not in one go, and an
+/// index for long logs. Until then a log of 1 GB holds up everybody for about half a second.
+priv fn tail_of(mut a: Area, log: i32, lines: u64) -> u64 needs { Kernel, std.Unsafe } {
+    let ends = std.VecDeque.new<(u64, u64)>()
+    let kept: u64 = 0
+    let at: u64 = 0
+    loop {
+        let piece = piece_at(mut a, log, at)
+        if piece.is_empty() { break }
+        let n = std.bytes.count_byte(piece.view_of()[8..piece.len()], '\n')
+        ends.push_back((at, n))
+        kept += n
+        at += piece.len()
+        while ends.front() is .Some(first) { if kept - first.1 >= lines && ends.len() > 0 { kept -= first.1; let _ = ends.pop_front() } else { break } }
     }
-    if r.wants("follow") && e.boxes[c].state == State.Running {
-        e.conns[i].task = t
-        e.tasks[t].viewers.push(ticket(e, i))
-    } else { e.conns[i].ending = true }
+    if ends.front() is .Some(first) { first.0 } else { at }
+}
+
+/// One piece of a log with its head, or nothing at its end, or if it was only half written.
+priv fn piece_at(mut a: Area, log: i32, at: u64) -> Vec<u8> needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let to = room(mut a, 65544)
+    let got = ask(67, arg(log), to, 65544, at) // pread64
+    let out: Vec<u8> = []
+    if got >= 8 {
+        let head = copy_out(to, 8)
+        let n = std.bytes.load_i32_be(head, 4).to_u32().to_u64()
+        if n <= 65536 && got.to_u64() >= 8 + n { out = copy_out(to, 8 + n) }
+    }
+    a.used = before
+    out
+}
+
+priv fn send_log(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let log = e.conns[i].log
+    if log < 0 { return }
+    for _ in 0..16 {
+        let piece = piece_at(mut e.area, log, e.conns[i].log_at)
+        if piece.is_empty() {
+            let t = e.conns[i].follows
+            close(mut e.conns[i].log)
+            // Nothing can have come in between: this process writes the log itself.
+            if t != NONE && e.tasks[t].used && e.tasks[t].running {
+                e.conns[i].task = t
+                e.tasks[t].viewers.push(ticket(e, i))
+            } else { e.conns[i].ending = true }
+            break
+        }
+        e.conns[i].log_at += piece.len()
+        let tty = e.conns[i].log_tty
+        let stream: u64 = if piece[0] == 2 { 1 } else { 0 }
+        let from: u64 = if tty { 8 } else { 0 }
+        if tty || e.conns[i].log_wants[stream] { e.conns[i].to.push_bytes(piece.view_of()[from..piece.len()]) }
+    }
     flush(mut e, i)
 }
 

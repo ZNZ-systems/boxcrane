@@ -91,18 +91,47 @@ priv fn bind_of(s: str) -> Result<Bind, str> {
     .Ok(Bind { from: parts[0].clone(), to: parts[1].clone(), read_only })
 }
 
-/// What Docker can do and this engine cannot yet, by the field of HostConfig.
-const NOT_YET: [str; 21] = [
-    "PortBindings", "PublishAllPorts", "VolumesFrom", "Devices", "DeviceRequests", "DeviceCgroupRules", "Links", "Sysctls", "UsernsMode", "PidMode", "UTSMode",
-    "CpusetCpus", "CpusetMems", "BlkioWeight", "BlkioDeviceReadBps", "BlkioDeviceWriteBps", "Ulimits", "StorageOpt", "CgroupParent", "VolumeDriver", "KernelMemory",
+/// What this engine does with a container, by the fields of the request and of its HostConfig, and what means
+/// nothing here: sizes of windows, notes of the client. Everything else that is not empty is refused. So a wish
+/// that nobody here has heard of is never dropped without a word.
+const KNOWN: [str; 20] = [
+    "Hostname", "User", "AttachStdin", "AttachStdout", "AttachStderr", "Tty", "OpenStdin", "StdinOnce", "Env", "Cmd", "Image", "WorkingDir",
+    "Entrypoint", "Labels", "StopSignal", "StopTimeout", "HostConfig", "NetworkingConfig", "ExposedPorts", "ArgsEscaped",
+]
+const KNOWN_HOST: [str; 27] = [
+    "Binds", "Mounts", "Tmpfs", "NetworkMode", "RestartPolicy", "AutoRemove", "CapAdd", "CapDrop", "GroupAdd", "IpcMode", "Privileged", "ReadonlyRootfs",
+    "SecurityOpt", "ShmSize", "Init", "Memory", "MemorySwap", "MemoryReservation", "NanoCpus", "CpuQuota", "CpuPeriod", "CpuShares", "PidsLimit", "ExtraHosts",
+    "LogConfig", "ConsoleSize", "ContainerIDFile",
 ]
 
-/// Both have to fit into an Area, and Linux ends a text at its first 0.
-priv fn is_too_much(args: Vec<str>, env: Vec<str>) -> Option<str> {
-    let size: u64 = 0
-    for s in args { size += s.len() + 16; if s.contains("\0") { return .Some("a 0 in the command") } }
-    for s in env { size += s.len() + 16; if s.contains("\0") { return .Some("a 0 in the environment") } }
-    if size > TOO_LONG { .Some("the command and its environment are too long") } else { .None }
+/// The first field that this engine does not know and that asks for something.
+priv fn unknown_wish(v: std.json.Value, known: [str]) -> Option<str> {
+    let std.json.Value.Object { keys, .. } = v else { return .None }
+    for i in 0..keys.len() {
+        let key = keys.get(i).clone()
+        let heard = false
+        for k in known { if k == key { heard = true } }
+        if heard || !asks_for(v, key) { continue }
+        // The words that clients send for "as usual".
+        let word = txt(v, key)
+        if key == "CgroupnsMode" && word == "private" || key == "Isolation" && word == "default" || key == "Runtime" && word == "runc" || key == "MemorySwappiness" && num(v, key) == -1 { continue }
+        return .Some(key)
+    }
+    .None
+}
+
+priv fn not_known(what: str) -> str { "this engine does not know $what yet. BOXCRANE_DOCKER=moby starts the workspace with Docker's own engine" }
+
+/// Wishes about a network, and about the log, are one level deeper.
+priv fn deeper_wish(body: std.json.Value, host: std.json.Value) -> Option<str> {
+    if host.get_view("LogConfig") is .Some(l) {
+        if !one_of(txt(l, "Type"), ["", "json-file"]) || asks_for(l, "Config") { return .Some("other logs than the usual ones") }
+    }
+    let .Some(n) = body.get_view("NetworkingConfig") else { return .None }
+    let .Some(all) = n.get_view("EndpointsConfig") else { return .None }
+    let std.json.Value.Object { keys, values } = all else { return .None }
+    for i in 0..keys.len() { if unknown_wish(values.get(i), []) is .Some(key) { return .Some("$key of a network") } }
+    .None
 }
 
 /// A list with something else than text in it is a mistake, and would be shorter here than there.
@@ -114,6 +143,14 @@ priv fn has_other_than_text(v: std.json.Value, keys: Vec<str>) -> Option<str> {
         for i in 0..x.len() { if x.at_view(i) is .Some(y) { if !y.is_str() { return .Some("$key must be a list of strings") } } }
     }
     .None
+}
+
+/// Both have to fit into an Area, and Linux ends a text at its first 0.
+priv fn is_too_much(args: Vec<str>, env: Vec<str>) -> Option<str> {
+    let size: u64 = 0
+    for s in args { size += s.len() + 16; if s.contains("\0") { return .Some("a 0 in the command") } }
+    for s in env { size += s.len() + 16; if s.contains("\0") { return .Some("a 0 in the environment") } }
+    if size > TOO_LONG { .Some("the command and its environment are too long") } else { .None }
 }
 
 /// The body of POST /containers/create, for an image with this configuration.
@@ -140,9 +177,11 @@ pub fn setup_of(body: std.json.Value, image: str) -> Result<Setup, str> {
     merge(mut env, texts(body, "Env"))
     if is_too_much(args, env) is .Some(why) { return .Err(why) }
 
-    for key in NOT_YET { if asks_for(host, key) { return .Err("this engine does not know HostConfig.$key yet. BOXCRANE_DOCKER=moby starts the workspace with Docker's own engine") } }
+    if unknown_wish(body, KNOWN) is .Some(key) { return .Err(not_known(key)) }
+    if unknown_wish(host, KNOWN_HOST) is .Some(key) { return .Err(not_known("HostConfig.$key")) }
+    if deeper_wish(body, host) is .Some(what) { return .Err(not_known(what)) }
     let restart = if host.get_view("RestartPolicy") is .Some(r) { txt(r, "Name") } else { "" }
-    if !restart.is_empty() && restart != "no" { return .Err("this engine does not know --restart yet. BOXCRANE_DOCKER=moby starts the workspace with Docker's own engine") }
+    if !restart.is_empty() && restart != "no" { return .Err(not_known("--restart")) }
     let ipc = txt(host, "IpcMode")
     if !one_of(ipc, ["", "private", "shareable"]) { return .Err("this engine does not know --ipc $ipc yet") }
 

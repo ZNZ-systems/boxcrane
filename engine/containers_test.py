@@ -344,6 +344,99 @@ class Containers(unittest.TestCase):
         big = "z" * 300_000
         self.docker("run", "--rm", "-e", "BIG=" + big[:100_000], "-e", "BIG2=" + big[:100_000], ALPINE, "sh", "-c", "test ${#BIG} = 100000 && test ${#BIG2} = 100000")
 
+    # ---- What a review has found
+
+    def raw(self, *requests):
+        """Several requests in one go on one connection. All that comes back."""
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(10)
+            s.connect(self.socket)
+            s.sendall("".join(f"{r} HTTP/1.1\r\nHost: d\r\nContent-Length: 0\r\n\r\n" for r in requests).encode())
+            s.shutdown(socket.SHUT_WR)
+            out = b""
+            while data := s.recv(65536):
+                out += data
+        return re.findall(rb"HTTP/1.1 (\d+)", out)
+
+    def test_requests_that_come_too_early(self):
+        """The next request on a connection can take away what the one before it is still working on."""
+        for args in (["--rm"], []):
+            c = self.docker("run", "-d", *args, ALPINE, "sleep", "999").strip()
+            self.assertEqual(self.raw(f"POST /containers/{c}/stop?t=0", f"DELETE /containers/{c}", "GET /_ping")[::2], [b"204", b"200"])
+            self.docker("inspect", c, code=1)
+        c = self.docker("run", "-d", "--rm", ALPINE, "sleep", "999").strip()
+        self.assertEqual(self.raw(f"DELETE /containers/{c}?force=1", f"DELETE /containers/{c}", f"POST /containers/{c}/start", "GET /_ping"), [b"204", b"404", b"404", b"200"])
+        c = self.docker("create", ALPINE, "true").strip()
+        self.assertEqual(self.raw(f"POST /containers/{c}/start", f"POST /containers/{c}/wait", f"DELETE /containers/{c}", "GET /_ping"), [b"204", b"200", b"204", b"200"])
+        self.docker("inspect", c, code=1)
+
+    def test_numbers_that_are_too_large(self):
+        for n in (30_000_000_000, 2**63 - 1, -5, -(2**62)):
+            c = self.docker("run", "-d", "--stop-timeout", str(n) if abs(n) < 2**31 else "1", ALPINE, "sh", "-c", "trap 'exit 5' TERM; while :; do sleep .05; done").strip()
+            time.sleep(.2)
+            self.assertEqual(self.raw(f"POST /containers/{c}/stop?t={n}"), [b"204"], n)
+            self.docker("rm", c)
+        for path in ("/containers/json?limit=99999999999999999999", "/containers/x/logs?tail=99999999999999999999", "/exec/x/resize?h=99999999999&w=-1"):
+            self.assertEqual(len(self.raw("GET " + path)), 1)
+        big = 2**63 - 1
+        for host in ({"Memory": big, "MemorySwap": big}, {"NanoCpus": big}, {"CpuShares": big}, {"PidsLimit": big}, {"ShmSize": big}, {"CpuQuota": big, "CpuPeriod": big}, {"Memory": big, "MemorySwap": -big}):
+            status, answer = self.api("POST", "/v1.44/containers/create", {"Image": ALPINE, "Cmd": ["true"], "HostConfig": {**host, "AutoRemove": True}})
+            if status == 201:
+                self.api("POST", f"/v1.44/containers/{answer['Id']}/start")
+                self.run_docker("rm", "-f", answer["Id"])
+                self.assertEqual(self.docker("ps", "-aq"), "", host)
+        self.docker("run", "--rm", ALPINE, "true")
+
+    def test_disks_that_were_mounted_later(self):
+        """A folder of the workspace is the one of now, also right after the start, when a sandbox was there before."""
+        self.machine("stop")
+        self.start()
+        self.guest("mkdir -p /mnt/late && mount -t tmpfs late /mnt/late && echo there > /mnt/late/file")
+        self.assertEqual(self.docker("run", "--rm", "-v", "/mnt/late:/data", ALPINE, "sh", "-c", "cat /data/file; echo new > /data/made"), "there\n")
+        self.assertEqual(self.guest("cat /mnt/late/made; umount /mnt/late; ls -A /mnt/late"), "new\n")
+
+    def test_a_throwaway_that_starts_late_or_again(self):
+        self.docker("create", "--rm", "--name", "late", ALPINE, "echo", "ran")
+        time.sleep(2.5)
+        self.assertEqual(self.docker("start", "-a", "late"), "ran\n")
+        c = self.docker("run", "-d", "--rm", "--name", "twice", ALPINE, "sleep", "999").strip()
+        self.docker("exec", c, "touch", "/made")
+        self.docker("restart", c)
+        self.docker("exec", c, "test", "-e", "/made")
+        self.docker("rm", "-f", c)
+
+    def test_a_container_with_groups_of_its_own(self):
+        c = self.container("--privileged", command=("sh", "-c", "cd /sys/fs/cgroup; mkdir init; echo 1 > init/cgroup.procs; echo +memory > cgroup.subtree_control; exec sleep 9999"))
+        time.sleep(.3)
+        self.assertEqual(self.docker("exec", c, "echo", "in"), "in\n")
+        self.docker("restart", c)
+        self.docker("rm", "-f", c)
+        time.sleep(.5)
+        self.assertEqual(self.guest(f"ls -d /sys/fs/cgroup/docker/{c} 2>/dev/null || echo gone"), "gone\n")
+
+    def test_a_command_runs_once(self):
+        c = self.container()
+        e = self.api("POST", f"/containers/{c}/exec", {"Cmd": ["sh", "-c", "echo x >> /count"], "AttachStdout": True})[1]["Id"]
+        self.assertEqual([self.api("POST", f"/exec/{e}/start", {"Detach": False})[0] for _ in range(3)], [200, 409, 409])
+        self.assertEqual(self.docker("exec", c, "cat", "/count"), "x\n")
+
+    def test_a_long_log(self):
+        c = self.docker("run", "-d", ALPINE, "sh", "-c", "yes 0123456789012345678901234567890 | head -n 3000000; echo end").strip()
+        self.addCleanup(self.run_docker, "rm", "-f", c)
+        self.docker("wait", c)
+        used = lambda: int(self.guest("grep VmRSS /proc/$(cat /run/boxcrane/engine.pid)/status").split()[1])
+        before = used()
+        p = subprocess.Popen([DOCKER, "logs", c], env=self.cli, stdout=subprocess.PIPE)
+        time.sleep(.5)
+        self.assertLess(used(), before + 20_000)
+        t = time.time()
+        self.docker("run", "--rm", ALPINE, "true")
+        self.assertLess(time.time() - t, 1)
+        self.assertEqual(len(p.stdout.read()), 3_000_000 * 32 + 4)
+        self.assertEqual(p.wait(), 0)
+        p.stdout.close()
+        self.assertEqual(self.docker("logs", "--tail", "1", c)[-4:], "end\n")
+
     # ---- Many, and what they leave behind
 
     def left(self):
