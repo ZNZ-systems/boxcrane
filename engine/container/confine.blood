@@ -1,0 +1,206 @@
+/// What a program in a container may do: its capabilities, the calls to Linux that it may make
+/// (seccomp), and the devices that it may open. This file only decides. It changes nothing, so all of
+/// it can be tested without Linux.
+namespace container
+
+/// The names of the capabilities by number.
+const CAPABILITIES: [str; 41] = [
+    "CHOWN", "DAC_OVERRIDE", "DAC_READ_SEARCH", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP", "LINUX_IMMUTABLE",
+    "NET_BIND_SERVICE", "NET_BROADCAST", "NET_ADMIN", "NET_RAW", "IPC_LOCK", "IPC_OWNER", "SYS_MODULE", "SYS_RAWIO", "SYS_CHROOT",
+    "SYS_PTRACE", "SYS_PACCT", "SYS_ADMIN", "SYS_BOOT", "SYS_NICE", "SYS_RESOURCE", "SYS_TIME", "SYS_TTY_CONFIG", "MKNOD", "LEASE",
+    "AUDIT_WRITE", "AUDIT_CONTROL", "SETFCAP", "MAC_OVERRIDE", "MAC_ADMIN", "SYSLOG", "WAKE_ALARM", "BLOCK_SUSPEND", "AUDIT_READ",
+    "PERFMON", "BPF", "CHECKPOINT_RESTORE",
+]
+const ALL_CAPS: u64 = 0x1FF_FFFF_FFFF
+
+const CAP_DAC_READ_SEARCH: u64 = 2
+const CAP_SYS_MODULE: u64 = 16
+const CAP_SYS_CHROOT: u64 = 18
+const CAP_SYS_PTRACE: u64 = 19
+const CAP_SYS_PACCT: u64 = 20
+const CAP_SYS_ADMIN: u64 = 21
+const CAP_SYS_BOOT: u64 = 22
+const CAP_SYS_NICE: u64 = 23
+const CAP_SYS_TIME: u64 = 25
+const CAP_SYS_TTY_CONFIG: u64 = 26
+const CAP_SYSLOG: u64 = 34
+const CAP_PERFMON: u64 = 38
+const CAP_BPF: u64 = 39
+
+/// What Docker's documentation lists as given to every container: CHOWN, DAC_OVERRIDE, FOWNER, FSETID,
+/// KILL, SETGID, SETUID, SETPCAP, NET_BIND_SERVICE, NET_RAW, SYS_CHROOT, MKNOD, AUDIT_WRITE, SETFCAP.
+const USUAL_CAPS: u64 = 0xA804_25FB
+
+priv fn upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for b in std.bytes.of_str(s) { out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b }) }
+    out.into_str_lossy()
+}
+
+priv fn has(caps: u64, cap: u64) -> bool { caps >> cap & 1 == 1 }
+
+/// The number of a capability, with or without CAP_ in front, in any case.
+priv fn cap_number(name: str) -> Option<u64> {
+    let word = upper(name)
+    let bare: view str = if word.starts_with("CAP_") { word[4..word.len()] } else { word[0..word.len()] }
+    for i in 0..CAPABILITIES.len() { if CAPABILITIES[i] == bare { return .Some(i) } }
+    .None
+}
+
+/// --cap-add and --cap-drop. ALL counts first, so `--cap-drop ALL --cap-add X` leaves X, and
+/// `--cap-add ALL --cap-drop X` all but X. Answers the name that means nothing, if there is one.
+pub fn caps_of(add: Vec<str>, drop: Vec<str>) -> Result<u64, str> {
+    let caps = USUAL_CAPS
+    if drop.any({ c => upper(c) == "ALL" }) { caps = 0 }
+    if add.any({ c => upper(c) == "ALL" }) { caps = ALL_CAPS }
+    for c in drop {
+        if upper(c) == "ALL" { continue }
+        let .Some(i) = cap_number(c) else { return .Err(c.clone()) }
+        caps &= ~(1u64 << i)
+    }
+    for c in add {
+        if upper(c) == "ALL" { continue }
+        let .Some(i) = cap_number(c) else { return .Err(c.clone()) }
+        caps |= 1u64 << i
+    }
+    .Ok(caps)
+}
+
+// ---- seccomp
+
+/// The newest call that this program knows, file_setattr of Linux 6.17. What comes after it does not exist for a
+/// container (ENOSYS), so that programs use what they used before, and a new call is only allowed once
+/// somebody has looked at it.
+const NEWEST: u32 = 469
+/// AUDIT_ARCH_AARCH64
+const ARM64: u32 = 0xC000_00B7
+
+const ALLOW: u32 = 0x7FFF_0000
+const REFUSE: u32 = 0x0005_0001 // EPERM
+const MISSING: u32 = 0x0005_0026 // ENOSYS
+const NO_FAMILY: u32 = 0x0005_0061 // EAFNOSUPPORT
+const KILL: u32 = 0x8000_0000
+
+/// The new namespaces that clone() can ask for.
+const NAMESPACES: u32 = 0x7E02_0000
+const VSOCK: u32 = 40
+
+/// Calls that reach beyond a container, by the capability that makes them harmless to allow: with it, a
+/// program could do the same in another way. NOBODY: only a container without seccomp has them.
+const NOBODY: u64 = 63
+const GUARDED: [(u64, u64); 53] = [
+    // The kernel itself: modules, another kernel, its log, its clock, its power.
+    (105, CAP_SYS_MODULE), (106, CAP_SYS_MODULE), (273, CAP_SYS_MODULE), (104, CAP_SYS_BOOT), (294, CAP_SYS_BOOT), (142, CAP_SYS_BOOT),
+    (116, CAP_SYSLOG), (112, CAP_SYS_TIME), (170, CAP_SYS_TIME), (266, CAP_SYS_TIME), (89, CAP_SYS_PACCT), (58, CAP_SYS_TTY_CONFIG),
+    // Mounts, in the old way and the new one.
+    (40, CAP_SYS_ADMIN), (39, CAP_SYS_ADMIN), (41, CAP_SYS_ADMIN), (428, CAP_SYS_ADMIN), (429, CAP_SYS_ADMIN), (430, CAP_SYS_ADMIN),
+    (431, CAP_SYS_ADMIN), (432, CAP_SYS_ADMIN), (433, CAP_SYS_ADMIN), (442, CAP_SYS_ADMIN), (467, CAP_SYS_ADMIN), (457, CAP_SYS_ADMIN), (458, CAP_SYS_ADMIN),
+    // Namespaces, names of the machine, quotas, swap, watching whole file systems.
+    (97, CAP_SYS_ADMIN), (268, CAP_SYS_ADMIN), (161, CAP_SYS_ADMIN), (162, CAP_SYS_ADMIN), (60, CAP_SYS_ADMIN), (443, CAP_SYS_ADMIN),
+    (224, CAP_SYS_ADMIN), (225, CAP_SYS_ADMIN), (262, CAP_SYS_ADMIN), (18, CAP_SYS_ADMIN),
+    // Files by handle get around the root of a container.
+    (265, CAP_DAC_READ_SEARCH), (264, CAP_DAC_READ_SEARCH),
+    (280, CAP_BPF), (241, CAP_PERFMON),
+    (272, CAP_SYS_PTRACE), (438, CAP_SYS_PTRACE),
+    (235, CAP_SYS_NICE), (236, CAP_SYS_NICE), (237, CAP_SYS_NICE), (239, CAP_SYS_NICE), (450, CAP_SYS_NICE),
+    // Keys are shared by all containers of a user. userfaultfd and io_uring have been the way into
+    // the kernel too often, and io_uring makes calls that no filter sees.
+    (217, NOBODY), (218, NOBODY), (219, NOBODY), (282, NOBODY), (425, NOBODY), (426, NOBODY), (427, NOBODY),
+]
+const NFSSERVCTL: u64 = 42
+const CLONE: u32 = 220
+const SOCKET_CALL: u32 = 198
+const PERSONALITY: u32 = 92
+
+/// struct sock_filter as one number: code, jumps, value.
+priv fn step(code: u64, value: u32, yes: u64 = 0, no: u64 = 0) -> u64 { code | (yes << 16) | (no << 24) | (value.to_u64() << 32) }
+
+const LOAD: u64 = 0x20
+const EQUAL: u64 = 0x15
+const ABOVE: u64 = 0x25
+const ANY_BIT: u64 = 0x45
+const ANSWER: u64 = 0x06
+
+/// The filter for a container with these capabilities. Linux runs it once for each call at the start and
+/// remembers those that are always allowed, so only the few that look at arguments cost anything later.
+pub fn filter(caps: u64) -> Vec<u64> {
+    let admin = has(caps, CAP_SYS_ADMIN)
+    // struct seccomp_data: the call at 0, the kind of CPU at 4, the arguments from 16, 8 bytes each.
+    let f: Vec<u64> = [step(LOAD, 4), step(EQUAL, ARM64, 1, 0), step(ANSWER, KILL), step(LOAD, 0), step(ABOVE, NEWEST, 0, 1), step(ANSWER, MISSING)]
+    for (call, cap) in GUARDED {
+        if cap != NOBODY && (has(caps, cap) || admin && (cap == CAP_BPF || cap == CAP_PERFMON || cap == CAP_SYSLOG)) { continue }
+        f.push(step(EQUAL, call.to_u32(), 0, 1))
+        f.push(step(ANSWER, REFUSE))
+    }
+    f.push(step(EQUAL, NFSSERVCTL.to_u32(), 0, 1))
+    f.push(step(ANSWER, MISSING))
+    if !admin {
+        // The flags of clone3() are in memory, where a filter cannot look. Everybody then uses clone().
+        f.push(step(EQUAL, 435, 0, 1))
+        f.push(step(ANSWER, MISSING))
+        f.push(step(EQUAL, CLONE, 0, 4))
+        f.push(step(LOAD, 16))
+        f.push(step(ANY_BIT, NAMESPACES, 0, 1))
+        f.push(step(ANSWER, REFUSE))
+        f.push(step(ANSWER, ALLOW))
+    }
+    // Sockets of the VM lead out of it, to the program on the Mac that runs it. Both halves of the
+    // argument, as Linux only looks at the lower one.
+    f.push(step(EQUAL, SOCKET_CALL, 0, 4))
+    f.push(step(LOAD, 16))
+    f.push(step(EQUAL, VSOCK, 0, 1))
+    f.push(step(ANSWER, NO_FAMILY))
+    f.push(step(ANSWER, ALLOW))
+    if !admin {
+        // Only the usual ones, and the question which one it is. Others switch off protections.
+        f.push(step(EQUAL, PERSONALITY, 0, 7))
+        f.push(step(LOAD, 16))
+        f.push(step(EQUAL, 0, 4, 0))
+        f.push(step(EQUAL, 0x8, 3, 0))
+        f.push(step(EQUAL, 0x2_0000, 2, 0))
+        f.push(step(EQUAL, 0xFFFF_FFFF, 1, 0))
+        f.push(step(ANSWER, REFUSE))
+        f.push(step(ANSWER, ALLOW))
+    }
+    f.push(step(ANSWER, ALLOW))
+    f
+}
+
+// ---- Devices
+
+/// One step of a program for Linux: code, registers (to, from), jump, value.
+priv fn act(code: u64, to: u64, from: u64, jump: u64, value: u32) -> u64 { code | (to << 8) | (from << 12) | (jump << 16) | (value.to_u64() << 32) }
+
+const BLOCK_DEVICE: u32 = 1
+const CHARACTER_DEVICE: u32 = 2
+
+/// Who may open which device. A container has CAP_MKNOD, so it can make a file for any device, also
+/// for the disk of the whole workspace. Without this it could then read that.
+///
+/// Allowed: to make any file, and to use null, zero, full, random, urandom, tty, console, ptmx and pts/*.
+pub fn device_rules() -> Vec<u64> {
+    // struct bpf_cgroup_dev_ctx: the kind, and above it how it is used, then major and minor.
+    // The jumps lead to the two last pairs: refuse (r0 = 0), allow (r0 = 1).
+    let p: Vec<u64> = [
+        act(0x61, 2, 1, 0, 0), act(0x61, 4, 1, 4, 0), act(0x61, 5, 1, 8, 0), // r2 = kind, r4 = major, r5 = minor
+        act(0xBC, 3, 2, 0, 0), act(0x74, 3, 0, 0, 16), // r3 = r2 >> 16
+        act(0x15, 3, 0, 0, 1), // use == mknod: allow
+        act(0x54, 2, 0, 0, 0xFFFF), act(0x55, 2, 0, 0, CHARACTER_DEVICE), // another kind: refuse
+        act(0x15, 4, 0, 0, 136), // pts
+    ]
+    for (major, minor) in [(1u32, 3u32), (1, 5), (1, 7), (1, 8), (1, 9), (5, 0), (5, 1), (5, 2)] {
+        p.push(act(0x55, 4, 0, 1, major))
+        p.push(act(0x15, 5, 0, 0, minor))
+    }
+    let refuse = p.len()
+    p.push(act(0xB4, 0, 0, 0, 0))
+    p.push(act(0x95, 0, 0, 0, 0))
+    p.push(act(0xB4, 0, 0, 0, 1))
+    p.push(act(0x95, 0, 0, 0, 0))
+    for (at, to) in [(5u64, refuse + 2), (7, refuse), (8, refuse + 2)] { p[at] |= (to - at - 1) << 16 }
+    for i in 0..8 { let at = 10 + 2 * i; p[at] |= (refuse + 2 - at - 1) << 16 }
+    p
+}
+
+/// For a privileged container: every device.
+pub fn all_devices() -> Vec<u64> { [act(0xB4, 0, 0, 0, 1), act(0x95, 0, 0, 0, 0)] }
