@@ -1,7 +1,7 @@
 # Releasing
 
 ```sh
-git tag v0.8.0 && git push origin v0.8.0
+git tag v0.9.0 && git push origin v0.9.0
 ```
 
 The release workflow (`.depot/workflows/release.yml`) runs on Apple silicon with macOS 15 and:
@@ -19,10 +19,10 @@ To attach the prebuilt 16 KB Linux kernel and Ubuntu 24.04 ARM64 base image for 
 
 ```sh
 engine/release-images.sh dist/images
-gh release upload v0.8.0 dist/images/kernel dist/images/ubuntu.img.zst dist/images/SHA256SUMS --clobber
+gh release upload v0.9.0 dist/images/kernel dist/images/ubuntu.img.zst dist/images/SHA256SUMS --clobber
 ```
 
-Every step can run again safely. If a run failed because of the workflow itself, fix the workflow on `main` and start it by hand for the same tag: `depot ci dispatch --repo ZNZ-systems/boxcrane --workflow release.yml --ref main --input tag=v0.8.0`.
+Every step can run again safely. If a run failed because of the workflow itself, fix the workflow on `main` and start it by hand for the same tag: `depot ci dispatch --repo ZNZ-systems/boxcrane --workflow release.yml --ref main --input tag=v0.9.0`.
 
 Try the result on an Apple silicon Mac afterwards: `brew install pzep1/tap/boxcrane && bx init && bx start dev`.
 
@@ -36,4 +36,4 @@ Keep `docs/google572e538be148dd23.html` and the `.txt` file with a 32 character 
 
 ## MCP registry
 
-The registry is where MCP clients and directories look for servers. An entry cannot be changed once a version is listed, only followed by a newer version. `.github/mcp.sh` makes the bundle and the entry, and `gh workflow run mcp.yml -f tag=v0.8.0` lists a release that is not there yet. GitHub proves who is publishing, so there is no key to look after.
+The registry is where MCP clients and directories look for servers. An entry cannot be changed once a version is listed, only followed by a newer version. `.github/mcp.sh` makes the bundle and the entry, and `gh workflow run mcp.yml -f tag=v0.9.0` lists a release that is not there yet. GitHub proves who is publishing, so there is no key to look after.

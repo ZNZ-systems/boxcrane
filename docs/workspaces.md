@@ -18,7 +18,7 @@ To build the kernel, Ubuntu disk, and signed Blood binaries from source instead,
 
 ```sh
 bx import dev .              # Copy committed HEAD into ~/project (no history or remotes)
-bx run dev -- npm test       # Run commands inside Ubuntu (7.1 ms multiplexed SSH)
+bx run dev -- npm test       # Run commands inside Ubuntu (2.86 ms direct guest channel)
 bx shell dev                 # Attach or reattach a persistent tmux shell
 bx agent dev                 # Start or reattach Codex in tmux
 bx diff dev | git apply --stat
@@ -33,7 +33,7 @@ Run multiple coding agents in parallel inside one running VM—sharing one kerne
 
 ```sh
 bx ws import dev agent-a .
-bx ws fork dev agent-a agent-b              # ~8.5 ms guest fork, 0 MB extra VM RAM
+bx ws fork dev agent-a agent-b              # 7.5 ms guest fork (13.3 ms to exec), 0 MB extra VM RAM
 bx ws exec dev agent-a -- npm test
 bx ws exec dev agent-b --isolated -- make   # hides the other workspaces and their processes
 bx ws diff dev agent-b | git apply --check
@@ -54,7 +54,7 @@ Everything else stays shared: the rest of the home folder with its settings and 
 
 `bx ws shell` and `bx ws agent` are not isolated.
 
-Use full `bx fork dev alternate && bx start alternate` (232 ms APFS copy-on-write clone) when you need separate kernels or root disks; use `bx ws` when parallel agents should share memory and caches.
+Use full `bx fork dev alternate && bx start alternate` (38 ms live APFS copy-on-write clone, 182 ms to first exec) when you need separate kernels or root disks; use `bx ws` when parallel agents should share memory and caches.
 
 ## Always-on Mac mini or Mac Studio (`bx remote`)
 
@@ -73,8 +73,9 @@ Leave about a third of the CPUs to macOS. On a 12-core Mac that was also busy it
 
 Override per command with `bx --host local ...` or `BX_HOST=mini`.
 
-## Automatic disk reclamation & crash safety
+## Automatic disk reclamation, crash safety & durability
 
-- **Auto APFS TRIM:** Stopping a workspace returns 100% of deleted guest blocks back to macOS APFS so sparse disks shrink automatically.
-- **Immediate crash/reboot detection:** If Linux panics or reboots, the VM stops immediately (exit code 125 in ~396 ms) and saves the final console output to `boot.log` instead of hanging.
-- **Zero idle overhead:** Stopping your workspaces leaves **0** background daemons running on macOS.
+- **Crash-safe ext4 (`data=ordered,data_err=abort`):** Files synced inside Linux survive a crash of Linux, Boxcrane, and macOS. On macOS 27+ (Boxcrane's Hypervisor.framework VMM), an occasional small-file save takes about **5.7 ms** vs **17.9 ms** on Apple's Virtualization.framework (`F_FULLFSYNC`). After a sudden power cut, the last moments on HVF can be missing while older synced files stay intact; a stopped workspace and a finished named `boxcrane vm` survive both. See [engine/workspaces.md](https://github.com/ZNZ-systems/boxcrane/blob/main/engine/workspaces.md#stop-and-recover).
+- **Auto APFS TRIM:** Stopping a workspace returns deleted guest blocks back to macOS APFS so sparse disks shrink automatically.
+- **Immediate crash/reboot detection:** If Linux panics or reboots, the VM stops immediately (exit code 125 for `boxcrane vm`, 255 for open `bx` sessions) and saves the final console output to `boot.log` instead of hanging.
+- **Zero idle overhead:** Stopping your workspaces leaves **0** background daemons and **0.0 MB** RAM on macOS.

@@ -67,7 +67,7 @@ BOXCRANE_VM=vz python3 engine/smoke.py
 
 The tests use a temporary home and an empty executable search path. The opt-in test downloads a package and uses it after rebooting offline. For a quick rebuild of just the signed host and guest ramdisk, run `engine/build.sh`. The low-level host also accepts `engine/out/boxcrane-vm KERNEL RAMDISK DISK -- COMMAND` to test a disposable clone of a custom arm64 ext4 root.
 
-On an M6 running macOS 27.2 with Boxcrane's 16 KB-page Linux 6.18.71 kernel (`engine/kernel.sh`), the median elapsed time of 20 `engine/out/boxcrane vm -- uname -m` runs was **104 ms**. With the same kernel before `engine/kernel.patch` it was 185 ms. Each run started a new offline VM using an already prepared local disk and included process startup and shutdown. This is a single-machine measurement.
+On an M6 running macOS 27.2.1 with Boxcrane's Hypervisor.framework VMM and 16 KB-page Linux 6.18.71 kernel (`engine/kernel.sh`), the median elapsed time of 30 `engine/out/boxcrane vm -- uname -m` runs was **19.2 ms** (`p95 19.5 ms`). With `BOXCRANE_VM=vz` (Apple's Virtualization.framework), the same command took **94–95 ms** (vs 185 ms before `engine/kernel.patch`). Each run started a new offline VM using an already prepared local disk and included process startup and shutdown. This is a single-machine measurement.
 
 ## Who runs the VMs
 
