@@ -6,6 +6,11 @@
 /// not written since is the same in both files, so it is read from the source.
 ///
 /// The clone always has everything. Whenever something is not as it should be, it answers.
+///
+/// Only for a file that nobody writes to, but replaces as a whole under its name: that leaves the
+/// open one as it is. If somebody writes to it all the same, both its times change, and from then on
+/// the clone answers. But macOS sets them only at the end of a write. So during a large one the
+/// guest could be given what the clone does not have. That is why this is not for every file.
 namespace hv
 
 @derive(Copy)
@@ -46,33 +51,46 @@ pub fn Fresh.new(source: Option<Image>, changed: u64) -> Fresh {
     Fresh { source, changed, good: Atomic.new(source.is_some()), written }
 }
 
-priv fn has_bit(word: Atomic<u64>, bit: u64) -> bool { ((word.load(std.sync.Ordering.SeqCst) >> bit) & 1) != 0 }
-priv fn set_bit(word: Atomic<u64>, bit: u64) {
-    let one: u64 = 1
-    let _ = word.fetch_or(one << bit, std.sync.Ordering.SeqCst)
+priv fn has_bits(word: Atomic<u64>, bits: u64) -> bool { (word.load(std.sync.Ordering.SeqCst) & bits) != 0 }
+/// Looks first: a guest can name the same pages again and again, and to change a word takes longer.
+priv fn set_bits(word: Atomic<u64>, bits: u64) { if (word.load(std.sync.Ordering.SeqCst) & bits) != bits { let _ = word.fetch_or(bits, std.sync.Ordering.SeqCst) } }
+
+/// Calls `f` with each word that is about these bytes, and with their bits in it, until that says no.
+priv fn each_word(at: u64, n: u64, f: (u64, u64) -> bool) {
+    let page = at / PAGE
+    let end = (at + n - 1) / PAGE + 1
+    while page < end {
+        let first = page % 64
+        let count = std.num.min(64 - first, end - page)
+        if !f(page / 64, (std.u64.MAX >> (64 - count)) << first) { return }
+        page += count
+    }
 }
 
 /// Before anything there changes. Who asks for it after the answer to that request reads the clone.
 pub fn Fresh.mark(f: Fresh, at: u64, n: u64) {
     if f.source.is_none() || n == 0 { return }
-    for p in at / PAGE..=(at + n - 1) / PAGE {
-        set_bit(f.written[p / 64], p % 64)
+    each_word(at, n) { word, bits =>
+        set_bits(f.written[word], bits)
+        true
     }
 }
 
 /// The source, if it has the same in this place as the clone. All of it has to be on the disk.
 pub fn Fresh.has(f: Fresh, at: u64, n: u64) -> Option<Image> {
     if n == 0 || !is_set(f.good) { return .None }
-    for p in at / PAGE..=(at + n - 1) / PAGE {
-        if has_bit(f.written[p / 64], p % 64) { return .None }
+    let clean = true
+    each_word(at, n) { word, bits =>
+        clean = !has_bits(f.written[word], bits)
+        clean
     }
-    f.source
+    if clean { f.source } else { .None }
 }
 
 /// False if the clone has to answer: it can, whatever is in the pieces by now.
 pub fn Fresh.read(f: Fresh, pieces: Vec<Piece>, at: u64) -> bool needs { Images } {
     let .Some(source) = f.has(at, length(pieces)) else { return false }
-    // In this order. Whoever wrote to the source before the end of the read has changed the time.
+    // In this order, so that all writes count that have ended before the read has.
     if Images.read(source, pieces, at) && Images.changed_at(source) == f.changed { return true }
     put(f.good, false)
     false
