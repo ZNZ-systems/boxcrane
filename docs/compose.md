@@ -20,13 +20,15 @@ Add `--json` for structured output.
 - **Order.** `depends_on`, with `service_healthy` and `service_completed_successfully`.
 - **Variables.** `${TAG:-latest}`, `${KEY:?message}` and the rest, from the environment and `.env`.
 - **YAML.** Anchors, aliases and `<<` merges.
-- **Services.** `image`, `build` with `dockerfile`, `target` and `args`, `command`, `entrypoint`, `environment`, `env_file`, `ports` with ranges, `volumes`, `tmpfs`, `networks`, `network_mode: none`, `extra_hosts`, `dns`, `healthcheck`, `profiles`, `labels`, `user`, `working_dir`, `platform`, `init`, `read_only`, `cap_add`, `cap_drop`, `shm_size`, `cpus`, `mem_limit` and `deploy.resources.limits`.
+- **Services.** `image`, `build` with `dockerfile`, `target` and `args`, `command`, `entrypoint`, `environment`, `env_file`, `ports` with ranges, `volumes`, `tmpfs`, `networks`, `extra_hosts`, `dns`, `healthcheck`, `profiles`, `labels`, `user`, `working_dir`, `platform`, `init`, `read_only`, `cap_add`, `cap_drop`, `shm_size`, `cpus`, `mem_limit` and `deploy.resources.limits`.
 
 Running `up` again starts what stopped, recreates what changed in the file, and leaves the rest alone.
 
 ## What does not
 
 `restart`, `privileged`, `devices`, `secrets`, `configs`, `extends`, `include`, override files and replicas. If a file uses one of these, `up` says so and carries on.
+
+`up` refuses a service with `network_mode: none`, because every workspace has a network.
 
 ## Worth knowing
 
