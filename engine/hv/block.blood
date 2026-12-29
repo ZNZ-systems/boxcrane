@@ -64,11 +64,23 @@ pub struct Disk {
     priv image: Image
     /// What the guest has flushed must survive the end of this process, and of macOS.
     priv keep: bool
+    /// What it is a clone of, and the last change of that before.
+    priv source: Option<Image> = .None
+    priv changed: u64 = 0
 }
 
 pub fn Disk.open(path: str, keep: bool) -> Disk needs { Mac, Memory } fails { Failed } { Disk { image: Image.open(path)?, keep } }
 
-pub fn Disk.close(d: Disk) needs { Mac, Memory } { d.image.close() }
+/// A disk that was just cloned from `source`, and that nobody has written to. Closes both.
+pub fn Disk.of_clone(path: str, keep: bool, source: Source) -> Disk needs { Mac, Memory } fails { Failed } {
+    let image = Image.open(path)?
+    Disk { image, keep, source: source.image(image.bytes), changed: source.changed }
+}
+
+pub fn Disk.close(d: Disk) needs { Mac, Memory } {
+    d.image.close()
+    if d.source is .Some(source) { source.close() }
+}
 
 /// A disk that nobody keeps offers no flush, so Linux never waits for one.
 pub fn Disk.kind(d: Disk, cpus: u64) -> Kind {
@@ -116,6 +128,7 @@ priv struct Gate { closed: bool = false, waiting: Vec<Errand> = [] }
 /// A disk of a running VM, for its CPUs and its threads.
 pub struct Block {
     pub disk: Disk
+    priv fresh: Fresh
     priv jobs: std.sync.Channel<Errand>
     priv flushes: std.sync.Channel<Errand>
     /// The Mac could not flush once. What the guest wrote before may be lost, although we
@@ -144,7 +157,7 @@ pub struct Block {
     priv taken: Vec<Atomic<bool>>
 }
 
-pub fn Block.new(disk: Disk) -> Block { Block { disk, jobs: std.sync.Channel.new(0), flushes: std.sync.Channel.new(0), lost: Atomic.new(false), doubt: Atomic.new(DOUBT), taken: [Atomic.new(false), Atomic.new(false)],
+pub fn Block.new(disk: Disk) -> Block { Block { disk, fresh: Fresh.new(disk.source, disk.changed), jobs: std.sync.Channel.new(0), flushes: std.sync.Channel.new(0), lost: Atomic.new(false), doubt: Atomic.new(DOUBT), taken: [Atomic.new(false), Atomic.new(false)],
     misses: [Atomic.new(NONE), Atomic.new(NONE), Atomic.new(NONE), Atomic.new(NONE)], oldest: Atomic.new(0), backlog: Backlog.new(disk.image.bytes), bell: std.sync.Channel.new(PUSHERS), urgent: Atomic.new(false), still: Atomic.new(false), over: Atomic.new(false), hands: std.sync.Semaphore.new(HANDS), gate: Mutex.new(Gate {}) } }
 
 /// Its threads finish what was asked for, and end. No CPU may ring any more.
@@ -158,7 +171,7 @@ pub fn Block.stop(b: Block) {
 }
 
 pub fn Block.drop(move b: Block) needs { Mac, Memory } {
-    let Block { disk, jobs, flushes, lost, doubt, taken, misses, oldest, backlog, bell, urgent, still, over, hands, gate } = move b
+    let Block { disk, fresh, jobs, flushes, lost, doubt, taken, misses, oldest, backlog, bell, urgent, still, over, hands, gate } = move b
     let _ = Mutex.into_inner(move gate)
     std.sync.Channel.release(move bell)
     std.sync.Channel.release(move jobs)
@@ -360,7 +373,7 @@ priv fn Block.is_quick(b: Block, o: Order, r: Request, patient: bool) -> bool ne
     // Nobody has to read what gets overwritten, if whole pages of the Mac do.
     if o.word == WRITE && (at | n) % PAGE == 0 { return true }
     // What is not on the disk is refused at once.
-    if b.has(o.sector, n / 512) && !Images.at_hand(b.disk.image, at, n) {
+    if b.has(o.sector, n / 512) && !Images.at_hand((if o.word == READ { b.fresh.has(at, n) } else { Option<Image>.None }) ?? b.disk.image, at, n) {
         b.doubt.store(DOUBT, std.sync.Ordering.Relaxed)
         return false
     }
@@ -395,7 +408,8 @@ priv fn Block.move_data(b: Block, pieces: Vec<Piece>, sector: u64, to_guest: boo
     let n = length(pieces)
     if n % 512 != 0 || !b.has(sector, n / 512) { return FAILED }
     if n == 0 { return DONE }
-    let good = if to_guest { Images.read(b.disk.image, pieces, sector * 512) } else { Images.write(b.disk.image, pieces, sector * 512) }
+    if !to_guest { b.fresh.mark(sector * 512, n) }
+    let good = if to_guest { b.fresh.read(pieces, sector * 512) || Images.read(b.disk.image, pieces, sector * 512) } else { Images.write(b.disk.image, pieces, sector * 512) }
     if !good { return FAILED }
     if !to_guest { b.note(sector * 512, n) }
     DONE
@@ -495,6 +509,7 @@ priv fn Block.clear(b: Block, mut r: Request, zeros: bool) -> u8 needs { Images,
         parts.push((sector * 512, sectors * 512, flags == 1))
     }
     for (at, size, may_give_back) in parts {
+        b.fresh.mark(at, size)
         let good = if zeros { b.write_zeros(at, size, may_give_back) } else { b.give_back(at, size) }
         if !good { return FAILED }
     }

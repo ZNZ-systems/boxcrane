@@ -1,0 +1,79 @@
+/// The file that a disk was cloned from.
+///
+/// macOS keeps in its memory what was read from a file, and a clone is another file. So Linux
+/// waited for the SSD some 25 times at each start of a throwaway VM, 0.1 ms each, for data that
+/// was in the memory of the Mac under the other name. That took 3.4 of 18.5 ms. What the guest has
+/// not written since is the same in both files, so it is read from the source.
+///
+/// The clone always has everything. Whenever something is not as it should be, it answers.
+namespace hv
+
+@derive(Copy)
+pub struct Source {
+    pub fd: i32
+    /// The last change before the clone was made.
+    pub changed: u64
+}
+
+/// Before the clone is made, and then of this descriptor: another file could have got the name
+/// in between. None if there is no such file, and then the clone answers for all.
+pub fn Source.open(path: str) -> Option<Source> needs { Mac } {
+    let .Ok((fd, _)) = try open_file(path, false) else { return .None }
+    let changed = last_change(fd)
+    if changed == 0 { let _ = Mac.close(fd); return .None }
+    .Some(Source { fd, changed })
+}
+
+/// It never writes to the source, so the source gets no holes. Like at_hand(), it asks the map.
+pub fn Source.image(s: Source, bytes: u64) -> Option<Image> needs { Mac, Memory } {
+    if Mac.seek(s.fd, 0, 2) / 512 * 512 != bytes.to_i64() { return .None }
+    // PROT_READ, MAP_SHARED.
+    .Some(Image { fd: s.fd, bytes, map: Memory.map(0, bytes, 1, 1, s.fd, 0), hole: 0 })
+}
+
+/// Which pages of the Mac the guest has written, or is about to. For any number of threads.
+pub struct Fresh {
+    priv source: Option<Image>
+    priv changed: u64
+    /// Goes off for good once the source is not what it was.
+    priv good: Atomic<bool>
+    priv written: Vec<Atomic<u64>>
+}
+
+pub fn Fresh.new(source: Option<Image>, changed: u64) -> Fresh {
+    let written: Vec<Atomic<u64>> = []
+    if source is .Some(i) { for _ in 0..(i.bytes / PAGE + 64) / 64 { written.push(Atomic.new(0u64)) } }
+    Fresh { source, changed, good: Atomic.new(source.is_some()), written }
+}
+
+priv fn has_bit(word: Atomic<u64>, bit: u64) -> bool { ((word.load(std.sync.Ordering.SeqCst) >> bit) & 1) != 0 }
+priv fn set_bit(word: Atomic<u64>, bit: u64) {
+    let one: u64 = 1
+    let _ = word.fetch_or(one << bit, std.sync.Ordering.SeqCst)
+}
+
+/// Before anything there changes. Who asks for it after the answer to that request reads the clone.
+pub fn Fresh.mark(f: Fresh, at: u64, n: u64) {
+    if f.source.is_none() || n == 0 { return }
+    for p in at / PAGE..=(at + n - 1) / PAGE {
+        set_bit(f.written[p / 64], p % 64)
+    }
+}
+
+/// The source, if it has the same in this place as the clone. All of it has to be on the disk.
+pub fn Fresh.has(f: Fresh, at: u64, n: u64) -> Option<Image> {
+    if n == 0 || !is_set(f.good) { return .None }
+    for p in at / PAGE..=(at + n - 1) / PAGE {
+        if has_bit(f.written[p / 64], p % 64) { return .None }
+    }
+    f.source
+}
+
+/// False if the clone has to answer: it can, whatever is in the pieces by now.
+pub fn Fresh.read(f: Fresh, pieces: Vec<Piece>, at: u64) -> bool needs { Images } {
+    let .Some(source) = f.has(at, length(pieces)) else { return false }
+    // In this order. Whoever wrote to the source before the end of the read has changed the time.
+    if Images.read(source, pieces, at) && Images.changed_at(source) == f.changed { return true }
+    put(f.good, false)
+    false
+}
