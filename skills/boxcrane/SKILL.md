@@ -112,8 +112,8 @@ boxcrane status --json                            # live Linux /proc CPU, RAM, n
 boxcrane logs NAME --tail 200 --grep 'error|warn' # add --boot for VM boot log
 boxcrane wait NAME --port 5432 --timeout 30s      # or --for running|stopped | --http /health | --log REGEX
 boxcrane diagnose NAME --json                     # state, findings, logs, boot log, ports
-boxcrane up                                       # start compose.yaml in current folder
-boxcrane down                                     # stop & remove compose containers
+boxcrane up                                       # run compose.yaml in its own workspace; again after edits, files are copies
+boxcrane down                                     # stop & remove its containers; --volumes deletes data
 boxcrane mcp                                      # MCP server (--sandbox-only | --read-only)
 ```
 

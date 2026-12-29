@@ -236,3 +236,39 @@ test "made_by names what start and fork make" {
     assert made_by(["start", "a", "--docker"]) == "a" && made_by(["fork", "a", "b"]) == "b"
     assert made_by(["rm", "a", "--yes"]) == "" && made_by(["fork", "a"]) == "" && made_by([]) == ""
 }
+
+test "the workspace of a Compose project survives a prune, and a new one with its name is free of it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = "/tmp/boxcrane-compose-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let root = machines_root(home)
+        let engine = "$home/.local/share/boxcrane/agents/boxcrane-vm"
+        std.sys.Fs.make_dir_all(std.path.parent(engine) ?? "")?
+        std.sys.write_text(engine, "#!/bin/sh\necho \"$$*\" >>'$home/orders'\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["+x", engine.clone()]
+        assert std.sys.Process.run_status(chmod)?.status is .Code { code: 0 }
+
+        provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+            let note = std.json.encode(ComposeNote { project: "shop", ports: [8080, 5432] })
+            assert ask(Call { args: ["machine", "note", "compose-shop", note] })?.code == 0
+            // Not listed before it has a disk.
+            assert everything()?.is_empty()
+            for file in ["root.img", "sandbox.json"] { std.sys.write_text("$root/compose-shop/$file", "{}")? }
+            let .Some(c) = workspace_in(everything()?, "shop")? else { assert false; return }
+            assert label(c, LABEL_PORTS) == "8080,5432" && !c.running()
+            // Another project whose workspace would have the same name.
+            assert (try workspace_in(everything()?, "shop_")) is .Err(f) && f.message.contains("this project did not create")
+
+            let _ = ask(Call { args: ["prune"] })?
+            assert !std.sys.Fs.exists("$home/orders")? && std.sys.Fs.exists("$root/compose-shop/root.img")?
+
+            // There is nothing to start it from, and the message says what to do.
+            assert (try ask(Call { args: ["machine", "start", "compose-shop", "--docker"] })) is .Err(f) && f.message.contains("bx init")
+            // `bx rm` leaves the note.
+            std.sys.Fs.remove("$root/compose-shop/root.img")?
+            forget_labels(home, "compose-shop")
+            assert read_note("$root/compose-shop").is_none()
+        }
+    }
+}

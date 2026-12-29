@@ -59,6 +59,15 @@ unless you share them. From macOS 27 on, its devices run in Boxcrane's own proce
 with the rights of your user. BOXCRANE_VM=vz gives a VM Apple's devices instead,
 which run in a sandbox. Take that for code that you do not trust.
 
+## Docker Compose
+
+    boxcrane up                     run the compose.yaml here in a workspace of its own
+    boxcrane up --build web         build again after code changes
+    boxcrane down                   stop it, keep volumes; --volumes deletes them
+
+Published TCP ports open on localhost. Files are copied on every up, so run it again
+after an edit. Containers have their Docker names, such as shop-web-1.
+
 ## Inspect live VMs
 
     boxcrane ps --json              instant

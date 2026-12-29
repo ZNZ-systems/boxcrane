@@ -1,0 +1,188 @@
+/// Bringing the files of a Compose project into its workspace.
+///
+/// A workspace cannot see folders of the Mac, so `up` copies them, to the same absolute paths.
+/// The workspace keeps a list of what came from the Mac, with size and time of each file. The
+/// next `up` sends only what has changed on the Mac since, and removes what is gone there.
+/// Whatever containers wrote meanwhile stays, unless the Mac has a newer version of that file.
+namespace boxcrane
+
+/// A file, folder or link on the Mac.
+pub struct Entry {
+    pub path: str
+    /// `f`, `d` or `l`, and for all but folders size, time in nanoseconds and mode.
+    pub mark: str
+    pub size: u64 = 0
+}
+
+/// Lists everything in `roots`, folders before what they hold.
+pub fn survey(roots: Vec<Root>) -> Vec<Entry> needs { std.sys.Fs } fails { Failure } {
+    let out: Vec<Entry> = []
+    let seen: Set<str> = Set.new()
+    // Whole folders first, so that a build that skips something of one changes nothing.
+    for whole in [true, false] {
+        for root in roots {
+            if whole != (root.skip.is_empty() && root.skip_anywhere.is_empty()) { continue }
+            // It may be a link itself. Then what is behind it counts.
+            let .Ok(info) = try std.sys.Fs.stat(std.sys.Fs.resolve(root.path) ?? root.path.clone()) else { continue }
+            if info.kind != .Dir {
+                if info.kind == .File && seen.insert(root.path.clone()) { out.push(entry_of(root.path, info)) }
+                continue
+            }
+            let folders: Vec<str> = [root.path.clone()]
+            while (try folders.pop()) is .Ok(folder) {
+                if seen.insert(folder.clone()) { out.push(Entry { path: folder.clone(), mark: "d" }) }
+                let items = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => fail failed("cannot read the folder $folder") }
+                for item in items {
+                    if item.name == ".DS_Store" || root.skip_anywhere.contains(item.name) || folder == root.path && root.skip.contains(item.name) { continue }
+                    let path = "$folder/${item.name}"
+                    if item.kind == .Dir {
+                        folders.push(path)
+                    } else if item.kind == .File || item.kind == .Symlink {
+                        // It can be gone again by now.
+                        if (try std.sys.Fs.stat(path)) is .Ok(found) && seen.insert(path.clone()) { out.push(entry_of(path, found)) }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn entry_of(path: str, info: std.sys.Stat) -> Entry {
+    Entry { path: path.clone(), mark: "${if info.kind == .Symlink { "l" } else { "f" }} ${info.len} ${info.modified.ns} ${info.mode & 0o777u16}", size: info.len }
+}
+
+/// The list as the workspace keeps it. A path can hold everything except the zero between them.
+pub fn list_text(entries: Vec<Entry>) -> str {
+    let out = std.bytes.Bytes.new()
+    for e in entries {
+        out.push_str(e.mark)
+        out.push_byte('\t')
+        out.push_str(e.path)
+        out.push_byte(0)
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn read_list(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for one in text.split("\0") {
+        let .Ok(at) = try one.find("\t") else { continue }
+        out.insert(one[at + 1..one.len()].clone(), one[0..at].clone())
+    }
+    out
+}
+
+/// What to do in the workspace so that it has what the Mac has.
+@derive(std.Json)
+pub struct Moves {
+    /// Deepest first, and only what once came from the Mac.
+    pub gone: Vec<str> = []
+    pub folders: Vec<str> = []
+    /// How many files and links come along.
+    pub count: u64 = 0
+    /// The new list.
+    pub list: str = ""
+    /// Files that boxcrane writes itself, each as path and content.
+    pub notes: Vec<Vec<str>> = []
+}
+
+/// Compares the Mac with the last list. The second answer is what to send.
+pub fn moves_between(before: Map<str, str>, now: Vec<Entry>) -> (Moves, Vec<Entry>) {
+    let moves = Moves { list: list_text(now) }
+    let send: Vec<Entry> = []
+    let here: Map<str, str> = Map.with_capacity(now.len())
+    for e in now {
+        here.insert(e.path.clone(), e.mark[0..1].clone())
+        if before.get_view(e.path) is .Some(old) && old == e.mark { continue }
+        if e.mark == "d" { moves.folders.push(e.path.clone()) } else { send.push(e.clone()) }
+    }
+    for path in before.keys_view() {
+        // Something of another kind is in the way of the new one.
+        let kind = before.get_view(path) ?? ""
+        if !(here.get_view(path) is .Some(new) && new == kind[0..1]) { moves.gone.push(path.clone()) }
+    }
+    moves.gone.sort_by { a, b => b.cmp(a) }
+    moves.count = send.len()
+    (move moves, move send)
+}
+
+/// Runs in the workspace as root, with the moves in a file and the new files as a tar archive on
+/// standard input. It writes into files that exist, because a container that mounts a single
+/// file would keep seeing the old one otherwise. The list comes last: if anything fails before,
+/// the next `up` does it all again.
+pub const UNPACK: str = """
+import errno, json, os, shutil, sys, tarfile
+kept, work = sys.argv[1:3]
+OWNER = 1000
+with open(work) as f:
+    moves = json.load(f)
+os.unlink(work)
+
+def remove(path):
+    try:
+        if os.path.isdir(path) and not os.path.islink(path):
+            os.rmdir(path)
+        else:
+            os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        # A container has put something into this folder.
+        if e.errno != errno.ENOTEMPTY:
+            raise
+
+def create(path):
+    f = open(path, "xb")
+    os.fchown(f.fileno(), OWNER, OWNER)
+    return f
+
+def target(path):
+    if os.path.islink(path):
+        os.unlink(path)
+    try:
+        return open(path, "r+b")
+    except FileNotFoundError:
+        return create(path)
+    except OSError as e:
+        # A program that runs cannot be written to.
+        if e.errno != errno.ETXTBSY:
+            raise
+        os.unlink(path)
+        return create(path)
+
+for path in moves["gone"]:
+    remove(path)
+for path in moves["folders"]:
+    if not os.path.isdir(path):
+        os.makedirs(path)
+        os.chown(path, OWNER, OWNER)
+count = 0
+if moves["count"]:
+    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|") as tar:
+        for m in tar:
+            count += 1
+            path = "/" + m.name
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if m.issym():
+                if os.path.lexists(path):
+                    os.unlink(path)
+                os.symlink(m.linkname, path)
+                os.lchown(path, OWNER, OWNER)
+                continue
+            source = open("/" + m.linkname, "rb") if m.islnk() else tar.extractfile(m)
+            with source, target(path) as f:
+                shutil.copyfileobj(source, f, 1 << 20)
+                f.truncate()
+                os.fchmod(f.fileno(), m.mode & 0o777)
+            os.utime(path, (m.mtime, m.mtime))
+if count != moves["count"]:
+    sys.exit("only %d of %d files arrived" % (count, moves["count"]))
+for path, text in moves["notes"] + [[kept, moves["list"]]]:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    part = path + ".new"
+    with open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(text)
+    os.chown(part, OWNER, OWNER)
+    os.replace(part, path)
+"""

@@ -72,6 +72,7 @@ Your editor, your logins and your Git history stay on the Mac. Installs, builds,
 | Try a second idea in a copy of the VM | `bx fork dev idea-2` and `bx start idea-2` |
 | Give several agents one VM | `bx ws import dev agent-a .` and `bx ws fork dev agent-a agent-b` |
 | Open a server from Linux on my Mac | `bx forward dev 8080:3000` |
+| Run the `compose.yaml` in this folder, with its ports on my Mac | `boxcrane up` ([more](docs/compose.md)) |
 | Use Docker Compose, in a workspace started with `--docker` | `bx run dev -- docker compose up -d` |
 | Run one command in a throwaway VM, without a network | `boxcrane vm -- uname -a` |
 | See everything live | `boxcrane`, then `y` for the Yard |

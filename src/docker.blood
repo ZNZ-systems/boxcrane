@@ -1,0 +1,277 @@
+/// The containers that Docker runs in the workspaces of Compose projects. They are listed next
+/// to the workspaces, and `logs`, `exec`, `stop` and the like reach them by name.
+namespace boxcrane
+
+/// What boxcrane notes about the workspace of a project, in the folder of that workspace. The
+/// name differs from sandbox.json on purpose: `prune` deletes stopped workspaces with that one,
+/// and this one holds the project's volumes.
+@derive(std.Json)
+pub struct ComposeNote {
+    pub project: str = ""
+    /// Ports on the Mac that boxcrane has opened for it.
+    pub ports: Vec<u64> = []
+}
+
+const NOTE: str = "compose.json"
+/// The ports of a note, among the labels of its workspace.
+pub const LABEL_PORTS: str = "dev.boxcrane.compose.ports"
+
+pub fn read_note(dir: str) -> Option<ComposeNote> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("$dir/$NOTE") ?? ""
+    let .Ok(note) = try std.json.decode<ComposeNote>(text) else { return .None }
+    if note.project.is_empty() { .None } else { .Some(note) }
+}
+
+@derive(std.Json)
+priv struct ApiPort {
+    @std.Json(rename: "PrivatePort")
+    inside: i64 = 0
+    @std.Json(rename: "PublicPort")
+    outside: i64 = 0
+    @std.Json(rename: "Type")
+    proto: str = ""
+}
+
+@derive(std.Json)
+priv struct ApiNetwork {
+    @std.Json(rename: "Gateway")
+    gateway: str = ""
+}
+
+@derive(std.Json)
+priv struct ApiNetworks {
+    @std.Json(rename: "Networks")
+    by_name: Map<str, ApiNetwork> = Map.new()
+}
+
+@derive(std.Json)
+priv struct ApiMount {
+    @std.Json(rename: "Type")
+    kind: str = ""
+    @std.Json(rename: "Name")
+    name: str = ""
+    @std.Json(rename: "Source")
+    source: str = ""
+    @std.Json(rename: "Destination")
+    destination: str = ""
+}
+
+/// One of `GET /containers/json`.
+@derive(std.Json)
+priv struct ApiContainer {
+    @std.Json(rename: "Id")
+    id: str = ""
+    @std.Json(rename: "Names")
+    names: Vec<str> = []
+    @std.Json(rename: "Image")
+    image: str = ""
+    @std.Json(rename: "Command")
+    command: str = ""
+    @std.Json(rename: "Created")
+    created: i64 = 0
+    @std.Json(rename: "State")
+    state: str = ""
+    @std.Json(rename: "Status")
+    status: str = ""
+    @std.Json(rename: "Labels")
+    labels: Map<str, str> = Map.new()
+    @std.Json(rename: "Ports")
+    ports: Vec<ApiPort> = []
+    @std.Json(rename: "NetworkSettings")
+    networks: ApiNetworks = ApiNetworks {}
+    @std.Json(rename: "Mounts")
+    mounts: Vec<ApiMount> = []
+}
+
+/// A container of a project and how to reach it: its workspace and the name Docker knows.
+pub struct Inside {
+    pub workspace: str
+    pub name: str
+    pub raw: RawContainer
+}
+
+/// Turns Docker's answer into the containers of one project, oldest first.
+pub fn read_containers(text: str, workspace: str, project: str) -> Vec<Inside> {
+    let .Ok(found) = try std.json.decode<Vec<ApiContainer>>(text) else { return [] }
+    let out: Vec<(i64, Inside)> = []
+    for c in found {
+        if c.names.is_empty() || (c.labels.lookup(LABEL_PROJECT) ?? "") != project { continue }
+        let name = c.names[0].clone()
+        if name.starts_with("/") { name = name[1..name.len()].clone() }
+        // Once for IPv4 and once for IPv6.
+        let ports: Vec<RawPort> = []
+        for p in c.ports {
+            if p.outside == 0 || ports.any({ q => q.host_port == p.outside && q.proto == p.proto }) { continue }
+            ports.push(RawPort { container_port: p.inside, host_port: p.outside, proto: p.proto.clone() })
+        }
+        ports.sort_by { a, b => a.host_port.cmp(b.host_port) }
+        let running = c.state == "running"
+        // From the Mac, only published ports can be reached, and those on its own address.
+        let networks: Vec<RawAddress> = []
+        if running { for key in c.networks.by_name.keys_view() { networks.push(RawAddress { network: key.clone(), gateway: (c.networks.by_name.lookup(key) ?? ApiNetwork {}).gateway, ipv4: "127.0.0.1" }) } }
+        out.push((c.created, Inside {
+            workspace: workspace.clone(), name: name.clone(),
+            raw: RawContainer {
+                id: name,
+                configuration: RawConfiguration {
+                    id: c.id.clone(),
+                    init_process: RawProcess { executable: c.command.clone() },
+                    mounts: [RawMount {
+                        source: m.source.clone(), destination: m.destination.clone(),
+                        kind: if m.kind == "volume" { .Some(RawMountKind { volume: .Some(RawMountVolume { name: m.name.clone() }) }) } else { .None },
+                    } for m in c.mounts],
+                    platform: RawMachine { os: "linux", architecture: "arm64" },
+                    creation_date: std.time.format_rfc3339(std.time.Timestamp { ns: c.created * 1_000_000_000 }),
+                    image: RawImage { reference: c.image.clone() },
+                    labels: c.labels.clone(),
+                    published_ports: ports,
+                },
+                status: RawStatus {
+                    networks, exit_code: exit_of(c.status),
+                    state: if c.state == "exited" || c.state == "created" || c.state == "dead" { "stopped" } else { c.state.clone() },
+                },
+            },
+        }))
+    }
+    out.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.name.cmp(b.1.name) } }
+    [one.clone() for (_, one) in out]
+}
+
+/// The code in "Exited (1) 2 seconds ago".
+priv fn exit_of(status: str) -> Option<i64> {
+    if !status.starts_with("Exited (") { return .None }
+    let end = status.find(")") ?? 8
+    (try std.num.parse_i64(status[8..end])).ok()
+}
+
+@derive(std.Json)
+priv struct ApiCpu { total_usage: i64 = 0 }
+
+@derive(std.Json)
+priv struct ApiCpus { cpu_usage: ApiCpu = ApiCpu {} }
+
+@derive(std.Json)
+priv struct ApiCache { inactive_file: i64 = 0 }
+
+@derive(std.Json)
+priv struct ApiMemory { usage: i64 = 0, stats: ApiCache = ApiCache {} }
+
+@derive(std.Json)
+priv struct ApiTraffic { rx_bytes: i64 = 0, tx_bytes: i64 = 0 }
+
+@derive(std.Json)
+priv struct ApiPids { current: i64 = 0 }
+
+@derive(std.Json)
+priv struct ApiTransfer { op: str = "", value: i64 = 0 }
+
+@derive(std.Json)
+priv struct ApiDisk { io_service_bytes_recursive: Option<Vec<ApiTransfer>> = .None }
+
+/// One of `GET /containers/NAME/stats`.
+@derive(std.Json)
+priv struct ApiStats {
+    name: str = ""
+    cpu_stats: ApiCpus = ApiCpus {}
+    memory_stats: ApiMemory = ApiMemory {}
+    networks: Map<str, ApiTraffic> = Map.new()
+    pids_stats: ApiPids = ApiPids {}
+    blkio_stats: ApiDisk = ApiDisk {}
+}
+
+/// Reads one answer for each line. `id` is the name that boxcrane lists the container under.
+pub fn read_stats(line: str, id: str) -> Option<NativeUsage> {
+    let .Ok(s) = try std.json.decode<ApiStats>(line) else { return .None }
+    let out = NativeUsage {
+        id: id.clone(), cpu_usage_usec: s.cpu_stats.cpu_usage.total_usage / 1000,
+        memory_usage_bytes: std.num.max(s.memory_stats.usage - s.memory_stats.stats.inactive_file, 0),
+        num_processes: s.pids_stats.current,
+    }
+    for name in s.networks.keys_view() {
+        let one = s.networks.lookup(name) ?? ApiTraffic {}
+        out.network_rx_bytes += one.rx_bytes
+        out.network_tx_bytes += one.tx_bytes
+    }
+    for one in s.blkio_stats.io_service_bytes_recursive ?? [] {
+        if one.op.lower() == "read" { out.block_read_bytes += one.value }
+        if one.op.lower() == "write" { out.block_write_bytes += one.value }
+    }
+    .Some(out)
+}
+
+const API: str = "/run/docker.sock"
+
+priv fn api_words(paths: Vec<str>) -> Vec<str> {
+    let words: Vec<str> = ["curl", "-sS", "--unix-socket", API.clone()]
+    for path in paths { words.push("http://docker/$path") }
+    words
+}
+
+/// Asks a running workspace something, over SSH if it does not take calls.
+priv fn ask_workspace(vm_bin: str, home: str, name: str, words: Vec<str>, halted: () -> bool) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc } {
+    if ask_inside(home, name, shell_line("exec", words)) is .Some(call) { return read_inside(move call, 10_000_000_000) ?? "" }
+    let args: Vec<str> = ["--machine", "exec", name.clone(), "--"]
+    args.append_cloned(words)
+    let ran = try run_program(vm_bin, Call { args, timeout_ms: 10_000 }, halted)
+    if ran is .Ok(r) && r.code == 0 { r.out.clone() } else { "" }
+}
+
+/// All containers of the projects whose workspaces run.
+pub fn inside_containers(vm_bin: str, home: str, halted: () -> bool) -> Vec<Inside> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } {
+    let out: Vec<Inside> = []
+    let root = machines_root(home)
+    let taken = saved_disks(root)
+    let workspaces = taken.len()
+    for i in 0..workspaces {
+        let workspace = taken[i].clone()
+        let .Some(note) = read_note("$root/$workspace") else { continue }
+        if !is_running("$root/$workspace") { continue }
+        for one in read_containers(ask_workspace(vm_bin, home, workspace, api_words(["containers/json?all=1"]), halted), workspace, note.project) {
+            // Docker knows nothing of the names of workspaces and of other projects.
+            let c = one.clone()
+            if taken.contains(c.raw.id) { c.raw.id = "$workspace/${c.name}" }
+            taken.push(c.raw.id.clone())
+            out.push(move c)
+        }
+    }
+    out
+}
+
+/// The container with this name, unless it is a workspace.
+pub fn find_inside(vm_bin: str, home: str, name: str, halted: () -> bool) -> Option<Inside> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } {
+    if has_disk("${machines_root(home)}/$name") || has_disk("${vms_root(home)}/$name") { return .None }
+    for one in inside_containers(vm_bin, home, halted) { if one.raw.id == name { return .Some(one.clone()) } }
+    .None
+}
+
+/// The load of the running containers, or of one.
+pub fn inside_stats(vm_bin: str, home: str, only: str, halted: () -> bool) -> Vec<NativeUsage> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } {
+    let out: Vec<NativeUsage> = []
+    let all = inside_containers(vm_bin, home, halted).filter { c => c.raw.running() && (only.is_empty() || c.raw.id == only) }
+    let done: Set<str> = Set.new()
+    for c in all {
+        if !done.insert(c.workspace.clone()) { continue }
+        let here = all.filter { d => d.workspace == c.workspace }
+        // One call answers for all of them, a line for each.
+        let text = ask_workspace(vm_bin, home, c.workspace, api_words(["containers/${d.name}/stats?stream=false&one-shot=true" for d in here]), halted)
+        for line in text.lines() {
+            for d in here { if line.contains("\"name\":\"/${d.name}\"") { if read_stats(line, d.raw.id) is .Some(u) { out.push(move u) } } }
+        }
+    }
+    out
+}
+
+/// The command in the workspace that does for one of its containers what `args` asks.
+pub fn docker_words(args: Vec<str>, name: str) -> Vec<str> {
+    match args[0] {
+        "logs" => {
+            if args.contains("--boot") { return ["true"] }
+            let tail = "200"
+            for i in 1..args.len() - 1 { if args[i] == "-n" || args[i] == "--tail" { tail = args[i + 1].clone() } }
+            // Both streams in one, or their lines would lose their order.
+            ["sh", "-c", "exec docker logs ${if args.contains("--follow") { "--follow " } else { "" }}--tail \"$$1\" \"$$2\" 2>&1", "sh", tail, name.clone()]
+        },
+        "delete" => ["docker", "rm", "--force", name.clone()],
+        verb => ["docker", verb.clone(), name.clone()],
+    }
+}

@@ -2460,6 +2460,69 @@ print(json.dumps([[run("none"), run("bridge")] for _ in range(6)]))
         self.machine("start", "dev")
         self.assertEqual(self.guest("docker", "run", "--pull=never", "--rm", "alpine:3.22", "echo", "ok"), b"ok\n")
 
+    @unittest.skipUnless(os.environ.get("TEST_NET"), "needs Docker Hub")
+    def test_compose_project(self):
+        """`boxcrane up` copies a project into a workspace of its own and opens its ports on the Mac."""
+        with socket.create_server(("127.0.0.1", 0)) as free:
+            port = free.getsockname()[1]
+        shop = self.home / "my shop"
+        (shop / "site").mkdir(parents=True)
+        (shop / "site/index.html").write_text("one")
+        (shop / "Dockerfile").write_text("FROM busybox:1.37\nCOPY app.txt /\n")
+        (shop / "app.txt").write_text("built")
+        (shop / "compose.yaml").write_text(f"""name: shop
+services:
+  web:
+    build: .
+    command: httpd -f -p 80 -h /site
+    init: true
+    environment: [GIVEN]
+    ports: ["{port}:80"]
+    volumes: ["./site:/site", "data:/data"]
+    depends_on: {{job: {{condition: service_completed_successfully}}}}
+  job: {{image: "busybox:1.37", command: "true"}}
+volumes: {{data: {{}}}}
+""")
+
+        def box(*args, code=0):
+            p = subprocess.run([BOX, *args], cwd=shop, env={**self.env, "GIVEN": "a b", "KEPT_BACK": "x"}, capture_output=True, timeout=180)
+            self.assertEqual(p.returncode, code, p.stdout[-2000:] + p.stderr)
+            return p.stdout.decode()
+
+        def up():
+            return {s["service"]: s["result"] for s in json.loads(box("up", "--json"))["services"]}
+
+        def page():
+            for _ in range(50):
+                with contextlib.suppress(OSError), urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2) as res:
+                    return res.read().decode()
+                time.sleep(.1)
+
+        def web(script):
+            return self.guest("docker", "exec", "shop-web-1", "sh", "-c", script, name="compose-shop").decode()
+
+        self.assertEqual(up(), {"job": "finished", "web": "started"})
+        self.assertEqual(page(), "one")
+        self.assertEqual(web("cat /app.txt; echo $GIVEN$KEPT_BACK; grep -c host.docker.internal /etc/hosts"), "builta b\n1\n")
+        # The Mac's changes arrive in the container that runs, and its own files stay.
+        web("echo mine >/site/own; echo saved >/data/file")
+        (shop / "site/index.html").write_text("two!")
+        self.assertEqual(up(), {"job": "finished", "web": "already running"})
+        self.assertEqual((page(), web("cat /site/own")), ("two!", "mine\n"))
+        self.assertIn("shop-web-1", box("ps"))
+        box("wait", "shop-web-1", "--port", "80", "--timeout", "5s")
+
+        box("down")
+        with self.assertRaises(OSError):
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+        self.assertIn(b"compose-shop  stopped", self.machine("list"))
+        self.assertEqual(up()["web"], "started")
+        self.assertEqual(web("cat /data/file"), "saved\n")
+        box("down", "--volumes")
+        self.assertEqual(up()["web"], "started")
+        self.assertEqual(web("ls /data"), "")
+        box("down")
+
 
 if __name__ == "__main__":
     smoke.main()
