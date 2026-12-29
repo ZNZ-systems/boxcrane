@@ -1,45 +1,125 @@
 ---
 name: boxcrane
-description: Develop, test, or run services in a local Boxcrane Ubuntu workspace on an Apple silicon Mac. Use when the user requests Boxcrane, bx, or a task in an existing Boxcrane VM, including forks and patch review.
+description: Run, build, test, debug, and isolate Linux workloads on Apple silicon Macs using Boxcrane (`bx`, `boxcrane vm`, `boxcrane sandbox`, `bx ws`, `bx remote`, and `boxcrane mcp`). Use when the user mentions Boxcrane or `bx`, asks to run code, builds, tests, or Docker in a Linux VM or sandbox on macOS, wants parallel isolated workspaces (`bx ws`), needs port forwarding, wants to inspect or diagnose running VMs, or asks to review and apply patches from a Linux workspace without touching their Mac checkout.
 ---
 
-# Work inside Boxcrane
+# Boxcrane
 
-Keep the agent and its login on the Mac. Run project tools, edits, builds and tests on the Linux disk. If already inside the intended guest, work directly in `~/project` and leave host commands to the Mac.
+Keep the agent and its credentials on the Mac. Run builds, installs, Docker, and tests on a Linux VM disk. If you are already inside the intended Linux guest, work directly in `~/project` (or `~/workspaces/<ws>`) and leave host commands to the Mac.
 
-## Choose a workspace
+## Pick the right mode
 
-- On the Mac, run `bx list --json` (or `bx init` on first use to fetch the prebuilt Ubuntu image, configure `Host bx-*` SSH aliases, and install skills). If needed use `$HOME/.local/bin/bx` (or `boxcrane machine`). Target a remote Mac mini with `bx --host NAME ...` when configured via `bx remote`.
-- For parallel agents that should share one VM's RAM, page cache, pnpm/cargo store, and Docker daemon, prefer `bx ws import VM WS .`, `bx ws fork VM SRC DST`, `bx ws exec VM WS [--isolated] -- CMD`, and `bx ws diff VM WS` (0 MB extra VM RAM). When agents run at the same time, add `--isolated`: CMD then sees only its own workspace and processes. `sudo` does not work in it, and background processes end with CMD. Ports, caches and Docker stay shared. Use full `bx fork` + `bx start` when kernel/disk isolation is required.
-- For a named workspace, start it only if stopped. Inspect `bx run NAME -- git status --short --branch` and the project before editing. Preserve existing changes. An import is a snapshot, so the Mac and guest can diverge.
-- For a new task, check `git status --short` and `git rev-parse HEAD` in the source repo. Import takes committed HEAD only, including tracked secrets. It omits local edits, history, remotes, submodule contents and export-ignored files. Git LFS may leave pointers. If the task needs missing files, resolve that before proceeding. Never auto-commit or stash the user's work.
-- Pick an unused name (1–48 lowercase letters, digits or hyphens, no leading hyphen). Replace `task-1` below throughout. Run on the Mac from the source repository. Add `--docker` to start if required.
+| Need | Command | Notes |
+| --- | --- | --- |
+| Quick one-off Linux command (~19 ms) | `boxcrane vm -- CMD` | Throwaway Alpine VM; offline & zero Mac files by default (`--net`, `--share DIR`, `--publish H:G`, `--name NAME`) |
+| Persistent Ubuntu 24.04 + Docker workspace | `bx start NAME [--docker]` + `bx import NAME .` + `bx run NAME -- CMD` | Full crash-safe ext4 disk, `sudo`, tmux, `bx forward`, `bx diff` |
+| Parallel agents sharing RAM, caches & Docker | `bx ws import VM WS .` / `bx ws fork VM A B` / `bx ws exec VM WS --isolated -- CMD` | 0 MB extra VM RAM; `--isolated` hides sibling workspaces & processes |
+| TTL-managed throwaway VM with JSON output | `boxcrane sandbox run --json -- CMD` (or `create`/`exec`/`write`/`read`/`rm`) | Auto-expires (`--ttl`, default `1h`), refuses to touch non-sandboxes |
+
+## Isolation and safety rules
+
+- Every VM boots its own arm64 Linux kernel and sees no Mac files unless explicitly attached (`--share` / `--mount`).
+- **Untrusted code:** on macOS 27+, Boxcrane's pure-Blood HVF VMM emulates virtio devices in `boxcrane-vm` with user rights. Prefix **`BOXCRANE_VM=vz`** when running untrusted code so devices run inside Apple's sandboxed `Virtualization.framework` XPC process (`macOS 15–26` and `--share` select `vz` automatically).
+- **`bx ws --isolated`** prevents accidental interference between sibling agents (hides other workspaces, `~/project`, and other processes; private `/tmp`; disables `sudo`; ends background processes with `CMD`). Home caches, network ports, and Docker remain shared — it is not a security boundary. Use separate VMs (`bx fork` or `BOXCRANE_VM=vz`) when isolation is required.
+- Never auto-commit, stash, or modify the user's Mac checkout unless explicitly asked. Never delete a VM disk (`bx rm`, `boxcrane vm rm`) without authorization.
+
+## 1. Persistent Ubuntu workspaces (`bx` / `boxcrane machine`)
+
+First check what is already running on the Mac (or target a configured Mac mini with `bx --host NAME ...` / `BX_HOST=NAME` after checking `bx remote list --json`):
 
 ```sh
-bx start task-1
+bx list --json
+```
+
+If images or SSH config are missing on first use, run `bx init` (downloads and SHA-256 verifies the 16 KB Linux kernel + Ubuntu 24.04 image, writes `~/.ssh/config.d/boxcrane` for `Host bx-*`, and installs skills).
+
+- **Existing workspace:** start it only if stopped (`bx start NAME`). Check `bx run NAME -- git status --short --branch` before editing and preserve existing changes. Remember `bx import` is a snapshot, so Mac and guest can diverge.
+- **New workspace:** inspect `git status --short` and `git rev-parse HEAD` in the Mac repo first. `bx import` copies **committed `HEAD` only** (including tracked secrets; excluding local edits, Git history, remotes, submodule contents, and export-ignored files; Git LFS may leave pointers). Resolve missing uncommitted files with the user before proceeding.
+- Pick an unused name (1–48 lowercase letters, digits, or hyphens; no leading hyphen). Add `--docker` to `bx start` if Docker Engine / Compose is needed; pass `--cpus N --memory MiB` for large builds.
+
+```sh
+bx start task-1 --docker
 bx import task-1 .
 bx run task-1 -- git status --short --branch
 ```
 
-Import once per fresh machine. To branch off a prepared disk, use `bx fork task-1 task-2` then `bx start task-2` and skip import. Forks include disk credentials and prior edits. Processes and RAM stay behind. A live fork is crash-consistent. Quiesce databases when a clean snapshot matters.
+Import once per fresh VM. To branch off a prepared disk, run `bx fork task-1 task-2 && bx start task-2` and skip import (forks copy disk state including prior edits and credentials; live forks are crash-consistent — quiesce databases when a clean snapshot matters).
 
-## Work in Linux
+### Working inside Linux
 
-Use `bx run NAME -- COMMAND ARG...` for the project or `bx exec NAME -- COMMAND ARG...` for the guest home. Read project instructions inside Linux. Keep shell expansion, redirection and pipelines there with a single-quoted script. Host file-edit tools target the Mac. Send edits over stdin. When running a host script from stdin, redirect unrelated `bx run` and `bx exec` calls from `/dev/null` so SSH does not consume the script. For a prepared patch, run the following from the Mac.
+- Use `bx run NAME -- CMD...` (runs in `~/project`) or `bx exec NAME -- CMD...` (runs in guest `$HOME`).
+- Keep shell pipelines, redirects, and variable expansion inside Linux with a single-quoted script: `bx run NAME -- bash -lc 'pwd && npm test'`.
+- Host file-edit tools target the Mac; send edits into Linux via stdin or `git apply`:
 
 ```sh
 bx run task-1 -- git apply --check < change.patch
 bx run task-1 -- git apply < change.patch
-bx run task-1 -- bash -lc 'pwd && git diff --check'
 ```
 
-Use the project's own install and test commands in the guest. Report real exit codes. The guest is arm64, has outbound networking and passwordless sudo, and runs without systemd. Keep Mac credentials out of it.
+- When running a host shell script read from stdin, redirect unrelated `bx run`/`bx exec` calls from `</dev/null` so SSH does not consume the script.
+- Guest facts: `linux/arm64`, outbound NAT networking, passwordless `sudo`, no `systemd`. Use guest `tmux` (or `bx shell NAME`) for persistent sessions. Only use `bx agent NAME` if the user specifically asks for an interactive Codex session inside Linux.
+- **Port forwarding (shared-ring fast path):**
 
-For persistent work use guest tmux. To reach a service on guest port 3000, keep `bx forward task-1 8080:3000` running on the Mac and verify `http://127.0.0.1:8080`. End it when done with `bx forward task-1 --stop 8080`, unless the user needs it. `--list` shows what runs. For an interactive handoff offer `bx shell task-1`. Only use `bx agent task-1` when the user wants a separate interactive Codex session with guest authentication.
+```sh
+bx forward task-1 8080:3000        # localhost:8080 -> guest :3000
+bx forward task-1 --list
+bx forward task-1 --stop 8080
+```
 
-## Return the work
+## 2. Parallel shared-VM workspaces (`bx ws`)
 
-For an imported project, run these commands on the Mac from the original checkout.
+When multiple agents work in parallel and should share one VM's RAM, Linux page cache, pnpm/cargo/uv store, and Docker daemon (0 MB extra VM RAM):
+
+```sh
+bx ws import dev agent-a .
+bx ws fork dev agent-a agent-b
+bx ws exec dev agent-a --isolated -- npm test
+bx ws exec dev agent-b --isolated -- make test
+bx ws list dev --json
+bx ws diff dev agent-b | git apply --check
+```
+
+## 3. Ephemeral Linux VMs (`boxcrane vm`) and sandboxes (`boxcrane sandbox`)
+
+For instant ~19 ms one-off Linux runs (Alpine, offline by default, discarded on exit):
+
+```sh
+boxcrane vm -- uname -a
+boxcrane vm --share . -- ls -la /workspace        # read-only Mac folder at /workspace
+boxcrane vm --name dev --net -- apk add git       # persistent named Alpine VM
+boxcrane vm --publish 8080:8000 -- ./server       # forward TCP port even offline
+BOXCRANE_VM=vz boxcrane vm -- ./untrusted         # Apple XPC sandboxed device process
+```
+
+For structured JSON output, timeouts, and TTL auto-cleanup (`boxcrane sandbox`):
+
+```sh
+boxcrane sandbox run --json --timeout 2m --offline -- uname -a
+boxcrane sandbox create --json --ttl 1h --purpose "repro flaky test"
+boxcrane sandbox exec NAME --json -- 'apt-get update && apt-get install -y jq'
+boxcrane sandbox write NAME /tmp/input.txt < local.txt
+boxcrane sandbox read NAME /tmp/output.txt
+boxcrane sandbox rm NAME
+```
+
+## 4. Inspect, wait, diagnose, Compose, and MCP
+
+Add `--json` to any CLI command for structured output (exit codes: `0` ok, `2` invalid, `3` not_found, `4` timeout, `5` cli_missing, `1` failed; `sandbox run`/`exec` return the guest command's exit code):
+
+```sh
+boxcrane ps --json                                # instant workspace/container list
+boxcrane status --json                            # live Linux /proc CPU, RAM, net & disk
+boxcrane logs NAME --tail 200 --grep 'error|warn' # add --boot for VM boot log
+boxcrane wait NAME --port 5432 --timeout 30s      # or --for running|stopped | --http /health | --log REGEX
+boxcrane diagnose NAME --json                     # state, findings, logs, boot log, ports
+boxcrane up                                       # start compose.yaml in current folder
+boxcrane down                                     # stop & remove compose containers
+boxcrane mcp                                      # MCP server (--sandbox-only | --read-only)
+```
+
+## 5. Return the work cleanly (`bx diff`)
+
+Run on the Mac from the original checkout (use `bx ws diff VM WS` for shared-VM workspaces):
 
 ```sh
 patch=$(mktemp)
@@ -50,4 +130,4 @@ bx diff task-1 > "$patch" && {
 }
 ```
 
-Inspect the patch before sharing or applying it. It includes commits, edits, deletions, binary changes and new non-ignored files since import, including inherited changes on a fork. Check for generated files and secrets. For an empty diff, report no changes. If the user wants the edits applied, recheck the host status and patch, then use `git apply "$patch"` only when safe. Otherwise leave the checkout unchanged. Report the workspace, tests, patch location and any conflicts. Stopping ends all sessions. Preserve workspaces with pending work and never remove a disk without authorization.
+Inspect the patch before sharing or applying it — it includes commits, edits, deletions, binary changes, and new non-ignored files since import (including inherited fork changes). Check for generated files or secrets. Only run `git apply "$patch"` when the user asks and host `git status` is safe; otherwise leave the Mac checkout untouched and report the workspace name, commands/tests run, real exit codes, patch path, and any conflicts. Preserve workspaces with pending work.
