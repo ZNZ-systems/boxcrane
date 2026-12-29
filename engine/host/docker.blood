@@ -1,0 +1,76 @@
+/// Docker's socket on the Mac: DOCKER_HOST=unix://FOLDER/docker.sock. It is there as long as the workspace
+/// runs, and leads to the engine in it, see ../container. There is no process for it.
+namespace engine
+
+const DOCKER_SOCKET: str = "docker.sock"
+
+/// Best effort: without it, `docker` still works inside the workspace.
+pub fn serve_docker(vm: Vm, dir: str) needs { std.Unsafe, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+    // The path can be too long for an address of a socket, so go there, as door() does.
+    provide { std.mem.Arena } { if Mac.chdir(std.ffi.CStr.from_str(dir) ?? c"") != 0 { return } }
+    let address = std.bytes.Bytes.new()
+    address.push_bytes([106, 1])
+    address.push_str(DOCKER_SOCKET)
+    while address.len() < 106 { address.push_bytes([0]) }
+    // What a host that was killed has left.
+    let _ = Mac.unlink(c"docker.sock")
+    let listener = Mac.socket(1, 1, 0)
+    if listener < 0 { return }
+    // Only the user gets into the folder, and only their programs are answered.
+    if Mac.bind(listener, address.view_of(), 106) != 0 || Mac.listen(listener, 128) != 0 { let _ = Mac.close(listener); return }
+    if vm is .Own(own) { if !own.door.serve(listener, wire.ENGINE) { let _ = Mac.close(listener) }; return }
+    let qos = Mac.queue_attr_qos(.None, 0x21, 0)
+    let work = Mac.once() { answer_docker(vm, listener, qos) }
+    Mac.submit(Mac.queue(c"boxcrane.docker", .Some(qos)), work)
+    objc.once_block_release(move work)
+}
+
+/// Clients at once in a VM of Apple's, see WORKERS in ../wire/relay.blood.
+const DOCKER_CLIENTS: u64 = 24
+
+/// A VM of Apple's framework only answers calls one by one, and gives a descriptor for each. So each client
+/// takes a thread here, which carries its data over.
+priv fn answer_docker(vm: Vm, listener: i32, qos: Obj) needs { std.Unsafe, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+    let places: [i32; 2] = [0, 0]
+    if Mac.pipe(mut places) != 0 { return }
+    let (free, back) = (places[0], places[1])
+    for _ in 0..DOCKER_CLIENTS { let _ = Mac.write(back, [0], 1) }
+    let place: [u8; 1] = [0]
+    while Mac.read(free, mut place, 1) == 1 {
+        let client = Mac.accept(listener, .None, .None) catch { std.os.Errno { code } => { let _ = Mac.write(back, [0], 1); if code == std.os.EINTR || passing(code) { continue }; return } }
+        let queue = Mac.queue(c"boxcrane.docker", .Some(qos))
+        let work = Mac.once() { carry_docker(vm, client); let _ = Mac.write(back, [0], 1) }
+        Mac.submit(queue, work)
+        objc.once_block_release(move work)
+        Mac.release(queue)
+    }
+}
+
+priv fn carry_docker(vm: Vm, client: i32) needs { std.Unsafe, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+    defer { let _ = Mac.close(client) }
+    let user: [u32; 1] = [0]
+    let group: [u32; 1] = [0]
+    if Mac.peer_user(client, mut user, mut group) != 0 || user[0] != Mac.my_user() { return }
+    let _ = Mac.option(client, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
+    let peer = connect_port(vm, wire.ENGINE) ?? -1
+    if peer < 0 { return }
+    defer { let _ = Mac.close(peer) }
+    let _ = Mac.option(peer, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
+    let piece = Vec.filled<u8>(65536, 0)
+    // Each way ends on its own: `docker run -i` closes its input and goes on reading.
+    let open = [true, true]
+    while open[0] || open[1] {
+        let fds: [u64; 2] = [if open[0] { watch(client) } else { 0xFFFF_FFFF }, if open[1] { watch(peer) } else { 0xFFFF_FFFF }]
+        if Mac.poll(mut fds, 2, -1) < 0 { continue }
+        for k in 0..2 {
+            if fds[k] >> 48 == 0 || !open[k] { continue }
+            let (from, to) = if k == 0 { (client, peer) } else { (peer, client) }
+            let n = Mac.read(from, mut piece.items.slice_mut(0, 65536), 65536)
+            if n > 0 && write_all(to, piece.view_of()[0..n.to_u64()]) { continue }
+            open[k] = false
+            let _ = Mac.shutdown(to, 1)
+            // The engine has said all, so nobody will read what the client still sends.
+            if k == 1 { return }
+        }
+    }
+}
