@@ -4,7 +4,7 @@ Keep your editor on the Mac and put the working tree, compilers, dependencies, D
 
 ## Set up a Mac once
 
-The fastest path uses Homebrew and downloads the SHA-256 verified 16 KB Linux kernel + Ubuntu 24.04 ARM64 base image, configures `~/.ssh/config.d/boxcrane` (`Host bx-*`), and installs Claude Code and Codex skills automatically:
+The fastest path uses Homebrew and downloads the SHA-256 verified 16 KB Linux kernel + Ubuntu 24.04 ARM64 and Alpine base images, configures `~/.ssh/config.d/boxcrane` (`Host bx-*`), and installs Claude Code and Codex skills automatically:
 
 ```sh
 brew install pzep1/tap/boxcrane
