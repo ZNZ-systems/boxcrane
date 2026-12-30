@@ -1483,6 +1483,11 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
         self.container("--name", "asker", "--network", "names", "--dns", answer, image=UBUNTU)
         self.assertEqual(self.docker("exec", "asker", "bash", "-c", "getent ahostsv4 long.test | grep -c STREAM"), "200\n")
         self.assertEqual(self.docker("exec", "asker", "bash", "-c", "getent hosts twin1 | wc -l"), "1\n")
+        # One that moves from the usual network to this one while it runs knows the names from then on.
+        self.container("--name", "moved")
+        self.docker("network", "disconnect", "bridge", "moved")
+        self.docker("network", "connect", "names", "moved")
+        self.assertEqual(self.docker("exec", "moved", "nc", "-w", "3", "twin1", "80"), "this is twin1\n")
         # Answers that nobody has asked for, for another name, or with another number do not count.
         self.assertIn("7.7.7.7", self.docker("run", "--rm", "--network", "names", "--dns", answer, ALPINE, "nslookup", "-type=a", "lies.test"))
 
@@ -1541,6 +1546,8 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
             c = self.container("-v", "/x", "-v", "data:/d")
             self.assertEqual(sorted(m["Type"] + m["Destination"] for m in json.loads(self.docker("inspect", c))[0]["Mounts"]), ["volume/d", "volume/x"])
             self.assertIn("in use", self.run_docker("volume", "rm", "data").stderr.decode())
+            # What is refused changes nothing: a later removal without -v leaves the volume.
+            self.assertIn("is running", self.run_docker("rm", "-v", c).stderr.decode())
             self.docker("rm", *flags, c)
             self.assertEqual(count(), known + more)
             self.docker("volume", "prune", "-f")

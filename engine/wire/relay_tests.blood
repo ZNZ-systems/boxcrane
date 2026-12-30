@@ -153,3 +153,62 @@ test "a server that takes nothing for too long loses the rest, and not one that 
         }
     }
 }
+
+/// A client and the Mac's side of its connection. Only TCP has a state that macOS tells.
+priv fn tcp_pair() -> [i32; 2] needs { Test, Sockets } {
+    // struct sockaddr_in of macOS: 127.0.0.1, and any port.
+    let place: [u64; 2] = [0x0100_007F_0000_0210, 0]
+    let size: [u32; 1] = [16]
+    let door = Test.socket(2, 1, 0)
+    if Test.bind(door, place, 16) != 0 || Test.listen(door, 1) != 0 || Test.place_of(door, mut place, mut size) != 0 { return [-1, -1] }
+    let client = Test.socket(2, 1, 0)
+    let _ = Test.connect(client, place, 16)
+    let ends: [i32; 2] = [client, Test.accept(door, 0, 0)]
+    let _ = Sockets.close(door)
+    ends
+}
+
+/// The guest has left when the last of an answer is in the slot and what came before still waits for the client. Answers
+/// whether the client has to hear that something is missing.
+priv fn pass_the_rest(tcp: i32, peer: i32, slot: u64, before: u64) -> bool needs { std.Unsafe, Sockets, std.sys.Clock } {
+    let .Some(st) = open(tcp, peer, WIDE | RINGS, -1, -1, true) else { return false }
+    be_patient(mut st)
+    settle_in(mut st.slot, slot)
+    st.slot.stage = INSIDE
+    st.slot.rx.on = true
+    let older = [byte_at(i, 5) for i in 0..before]
+    let _ = down_push(mut st.down, older, st.window)
+    pass_rest(mut st)
+    let cut = is_cut(st)
+    close(mut st)
+    cut
+}
+
+test "what is in the slot arrives although older data still waits when the guest leaves" {
+    // In Linux this is the guest's part.
+    if std.os.target() is .Linux { return }
+    provide { Test, Sockets, std.Unsafe, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for finished in [false, true] {
+            let (client, guest, slot) = (tcp_pair(), pair(), new_slot())
+            assert client[1] >= 0
+            let (before, after): (u64, u64) = (1000, 800_000)
+            for i in 0..after / 8 {
+                let w: u64 = 0
+                for k in 0u64..8 { w |= byte_at(before + i * 8 + k, 5).to_u64() << (8 * k) }
+                put(slot + DOWN_AT + i * 8, w)
+            }
+            // How much the guest has written, see settle_in(). An empty frame is the end of the answer.
+            put(slot, after)
+            if finished { assert Sockets.write(guest[1], [0, 0, 0, 0], 4) == 4 }
+            let _ = Sockets.close(guest[1])
+            let (got, cut): (u64, bool) = (0, false)
+            scope {
+                let reader = fork { read_in(client[0], 5) }
+                cut = pass_the_rest(client[1], guest[0], slot, before)
+                got = reader.join_ok()
+            }
+            assert got == before + after && cut == !finished
+            for fd in [client[0], guest[0]] { let _ = Sockets.close(fd) }
+        }
+    }
+}
