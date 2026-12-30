@@ -148,7 +148,9 @@ pub fn become_spare(network: i32, w: Wires, privileged: bool, guess: Guess, mut 
         let (p, _) = take_orders(w, mut a)?
         let mine = w
         if !p.has_input { mine.input = -1 }
-        if guess.lower.is_empty() { enter(Guess { lower: p.lower.clone(), throwaway: p.throwaway, dir: p.dir.clone(), binds: p.binds.clone() }, around, mut a)? }
+        // A sandbox that knew its image before is never for one with folders, volumes or its own /etc, see take_spare().
+        if guess.lower.is_empty() { enter(Guess { lower: p.lower.clone(), throwaway: p.throwaway, dir: p.dir.clone(), binds: p.binds.clone(), tmpfs: p.tmpfs.clone() }, around, mut a)? }
+        else { for t in p.tmpfs { mount_tmpfs(t, mut a)? } }
         furnish(p, around, mut a)?
         if p.tty {
             let (terminal, boss) = open_terminal(p, mine, mut a)?
@@ -200,6 +202,7 @@ pub struct Guess {
     pub throwaway: bool = false
     pub dir: str = ""
     pub binds: Vec<Bind> = []
+    pub tmpfs: Vec<Bind> = []
 }
 
 /// Mounts that hang nowhere yet: /proc, /sys, /dev and three files of /etc. And the files themselves, open to
@@ -295,10 +298,25 @@ priv fn enter(g: Guess, around: Around, mut a: Area) needs { Kernel, std.Unsafe 
     // Something in place of all of /etc comes below these files. Then it is a user's folder and not the image's, so
     // nothing in it is taken away for them.
     let theirs = false
-    for i in 0..own.len() { if is_below(g.binds[i].to) { attach(mut a, own[i], g.binds[i].to)?; theirs = true } }
+    // One place can lie in another one, so those further up come first. Otherwise they would hide it.
+    let all: Vec<(u64, bool, u64)> = [(plain_path(g.binds[i].to).split("/").len(), false, i) for i in 0..own.len()]
+    for i in 0..g.tmpfs.len() { all.push((plain_path(g.tmpfs[i].to).split("/").len(), true, i)) }
+    all.sort_by({ x, y => x.0.cmp(y.0) })
+    for (_, memory, i) in all {
+        if memory { if is_below(g.tmpfs[i].to) { mount_tmpfs(g.tmpfs[i], mut a)? } } else if is_below(g.binds[i].to) { attach(mut a, own[i], g.binds[i].to)?; theirs = true }
+    }
     for i in 0..3 { attach(mut a, around.files[i], FILES[i], theirs)? }
     // The others last, so that a user can put something else in place of any of these.
-    for i in 0..own.len() { if !is_below(g.binds[i].to) { attach(mut a, own[i], g.binds[i].to)? } }
+    for (_, memory, i) in all {
+        if memory { if !is_below(g.tmpfs[i].to) { mount_tmpfs(g.tmpfs[i], mut a)? } } else if !is_below(g.binds[i].to) { attach(mut a, own[i], g.binds[i].to)? }
+    }
+}
+
+priv fn mount_tmpfs(t: Bind, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
+    make_path(mut a, t.to)
+    // Some of its options are flags for Linux.
+    let words = t.from.split(",")
+    let _ = must(mount(mut a, "tmpfs", t.to, "tmpfs", NO_SUID | NO_DEVICES | (if t.read_only { READ_ONLY } else { 0 }) | (if words.contains("noexec") { NO_PROGRAMS } else { 0 }), std.text.join([w.clone() for w in words if w.contains("=")], ",")), "cannot mount ${t.to}")?
 }
 
 /// What only this container has.
@@ -309,13 +327,8 @@ priv fn furnish(p: Plan, around: Around, mut a: Area) needs { Kernel, std.Unsafe
         let _ = Kernel.write(around.pens[i], texts[i], texts[i].len()) ?? 0
         let _ = Kernel.close(around.pens[i])
     }
-    if p.shm != USUAL_SHM { let _ = must(mount(mut a, "", "/dev/shm", "", REMOUNT | QUIET, "size=${p.shm}"), "cannot give /dev/shm its size")? }
-    for t in p.tmpfs {
-        make_path(mut a, t.to)
-        // Some of its options are flags for Linux.
-        let words = t.from.split(",")
-        let _ = must(mount(mut a, "tmpfs", t.to, "tmpfs", NO_SUID | NO_DEVICES | (if t.read_only { READ_ONLY } else { 0 }) | (if words.contains("noexec") { NO_PROGRAMS } else { 0 }), std.text.join([w.clone() for w in words if w.contains("=")], ",")), "cannot mount ${t.to}")?
-    }
+    // Unless the user has put a folder in memory there.
+    if p.shm != USUAL_SHM && !p.tmpfs.any({ t => plain_path(t.to) == "/dev/shm" }) { let _ = must(mount(mut a, "", "/dev/shm", "", REMOUNT | QUIET, "size=${p.shm}"), "cannot give /dev/shm its size")? }
     if !p.cwd.is_empty() { make_path(mut a, p.cwd) }
     if p.read_only { let _ = must(mount(mut a, "", "/", "", REMOUNT | BIND_MOUNT | READ_ONLY), "cannot make the root read-only")? }
     let _ = ask(UMASK, 0o22)

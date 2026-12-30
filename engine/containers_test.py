@@ -1380,7 +1380,17 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
         self.assertEqual(self.docker("run", "--rm", "--network", "container:owner", ALPINE, "sh", "-c", "hostname; nc -w 2 127.0.0.1 80; nc -w 2 owner 80"), "theirs\n" + "this is owner\n" * 2)
         self.assertIn("conflicting", self.run_docker("run", "--rm", "--network", "container:owner", "-p", "80", ALPINE, "true").stderr.decode())
         self.assertIn("No such container", self.run_docker("run", "--rm", "--network", "container:nobody", ALPINE, "true").stderr.decode())
+        # It counts whose network it is at the start, and not when the container was made a moment before.
+        look = ("sh", "-c", "for i in $(seq 40); do nc -w 2 127.0.0.1 80 && exit; sleep .05; done; echo nobody")
+        for name in ("joins1", "joins2"):
+            self.docker("create", "--name", name, "--network", "container:owner", ALPINE, *look)
+            self.addCleanup(self.run_docker, "rm", "-f", name)
+        self.docker("restart", "-t", "0", "owner")
+        self.assertEqual(self.docker("start", "-a", "joins1"), "this is owner\n")
+        self.docker("rm", "joins2")
+        self.docker("create", "--name", "joins2", "--network", "container:owner", ALPINE, *look)
         self.docker("stop", "-t", "0", "owner")
+        self.assertIn("non running", self.run_docker("start", "joins2").stderr.decode())
         self.assertIn("non running", self.run_docker("run", "--rm", "--network", "container:owner", ALPINE, "true").stderr.decode())
 
     def test_walls_between_networks(self):
@@ -1564,6 +1574,13 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
         self.assertEqual(self.docker("volume", "ls", "-q", "--filter", "label=team=a"), "tagged\n")
         # A tmpfs, and a folder that is not there: -v makes it, --mount does not.
         self.assertIn("size=1024k", self.docker("run", "--rm", "--mount", "type=tmpfs,target=/t,tmpfs-size=1m", ALPINE, "grep", " /t ", "/proc/mounts"))
+        # One place in another one, whatever kind they are and in whatever order they come.
+        for args in (("--tmpfs", "/work", "-v", "data:/work/data"), ("-v", "data:/work/data", "--mount", "type=tmpfs,target=/work")):
+            self.docker("run", "--rm", *args, ALPINE, "sh", "-c", "echo deep > /work/data/deep; echo gone > /work/gone")
+            self.assertEqual(self.docker("run", "--rm", "-v", "data:/d", ALPINE, "sh", "-c", "cat /d/deep; rm /d/deep; ls /d/gone 2>&1 | wc -l"), "deep\n1\n")
+        self.docker("run", "--rm", "--tmpfs", "/d/cache", "-v", "data:/d", ALPINE, "touch", "/d/cache/lost", "/d/found")
+        self.assertEqual(self.docker("run", "--rm", "-v", "data:/d", ALPINE, "sh", "-c", "ls /d/cache; rmdir /d/cache; rm /d/found"), "")
+        self.assertIn("127.0.0.1", self.docker("run", "--rm", "--tmpfs", "/etc", ALPINE, "cat", "/etc/hosts"))
         self.guest("rm -rf /srv/new /srv/missing")
         self.docker("run", "--rm", "-v", "/srv/new/dir:/n", ALPINE, "touch", "/n/f")
         self.guest("test -f /srv/new/dir/f")
@@ -1855,6 +1872,54 @@ while True:
                 break
             time.sleep(.1)
         self.assertLessEqual(now, before)
+
+    def test_udp_ports_that_the_mac_chooses(self):
+        """At all addresses and at one. A program of the Mac that has a port at one address keeps it."""
+        self.container("--name", "picks", "-p", "53/udp", "-p", "127.0.0.1::53/udp")
+        self.container("--name", "every", "-P", "--expose", "53/udp")
+        for name, many in (("picks", 2), ("every", 1)):
+            self.in_network_of(name, "import socket\ns = socket.socket(2, 2); s.bind(('', 53))\nwhile True: d, a = s.recvfrom(9999); s.sendto(b'back ' + d, a)")
+            ports = [p["HostPort"] for p in json.loads(self.docker("inspect", name))[0]["NetworkSettings"]["Ports"]["53/udp"]]
+            self.assertEqual(len(set(ports)), many)
+            for port in set(ports):
+                for family, at in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+                    if at == "::1" and ports.count(port) == 1:
+                        continue
+                    with socket.socket(family, socket.SOCK_DGRAM) as s:
+                        s.settimeout(5)
+                        s.sendto(b"there", (at, int(port)))
+                        self.assertEqual(s.recv(100), b"back there")
+        self.docker("run", "--rm", "--expose", "5060/sctp", ALPINE, "true")
+        self.assertIn("SCTP", self.run_docker("run", "--rm", "-P", "--expose", "5060/sctp", ALPINE, "true").stderr.decode())
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(("127.0.0.1", 18216))
+            self.assertIn("allocated", self.run_docker("run", "--rm", "-p", "18216:53/udp", ALPINE, "true").stderr.decode())
+
+    def test_a_container_from_an_engine_before(self):
+        """That took something without a word which this one refuses. The container stays, and its start says what it is."""
+        for name in ("older", "other"):
+            self.container("--name", name, "--label", "team=a", "--restart", "always", command=("sleep", "77"))
+            self.docker("stop", "-t", "0", name)
+        ids = self.docker("ps", "-aq", "--no-trunc", "--filter", "label=team=a").split()
+        self.guest("python3 -", data=f"""
+import json
+for id, wish in zip({[self.docker("inspect", "-f", "{{.Id}}", n).strip() for n in ("older", "other")]!r}, ("mount", "sctp")):
+    path = "/var/lib/boxcrane/docker/containers/" + id + "/state.json"; v = json.load(open(path)); r = json.loads(v["request"])
+    if wish == "mount": r["HostConfig"]["Mounts"] = [dict(Type="bind", Source="/srv", Target="/data", BindOptions=dict(Propagation="rslave"))]
+    else: r["ExposedPorts"] = {{"5060/sctp": {{}}}}
+    v["request"] = json.dumps(r); json.dump(v, open(path, "w"))
+""".encode())
+        self.machine("stop")
+        self.start()
+        for _ in range(2):
+            self.assertEqual(sorted(self.docker("ps", "-aq", "--no-trunc", "--filter", "label=team=a").split()), sorted(ids))
+            for name in ("older", "other"):
+                self.assertEqual(self.docker("inspect", "-f", "{{.Path}} {{.Args}} {{.Config.Labels.team}} {{.HostConfig.RestartPolicy.Name}}", name), "sleep [77] a always\n")
+            self.assertIn("rslave", self.docker("inspect", "older"))
+            self.assertIn("propagation rslave", self.run_docker("start", "older").stderr.decode())
+            self.end("docker")
+        self.docker("start", "other")
+        self.docker("rm", "-f", "older", "other")
 
     def test_an_address_rests_no_longer_than_it_has_to(self):
         """One of two ports for the same server is taken on the Mac. The other one has been open for a moment."""
