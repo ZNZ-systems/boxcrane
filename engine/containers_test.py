@@ -1554,8 +1554,8 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
         self.assertNotEqual(self.run_docker("run", "--rm", "--mount", "type=bind,source=/srv/missing,target=/m", ALPINE, "true").returncode, 0)
 
     def test_volumes_that_lead_elsewhere(self):
-        self.guest("mkdir -p /srv/secret && echo secret > /srv/secret/file; ls /var/lib/boxcrane/docker | sort > /tmp/before")
-        for name in ("../x", "..", ".", "a/b", "../../../../srv/secret", "/etc", ".hidden", "a\nb", "-x"):
+        self.guest("mkdir -p /srv/hidden && echo secret > /srv/hidden/file; ls /var/lib/boxcrane/docker | sort > /tmp/before")
+        for name in ("../x", "..", ".", "a/b", "../../../../srv/hidden", "/etc", ".hidden", "a\nb", "-x"):
             status, _ = self.api("POST", "/v1.44/volumes/create", {"Name": name})
             self.assertEqual(status, 400, name)
             status, _ = self.api("POST", "/v1.44/containers/create", {"Image": ALPINE, "HostConfig": {"Mounts": [{"Type": "volume", "Source": name, "Target": "/v"}]}})
@@ -1565,9 +1565,9 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
                 self.assertEqual(self.api(method, f"/v1.44/volumes/{path}")[0], 404, path)
         # A link in a volume where another container expects a folder, and one in an image that leads out of the volume.
         self.volume("trap")
-        self.docker("run", "--rm", "-v", "trap:/v", ALPINE, "sh", "-c", "ln -s /srv/secret /v/x509; ln -s /srv/secret /v/ssl; mkfifo /v/pipe")
+        self.docker("run", "--rm", "-v", "trap:/v", ALPINE, "sh", "-c", "ln -s /srv/hidden /v/x509; ln -s /srv/hidden /v/ssl; mkfifo /v/pipe")
         self.docker("run", "--rm", "-v", "trap:/etc/ssl", ALPINE, "true", timeout=20)
-        self.assertEqual(self.guest("ls /srv/secret; cat /srv/secret/file; ls /var/lib/boxcrane/docker | sort | diff /tmp/before - && echo same"), "file\nsecret\nsame\n")
+        self.assertEqual(self.guest("ls /srv/hidden; cat /srv/hidden/file; ls /var/lib/boxcrane/docker | sort | diff /tmp/before - && echo same"), "file\nsecret\nsame\n")
 
     # ---- Ports of the Mac
 
@@ -2194,9 +2194,11 @@ listen(80, up)
         def upload(k):
             if time.time() > end:
                 return
-            with socket.create_connection(("127.0.0.1", 18194), 30) as s:
-                with contextlib.suppress(ConnectionError):
+            with socket.create_connection(("127.0.0.1", 18194), 10) as s:
+                # Whoever finds no place for so long is reset like the others.
+                with contextlib.suppress(ConnectionError, socket.timeout):
                     s.sendall(bytes(2_050_000 + 850_000 * (k * 7 % 200) // 200))
+                with contextlib.suppress(OSError):
                     s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
 
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
@@ -2284,9 +2286,14 @@ listen(80, give)
             return s
 
         def next_ones(port, limit):
+            def ask(_):
+                with socket.create_connection(("127.0.0.1", port), limit) as s:
+                    s.sendall(b"?")
+                    return s.recv(100)
+
             t = time.time()
             with concurrent.futures.ThreadPoolExecutor(8) as pool:
-                self.assertEqual(set(pool.map(lambda _: self.ask(port, data=b"?"), range(16))), {b"here"})
+                self.assertEqual(set(pool.map(ask, range(16))), {b"here"})
             self.assertLess(time.time() - t, limit)
 
         all = [called(18200, b"d") for _ in range(many)]
