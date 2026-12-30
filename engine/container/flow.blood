@@ -1,0 +1,324 @@
+/// What comes in: the body of a request, a download, or a file, unpacked and with its checksums, entry by entry of the
+/// archive that it is. It is read once and never held as a whole, so it can be larger than all memory.
+///
+/// Everything here is as hostile as whoever has sent it. Each step makes a bounded piece, whatever the data says.
+namespace container
+
+pub struct Refused { why: str, code: u64 = 500 }
+
+const PIECE: u64 = 262_144
+
+/// The data behind a descriptor: a file or a pipe up to its end, or the body of a request.
+pub struct Body {
+    fd: i32 = -1
+    /// What has arrived already.
+    have: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How much is still to come, or as much as there is.
+    left: u64 = std.u64.MAX
+    /// In chunks, see parse_more() in http.blood: how much of the present one is left, and whether its end is still to come.
+    chunked: bool = false
+    chunk: u64 = 0
+    behind: bool = false
+    over: bool = false
+    /// It has ended too early, or is none.
+    broken: str = ""
+    room: Vec<u8> = []
+}
+
+/// Waits until this can be read (1) or written (4). A client's socket never waits by itself.
+priv fn wait_until(fd: i32, what: u64) needs { Kernel, std.Unsafe } {
+    let list: [u64; 1] = [arg(fd) & 0xFFFF_FFFF | what << 32]
+    let _ = Kernel.wait_for(mut list, 1, -1)
+}
+
+/// Reads what is there into `have`. False at the end.
+priv fn read_more(mut b: Body) -> bool needs { Kernel, std.Unsafe } {
+    if b.room.is_empty() { b.room = Vec.filled<u8>(PIECE, 0) }
+    loop {
+        let n = Kernel.read(b.fd, mut b.room.items.slice_mut(0, PIECE), PIECE) catch { std.os.Errno { code } => { if code == 11 { wait_until(b.fd, 1); continue }; if code == 4 { continue }; 0 } }
+        if n <= 0 { return false }
+        b.have.push_bytes(b.room.view_of()[0..n.to_u64()])
+        return true
+    }
+}
+
+/// Adds the next piece of it to `out`. False if there is none any more, see `broken`.
+pub fn more_of(mut b: Body, mut out: Vec<u8>) -> bool needs { Kernel, std.Unsafe } {
+    while !b.over {
+        if b.chunked && b.chunk == 0 {
+            // A length in hex, a line end, so many bytes, a line end. 0 is the last.
+            let end = std.bytes.find_byte(b.have.view_of(), 0, b.have.len(), '\n')
+            if end == b.have.len() {
+                if end > 256 || !read_more(mut b) { b.broken = "the request has ended too early"; b.over = true }
+                continue
+            }
+            let line = std.text.from_utf8_lossy(b.have.view_range(0, end)).trim()
+            b.have.consume(end + 1)
+            if b.behind { b.behind = false; if !line.is_empty() { b.broken = "a chunk that is longer than it says"; b.over = true }; continue }
+            let digits: u64 = 0
+            let n: u64 = 0
+            for x in std.bytes.of_str(line) { if hex_value(x) > 15 { break }; n = n << 4 | hex_value(x); digits += 1; if digits > 12 { break } }
+            if digits == 0 || digits > 12 { b.broken = "a chunk without a length"; b.over = true; continue }
+            if n == 0 { b.over = true; continue }
+            b.chunk = n
+            b.behind = true
+            continue
+        }
+        let limit = if b.chunked { b.chunk } else { b.left }
+        if limit == 0 { b.over = true; continue }
+        if b.have.is_empty() {
+            if !read_more(mut b) { if b.chunked || b.left != std.u64.MAX { b.broken = "the request has ended too early" }; b.over = true }
+            continue
+        }
+        let n = std.num.min(limit, b.have.len())
+        out.push_bytes(b.have.view_range(0, n))
+        b.have.consume(n)
+        if b.chunked { b.chunk -= n } else if b.left != std.u64.MAX { b.left -= n }
+        return true
+    }
+    false
+}
+
+/// Takes the rest, so that whoever sends it gets as far as to read the answer. Not for ever.
+pub fn drain(mut b: Body) needs { Kernel, std.Unsafe } {
+    let end = std.perf.now_ns() + 30_000_000_000
+    let waste: Vec<u8> = []
+    while std.perf.now_ns() < end && more_of(mut b, mut waste) { waste.clear() }
+}
+
+@derive(Copy, Eq)
+pub enum Packing { Unknown, Plain, Gzip, Zstd }
+
+/// As `zstd` itself takes by default.
+const LARGEST_WINDOW: u64 = 134_217_728
+
+pub struct Flow {
+    from: Body
+    packing: Packing = .Unknown
+    gzip: std.compress.gzip.Decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+    zstd: std.compress.zstd.Decoder = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: LARGEST_WINDOW })
+    /// What has come and is not unpacked yet, from `raw_at` on.
+    raw: Vec<u8> = []
+    raw_at: u64 = 0
+    raw_over: bool = false
+    /// A piece of what was unpacked, before it goes to `data`.
+    made: Vec<u8> = []
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    at: u64 = 0
+    over: bool = false
+    packed_sum: std.crypto.Sha256 = std.crypto.Sha256.new()
+    plain_sum: std.crypto.Sha256 = std.crypto.Sha256.new()
+    packed: u64 = 0
+    plain: u64 = 0
+    /// How much is left of the present file, and of the gap behind it. `apart`: its content is no part of the frame.
+    file: u64 = 0
+    apart: bool = true
+    gap: u64 = 0
+    /// Collects all that is not in a file, see layers.blood. With `hollow` only that is there.
+    collects: bool = false
+    frame: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The file into which that goes, packed, once there is some of it.
+    keep: i32 = -1
+    hollow: bool = false
+    /// Where to say how much has come, and when that was said last.
+    says: i32 = -1
+    said_at: u64 = 0
+}
+
+pub fn flow_from(move from: Body) -> Flow { Flow { from } }
+
+/// How data is packed, by how it begins.
+pub fn packing_of(b: [u8]) -> Packing {
+    if b.len() >= 2 && b[0] == 0x1F && b[1] == 0x8B { .Gzip } else if b.len() >= 4 && b[0] == 0x28 && b[1] == 0xB5 && b[2] == 0x2F && b[3] == 0xFD { .Zstd } else { .Plain }
+}
+
+/// Fetches what comes next, still packed. False at the end.
+priv fn refill(mut f: Flow) -> bool needs { Kernel, std.Unsafe } fails { Refused } {
+    if f.raw_over { return false }
+    f.raw.clear()
+    f.raw_at = 0
+    if !more_of(mut f.from, mut f.raw) {
+        f.raw_over = true
+        if !f.from.broken.is_empty() { fail Refused { why: f.from.broken.clone(), code: 400 } }
+        return false
+    }
+    f.packed_sum.update(f.raw.view_of())
+    f.packed += f.raw.len()
+    if f.says >= 0 && std.perf.now_ns() - f.said_at > 100_000_000 { f.said_at = std.perf.now_ns(); write_line(f.says, "d${f.packed}") }
+    true
+}
+
+/// Unpacks a little more. What follows after packed data and is none itself is no part of it: tar on macOS fills its last
+/// block with zeros. If something is missing, whoever reads the archive notices. False at the end. Each step ends, and makes no more than PIECE at once.
+priv fn unpack_more(mut f: Flow) -> bool needs { Kernel, std.Unsafe } fails { Refused } {
+    if f.over { return false }
+    if f.packing == .Unknown {
+        while f.raw.len() < 4 {
+            // Rarely comes byte by byte.
+            let before = std.mem.take(mut f.raw)
+            let more = refill(mut f)?
+            let all = before.clone()
+            if more { all.push_bytes(f.raw.view_of()) }
+            f.raw = all
+            if !more { break }
+        }
+        f.packing = packing_of(f.raw.view_of())
+        f.raw_at = 0
+    }
+    if f.at > 0 { let n = f.at; f.data.consume(n); f.at = 0 }
+    loop {
+        f.made.clear()
+        let rest: [u8] = f.raw.view_of()[f.raw_at..f.raw.len()]
+        let ended = false
+        match f.packing {
+            .Gzip => {
+                let (_, _) = f.gzip.push_bounded(rest, PIECE, mut f.made) catch { x => { if x != .BadMagic || f.gzip.members() == 0 { fail Refused { why: "the archive is damaged: its gzip data cannot be read", code: 400 } }; ended = true; (0u64, 0u64) } }
+                f.raw_at = f.raw.len()
+                if !ended && f.made.is_empty() && !refill(mut f)? {
+                    let _ = f.gzip.finish_bounded(PIECE, mut f.made) catch { _ => fail Refused { why: "the archive is damaged: its gzip data has no end", code: 400 } }
+                    ended = f.made.is_empty()
+                }
+            },
+            .Zstd => {
+                let (used, _) = f.zstd.push_bounded(rest, PIECE, mut f.made) catch { x => { if x != .BadMagic || f.zstd.frames() == 0 { fail Refused { why: "the archive is damaged: its zstd data cannot be read", code: 400 } }; ended = true; (0u64, 0u64) } }
+                f.raw_at += used
+                if !ended && f.made.is_empty() && f.raw_at >= f.raw.len() && !refill(mut f)? {
+                    let _ = f.zstd.finish_reuse(mut f.made) catch { _ => fail Refused { why: "the archive is damaged: its zstd data has no end", code: 400 } }
+                    ended = true
+                }
+            },
+            _ => {
+                f.made.push_bytes(rest)
+                f.raw_at = f.raw.len()
+                ended = f.made.is_empty() && !refill(mut f)?
+            },
+        }
+        if !f.made.is_empty() {
+            f.plain_sum.update(f.made.view_of())
+            f.plain += f.made.len()
+            f.data.push_bytes(f.made.view_of())
+        }
+        if ended {
+            f.over = true
+            // The checksum of what has come counts all of it.
+            while refill(mut f)? {}
+        }
+        if !f.made.is_empty() || ended { return !f.made.is_empty() }
+    }
+}
+
+/// Whether so many bytes are there, once enough was fetched.
+priv fn holds(mut f: Flow, n: u64) -> bool needs { Kernel, std.Unsafe } fails { Refused } {
+    while f.data.len() - f.at < n { if !unpack_more(mut f)? { return f.data.len() - f.at >= n } }
+    true
+}
+
+/// So much of a frame is packed at once.
+const FRAME_PART: u64 = 1_048_576
+
+/// Goes past `n` bytes that are there and in no file.
+priv fn pass(mut f: Flow, n: u64) needs { Kernel, std.Unsafe } fails { Refused } {
+    if f.collects { let to = f.at + n; f.frame.push_bytes(f.data.view_range(f.at, to)) }
+    f.at += n
+    if f.keep >= 0 && f.frame.len() >= FRAME_PART { keep_frame(mut f)? }
+}
+
+/// Each part is packed by itself. Whoever unpacks them one after the other does not notice.
+pub fn keep_frame(mut f: Flow) needs { Kernel, std.Unsafe } fails { Refused } {
+    if f.frame.is_empty() { return }
+    let out: Vec<u8> = []
+    let _ = std.compress.gzip.compress_level_into(f.frame.view_of(), 1, mut out)
+    f.frame.clear()
+    if !send_all(f.keep, out) { fail Refused { why: "cannot store the layer, is the disk full?", code: 507 } }
+}
+
+/// The next piece of the present file, at most `most` bytes, which counts as taken. Empty at its end.
+pub fn next_piece(mut f: Flow, most: u64) -> (u64, u64) needs { Kernel, std.Unsafe } fails { Refused } {
+    if f.file == 0 { return (0, 0) }
+    if !holds(mut f, 1)? { fail Refused { why: "the archive ends in the middle of a file", code: 400 } }
+    let n = std.num.min(std.num.min(f.file, most), f.data.len() - f.at)
+    let from = f.at
+    // In a frame that was put together before, it is there already.
+    if f.collects && !f.hollow && !f.apart { f.frame.push_bytes(f.data.view_range(from, from + n)); if f.keep >= 0 && f.frame.len() >= FRAME_PART { keep_frame(mut f)? } }
+    f.at += n
+    f.file -= n
+    (from, n)
+}
+
+/// Goes past what is left of the present file.
+priv fn pass_file(mut f: Flow) needs { Kernel, std.Unsafe } fails { Refused } {
+    while next_piece(mut f, PIECE)?.1 > 0 {}
+    let gap = f.gap
+    f.gap = 0
+    // Some programs leave out the gap behind the last file.
+    if gap > 0 && holds(mut f, gap)? { pass(mut f, gap)? }
+}
+
+/// Whether the content of this entry is kept apart from the frame of its archive, see layers.blood.
+pub fn is_kept_apart(e: Entry) -> bool {
+    if e.kind != .File || e.size == 0 { return false }
+    let (_, from) = split_name(e.name)
+    !(e.name.len() >= from + 4 && e.name[from] == '.' && e.name[from + 1] == 'w' && e.name[from + 2] == 'h' && e.name[from + 3] == '.')
+}
+
+/// Reads what belongs to a head: a long name, or extra lines.
+priv fn extra_text(mut f: Flow, size: u64) -> Vec<u8> needs { Kernel, std.Unsafe } fails { Refused } {
+    if size > LONGEST_EXTRA { fail Refused { why: "the archive has a name that is too long", code: 400 } }
+    let whole = size + padding(size)
+    if !holds(mut f, whole)? { fail Refused { why: "the archive has ended too early", code: 400 } }
+    let out = owned(f.data.view_range(f.at, f.at + size))
+    pass(mut f, whole)?
+    out
+}
+
+/// Goes past what comes after the end of the archive, because the checksum counts that, too. False once all was read.
+pub fn pass_rest(mut f: Flow) -> bool needs { Kernel, std.Unsafe } fails { Refused } {
+    let n = f.data.len() - f.at
+    if n > 0 { pass(mut f, n)?; return true }
+    unpack_more(mut f)?
+}
+
+/// The next entry. Its content is there with next_piece(). None at the end: then pass_rest() has to follow.
+pub fn next_entry(mut f: Flow) -> Option<Entry> needs { Kernel, std.Unsafe } fails { Refused } {
+    pass_file(mut f)?
+    let name: Option<Vec<u8>> = .None
+    let target: Option<Vec<u8>> = .None
+    let extras: Vec<u8> = []
+    loop {
+        if !holds(mut f, BLOCK)? {
+            if f.data.len() > f.at || name is .Some(_) || !extras.is_empty() { fail Refused { why: "the archive has ended too early", code: 400 } }
+            return .None
+        }
+        let block = owned(f.data.view_range(f.at, f.at + BLOCK))
+        if is_empty_block(block) { return .None }
+        let .Some(head) = read_block(block) else { fail Refused { why: "this is no tar archive, or it is damaged", code: 400 } }
+        pass(mut f, BLOCK)?
+        let e = head.entry.clone()
+        match head.flag {
+            'L' => { name = .Some(owned(until_zero(extra_text(mut f, e.size)?))); continue },
+            'K' => { target = .Some(owned(until_zero(extra_text(mut f, e.size)?))); continue },
+            'x' => { extras = extra_text(mut f, e.size)?; continue },
+            // Notes about the whole archive.
+            'g' => { let _ = extra_text(mut f, e.size)?; continue },
+            'S' => fail Refused { why: "files with holes are not supported in an archive", code: 400 },
+            _ => {},
+        }
+        if !(head.flag == 0 || head.flag >= '0' && head.flag <= '7') { fail Refused { why: "the archive has an entry of an unknown kind", code: 400 } }
+        if name is .Some(n) { e.name = n.clone() }
+        if target is .Some(t) { e.target = t.clone() }
+        if !extras.is_empty() { if read_extras(extras, mut e) is .Some(why) { fail Refused { why, code: 400 } } }
+        if is_old_folder(head.flag, e) { e.kind = .Folder }
+        // Whatever the head of anything else says, nothing follows it.
+        if e.kind != .File { e.size = 0 }
+        f.apart = is_kept_apart(e)
+        f.file = if f.hollow && f.apart { 0 } else { e.size }
+        f.gap = padding(e.size)
+        return .Some(e)
+    }
+}
+
+pub fn hex_of(sum: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    for b in sum { out.push_hex(b.to_u64(), 2, .Lower) }
+    out.into_str_lossy()
+}

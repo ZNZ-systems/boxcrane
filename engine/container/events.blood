@@ -1,0 +1,153 @@
+/// What happens to containers and images, for `docker events` and for programs that follow that, such as Compose.
+///
+/// The last ones stay in memory, so that a client can also ask for what was a moment ago. They end with the engine.
+namespace container
+
+pub struct Event {
+    pub kind: str
+    pub action: str
+    /// What it is about, and what else is known of that.
+    pub id: str
+    pub traits: Vec<(str, str)> = []
+    /// Nanoseconds since 1970.
+    pub at: i64 = 0
+}
+
+/// What somebody wants to hear of. Nothing means everything.
+pub struct Interest {
+    pub kinds: Vec<str> = []
+    pub actions: Vec<str> = []
+    pub containers: Vec<str> = []
+    pub images: Vec<str> = []
+    pub labels: Vec<str> = []
+    /// Kinds of things with a filter of their own, and the names or numbers that count.
+    pub others: Vec<(str, Vec<str>)> = []
+}
+
+pub struct Listener { pub conn: u64, pub until: i64 = 0, pub interest: Interest }
+
+/// As many as Docker keeps, and no more memory than this, because labels can be long.
+const KEPT: u64 = 256
+const KEPT_SIZE: u64 = 1_048_576
+
+/// Nanoseconds since 1970.
+pub fn wall(mut a: Area) -> i64 needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let at = room(mut a, 16)
+    let _ = ask(113, 0, at) // clock_gettime(CLOCK_REALTIME)
+    a.used = before
+    word(at).to_i64() * 1_000_000_000 + word(at + 8).to_i64()
+}
+
+priv fn trait_of(x: Event, key: str) -> str { for (k, v) in x.traits { if k == key { return v.clone() } }; "" }
+
+priv fn size_of_event(x: Event) -> u64 { let n = 128 + x.id.len() + x.action.len(); for (k, v) in x.traits { n += 48 + k.len() + v.len() }; n }
+
+pub fn is_of_interest(x: Event, w: Interest) -> bool {
+    if !w.kinds.is_empty() && !w.kinds.contains(x.kind) { return false }
+    // The command of an exec follows after a colon.
+    if !w.actions.is_empty() && !w.actions.any({ a => x.action == a || x.action.starts_with("$a:") }) { return false }
+    if !w.containers.is_empty() && !(x.kind == "container" && w.containers.any({ c => x.id.starts_with(c) || trait_of(x, "name").starts_with(c) })) { return false }
+    if !w.images.is_empty() {
+        let name = if x.kind == "image" { trait_of(x, "name") } else { trait_of(x, "image") }
+        if !w.images.any({ m => x.kind == "image" && x.id == m || name == m || name.starts_with("$m:") || name.starts_with("$m@") }) { return false }
+    }
+    for (kind, names) in w.others { if !names.is_empty() && !(x.kind == kind && names.any({ n => x.id.starts_with(n) || trait_of(x, "name") == n })) { return false } }
+    w.labels.all({ l => has_label(x.traits, l) })
+}
+
+pub fn write_event(x: Event) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if x.kind == "container" || x.kind == "image" {
+        // As it was before 2015. Some programs still read that.
+        w.field_str("status", x.action)
+        w.field_str("id", x.id)
+        if x.kind == "container" { w.field_str("from", trait_of(x, "image")) }
+    }
+    w.field_str("Type", x.kind)
+    w.field_str("Action", x.action)
+    w.field_object("Actor") { mut w => w.field_str("ID", x.id); w.field_object("Attributes") { mut w => for (k, v) in x.traits { w.field_str(k, v) } } }
+    w.field_str("scope", "local")
+    w.field_i64("time", x.at / 1_000_000_000)
+    w.field_i64("timeNano", x.at)
+    w.end_object()
+    w.finish()
+}
+
+/// Notes that something has happened, and tells everybody who listens.
+pub fn happened(mut e: Engine, kind: str, action: str, id: str, move traits: Vec<(str, str)>) needs { Kernel, std.Unsafe } {
+    let x = Event { kind: kind.clone(), action: action.clone(), id: id.clone(), traits, at: wall(mut e.area) }
+    if !e.listeners.is_empty() {
+        let line = "${write_event(x)}\n"
+        for l in e.listeners.clone() {
+            let .Some(i) = place(e, l.conn) else { continue }
+            // Whoever does not read cannot have all of it kept for them.
+            if is_of_interest(x, l.interest) && !is_behind(e.conns[i]) { add_piece(mut e, i, line); flush(mut e, i) }
+        }
+    }
+    e.events_size += size_of_event(x)
+    e.events.push_back(x)
+    while e.events.len() > KEPT || e.events_size > KEPT_SIZE && e.events.len() > 1 { let old = e.events.pop_front() ?? Event { kind: "", action: "", id: "" }; e.events_size -= std.num.min(size_of_event(old), e.events_size) }
+}
+
+/// Something about a container: with its image, its name and its labels.
+pub fn note_box(mut e: Engine, c: u64, action: str, more: Vec<(str, str)>) needs { Kernel, std.Unsafe } {
+    let b: view Container = e.boxes[c]
+    let traits: Vec<(str, str)> = e.tasks[b.task].setup.labels.clone()
+    traits.push(("image", b.image.clone()))
+    traits.push(("name", b.name.clone()))
+    for m in more { traits.push(m.clone()) }
+    let id = b.id.clone()
+    happened(mut e, "container", action, id, move traits)
+}
+
+/// Something about a command in a container.
+priv fn note_command(mut e: Engine, t: u64, action: str, more: Vec<(str, str)>) needs { Kernel, std.Unsafe } {
+    let c = e.tasks[t].owner
+    if c == NONE || !e.boxes[c].used { return }
+    let traits: Vec<(str, str)> = [("execID", e.tasks[t].id.clone())]
+    for m in more { traits.push(m.clone()) }
+    let what = if action == "exec_die" { action.clone() } else { "$action: ${std.text.join(e.tasks[t].setup.plan.args, " ")}" }
+    note_box(mut e, c, what, traits)
+}
+
+/// GET /events
+pub fn follow_events(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let more = ["network", "volume", "plugin", "builder"]
+    let known: Vec<str> = ["type", "event", "container", "image", "label", "scope", "daemon"]
+    for k in more { known.push(k.clone()) }
+    let .Some(f) = filters_of(mut e, i, r, known) else { return }
+    let interest = Interest {
+        kinds: filter_words(f, "type"), actions: filter_words(f, "event"), containers: filter_words(f, "container"), images: filter_words(f, "image"),
+        labels: filter_words(f, "label"), others: [(k.clone(), filter_words(f, k)) for k in more],
+    }
+    let (since, until) = (moment_of(r.ask("since")), moment_of(r.ask("until")))
+    promise(mut e, i)
+    if e.conns[i].fd < 0 { return }
+    if since > 0 {
+        for k in 0..e.events.len() {
+            let .Some(x) = e.events.get(k) else { break }
+            if x.at >= since && (until == 0 || x.at <= until) && is_of_interest(x, interest) { let line = "${write_event(x)}\n"; add_piece(mut e, i, line) }
+        }
+    }
+    if until > 0 && until <= wall(mut e.area) { end_pieces(mut e, i); return }
+    let me = ticket(e, i)
+    e.listeners.push(Listener { conn: me, until, interest })
+    e.conns[i].listens = true
+    flush(mut e, i)
+}
+
+/// Lets those go whose time is over. Answers when the next one's is, by the clock of the engine.
+priv fn end_listening(mut e: Engine, now: u64) -> u64 needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if !e.listeners.any({ l => l.until > 0 }) { return NONE }
+    let today = wall(mut e.area)
+    let next = NONE
+    let over: Vec<u64> = []
+    for l in e.listeners { if l.until > 0 { if l.until <= today { over.push(l.conn) } else { next = std.num.min(next, now + (l.until - today).to_u64()) } } }
+    for x in over {
+        e.listeners.retain { l => l.conn != x }
+        if place(e, x) is .Some(i) { e.conns[i].listens = false; end_pieces(mut e, i) }
+    }
+    next
+}

@@ -1,0 +1,423 @@
+/// Images from a registry and to one.
+///
+/// HTTPS is left to the workspace's curl: its TLS gets security updates, and Blood's own is not audited. What it brings is
+/// checked against its checksum here. Layers go through here while they come, so nothing waits for a whole one.
+namespace container
+
+const KINDS: str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
+const MANIFEST: str = "application/vnd.docker.distribution.manifest.v2+json"
+
+/// All that is not a layer has to fit into memory, also into that of the engine. Docker takes no larger ones, either.
+const LARGEST: u64 = 4_194_304
+/// As many as Docker allows.
+const MOST_LAYERS: u64 = 127
+
+/// Who the client is for a registry, as X-Registry-Auth has it.
+@derive(std.Json)
+pub struct Login { username: str = "", password: str = "", identitytoken: str = "", registrytoken: str = "", serveraddress: str = "" }
+
+/// Base64 of JSON, in either alphabet, and with or without what fills it up.
+pub fn login_of(header: str) -> Login {
+    if header.is_empty() { return Login {} }
+    let plain = header.replace("+", "-").replace("/", "_")
+    let data = std.enc.base64_decode_vec_with(plain, .Url, .Lenient) ?? []
+    std.json.decode<Login>(std.text.from_utf8_lossy(data)) catch { std.json.Bad { .. } => Login {} }
+}
+
+priv struct Registry { base: str, host: str, path: str, work: str, token: str = "", login: Login = Login {}, basic: bool = false, actions: str = "pull" }
+
+priv struct Reply { code: u64, head: str, body: str }
+
+priv fn registry_of(n: Name, login: Login, work: str) -> Registry {
+    let host = if n.host == "docker.io" { "registry-1.docker.io" } else { n.host.clone() }
+    let r = Registry { base: "${if is_local(host) { "http" } else { "https" }}://$host", host, path: n.path.clone(), work: work.clone(), login: login.clone() }
+    r.token = login.registrytoken.clone()
+    r
+}
+
+/// Only a registry in this very workspace may do without TLS.
+priv fn is_local(host: str) -> bool { let name = host.split(":")[0]; name == "localhost" || name == "127.0.0.1" }
+
+/// An address without TLS in this very workspace. Before an @ comes a name of a user and not that of a computer.
+pub fn is_plain_local(url: str) -> bool {
+    if !url.starts_with("http://") { return false }
+    let host = "${url[7..url.len()]}".replace("?", "/").replace("#", "/").split("/")[0].clone()
+    !host.contains("@") && !host.contains("\\") && is_local(host)
+}
+
+/// A value in a file for curl. What curl shall send is in a file, because everybody in the workspace can read arguments.
+priv fn line_for_curl(key: str, value: str) -> str fails { Refused } {
+    if value.contains("\n") || value.contains("\r") || value.contains("\0") { fail Refused { why: "a line break where none can be", code: 400 } }
+    "$key = \"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\"\n"
+}
+
+/// Who asks, but only if the address is that of the registry.
+priv fn rights_for(r: Registry, url: str) -> str fails { Refused } {
+    if !url.starts_with("${r.base}/") { return "" }
+    if !r.token.is_empty() { line_for_curl("header", "Authorization: Bearer ${r.token}")? } else if r.basic { line_for_curl("user", "${r.login.username}:${r.login.password}")? } else { "" }
+}
+
+/// Registries of others can only send us on to addresses with TLS. One in this workspace has none itself, and often has its
+/// layers in another program beside it.
+priv fn redirects_of(r: Registry) -> str { if is_local(r.host) { "proto-redir = \"=http,https\"\n" } else { "" } }
+
+/// What a registry says about an error, for people.
+priv fn said_by(body: str) -> str {
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    let .Some(all) = v.get_view("errors") else { return "" }
+    let .Some(first) = all.at_view(0) else { return "" }
+    let said = txt(first, "message")
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(said) { if b >= ' ' && b != 127 && out.len() < 500 { out.push_byte(b) } }
+    if out.is_empty() { "" } else { ": ${out.into_str_lossy()}" }
+}
+
+const USUAL_CURL: [str; 10] = ["-sSL", "-g", "--connect-timeout", "20", "--proto", "=https,http", "--proto-redir", "=https", "--speed-limit", "1"]
+
+/// One request. `more`: further lines for curl. `into`: a file for the answer, which may then have any size.
+priv fn fetch(r: Registry, url: str, more: str, into: str = "") -> Reply needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    let body = if into.is_empty() { "${r.work}/body" } else { into.clone() }
+    let lines = "${line_for_curl("url", url)?}output = \"$body\"\ndump-header = \"${r.work}/head\"\n${redirects_of(r)}${rights_for(r, url)?}$more"
+    if into.is_empty() { lines.push("max-filesize = $LARGEST\n") }
+    std.sys.Fs.remove(body) ?? ()
+    std.sys.write_text("${r.work}/request", lines) catch { std.sys.IoError { .. } => fail Refused { why: "cannot write to $STORE" } }
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = [s.clone() for s in USUAL_CURL]
+    for s in ["--speed-time", "60", "--retry", "3", "-w", "%{http_code}", "-K", "${r.work}/request"] { cmd.args.push(s.clone()) }
+    // A registry can ask to come back in an hour. Then the user wants to know that now.
+    if into.is_empty() { for s in ["--retry-max-time", "10"] { cmd.args.push(s.clone()) } }
+    let done = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail Refused { why: "cannot start curl" } }
+    std.sys.Fs.remove("${r.work}/request") ?? ()
+    if !(done.status is .Code { code: 0 }) { fail Refused { why: done.stderr.trim().clone() } }
+    Reply { code: std.num.parse_u64(done.stdout.trim()) ?? 0, head: std.sys.Fs.read_text("${r.work}/head") ?? "", body: if into.is_empty() { std.sys.Fs.read_text(body) ?? "" } else { "" } }
+}
+
+/// NAME="value" in a header.
+priv fn quoted(line: str, name: str) -> str {
+    let start = line.find("$name=\"") catch { NotFound => return "" }
+    let from = start + name.len() + 2
+    let end = line.find_from("\"", from) catch { NotFound => return "" }
+    "${line[from..end]}"
+}
+
+/// The last value of a header. After a redirect there are several heads.
+priv fn header(head: str, name: str) -> str {
+    let out = ""
+    for line in head.split("\n") { if std.text.lower(line).starts_with("$name:") { out = "${line[name.len() + 1..line.len()]}".trim() } }
+    out
+}
+
+priv fn encoded(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) {
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '.' || b == '_' || b == '~' { out.push_byte(b) } else { out.push_byte('%'); out.push_hex(b.to_u64(), 2, .Upper) }
+    }
+    out.into_str_lossy()
+}
+
+/// Gets the right to do `r.actions`, in the way that the registry wants. A registry says itself where it is to be had, and
+/// what the client has said about itself goes there, as with Docker.
+priv fn log_in(mut r: Registry, head: str) needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    let denied = if r.actions == "pull" { "pull access denied for ${r.path}, repository does not exist or may require 'docker login'" } else { "denied: requested access to the resource is denied" }
+    let known = !r.login.username.is_empty() || !r.login.identitytoken.is_empty()
+    for line in head.split("\n") {
+        let lower = std.text.lower(line)
+        if !lower.starts_with("www-authenticate:") { continue }
+        if lower.contains("basic ") && known && !r.basic { r.basic = true; return }
+        if !lower.contains("bearer ") { continue }
+        let realm = quoted(line, "realm")
+        if !(realm.starts_with("https://") || is_local(r.host) && is_plain_local(realm)) || realm.contains("@") { break }
+        let service = quoted(line, "service")
+        let scope = "repository:${r.path}:${r.actions}"
+        let plain = Registry { base: "", host: r.host.clone(), path: "", work: r.work.clone() }
+        let answer = if !r.login.identitytoken.is_empty() {
+            let form = "grant_type=refresh_token&client_id=docker&service=${encoded(service)}&scope=${encoded(scope)}&refresh_token=${encoded(r.login.identitytoken)}"
+            fetch(plain, realm, line_for_curl("data", form)?)?
+        } else {
+            let who = if known { line_for_curl("user", "${r.login.username}:${r.login.password}")? } else { "" }
+            fetch(plain, "$realm${if realm.contains("?") { "&" } else { "?" }}service=${encoded(service)}${if r.path.is_empty() { "" } else { "&scope=${encoded(scope)}" }}${if known { "&account=${encoded(r.login.username)}" } else { "" }}", who)?
+        }
+        if answer.code == 429 || answer.code >= 500 { fail Refused { why: "the registry says ${answer.code} to a login${said_by(answer.body)}" } }
+        let v = std.json.Value.parse(answer.body) catch { std.json.Bad { .. } => break }
+        r.token = txt(v, "token")
+        if r.token.is_empty() { r.token = txt(v, "access_token") }
+        if !r.token.is_empty() { return }
+        if known && answer.code == 401 { fail Refused { why: "unauthorized: incorrect username or password", code: 401 } }
+    }
+    fail Refused { why: denied, code: 404 }
+}
+
+/// A request that may need a login first.
+priv fn fetch_as_known(mut r: Registry, url: str, more: str, into: str = "") -> Reply needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    let answer = fetch(r, url, more, into)?
+    if answer.code != 401 { return answer }
+    r.token = ""
+    log_in(mut r, answer.head)?
+    fetch(r, url, more, into)?
+}
+
+priv fn checksum(path: str) -> str needs { std.sys.Fs } { "sha256:${hex_of(std.crypto.sha256(std.sys.Fs.read(path) ?? []))}" }
+
+priv fn manifest(mut r: Registry, what: str, digest: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    let answer = fetch_as_known(mut r, "${r.base}/v2/${r.path}/manifests/$what", line_for_curl("header", "Accept: $KINDS")?)?
+    if answer.code == 404 { fail Refused { why: "manifest for ${r.path}:$what not found: manifest unknown", code: 404 } }
+    if answer.code != 200 { fail Refused { why: "the registry says ${answer.code} for ${r.path}:$what${said_by(answer.body)}" } }
+    if !digest.is_empty() && checksum("${r.work}/body") != digest { fail Refused { why: "the manifest has another checksum than $digest" } }
+    std.json.Value.parse(answer.body) catch { std.json.Bad { .. } => fail Refused { why: "the manifest cannot be read" } }
+}
+
+/// The part of a list of platforms that is for this kind of CPU.
+pub fn for_arm(list: std.json.Value) -> str {
+    let .Some(all) = list.get_view("manifests") else { return "" }
+    for i in 0..all.len() {
+        let .Some(m) = all.at_view(i) else { continue }
+        let .Some(p) = m.get_view("platform") else { continue }
+        if txt(p, "os") == "linux" && txt(p, "architecture") == "arm64" { return txt(m, "digest") }
+    }
+    ""
+}
+
+/// Keeps the configuration of an image next to its layers, before anybody hears of the image.
+pub fn keep_config(mut a: Area, config: [u8], work: str) needs { Kernel, std.Unsafe, std.sys.Fs } fails { Refused } {
+    if wrong_config(std.json.Value.parse_bytes(config) ?? std.json.Value.Null) is .Some(why) { fail Refused { why: "the configuration of the image is not valid: $why", code: 400 } }
+    let name = hex_of(std.crypto.sha256(config))
+    let fd = open_file(mut a, "$work/config.new", 0x241, 0o600)
+    let fine = fd >= 0 && send_all(fd, config) && ask(83, arg(fd)) == 0
+    close(mut fd)
+    if !fine { fail Refused { why: "cannot write to $STORE, is the disk full?", code: 507 } }
+    std.sys.Fs.rename("$work/config.new", "$CONFIGS/$name") catch { std.sys.IoError { .. } => fail Refused { why: "cannot write to $CONFIGS" } }
+}
+
+/// The layers of an image, those that are here already and those that have to come. `wants` has one for each, in order.
+pub fn gather(mut a: Area, sums: Vec<str>, wants: Vec<Want>, work: str, renew: u64 -> bool, tell: Progress -> ()) -> Vec<LayerNote> needs { Kernel, std.Unsafe, std.sys.Fs } fails { Refused } {
+    if sums.len() != wants.len() { fail Refused { why: "layers from manifest don't match image configuration" } }
+    if sums.len() > MOST_LAYERS { fail Refused { why: "max depth exceeded: this image has ${sums.len()} layers" } }
+    // One that is in there several times comes once.
+    let missing: Vec<Want> = []
+    let places: Vec<u64> = []
+    for i in 0..sums.len() {
+        if !is_checksum(sums[i]) { fail Refused { why: "a layer has no checksum" } }
+        if note_of(sums[i]) is .Some(_) { tell(Progress { status: "Already exists", id: wants[i].label.clone() }); continue }
+        let sum = sums[i].clone()
+        if missing.any({ w => w.sum == sum }) { continue }
+        let w = wants[i].clone()
+        w.sum = sum
+        missing.push(w)
+        places.push(i)
+    }
+    if !missing.is_empty() { let fresh = absorb_all(mut a, missing, work, { k => renew(places[k]) }, tell)?; settle(mut a, work, fresh)? }
+    let out: Vec<LayerNote> = []
+    for s in sums { let .Some(n) = note_of(s) else { fail Refused { why: "a layer is gone while the image was fetched" } }; out.push(n) }
+    out
+}
+
+priv fn write_request(r: Registry, url: str, request: str) needs { std.sys.Fs } fails { Refused } {
+    let lines = "${line_for_curl("url", url)?}${redirects_of(r)}${rights_for(r, url)?}"
+    std.sys.write_text(request, lines) catch { std.sys.IoError { .. } => fail Refused { why: "cannot write to $STORE" } }
+}
+
+/// Logs in once more, and says so in the request of a layer. False if the registry does not want that.
+priv fn renew_request(mut r: Registry, url: str, request: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    try {
+        r.token = ""
+        let answer = fetch(r, url, "head\n")?
+        if answer.code == 401 { log_in(mut r, answer.head)? }
+        write_request(r, url, request)?
+        true
+    } catch { Refused { .. } => false }
+}
+
+pub fn pull(name: Name, login: Login, work: str, mut a: Area, tell: Progress -> ()) -> Image needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Process } fails { Refused } {
+    let r = registry_of(name, login, work)
+    tell(Progress { status: "Pulling from ${name.path}", id: if name.tag.is_empty() { name.digest.clone() } else { name.tag.clone() } })
+    let m = manifest(mut r, if name.digest.is_empty() { name.tag } else { name.digest }, name.digest)?
+    let digest = checksum("$work/body")
+    if m.get_view("manifests") is .Some(_) {
+        let one = for_arm(m)
+        if !is_checksum(one) { fail Refused { why: "no matching manifest for linux/arm64 in the manifest list entries", code: 404 } }
+        m = manifest(mut r, one, one)?
+    }
+    let id = if m.get_view("config") is .Some(c) { txt(c, "digest") } else { "" }
+    if !is_checksum(id) { fail Refused { why: "this is no image" } }
+    let got = fetch_as_known(mut r, "${r.base}/v2/${r.path}/blobs/$id", "")?
+    let config = std.sys.Fs.read("$work/body") ?? []
+    if got.code != 200 { fail Refused { why: "the registry says ${got.code} for the configuration of ${r.path}${said_by(got.body)}" } }
+    if "sha256:${hex_of(std.crypto.sha256(config))}" != id { fail Refused { why: "the configuration of the image is not what it should be" } }
+    if !(std.json.Value.parse_bytes(config) ?? std.json.Value.Null).is_object() { fail Refused { why: "the configuration of the image cannot be read" } }
+    let .Some(layers) = m.get_view("layers") else { fail Refused { why: "this image has no layers" } }
+    if layers.len() > MOST_LAYERS { fail Refused { why: "max depth exceeded: this image has ${layers.len()} layers" } }
+    let wants: Vec<Want> = []
+    let urls: Vec<str> = []
+    for i in 0..layers.len() {
+        let .Some(l) = layers.at_view(i) else { fail Refused { why: "a layer has no checksum" } }
+        let blob = txt(l, "digest")
+        if !is_checksum(blob) { fail Refused { why: "a layer has no checksum" } }
+        let url = "${r.base}/v2/${r.path}/blobs/$blob"
+        let request = "$work/$i.request"
+        write_request(r, url, request)?
+        urls.push(url)
+        wants.push(Want { origin: .Address(request), blob: blob.clone(), kind: txt(l, "mediaType"), from: name.repository(), label: "${blob[7..19]}", packed: std.num.max(num(l, "size"), 0).to_u64() })
+    }
+    // The checksum of the configuration is what an image is known by. It names the contents of all layers, and only
+    // if these are right is this the image that it says it is.
+    let notes = gather(mut a, sums_of(std.text.from_utf8_lossy(config)), wants, work, { k => renew_request(mut r, urls[k], "$work/$k.request") }, tell)?
+    keep_config(mut a, config, work)?
+    let image = image_of(config, notes)
+    if !name.tag.is_empty() { image.names.push(name.full()) }
+    image.digests.push("${name.repository()}@$digest")
+    image
+}
+
+// ---- curl beside this process, for what is too large to wait for
+
+pub struct Curl { pid: i64 = 0, from: i32 = -1, said: i32 = -1 }
+
+/// Starts a download, which can be read from `from` while it comes.
+priv fn start_curl(mut a: Area, request: str, said: str) -> Curl needs { Kernel, std.Unsafe } {
+    let line = new_pipe(mut a)
+    let errors = open_file(mut a, said, 0x242, 0o600)
+    if line.from < 0 || errors < 0 { return Curl {} }
+    // F_SETPIPE_SZ: a pipe of 1 MB, so that curl and this process wait less for each other.
+    let _ = ask(FCNTL, arg(line.to), 1031, 1_048_576)
+    let pid = ask(220, 17)
+    if pid == 0 {
+        let nothing = open_file(mut a, "/dev/null", 0)
+        for (fd, to) in [(nothing, 0u64), (line.to, 1), (errors, 2)] { let _ = ask(DUP3, arg(fd), to, 0) }
+        let _ = ask(CLOSE_RANGE, 3, 0xFFFF_FFFF, 0)
+        let args: Vec<str> = ["curl"]
+        for s in USUAL_CURL { args.push(s.clone()) }
+        for s in ["--speed-time", "30", "--fail", "-K", request.clone()] { args.push(s.clone()) }
+        let _ = ask(EXECVE, text(mut a, "/usr/bin/curl"), list(mut a, args), list(mut a, [PATH.clone()]))
+        Kernel.exit(127)
+    }
+    let _ = Kernel.close(line.to)
+    Curl { pid, from: line.from, said: errors }
+}
+
+/// What went wrong with it, as begin_layer() says it. None if nothing did, or only that nobody wanted the rest.
+priv fn end_of_curl(mut a: Area, c: Curl) -> Option<str> needs { Kernel, std.Unsafe } {
+    let status = words(mut a, [0])
+    let _ = ask(WAIT, c.pid.to_u64(), status, 0, 0)
+    let code = exit_code(word(status) & 0xFFFF_FFFF)
+    let _ = ask(62, arg(c.said), 0, 0)
+    let said = read_whole(c.said).trim().replace("\n", " ")
+    // 23: it could not write into the pipe.
+    if code == 0 || code == 23 { return .None }
+    let text = if said.is_empty() { "curl ended with $code" } else { said }
+    // 22 is an answer that is an error. All but those that say "later" will be the same next time.
+    if code == 22 && !text.contains("error: 5") && !text.contains("error: 429") && !text.contains("error: 401") || code == 127 { .Some("!500 $text") } else { .Some("?$text") }
+}
+
+// ---- To a registry
+
+/// Says whether the client may use this registry. For `docker login`.
+pub fn try_login(login: Login, work: str) needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    let server = login.serveraddress.clone()
+    for start in ["https://", "http://"] { if server.starts_with(start) { server = "${server[start.len()..server.len()]}" } }
+    server = server.split("/")[0].clone()
+    if server.is_empty() || server == "index.docker.io" || server == "docker.io" { server = "registry-1.docker.io" }
+    if name_of("$server/x") is .None { fail Refused { why: "invalid registry address: $server", code: 400 } }
+    let r = Registry { base: "${if is_local(server) { "http" } else { "https" }}://$server", host: server.clone(), path: "", work: work.clone(), login: login.clone() }
+    let answer = fetch(r, "${r.base}/v2/", "")?
+    if answer.code == 401 {
+        log_in(mut r, answer.head) catch { Refused { .. } => fail Refused { why: "unauthorized: incorrect username or password", code: 401 } }
+        answer = fetch(r, "${r.base}/v2/", "")?
+    }
+    if answer.code == 401 || answer.code == 403 { fail Refused { why: "unauthorized: incorrect username or password", code: 401 } }
+    if answer.code != 200 { fail Refused { why: "$server says ${answer.code} for /v2/" } }
+}
+
+/// The address at which to go on, from the answer to the last step.
+priv fn next_address(r: Registry, head: str) -> str fails { Refused } {
+    let to = header(head, "location")
+    if to.starts_with("/") { return "${r.base}$to" }
+    if !to.starts_with("https://") && !(is_local(r.host) && is_plain_local(to)) { fail Refused { why: "the registry does not say where to send a layer" } }
+    to
+}
+
+priv fn send_blob(mut r: Registry, file: str, digest: str) needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    let begun = fetch_as_known(mut r, "${r.base}/v2/${r.path}/blobs/uploads/", "request = \"POST\"\nheader = \"Content-Length: 0\"\n")?
+    if begun.code != 202 { fail Refused { why: if begun.code == 401 || begun.code == 403 { "denied: requested access to the resource is denied" } else { "the registry says ${begun.code} to a new layer" } } }
+    let to = next_address(r, begun.head)?
+    let done = fetch(r, "$to${if to.contains("?") { "&" } else { "?" }}digest=$digest", "upload-file = \"$file\"\nrequest = \"PUT\"\nheader = \"Content-Type: application/octet-stream\"\n")?
+    if done.code != 201 && done.code != 204 { fail Refused { why: "the registry says ${done.code} to layer ${digest[7..19]}" } }
+}
+
+priv fn is_there(mut r: Registry, digest: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { Refused } { fetch_as_known(mut r, "${r.base}/v2/${r.path}/blobs/$digest", "head\n")?.code == 200 }
+
+/// Sends an image. Answers with the checksum of its manifest, by which the registry knows it, and how long that is.
+pub fn push(image: Image, name: Name, login: Login, work: str, mut a: Area, tell: Progress -> ()) -> (str, u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Process } fails { Refused } {
+    let r = registry_of(name, login, work)
+    r.actions = "pull,push"
+    let config = std.sys.Fs.read("$CONFIGS/${image.id[7..71]}") catch { std.sys.IoError { .. } => fail Refused { why: "this image was fetched by an older version of Boxcrane. Pull it once more" } }
+    let sums = sums_of(std.text.from_utf8_lossy(config))
+    for s in sums { tell(Progress { status: "Preparing", id: "${s[7..19]}" }) }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("schemaVersion", 2)
+    w.field_str("mediaType", MANIFEST)
+    w.field_object("config") { mut w => w.field_str("mediaType", "application/vnd.docker.container.image.v1+json"); w.field_u64("size", config.len()); w.field_str("digest", image.id) }
+    w.key("layers")
+    w.begin_array()
+    for s in sums {
+        let label = "${s[7..19]}"
+        let .Some(n) = note_of(s) else { fail Refused { why: "layer $label is missing" } }
+        let (blob, size) = (n.blob.clone(), n.packed)
+        // It can only be known there if it came as something that a registry takes.
+        if is_checksum(blob) && n.kind.contains("gzip") && is_there(mut r, blob)? { tell(Progress { status: "Layer already exists", id: label }) } else {
+            tell(Progress { status: "Pushing", id: label.clone() })
+            let packed = pack_layer(mut a, s, "$work/blob")?
+            blob = packed.0.clone()
+            size = packed.1
+            if is_there(mut r, blob)? { tell(Progress { status: "Layer already exists", id: label }) } else { send_blob(mut r, "$work/blob", blob)?; tell(Progress { status: "Pushed", id: label }) }
+        }
+        w.object() { mut w => w.field_str("mediaType", "application/vnd.docker.image.rootfs.diff.tar.gzip"); w.field_u64("size", size); w.field_str("digest", blob) }
+    }
+    w.end_array()
+    w.end_object()
+    if !is_there(mut r, image.id)? { std.sys.Fs.write("$work/config", config) ?? (); send_blob(mut r, "$work/config", image.id)? }
+    let text = w.finish()
+    std.sys.write_text("$work/manifest", text) catch { std.sys.IoError { .. } => fail Refused { why: "cannot write to $STORE" } }
+    let done = fetch_as_known(mut r, "${r.base}/v2/${r.path}/manifests/${name.tag}", "upload-file = \"$work/manifest\"\nrequest = \"PUT\"\nheader = \"Content-Type: $MANIFEST\"\n")?
+    if done.code != 201 && done.code != 200 { fail Refused { why: "the registry says ${done.code} to the manifest: ${done.body}" } }
+    ("sha256:${hex_of(std.crypto.sha256(text))}", text.len())
+}
+
+/// Puts a layer together again and packs it into a file. Answers with its checksum and length.
+priv fn pack_layer(mut a: Area, sum: str, file: str) -> (str, u64) needs { Kernel, std.Unsafe, std.sys.Fs } fails { Refused } {
+    let line = new_pipe(mut a)
+    let _ = ask(FCNTL, arg(line.to), 1031, 1_048_576)
+    let child = ask(220, 17)
+    if child == 0 {
+        let _ = Kernel.close(line.from)
+        let s = Sink { fd: line.to }
+        let fine = try { rebuild(mut a, sum, mut s)?; pour(mut s); !s.broken } catch { Refused { why, .. } => { log_quietly(why); false } }
+        Kernel.exit(if fine { 0 } else { 1 })
+    }
+    let _ = Kernel.close(line.to)
+    let out = open_file(mut a, file, 0x241, 0o600)
+    let h = std.crypto.Sha256.new()
+    let size: u64 = 0
+    let b = Body { fd: line.from }
+    let part: Vec<u8> = []
+    let more = true
+    while more {
+        // A megabyte at a time, each packed by itself.
+        part.clear()
+        while part.len() < FRAME_PART { if !more_of(mut b, mut part) { more = false; break } }
+        if part.is_empty() && size > 0 { break }
+        let packed: Vec<u8> = []
+        let _ = std.compress.gzip.compress_level_into(part, 4, mut packed)
+        h.update(packed)
+        size += packed.len()
+        if !send_all(out, packed) { fail Refused { why: "cannot write to $STORE, is the disk full?", code: 507 } }
+    }
+    let _ = Kernel.close(line.from)
+    let _ = Kernel.close(out)
+    let status = words(mut a, [0])
+    let _ = ask(WAIT, child.to_u64(), status, 0, 0)
+    if exit_code(word(status) & 0xFFFF_FFFF) != 0 { fail Refused { why: "layer ${sum[7..19]} cannot be put together again. Pull the image once more" } }
+    ("sha256:${hex_of(h.finish())}", size)
+}
+
+priv fn log_quietly(why: str) needs { Kernel } { let line = "$why\n"; let _ = Kernel.write(2, line, line.len()) ?? 0 }

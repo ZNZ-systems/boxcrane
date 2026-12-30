@@ -1,0 +1,224 @@
+/// What containers use, and which programs run in them, by what Linux counts for their cgroup.
+namespace container
+
+/// One look at a container.
+pub struct Sample {
+    pub at: i64 = 0
+    /// CPU time in nanoseconds: of the container, in its programs and in Linux for them, and of the whole workspace.
+    pub cpu: [u64; 3] = [0, 0, 0]
+    pub system: u64 = 0
+    pub cpus: u64 = 0
+    /// How often it was held back by its limit: periods, those in which it was, and for how long.
+    pub held: [u64; 3] = [0, 0, 0]
+}
+
+/// Somebody who gets the numbers of a container each second, or once after a second.
+pub struct Watcher { pub conn: u64, pub box: u64, pub box_turn: u64, pub next: u64, pub once: bool, pub last: Sample }
+
+const EACH: u64 = 1_000_000_000
+
+/// The number behind a word in a file of lines like "word 5".
+pub fn number_after(text: str, word: str) -> u64 {
+    for line in text.split("\n") { if line.starts_with("$word ") { return std.num.parse_u64(line[word.len() + 1..line.len()].trim()) ?? 0 } }
+    0
+}
+
+/// All CPU time that /proc/stat has, in nanoseconds, and how many CPUs there are.
+pub fn all_time(stat: str) -> (u64, u64) {
+    let (ticks, cpus): (u64, u64) = (0, 0)
+    for line in stat.split("\n") {
+        if !line.starts_with("cpu") { break }
+        if !line.starts_with("cpu ") { cpus += 1; continue }
+        let k: u64 = 0
+        // user, nice, system, idle, iowait, irq, softirq, steal. What guests take is in there already.
+        for x in line.split(" ") { if is_number(x) { if k < 8 { ticks += std.num.parse_u64(x) ?? 0 }; k += 1 } }
+    }
+    (ticks * 10_000_000, cpus)
+}
+
+/// name, bytes and packets that came, then what went out: the lines of /proc/N/net/dev without lo.
+pub fn cards_of(dev: str) -> Vec<(str, Vec<u64>)> {
+    let out: Vec<(str, Vec<u64>)> = []
+    for line in dev.split("\n") {
+        let at = line.find(":") catch { NotFound => continue }
+        let name = "${line[0..at]}".trim()
+        let all: Vec<u64> = []
+        let rest = "${line[at + 1..line.len()]}"
+        for x in rest.split(" ") { if is_number(x) { all.push(std.num.parse_u64(x) ?? 0) } }
+        if name != "lo" && all.len() >= 16 { out.push((name, all)) }
+    }
+    out
+}
+
+/// (major, minor, what, bytes) for each line of io.stat.
+pub fn transfers_of(io: str) -> Vec<(u64, u64, str, u64)> {
+    let out: Vec<(u64, u64, str, u64)> = []
+    for line in io.split("\n") {
+        let parts = line.split(" ")
+        let ids = parts[0].split(":")
+        if ids.len() != 2 { continue }
+        let (major, minor) = (std.num.parse_u64(ids[0]) ?? 0, std.num.parse_u64(ids[1]) ?? 0)
+        for p in parts { for (key, what) in [("rbytes=", "read"), ("wbytes=", "write")] { if p.starts_with(key) { out.push((major, minor, what.clone(), std.num.parse_u64(p[key.len()..p.len()]) ?? 0)) } } }
+    }
+    out
+}
+
+priv fn push_cpu(mut w: std.json.Writer, name: str, s: Sample) {
+    w.field_object(name) { mut w =>
+        w.field_object("cpu_usage") { mut w => w.field_u64("total_usage", s.cpu[0]); w.field_u64("usage_in_kernelmode", s.cpu[2]); w.field_u64("usage_in_usermode", s.cpu[1]) }
+        if s.cpus > 0 { w.field_u64("system_cpu_usage", s.system); w.field_u64("online_cpus", s.cpus) }
+        w.field_object("throttling_data") { mut w => w.field_u64("periods", s.held[0]); w.field_u64("throttled_periods", s.held[1]); w.field_u64("throttled_time", s.held[2]) }
+    }
+}
+
+/// The numbers of now, as Docker gives them, next to those of the last look.
+priv fn stats_now(mut e: Engine, c: u64, last: Sample) -> (str, Sample) needs { Kernel, std.Unsafe } {
+    let id = e.boxes[c].id.clone()
+    let t = e.boxes[c].task
+    let group = group_of(id)
+    let s = Sample { at: wall(mut e.area) }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("read", stamp_of(s.at))
+    w.field_str("preread", if last.at == 0 { NEVER } else { stamp_of(last.at) })
+    w.field_str("name", "/${e.boxes[c].name}")
+    w.field_str("id", id)
+    w.field_i64("num_procs", 0)
+    w.field_object("storage_stats") { mut w => {} }
+    if e.boxes[c].state == State.Running {
+        let cpu = get_file(mut e.area, "$group/cpu.stat")
+        s.cpu = [1000 * number_after(cpu, "usage_usec"), 1000 * number_after(cpu, "user_usec"), 1000 * number_after(cpu, "system_usec")]
+        s.held = [number_after(cpu, "nr_periods"), number_after(cpu, "nr_throttled"), 1000 * number_after(cpu, "throttled_usec")]
+        let (system, cpus) = all_time(get_file(mut e.area, "/proc/stat"))
+        s.system = system
+        s.cpus = cpus
+        let memory = get_file(mut e.area, "$group/memory.stat")
+        let limit = std.num.parse_u64(get_file(mut e.area, "$group/memory.max").trim()) ?? 1024 * (std.num.parse_u64(line_after(get_file(mut e.area, "/proc/meminfo"), "MemTotal:").replace("kB", "").trim()) ?? 0)
+        w.field_object("memory_stats") { mut w =>
+            w.field_u64("usage", std.num.parse_u64(get_file(mut e.area, "$group/memory.current").trim()) ?? 0)
+            w.field_u64("limit", limit)
+            w.field_object("stats") { mut w => for line in memory.split("\n") { let p = line.split(" "); if p.len() == 2 && is_number(p[1]) { w.field_u64(p[0], std.num.parse_u64(p[1]) ?? 0) } } }
+        }
+        w.field_object("pids_stats") { mut w =>
+            w.field_u64("current", std.num.parse_u64(get_file(mut e.area, "$group/pids.current").trim()) ?? 0)
+            // Without a limit, what Docker says then.
+            w.field_u64("limit", std.num.parse_u64(get_file(mut e.area, "$group/pids.max").trim()) ?? std.u64.MAX)
+        }
+        w.field_object("blkio_stats") { mut w =>
+            w.field_array("io_service_bytes_recursive") { mut w => for (major, minor, what, n) in transfers_of(get_file(mut e.area, "$group/io.stat")) { w.object() { mut w => w.field_u64("major", major); w.field_u64("minor", minor); w.field_str("op", what); w.field_u64("value", n) } } }
+            for key in ["io_serviced_recursive", "io_queue_recursive", "io_service_time_recursive", "io_wait_time_recursive", "io_merged_recursive", "io_time_recursive", "sectors_recursive"] { w.field_null(key) }
+        }
+        // Its first process is in the network of the container. That of the workspace is not the container's own.
+        if e.tasks[t].setup.net != Net.Host {
+            let cards = cards_of(get_file(mut e.area, "/proc/${e.tasks[t].pid}/net/dev"))
+            w.field_object("networks") { mut w =>
+                for (name, n) in cards {
+                    w.field_object(name) { mut w =>
+                        for (key, k) in [("rx_bytes", 0u64), ("rx_packets", 1), ("rx_errors", 2), ("rx_dropped", 3), ("tx_bytes", 8), ("tx_packets", 9), ("tx_errors", 10), ("tx_dropped", 11)] { w.field_u64(key, n[k]) }
+                    }
+                }
+            }
+        }
+    } else { for key in ["memory_stats", "pids_stats", "blkio_stats"] { w.field_object(key) { mut w => {} } } }
+    push_cpu(mut w, "cpu_stats", s)
+    push_cpu(mut w, "precpu_stats", last)
+    w.end_object()
+    (w.finish(), s)
+}
+
+priv fn line_after(text: str, word: str) -> str { for line in text.split("\n") { if line.starts_with(word) { return "${line[word.len()..line.len()]}" } }; "" }
+
+/// GET /containers/ID/stats. To say how busy a CPU was takes two looks, a second apart. Whoever wants only one says so.
+priv fn stats(mut e: Engine, i: u64, c: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let stream = r.ask("stream").is_empty() || r.wants("stream")
+    let running = e.boxes[c].state == State.Running
+    if !stream && (r.wants("one-shot") || !running) { let (text, _) = stats_now(mut e, c, Sample {}); respond(mut e, i, 200, "$text\n"); return }
+    promise(mut e, i)
+    if e.conns[i].fd < 0 { return }
+    let (text, first) = stats_now(mut e, c, Sample {})
+    if stream { add_piece(mut e, i, "$text\n"); flush(mut e, i) }
+    if e.conns[i].fd < 0 { return }
+    let (me, turn) = (ticket(e, i), e.boxes[c].turn)
+    e.conns[i].listens = true
+    e.watchers.push(Watcher { conn: me, box: c, box_turn: turn, next: std.perf.now_ns() + EACH, once: !stream, last: first })
+}
+
+/// Sends numbers to those whose second is over. Answers when the next one's is.
+priv fn tell_watchers(mut e: Engine, now: u64) -> u64 needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let next = NONE
+    let k: u64 = 0
+    while k < e.watchers.len() {
+        let x = e.watchers[k].clone()
+        let there = place(e, x.conn)
+        if there is .Some(_) && now < x.next { next = std.num.min(next, x.next); k += 1; continue }
+        let same = e.boxes[x.box].used && e.boxes[x.box].turn == x.box_turn
+        if there is .Some(i) && same {
+            let (text, s) = stats_now(mut e, x.box, x.last)
+            // Whoever is behind gets the next numbers and not all of them.
+            if !is_behind(e.conns[i]) { add_piece(mut e, i, "$text\n"); flush(mut e, i) }
+            if !x.once && k < e.watchers.len() && e.watchers[k].conn == x.conn { e.watchers[k].last = s; e.watchers[k].next = now + EACH; next = std.num.min(next, now + EACH); k += 1; continue }
+        }
+        e.watchers.retain { y => y.conn != x.conn }
+        if place(e, x.conn) is .Some(i) { e.conns[i].listens = false; end_pieces(mut e, i) }
+    }
+    next
+}
+
+// ---- Which programs run
+
+/// All processes of a cgroup and its parts.
+priv fn processes_in(mut a: Area, group: str, mut all: Set<str>) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    for p in get_file(mut a, "$group/cgroup.procs").split("\n") { if !p.is_empty() { all.insert(p.clone()) } }
+    for item in std.sys.Fs.list(group) ?? [] { if item.kind == .Dir { processes_in(mut a, "$group/${item.name}", mut all) } }
+}
+
+/// What `ps` prints, without the lines of other processes: the titles and a list for each process. The last column can
+/// have spaces in it. None if there is no column with the number of the process.
+pub fn read_table(text: str, wanted: Set<str>) -> Option<(Vec<str>, Vec<Vec<str>>)> {
+    let lines = text.split("\n")
+    let titles = [w.clone() for w in lines[0].split(" ") if !w.is_empty()]
+    let .Some(at) = titles.find_index({ t => t == "PID" }) else { return .None }
+    let out: Vec<Vec<str>> = []
+    for k in 1..lines.len() {
+        let line: [u8] = lines[k]
+        let row: Vec<str> = []
+        let i: u64 = 0
+        while i < line.len() {
+            while i < line.len() && line[i] == ' ' { i += 1 }
+            if i == line.len() { break }
+            let end = i
+            while end < line.len() && (line[end] != ' ' || row.len() + 1 == titles.len()) { end += 1 }
+            row.push(std.text.from_utf8_lossy(line[i..end]))
+            i = end
+        }
+        if row.len() > at && wanted.contains(row[at]) { out.push(row) }
+    }
+    .Some((titles, out))
+}
+
+/// GET /containers/ID/top. The workspace's own `ps` makes the list, with the words that the client gives.
+priv fn top(mut e: Engine, i: u64, c: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if e.boxes[c].state != State.Running { refuse(mut e, i, 409, "container ${e.boxes[c].id} is not running"); return }
+    if e.boxes[c].return_at > 0 { refuse(mut e, i, 409, "container ${e.boxes[c].id} is restarting, wait until the container is running"); return }
+    if r.ask("ps_args").contains("\0") { refuse(mut e, i, 400, ZERO); return }
+    let words = [w.clone() for w in (if r.ask("ps_args").is_empty() { "-ef" } else { r.ask("ps_args") }).split(" ") if !w.is_empty()]
+    let group = group_of(e.boxes[c].id)
+    note_box(mut e, c, "top", [])
+    let _ = send_out(mut e, i, r, Errand {}, -1) { mut t, mut a =>
+        try {
+            let all = Set.new<str>()
+            processes_in(mut a, group, mut all)
+            let cmd = std.sys.command("/usr/bin/ps")
+            cmd.args = words.clone()
+            let done = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail Refused { why: "cannot start ps" } }
+            if !(done.status is .Code { code: 0 }) { fail Refused { why: "ps: ${if done.stderr.trim().is_empty() { "no such process" } else { done.stderr.trim() }}", code: 400 } }
+            let .Some(table) = read_table(done.stdout, all) else { fail Refused { why: "Couldn't find PID field in ps output", code: 400 } }
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field("Titles", table.0)
+            w.field_array("Processes") { mut w => for row in table.1 { w.value(row) } }
+            w.end_object()
+            write_line(t.out, "$$200 ${w.finish()}")
+        } catch { Refused { why, code } => own_up(mut t, why, code) }
+    }
+}

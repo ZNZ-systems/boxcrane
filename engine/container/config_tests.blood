@@ -32,7 +32,7 @@ test "nothing is left out without a word" {
     assert refusal("{\"HostConfig\":{\"PortBindings\":{\"80/tcp\":[{\"HostPort\":\"8080\"}]}}}").contains("PortBindings")
     assert refusal("{\"HostConfig\":{\"PortBindings\":{},\"Devices\":[],\"PidMode\":\"\"}}") == ""
     assert refusal("{\"HostConfig\":{\"PidMode\":\"host\"}}").contains("PidMode")
-    assert refusal("{\"HostConfig\":{\"RestartPolicy\":{\"Name\":\"always\"}}}").contains("--restart")
+    assert refusal("{\"HostConfig\":{\"LogConfig\":{\"Type\":\"json-file\",\"Config\":{\"labels\":\"a\"}}}}").contains("--log-opt labels")
     assert refusal("{\"HostConfig\":{\"SecurityOpt\":[\"seccomp={}\"]}}").contains("--security-opt")
     assert refusal("{\"HostConfig\":{\"NetworkMode\":\"mine\"}}") == "network mine not found"
     assert refusal("{\"HostConfig\":{\"CapAdd\":[\"WHAT\"]}}").contains("WHAT")
@@ -52,6 +52,19 @@ test "nothing is left out without a word" {
     assert refusal("{\"HostConfig\":{\"Binds\":[\"/a\\u0000/b:/c\"]}}") == ZERO && refusal("{\"Hostname\":\"a\\u0000b\"}") == ZERO && refusal("{\"Cmd\":[\"a\\u0000b\"]}") == ZERO
 }
 
+test "when a container starts again, and how long its log may get" {
+    assert setup_from("{\"HostConfig\":{\"RestartPolicy\":{\"Name\":\"\",\"MaximumRetryCount\":0}}}") is .Ok(s) && s.restart == "no" && s.log_size == 0
+    assert setup_from("{\"HostConfig\":{\"RestartPolicy\":{\"Name\":\"on-failure\",\"MaximumRetryCount\":3},\"LogConfig\":{\"Type\":\"json-file\",\"Config\":{\"max-size\":\"10m\",\"max-file\":\"3\"}}}}") is .Ok(s) && s.restart == "on-failure" && s.restart_most == 3 && s.log_size == 10_485_760 && s.log_files == 3
+    assert refusal("{\"HostConfig\":{\"RestartPolicy\":{\"Name\":\"sometimes\"}}}").contains("unknown policy") && refusal("{\"HostConfig\":{\"RestartPolicy\":{\"Name\":\"always\",\"MaximumRetryCount\":3}}}").contains("retry count")
+    assert refusal("{\"HostConfig\":{\"AutoRemove\":true,\"RestartPolicy\":{\"Name\":\"always\"}}}").contains("AutoRemove")
+    assert log_limits("500", "") == .Ok((500, 1)) && log_limits("1G", "2") == .Ok((1_073_741_824, 2)) && log_limits("20kb", "5") == .Ok((20_480, 5)) && log_limits("", "") == .Ok((0, 1))
+    for (size, files) in [("0", ""), ("-1", ""), ("ten", ""), ("10x", ""), ("99999999999999g", ""), ("1m", "0"), ("1m", "-2"), ("", "3"), ("m", "")] { assert log_limits(size, files) is .Err(_) }
+}
+
+test "labels of the image, and over them those of the client" {
+    assert setup_from("{\"Labels\":{\"b\":\"3\",\"c\":\"4\"}}", "{\"config\":{\"Cmd\":[\"x\"],\"Labels\":{\"a\":\"1\",\"b\":\"2\"}}}") is .Ok(s) && s.labels == [("a", "1"), ("b", "3"), ("c", "4")]
+}
+
 test "rights" {
     let p = plan_from("{\"HostConfig\":{\"Privileged\":true}}")
     assert p.caps == ALL_CAPS && !p.filtered && p.privileged
@@ -67,6 +80,7 @@ test "limits" {
     assert setup_from("{\"HostConfig\":{\"Memory\":67108864,\"NanoCpus\":1500000000,\"PidsLimit\":50,\"CpuShares\":1024}}") is .Ok(s)
         && s.limits == [("memory.max", "67108864"), ("memory.swap.max", "67108864"), ("cpu.max", "150000 100000"), ("cpu.weight", "39"), ("pids.max", "50")]
     assert refusal("{\"HostConfig\":{\"Memory\":1000}}").contains("6MB")
+    assert refusal("{\"HostConfig\":{\"NanoCpus\":5}}").contains("0.01") && refusal("{\"HostConfig\":{\"CpuQuota\":10}}").contains("1ms") && refusal("{\"HostConfig\":{\"CpuQuota\":5000,\"CpuPeriod\":7}}").contains("period") && refusal("{\"HostConfig\":{\"NanoCpus\":10000000}}") == ""
 }
 
 test "signals by name and number" {
@@ -113,4 +127,14 @@ test "what is no name of an image" {
     for bad in ["", ":", "a:", "/a", "a/", "a//b", "-K/etc/passwd", "Alpine", "../../etc/passwd:1", "a/../b", "a:../../../b", "a:b/c", "a b", "a\nurl = \"x\"", "a\"", "a@sha256:12", "a@md5:x", "-x.io/a", "a%2fb", "a:-1", "a_", ".a"] {
         assert name_of(bad) is .None
     }
+}
+
+priv fn is_wrong(text: str) -> bool { wrong_config(std.json.Value.parse(text) ?? std.json.Value.Null) is .Some(_) }
+
+test "a configuration of another kind does not come in" {
+    for text in ["[]", "7", "{\"os\":1}", "{\"config\":[]}", "{\"config\":{\"Env\":[5]}}", "{\"config\":{\"Cmd\":\"x\"}}", "{\"config\":{\"Labels\":{\"a\":1}}}", "{\"config\":{\"Tty\":\"yes\"}}", "{\"history\":[1]}", "{\"history\":{}}",
+        "{\"config\":{\"env\":[5]}}", "{\"Config\":{\"cmd\":\"x\"}}", "{\"config\":{\"labels\":{\"a\":1}}}", "{\"config\":{\"ExposedPorts\":{\"80/tcp\":1}}}", "{\"config\":{\"Volumes\":{\"/a\":\"x\"}}}",
+        "{\"config\":{\"Healthcheck\":{\"Test\":\"x\"}}}", "{\"config\":{\"Healthcheck\":{\"Interval\":\"5s\"}}}"] { assert is_wrong(text) }
+    for text in ["{}", "{\"config\":null}", "{\"config\":{\"Env\":null,\"Labels\":null,\"User\":\"\"}}", "{\"history\":null}", "{\"history\":[{\"created_by\":\"x\",\"empty_layer\":true}]}",
+        "{\"config\":{\"ExposedPorts\":{\"80/tcp\":{}},\"Volumes\":{\"/a\":{}},\"Healthcheck\":{\"Test\":[\"NONE\"],\"Interval\":5},\"Env\":[\"A=1\"]},\"Other\":7}"] { assert !is_wrong(text) }
 }

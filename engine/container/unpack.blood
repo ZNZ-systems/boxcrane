@@ -1,0 +1,319 @@
+/// Makes files of an archive.
+///
+/// Whoever calls this has made the target the root of this process first (chroot), and has given up all rights that are
+/// not needed for it. So nothing in the archive can lead anywhere else, whatever its names and links say. Besides that each
+/// folder is looked up with RESOLVE_IN_ROOT, a name that leads out is refused, and no device is ever made.
+namespace container
+
+const OPENAT2: i64 = 437
+const LINKAT: i64 = 37
+const FCHMOD: i64 = 52
+const FCHOWNAT: i64 = 54
+const UTIMENSAT: i64 = 88
+const FSETXATTR: i64 = 7
+const FSTATAT: i64 = 79
+const FSTAT: i64 = 80
+const GETDENTS: i64 = 61
+
+// On arm64 these are not the numbers of other computers.
+const FOLDER_ONLY: u64 = 0x4000
+const NO_FOLLOW: u64 = 0x8000
+const PATH_ONLY: u64 = 0x20_0000
+/// RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS
+const WITHIN: u64 = 0x12
+
+pub struct Unpacker {
+    a: Area
+    /// The folder that the names are relative to.
+    root: i32
+    /// It is a layer of an image: files named .wh.NAME say what is deleted, and overlayfs has to understand that.
+    layer: bool = false
+    /// For `docker cp`: a file does not take the place of a folder, or the other way round.
+    careful: bool = false
+    /// Only plain files, folders and links are of any use here.
+    plain: bool = false
+    /// Everything belongs to this user and group instead.
+    owner: Option<(u64, u64)> = .None
+    /// The folder of the last entry, which is probably that of the next one.
+    folder_name: Vec<u8> = []
+    folder: i32 = -1
+    /// Folders change with everything that is put into them, so they get their times last.
+    times: Vec<(Vec<u8>, i64, u64)> = []
+    /// The archive has a file twice, or changes one, so it cannot be put together again from what is here.
+    lossy: bool = false
+    /// All bytes in files.
+    size: u64 = 0
+}
+
+/// A name for Linux, with the 0 at its end.
+priv fn raw_text(mut a: Area, name: [u8]) -> u64 needs { std.Unsafe } {
+    let at = room(mut a, name.len() + 1)
+    let to = std.ffi.MutPtr.from_raw<u8>(at)
+    for i in 0..name.len() { to.write_at(i, name[i]) }
+    to.write_at(name.len(), 0)
+    at
+}
+
+priv fn readable_name(name: [u8]) -> str { std.text.from_utf8_lossy(name) }
+
+priv fn is_fine(r: i64, name: [u8], what: str) -> i64 fails { Refused } {
+    if r >= 0 { return r }
+    // What a client can do something about.
+    let code: u64 = match r { -1 | -13 | -30 => 403, -28 => 507, -2 => 404, -17 | -20 | -21 | -22 | -36 | -39 | -40 => 400, _ => 500 }
+    fail Refused { why: "$what ${readable_name(name)}: ${error_name(-r)}", code }
+}
+
+/// Opens something below `root` without ever leaving it.
+pub fn open_within(mut a: Area, root: i32, name: [u8], flags: u64) -> i64 needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let how = words(mut a, [flags | CLOEXEC, 0, WITHIN])
+    let here: [u8] = b"."
+    let way: [u8] = if name.len() == 0 { here } else { name }
+    // While others change the way, Linux may ask to try again.
+    let r: i64 = -11
+    for _ in 0..64 { r = ask(OPENAT2, arg(root), raw_text(mut a, way), how, 24); if r != -11 { break } }
+    a.used = before
+    r
+}
+
+/// The folder with this name, which is made if it is missing.
+priv fn folder_within(mut u: Unpacker, name: [u8], depth: u64) -> i32 needs { Kernel, std.Unsafe } fails { Refused } {
+    let r = open_within(mut u.a, u.root, name, PATH_ONLY | FOLDER_ONLY)
+    if r != -2 || name.len() == 0 || depth > 2048 { return is_fine(r, name, "cannot open the folder")?.to_i32() }
+    let (end, from) = split_name(name)
+    let above = folder_within(mut u, name[0..end], depth + 1)?
+    let before = u.a.used
+    let _ = ask(MKDIRAT, arg(above), raw_text(mut u.a, name[from..name.len()]), 0o755)
+    u.a.used = before
+    let _ = Kernel.close(above)
+    // A link to nowhere is there and still leads to nothing.
+    is_fine(open_within(mut u.a, u.root, name, PATH_ONLY | FOLDER_ONLY), name, "cannot make the folder")?.to_i32()
+}
+
+/// What Linux says about a file. `fd` and a name in there, or the open file itself if that is empty.
+@derive(Copy)
+pub struct Look { mode: u64, links: u64, user: u64, group: u64, device: u64, size: u64, blocks: u64, time: i64, nanos: u64, node: (u64, u64) }
+
+pub fn look_at(mut a: Area, fd: i32, name: [u8]) -> Option<Look> needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let at = room(mut a, 144)
+    // AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH
+    let r = ask(FSTATAT, arg(fd), raw_text(mut a, name), at, 0x1100)
+    a.used = before
+    if r != 0 { return .None }
+    let (kind, owner) = (word(at + 16), word(at + 24))
+    .Some(Look { mode: kind & 0xFFFF_FFFF, links: kind >> 32, user: owner & 0xFFFF_FFFF, group: owner >> 32, device: word(at + 32), size: word(at + 48), blocks: word(at + 64), time: word(at + 88).to_i64(), nanos: word(at + 96), node: (word(at), word(at + 8)) })
+}
+
+pub fn is_dir(l: Look) -> bool { l.mode & 0o170000 == 0o040000 }
+pub fn is_file(l: Look) -> bool { l.mode & 0o170000 == 0o100000 }
+/// What stands for a deleted file in overlayfs.
+priv fn is_whiteout(l: Look) -> bool { l.mode & 0o170000 == 0o020000 && l.device == 0 }
+
+/// The names in an open folder, in order.
+pub fn names_in(mut a: Area, fd: i32) -> Vec<Vec<u8>> needs { Kernel, std.Unsafe } {
+    let out: Vec<Vec<u8>> = []
+    while some_names(mut a, fd) is .Some(more) { out.append_move(more) }
+    out.sort_by({ x, y => std.bytes.cmp(x, y) })
+    out
+}
+
+/// Removes a file, or a folder with all that is in it. Never follows a link.
+priv fn remove_at(mut a: Area, folder: i32, name: [u8], depth: u64 = 0) needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let at = raw_text(mut a, name)
+    if ask(UNLINKAT, arg(folder), at, 0) != 0 && ask(UNLINKAT, arg(folder), at, 0x200) != 0 && depth < 2048 {
+        let fd = ask(OPENAT, arg(folder), at, FOLDER_ONLY | NO_FOLLOW | CLOEXEC).to_i32()
+        if fd >= 0 {
+            for n in names_in(mut a, fd) { remove_at(mut a, fd, n, depth + 1) }
+            let _ = Kernel.close(fd)
+        }
+        let _ = ask(UNLINKAT, arg(folder), at, 0x200)
+    }
+    a.used = before
+}
+
+priv fn set_time(mut a: Area, fd: i32, name: Option<Vec<u8>>, time: i64, nanos: u64) needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let times = words(mut a, [time.to_u64(), nanos, time.to_u64(), nanos])
+    // Without a name it is the open file itself. AT_SYMLINK_NOFOLLOW
+    let _ = if name is .Some(n) { ask(UTIMENSAT, arg(fd), raw_text(mut a, n), times, 0x100) } else { ask(UTIMENSAT, arg(fd), 0, times, 0) }
+    a.used = before
+}
+
+/// Attributes that a file may bring along. All others would mean something to overlayfs or to the workspace.
+pub fn may_bring(key: [u8]) -> bool { let k = std.text.from_utf8_lossy(key); k == "security.capability" || k.starts_with("user.") && !k.starts_with("user.overlay.") }
+
+/// Owner, mode, attributes and time of an open file. In this order, because each can undo the one before.
+priv fn dress(mut u: Unpacker, fd: i32, e: Entry, times: bool) needs { Kernel, std.Unsafe } fails { Refused } {
+    let (user, group) = u.owner ?? (e.user, e.group)
+    let _ = is_fine(ask(FCHOWN, arg(fd), user, group), e.name, "cannot give an owner to")?
+    let _ = is_fine(ask(FCHMOD, arg(fd), e.mode), e.name, "cannot set the mode of")?
+    let before = u.a.used
+    for (key, value) in e.traits {
+        if !may_bring(key) || value.len() > 65536 || key.len() > 255 { continue }
+        let r = ask(FSETXATTR, arg(fd), raw_text(mut u.a, key), bytes(mut u.a, value), value.len(), 0)
+        u.a.used = before
+        // Not every file system has them, for example that of a folder of the workspace.
+        if r != -95 { let _ = is_fine(r, e.name, "cannot set an attribute of")? }
+    }
+    if times { set_time(mut u.a, fd, .None, e.time, e.nanos) }
+}
+
+/// Whether something new can be made there. What is in the way goes, unless both are folders: then there is nothing to do.
+priv fn make_way(mut u: Unpacker, folder: i32, name: [u8], e: Entry) -> bool needs { Kernel, std.Unsafe } fails { Refused } {
+    let .Some(l) = look_at(mut u.a, folder, name) else { return true }
+    let both = is_dir(l) && e.kind == .Folder
+    if both { return false }
+    if u.careful && (is_dir(l) != (e.kind == .Folder)) {
+        fail Refused { why: if is_dir(l) { "cannot overwrite directory \"${readable_name(e.name)}\" with non-directory" } else { "cannot overwrite non-directory \"${readable_name(e.name)}\" with directory" }, code: 400 }
+    }
+    if !is_whiteout(l) { u.lossy = true }
+    remove_at(mut u.a, folder, name)
+    // The folder that was looked up last may have been in there.
+    if is_dir(l) { forget_folder(mut u) }
+    true
+}
+
+priv fn forget_folder(mut u: Unpacker) needs { Kernel } { close(mut u.folder); u.folder_name.clear() }
+
+/// The folder of an entry stays open for the next one.
+priv fn folder_of_entry(mut u: Unpacker, name: [u8]) -> i32 needs { Kernel, std.Unsafe } fails { Refused } {
+    if u.folder >= 0 && std.bytes.cmp(u.folder_name, name) == .Equal { return u.folder }
+    forget_folder(mut u)
+    u.folder = folder_within(mut u, name, 0)?
+    u.folder_name = owned(name)
+    u.folder
+}
+
+/// Says in a layer that all which is below a folder in the layers below it is hidden.
+priv fn hide_below(mut u: Unpacker, folder: i32, name: [u8]) needs { Kernel, std.Unsafe } fails { Refused } {
+    let before = u.a.used
+    let fd = ask(OPENAT, arg(folder), raw_text(mut u.a, name), FOLDER_ONLY | NO_FOLLOW | CLOEXEC)
+    let _ = is_fine(fd, name, "cannot open the folder")?
+    let r = ask(FSETXATTR, fd.to_u64(), text(mut u.a, "trusted.overlay.opaque"), text(mut u.a, "y"), 1, 0)
+    u.a.used = before
+    let _ = Kernel.close(fd.to_i32())
+    let _ = is_fine(r, name, "cannot hide what is below")?
+}
+
+/// A file that says what is deleted. For overlayfs that is a device 0:0, and a folder that hides all below it has an
+/// attribute. Only layers below this one are meant, so what this one has itself stays.
+priv fn delete_below(mut u: Unpacker, folder: i32, last: [u8]) needs { Kernel, std.Unsafe } fails { Refused } {
+    let word = readable_name(last)
+    if word == ".wh..wh..opq" { hide_below(mut u, folder, b".")?; return }
+    // Notes of an old file system about itself.
+    if word.starts_with(".wh..wh.") { return }
+    let gone = last[4..last.len()]
+    if gone.len() == 0 || gone.len() == 1 && gone[0] == '.' || gone.len() == 2 && gone[0] == '.' && gone[1] == '.' { fail Refused { why: "the layer deletes something without a name", code: 400 } }
+    if look_at(mut u.a, folder, gone) is .Some(l) { if is_dir(l) { hide_below(mut u, folder, gone)? }; return }
+    let before = u.a.used
+    let r = ask(MKNODAT, arg(folder), raw_text(mut u.a, gone), 0o020000, 0)
+    u.a.used = before
+    let _ = is_fine(r, last, "cannot delete with")?
+}
+
+/// Makes files of all that `f` has.
+pub fn unpack_all(mut f: Flow, mut u: Unpacker) needs { Kernel, std.Unsafe } fails { Refused } {
+    while next_entry(mut f)? is .Some(e) { u.a.used = 0; unpack_one(mut f, mut u, e)? }
+    while pass_rest(mut f)? {}
+    forget_folder(mut u)
+    // The innermost first. An entry can have named a folder that has become something else since.
+    for i in 0..u.times.len() {
+        let (name, time, nanos) = u.times[u.times.len() - 1 - i].clone()
+        u.a.used = 0
+        let fd = open_within(mut u.a, u.root, name, FOLDER_ONLY | NO_FOLLOW)
+        if fd >= 0 { set_time(mut u.a, fd.to_i32(), .None, time, nanos); let _ = Kernel.close(fd.to_i32()) }
+    }
+}
+
+priv fn unpack_one(mut f: Flow, mut u: Unpacker, e: Entry) needs { Kernel, std.Unsafe } fails { Refused } {
+    let .Some(name) = clean_name(e.name) else { fail Refused { why: "the archive has a name that leads out of it: ${readable_name(e.name)}", code: 400 } }
+    // Never made. In an image /dev is something else anyway, and nobody has to find a disk in a layer.
+    if e.kind == .Device { if u.layer { return }; fail Refused { why: "${readable_name(e.name)} is a device, and those are not copied", code: 400 } }
+    if u.plain && e.kind == .Pipe { fail Refused { why: "the archive has something else than files in it", code: 400 } }
+    let (end, from) = split_name(name)
+    let last = owned(name.view_of()[from..name.len()])
+    if last.is_empty() {
+        // The root itself.
+        if e.kind != .Folder { fail Refused { why: "the archive has a file without a name", code: 400 } }
+        if u.careful { return }
+        let fd = is_fine(open_within(mut u.a, u.root, b"", FOLDER_ONLY), name, "cannot open")?.to_i32()
+        defer { let _ = Kernel.close(fd) }
+        dress(mut u, fd, e, false)?
+        u.times.push(([], e.time, e.nanos))
+        return
+    }
+    let folder = folder_of_entry(mut u, name.view_of()[0..end])?
+    if u.layer && readable_name(last).starts_with(".wh.") { delete_below(mut u, folder, last)?; return }
+    let hidden = u.layer && e.kind == .Folder && (if look_at(mut u.a, folder, last) is .Some(l) { is_whiteout(l) } else { false })
+    let new = make_way(mut u, folder, last, e)?
+    // That may have closed it.
+    folder = folder_of_entry(mut u, name.view_of()[0..end])?
+    match e.kind {
+        .Folder => {
+            if new { let r = ask(MKDIRAT, arg(folder), raw_text(mut u.a, last), 0o700); let _ = is_fine(r, name, "cannot make the folder")? }
+            if hidden { hide_below(mut u, folder, last)? }
+            let r = ask(OPENAT, arg(folder), raw_text(mut u.a, last), FOLDER_ONLY | NO_FOLLOW | CLOEXEC)
+            let fd = is_fine(r, name, "cannot open the folder")?.to_i32()
+            defer { let _ = Kernel.close(fd) }
+            dress(mut u, fd, e, false)?
+            u.times.push((name.clone(), e.time, e.nanos))
+        },
+        .File => {
+            // O_WRONLY | O_CREAT | O_EXCL
+            let r = ask(OPENAT, arg(folder), raw_text(mut u.a, last), 1 | 0x40 | 0x80 | NO_FOLLOW | CLOEXEC, 0o600)
+            let fd = is_fine(r, name, "cannot make")?.to_i32()
+            defer { let _ = Kernel.close(fd) }
+            loop {
+                let (at, n) = next_piece(mut f, PIECE)?
+                if n == 0 { break }
+                write_piece(fd, f.data.view_range(at, at + n), name)?
+                u.size += n
+            }
+            dress(mut u, fd, e, true)?
+        },
+        .Symlink => {
+            if e.target.is_empty() || e.target.len() > LONGEST_NAME || e.target.contains(0) { fail Refused { why: "the link ${readable_name(name)} leads to nothing", code: 400 } }
+            let r = ask(SYMLINKAT, raw_text(mut u.a, e.target), arg(folder), raw_text(mut u.a, last))
+            let _ = is_fine(r, name, "cannot make the link")?
+            let (user, group) = u.owner ?? (e.user, e.group)
+            let _ = is_fine(ask(FCHOWNAT, arg(folder), raw_text(mut u.a, last), user, group, 0x100), name, "cannot give an owner to")?
+            set_time(mut u.a, folder, .Some(last), e.time, e.nanos)
+        },
+        .Hardlink => {
+            let .Some(to) = clean_name(e.target) else { fail Refused { why: "the link ${readable_name(name)} leads out of the archive", code: 400 } }
+            let (stop, start) = split_name(to)
+            let there = is_fine(open_within(mut u.a, u.root, to.view_of()[0..stop], PATH_ONLY | FOLDER_ONLY), to, "cannot find")?.to_i32()
+            defer { let _ = Kernel.close(there) }
+            // Without AT_SYMLINK_FOLLOW a link is linked to itself and not to where it leads.
+            let r = ask(LINKAT, arg(there), raw_text(mut u.a, to.view_of()[start..to.len()]), arg(folder), raw_text(mut u.a, last), 0)
+            let _ = is_fine(r, name, "cannot make the link")?
+        },
+        .Pipe => {
+            let r = ask(MKNODAT, arg(folder), raw_text(mut u.a, last), 0o010000 | e.mode, 0)
+            let _ = is_fine(r, name, "cannot make the pipe")?
+            let (user, group) = u.owner ?? (e.user, e.group)
+            let _ = ask(FCHOWNAT, arg(folder), raw_text(mut u.a, last), user, group, 0x100)
+        },
+        .Device => {},
+    }
+}
+
+priv fn write_piece(fd: i32, data: [u8], name: [u8]) needs { Kernel } fails { Refused } {
+    let at: u64 = 0
+    while at < data.len() {
+        let n = Kernel.write(fd, data[at..data.len()], data.len() - at) catch { std.os.Errno { code } => { if code == 4 { continue }; let _ = is_fine(-code.to_i64(), name, "cannot write")?; 0 } }
+        at += n.to_u64()
+    }
+}
+
+/// Gives up all that is not needed to make files, and with CAP_SYS_ADMIN, if `layer`, what overlayfs reads. For good:
+/// this process starts no other program. In a container's place it has no more rights there than to change files.
+pub fn only_files(mut a: Area, layer: bool) needs { Kernel, std.Unsafe } fails { Refused } {
+    // CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, FSETID, MKNOD, SETFCAP
+    let caps: u64 = 1 << 0 | 1 << 1 | 1 << 2 | 1 << 3 | 1 << 4 | 1 << 27 | 1 << 31 | (if layer { 1 << 21 } else { 0 })
+    let head = words(mut a, [0x2008_0522])
+    let sets = words(mut a, [caps | (caps << 32), 0, 0])
+    if ask(CAPSET, head, sets) != 0 { fail Refused { why: "cannot give up rights" } }
+}

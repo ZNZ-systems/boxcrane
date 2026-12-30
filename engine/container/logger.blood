@@ -1,0 +1,224 @@
+/// The logger: a process that writes down what containers print, see logs.blood for how.
+///
+/// While containers write a lot, Linux makes everybody wait who adds even a line to a file, sometimes for seconds. So the
+/// engine never does. It hands each piece over and goes on. If the logger is behind, pieces wait in its socket, then in
+/// the engine, and then only the containers that print the most have to wait.
+///
+/// Whoever wants to read a log needs all that was printed until then. The engine asks the logger to say when it is
+/// there. As all goes in one line, whatever was sent before that question is in the files with the answer.
+namespace container
+
+// An order: a letter, seven zeros, the place of the container in the engine's table with its turn, how large a file may
+// get, how many there may be, and the container's name. P: a piece follows, X: the container is gone. Q: say this
+// number once all before it is done, W: say where the log ends now, with the number in the place of the size.
+//
+// An answer has four numbers: 0 and the one that Q has brought, or 1, the one of W, the file and how long it is.
+const ORDER: u64 = 104
+/// So much may wait in the engine for one container before that has to, and for all together.
+const BEHIND: u64 = 262_144
+const BEHIND_ALL: u64 = 16_777_216
+
+/// What waits for room in the logger's socket.
+pub struct Print { box: u64, turn: u64, order: std.bytes.Bytes }
+
+pub struct Prints {
+    waiting: std.VecDeque<Print> = std.VecDeque.new()
+    size: u64 = 0
+    /// The number of the last piece, and up to which one the logger was asked and has answered.
+    sent: u64 = 0
+    asked: u64 = 0
+    done: u64 = 0
+    /// Clients that read a log and need what is on its way, and tasks, with their turn, that may not print more for now.
+    readers: Vec<u64> = []
+    held: Vec<(u64, u64)> = []
+}
+
+// ---- The engine
+
+priv fn new_order(kind: u8, box: u64, turn: u64, most: u64, files: u64, id: str, more: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(ORDER + more)
+    out.push_bytes([kind, 0, 0, 0, 0, 0, 0, 0])
+    for x in [box, turn, most, files] { out.push_u64_le(x) }
+    out.push_str(id)
+    out
+}
+
+/// Adds to the log of a container.
+priv fn write_log(mut e: Engine, c: u64, stream: u8, data: [u8], now: i64) needs { Kernel, std.Unsafe } {
+    let setup: view Setup = e.tasks[e.boxes[c].task].setup
+    let order = new_order('P', c, e.boxes[c].turn, setup.log_size, setup.log_files, e.boxes[c].id, PIECE_HEAD + data.len())
+    order.push_bytes([stream, 1, 0, 0])
+    order.push_u32_be(data.len().to_u32())
+    order.push_u64_be(now.to_u64())
+    order.push_bytes(data)
+    e.prints.sent += 1
+    e.boxes[c].printed = e.prints.sent
+    send_order_to_logger(mut e, c, order)
+}
+
+priv fn send_order_to_logger(mut e: Engine, c: u64, order: std.bytes.Bytes) needs { Kernel } {
+    if e.prints.waiting.is_empty() && give_to_logger(e, order) { return }
+    e.prints.size += order.len()
+    let turn = if c == NONE { 0 } else { e.boxes[c].behind += order.len(); e.boxes[c].turn }
+    e.prints.waiting.push_back(Print { box: c, turn, order: order.clone() })
+}
+
+/// One message for each write(). False if there is no room.
+priv fn give_to_logger(e: Engine, order: std.bytes.Bytes) -> bool needs { Kernel } { (Kernel.write(e.logger, order.view_of(), order.len()) ?? 0) > 0 }
+
+/// Sends what has waited, as far as there is room, and lets those print again that are not behind any more.
+priv fn send_prints(mut e: Engine) needs { Kernel } {
+    let none = Print { box: NONE, turn: 0, order: std.bytes.Bytes.new() }
+    while !e.prints.waiting.is_empty() {
+        let p = e.prints.waiting.pop_front() ?? none.clone()
+        if !give_to_logger(e, p.order) { e.prints.waiting.push_front(p); break }
+        e.prints.size -= p.order.len()
+        if p.box != NONE && e.boxes[p.box].turn == p.turn { e.boxes[p.box].behind -= p.order.len() }
+    }
+    for (t, turn) in std.mem.take(mut e.prints.held) {
+        if e.tasks[t].turn != turn || !e.tasks[t].held { continue }
+        if must_wait(e, t) { e.prints.held.push((t, turn)); continue }
+        e.tasks[t].held = false
+        e.next_prints.push((t, turn))
+    }
+}
+
+/// Whether a program has to wait with what it prints: because much of it is not written yet, or because a client is about
+/// to go over from its log to what comes next, and nothing may come in between.
+priv fn must_wait(e: Engine, t: u64) -> bool {
+    if e.tasks[t].command { return false }
+    let c = e.tasks[t].owner
+    if e.boxes[c].behind > BEHIND || e.prints.size > BEHIND_ALL { return true }
+    let turn = e.boxes[c].turn
+    e.prints.readers.any({ r => place(e, r) is .Some(i) && e.conns[i].look.follow && e.conns[i].look.box == c && e.conns[i].look.box_turn == turn })
+}
+
+/// Has the logger say when all that was printed until now is in its files.
+priv fn ask_logger(mut e: Engine) needs { Kernel } {
+    if e.prints.asked == e.prints.sent { return }
+    e.prints.asked = e.prints.sent
+    let sent = e.prints.sent
+    send_order_to_logger(mut e, NONE, new_order('Q', sent, 0, 0, 0, "", 0))
+}
+
+priv fn hear_logger(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let said: [u8; 32] = [0; 32]
+    loop {
+        let n = Kernel.read(e.logger, mut said, 32) catch { std.os.Errno { code } => { if code == 11 { break }; if code == 4 { continue }; 0 } }
+        if n <= 0 { e.broken = "the logger has ended"; return }
+        let about = std.bytes.load_u64_le(said, 8)
+        if std.bytes.load_u64_le(said, 0) == 0 { e.prints.done = std.num.max(e.prints.done, about); continue }
+        let .Some(i) = place(e, about) else { continue }
+        e.conns[i].look.turn = std.bytes.load_u64_le(said, 16)
+        e.conns[i].look.at = std.bytes.load_u64_le(said, 24)
+        open_log_for(mut e, i)
+    }
+    e.next_logs.append_move(std.mem.take(mut e.prints.readers))
+}
+
+/// It is removed. Whatever of it is still on its way finds no folder any more.
+priv fn end_log(mut e: Engine, c: u64) needs { Kernel } {
+    if e.boxes[c].printed == 0 { return }
+    let order = new_order('X', c, e.boxes[c].turn, 0, 0, "", 0)
+    send_order_to_logger(mut e, NONE, order)
+}
+
+// ---- The logger
+
+/// The log of a container: the file that is written, which one that is, how long it is, its lines, up to where the index
+/// goes, and whether its last line has no end yet.
+priv struct Book { turn: u64 = NONE, id: str = "", log: i32 = -1, index: i32 = -1, file: u64 = 0, size: u64 = 0, lines: u64 = 0, marked: u64 = 0, open: bool = false }
+
+pub fn logger(mut a: Area, alive: i32) -> i32 needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let end = helper(mut a, "boxcrane-logger", [alive, -1, -1]) { from, mut a =>
+        let books: Vec<Book> = []
+        let most = ORDER + PIECE_HEAD + LONGEST_PIECE
+        let buffer: Vec<u8> = []
+        loop {
+            a.used = 0
+            // Memory only once a container prints something.
+            if buffer.is_empty() { wait_until(from, 1); buffer = Vec.filled<u8>(most, 0) }
+            let n = Kernel.read(from, mut buffer.items.slice_mut(0, most), most) catch { std.os.Errno { code } => { if code == 4 { continue }; 0 } }
+            // The engine is gone, and all that it had to say is written.
+            if n <= 0 { return }
+            obey_order(mut a, mut books, from, buffer.view_of()[0..n.to_u64()])
+        }
+    }
+    if end < 0 { return end }
+    // Room for some seconds of what containers usually print (SO_SNDBUFFORCE).
+    let before = a.used
+    let _ = ask(208, arg(end), 1, 32, words(mut a, [4_194_304]), 4)
+    a.used = before
+    let _ = ask(FCNTL, arg(end), 4, NONBLOCK)
+    end
+}
+
+priv fn obey_order(mut a: Area, mut books: Vec<Book>, back: i32, order: [u8]) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    if order.len() < 40 { return }
+    let (box, turn) = (std.bytes.load_u64_le(order, 8), std.bytes.load_u64_le(order, 16))
+    if order[0] == 'Q' { answer_engine(back, [0, box, 0, 0]); return }
+    while books.len() <= box { books.push(Book {}) }
+    if books[box].turn != turn || order[0] == 'X' {
+        close(mut books[box].log)
+        close(mut books[box].index)
+        books[box] = Book {}
+    }
+    if order[0] == 'X' || order.len() < ORDER { return }
+    if books[box].log < 0 { books[box] = open_log(mut a, turn, std.text.from_utf8_lossy(order[40..ORDER])) }
+    if order[0] == 'W' { answer_engine(back, [1, std.bytes.load_u64_le(order, 24), books[box].file, books[box].size]); return }
+    if books[box].log >= 0 && order.len() > ORDER + PIECE_HEAD { log_piece(mut a, mut books[box], order[ORDER..order.len()], std.bytes.load_u64_le(order, 24), std.bytes.load_u64_le(order, 32)) }
+}
+
+priv fn answer_engine(back: i32, said: [u64; 4]) needs { Kernel } {
+    let out = std.bytes.Bytes.new()
+    for x in said { out.push_u64_le(x) }
+    let _ = Kernel.write(back, out.view_of(), 32) ?? 0
+}
+
+/// Opens a log to go on with it. An engine or a VM that was killed can have written half a piece. What comes after that
+/// could not be read any more, so it goes.
+priv fn open_log(mut a: Area, turn: u64, id: str) -> Book needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let all = turns_of(id)
+    let file = if all.is_empty() { 0 } else { all[all.len() - 1] }
+    let x = extent_of(mut a, id, file)
+    let log = open_file(mut a, log_file(id, file), NEW_LOG, 0o600)
+    if log < 0 { return Book {} }
+    let _ = ask(46, arg(log), x.size) // ftruncate
+    // And what the index says about that part. What comes next is behind all that it has.
+    let index = open_file(mut a, log_file(id, file, "index"), 2)
+    if index >= 0 { let _ = ask(46, arg(index), x.marks * 24); let _ = Kernel.close(index) }
+    Book { turn, id: id.clone(), log, file, size: x.size, lines: x.lines, marked: x.marked, open: x.open }
+}
+
+priv fn log_piece(mut a: Area, mut b: Book, piece: [u8], most: u64, files: u64) needs { Kernel, std.Unsafe } {
+    let data = piece[PIECE_HEAD..piece.len()]
+    if data.is_empty() || !add_whole(b.log, piece) { return }
+    b.size += piece.len()
+    b.lines += std.bytes.count_byte(data, '\n')
+    b.open = data[data.len() - 1] != '\n'
+    if b.size - b.marked >= MARK { mark_log(mut a, mut b, std.bytes.load_i64_be(piece, 8)) }
+    // At the end of a line, so that none is in two files, unless none comes.
+    if most > 0 && b.size >= most && (!b.open || b.size >= 2 * most) { next_file(mut a, mut b, files) }
+}
+
+priv fn mark_log(mut a: Area, mut b: Book, now: i64) needs { Kernel, std.Unsafe } {
+    if b.index < 0 { b.index = open_file(mut a, log_file(b.id, b.file, "index"), 0x441, 0o600) }
+    if b.index < 0 { return }
+    let mark = std.bytes.Bytes.new()
+    mark.push_u64_le(b.size)
+    mark.push_u64_le(b.lines | (if b.open { MIDDLE } else { 0 }))
+    mark.push_u64_le(now.to_u64())
+    let _ = add_whole(b.index, mark.view_of())
+    b.marked = b.size
+}
+
+/// The file is full. The next one begins, and the oldest goes if there are too many.
+priv fn next_file(mut a: Area, mut b: Book, files: u64) needs { Kernel, std.Unsafe } {
+    let (id, file, keep) = (b.id.clone(), b.file + 1, std.num.max(files, 1))
+    let log = open_file(mut a, log_file(id, file), NEW_LOG, 0o600)
+    if log < 0 { return }
+    close(mut b.log)
+    close(mut b.index)
+    b = Book { turn: b.turn, id: id.clone(), log, file }
+    if file >= keep { for name in ["log", "index"] { let _ = ask(UNLINKAT, HERE, text(mut a, log_file(id, file - keep, name)), 0) } }
+}
