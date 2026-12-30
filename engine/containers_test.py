@@ -1922,7 +1922,9 @@ while True:
                 self.fail(f"question {k}: {said} after {took:.1f} s, {self.vm_files()[0]} files. {here}")
         # Those who reset while they wait or upload do not stay. macOS loses some of these resets, and only asks after 30 s.
         for s in held:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
+            # Those who found no room to wait, not even with macOS, which has 128 places for each port, were reset by it.
+            with contextlib.suppress(OSError):
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
             s.close()
         for _ in range(100):
             if self.vm_files()[0] < 300:
