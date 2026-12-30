@@ -1,0 +1,95 @@
+/// Just enough of Protobuf for the messages of BuildKit: numbers, texts, and messages in messages.
+namespace container
+
+priv fn put_varint(mut b: std.bytes.Bytes, x: u64) {
+    let n = x
+    while n >= 128 { b.push_byte((n & 127 | 128).to_u8()); n = n >> 7 }
+    b.push_byte(n.to_u8())
+}
+
+/// A 0 is left out, as everybody does.
+priv fn put_number(mut b: std.bytes.Bytes, field: u64, x: u64) { if x != 0 { put_varint(mut b, field << 3); put_varint(mut b, x) } }
+
+priv fn put_bytes(mut b: std.bytes.Bytes, field: u64, data: [u8]) {
+    put_varint(mut b, field << 3 | 2)
+    put_varint(mut b, data.len())
+    b.push_bytes(data)
+}
+
+priv fn put_text(mut b: std.bytes.Bytes, field: u64, s: str) { if !s.is_empty() { put_bytes(mut b, field, s) } }
+
+/// One entry of a map from text to text.
+priv fn put_pair(mut b: std.bytes.Bytes, field: u64, key: str, value: [u8]) {
+    let p = std.bytes.Bytes.new()
+    put_bytes(mut p, 1, key)
+    put_bytes(mut p, 2, value)
+    put_bytes(mut b, field, p.view_of())
+}
+
+/// google.protobuf.Timestamp, from nanoseconds since 1970.
+priv fn put_time(mut b: std.bytes.Bytes, field: u64, ns: i64) {
+    let p = std.bytes.Bytes.new()
+    put_number(mut p, 1, (ns / 1_000_000_000).to_u64())
+    put_number(mut p, 2, (ns % 1_000_000_000).to_u64())
+    put_bytes(mut b, field, p.view_of())
+}
+
+/// A field of a message: its number, and its value, or where in the message its bytes are.
+@derive(Copy)
+priv struct Field { number: u64, value: u64 = 0, from: u64 = 0, to: u64 = 0 }
+
+priv fn get_varint(b: [u8], mut at: u64) -> Option<u64> {
+    let out: u64 = 0
+    for k in 0u64..10 {
+        if at >= b.len() { return .None }
+        let x = b[at].to_u64()
+        at += 1
+        if k < 9 || x < 2 { out |= (x & 127) << (7 * k) }
+        if x < 128 { return .Some(out) }
+    }
+    .None
+}
+
+/// All fields of a message. One that ends in the middle of a field ends before that field.
+priv fn fields(b: [u8]) -> Vec<Field> {
+    let out: Vec<Field> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let .Some(key) = get_varint(b, mut at) else { break }
+        match key & 7 {
+            0 => { let .Some(value) = get_varint(b, mut at) else { break }; out.push(Field { number: key >> 3, value }) },
+            1 => at = at.saturating_add(8),
+            5 => at = at.saturating_add(4),
+            2 => {
+                let .Some(n) = get_varint(b, mut at) else { break }
+                if n > b.len() - at { break }
+                out.push(Field { number: key >> 3, from: at, to: at + n })
+                at += n
+            },
+            _ => break,
+        }
+    }
+    out
+}
+
+priv fn text_in(b: [u8], f: Field) -> str { std.text.from_utf8_lossy(b[f.from..f.to]) }
+
+/// The text of a field, or "". Of several the last one counts.
+priv fn text_at(b: [u8], number: u64) -> str {
+    let out = ""
+    for f in fields(b) { if f.number == number { out = text_in(b, f) } }
+    out
+}
+
+priv fn number_at(b: [u8], number: u64) -> u64 {
+    let out: u64 = 0
+    for f in fields(b) { if f.number == number { out = f.value } }
+    out
+}
+
+/// The entries of a map from text to text.
+priv fn pairs_at(b: [u8], number: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for f in fields(b) { if f.number == number { let p: [u8] = b[f.from..f.to]; out.push((text_at(p, 1), text_at(p, 2))) } }
+    out
+}
