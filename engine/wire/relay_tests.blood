@@ -101,12 +101,55 @@ test "whoever only sends no more still gets the answer" {
     }
 }
 
-test "a server that takes nothing loses the rest after ten minutes, and not one that is only slow" {
-    let (minute, begin) = (60_000_000_000u64, 5_000_000_000u64)
-    let stood: u64 = 0
-    let mark: u64 = 0
-    // Something each nine minutes, for hours.
-    for i in 0u64..40 { assert !stands_still(mut stood, mut mark, 100 + i, begin + i * 9 * minute) }
-    let last = begin + 39 * 9 * minute
-    assert !stands_still(mut stood, mut mark, 139, last + 10 * minute) && stands_still(mut stood, mut mark, 139, last + 10 * minute + 1)
+/// The guest of a server that takes `chunk` bytes every 250 ms, so many times, and then nothing more.
+priv fn take_slowly(peer: i32, times: u64, chunk: u64) needs { Sockets, std.sys.Clock } {
+    for _ in 0..times {
+        std.sys.Clock.sleep(std.time.millis(250))
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(HDR_CREDIT | chunk.to_u32())
+        let _ = Sockets.write(peer, b.view_of(), 4)
+    }
+}
+
+/// Until the other side is gone.
+priv fn throw_away(fd: i32) needs { Sockets } {
+    let piece: [u8; 65536] = [0; 65536]
+    while (Sockets.read(fd, mut piece, 65536) ?? 0) > 0 {}
+}
+
+priv fn keep_sending(fd: i32) needs { Sockets } {
+    let piece: [u8; 65536] = [0; 65536]
+    while Sockets.write(fd, piece, 65536) > 0 {}
+}
+
+priv fn relay_patiently(tcp: i32, peer: i32, patience: u64) -> u64 needs { std.Unsafe, Sockets, std.sys.Clock } {
+    let begin = std.sys.Clock.now()
+    let .Some(st) = open(tcp, peer, PLAIN) else { return 0 }
+    be_patient(mut st, patience)
+    let _ = go_on(mut st)
+    close(mut st)
+    let _ = Sockets.shutdown(peer, 2)
+    std.sys.Clock.now() - begin
+}
+
+/// macOS knows no state of a Unix socket, so this client counts as one that has finished and left, although more comes.
+test "a server that takes nothing for too long loses the rest, and not one that is only slow" {
+    provide { Test, Sockets, std.Unsafe, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        for times in [0u64, 8] {
+            let (client, guest) = (pair(), pair())
+            let took: u64 = 0
+            scope {
+                let a = fork { keep_sending(client[1]) }
+                let b = fork { throw_away(guest[1]) }
+                let c = fork { take_slowly(guest[1], times, PLAIN_WINDOW / 4) }
+                took = relay_patiently(client[0], guest[0], 700_000_000)
+                a.join_ok()
+                b.join_ok()
+                c.join_ok()
+            }
+            let least = times * 250_000_000 + 700_000_000
+            assert took > least - 50_000_000 && took < least + 1_500_000_000
+            for fd in [client[1], guest[0], guest[1]] { let _ = Sockets.close(fd) }
+        }
+    }
 }

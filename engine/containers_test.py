@@ -1769,20 +1769,30 @@ while True:
         self.guest(f"for i in $(seq 100); do [ -n \"$(nsenter -t {pid} -n ss -Hlnut)\" ] && exit; sleep .05; done; exit 1")
 
     def test_an_address_that_somebody_still_has(self):
-        """A process of the workspace keeps the network of a container that is gone. After an engine has ended, the next one
-        must not give the same address to somebody else, who would then hear nothing."""
-        self.container("--name", "gone")
-        address = lambda c: self.docker("inspect", "-f", "{{.NetworkSettings.IPAddress}}", c).strip()
-        pid = self.docker("inspect", "-f", "{{.State.Pid}}", "gone").strip()
-        old = address("gone")
-        self.guest(f"(setsid nsenter -t {pid} -n sleep 987 >/dev/null 2>&1 </dev/null &); sleep .2")
+        """Processes of the workspace keep the networks of containers that are gone. After an engine has ended, the next one
+        must not give the same addresses to others, who would then hear nothing, neither at the start nor later."""
+        address = lambda c, network="bridge": self.docker("inspect", "-f", '{{(index .NetworkSettings.Networks "%s").IPAddress}}' % network, c).strip()
+        self.network("old")
+        self.network("inner", "--internal")
+        # An engine that begins in the same place each time gives the first ones out now, and again after its end.
+        self.end("docker")
         self.addCleanup(self.guest, "pkill -f '^sleep 987' || true")
-        self.docker("rm", "-f", "gone")
+        old = set()
+        for k in range(4):
+            for network in ("bridge", "old"):
+                self.container("--name", "gone", "--network", network)
+                pid = self.docker("inspect", "-f", "{{.State.Pid}}", "gone").strip()
+                old.add(address("gone", network))
+                self.guest(f"(setsid nsenter -t {pid} -n sleep 987 >/dev/null 2>&1 </dev/null &); sleep .1")
+                self.docker("rm", "-f", "gone")
         self.end("docker")
         self.assertIn("veth", self.guest("ls /sys/class/net/docker0/brif"))
         for k in range(5):
-            self.server(f"new{k}", "-p", f"127.0.0.1:{18190 + k}:80")
-            self.assertNotEqual(address(f"new{k}"), old)
+            self.server(f"new{k}", "-p", f"127.0.0.1:{18190 + k}:80", "--network", ("bridge", "old", "inner")[k % 3])
+            if k % 3 == 2:
+                self.docker("network", "connect", ("bridge", "old")[k % 2], f"new{k}")
+            now = {n: address(f"new{k}", n) for n in json.loads(self.docker("inspect", "-f", "{{json .NetworkSettings.Networks}}", f"new{k}"))}
+            self.assertFalse(old & set(now.values()), (old, now))
             t = time.time()
             self.assertEqual(self.ask(18190 + k), b"this is new%d\n" % k)
             self.assertLess(time.time() - t, 1)
@@ -2041,13 +2051,35 @@ E""").split()[-1]
         self.container("--name", "second", "--network", "next", "--ip", "10.97.0.10", command=("nc", "-ul", "-p", "53"))
         time.sleep(3.5)
         self.assertEqual(self.docker("logs", "second"), "")
+        self.docker("rm", "-f", "second")
+        # And once the call is there, but whoever has it in the workspace is slow.
+        self.container("--name", "first", "--network", "next", "--ip", "10.97.0.10", "-p", "127.0.0.1:18192:53/udp", command=("nc", "-ul", "-p", "53"))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.sendto(b"hello\n", ("127.0.0.1", 18192))
+            for _ in range(50):
+                if self.docker("logs", "first") == "hello\n":
+                    break
+                time.sleep(.1)
+            slow = self.guest("ss -Hunp dst 10.97.0.10 | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2").strip()
+            self.guest(f"(setsid sh -c 'kill -STOP {slow}; sleep 2; kill -CONT {slow}' >/dev/null 2>&1 </dev/null &); sleep .3")
+            for k in range(20):
+                s.sendto(b"secret %d\n" % k, ("127.0.0.1", 18192))
+        self.docker("rm", "-f", "first")
+        self.container("--name", "second", "--network", "next", "--ip", "10.97.0.10", "-p", "127.0.0.1:18192:53/udp", command=("nc", "-ul", "-p", "53"))
+        time.sleep(2.5)
+        self.assertEqual(self.docker("logs", "second"), "")
+        # It gets its own all the same.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.sendto(b"for you\n", ("127.0.0.1", 18192))
+        time.sleep(.5)
+        self.assertEqual(self.docker("logs", "second"), "for you\n")
 
     def test_the_port_for_the_mac_is_taken(self):
         """Somebody with root has the port at which the Mac calls the engine. A start with a port fails soon, and says why."""
         self.guest("cat > /srv/squat.py", data=b"""import socket, time
 while True:
     s = socket.socket(40, 1)
-    try: s.bind((0xFFFFFFFF, 1028)); s.listen(); break
+    try: s.bind((0xFFFFFFFF, 1000)); s.listen(); break
     except OSError: s.close()
 print("mine", flush=True); time.sleep(999)
 """)
@@ -2063,13 +2095,88 @@ print("mine", flush=True); time.sleep(999)
         t = time.time()
         p = self.run_docker("run", "-d", "--rm", "--name", "refused", "-p", "127.0.0.1:18193:80", ALPINE, "sleep", "99", timeout=20)
         self.assertNotEqual(p.returncode, 0)
-        self.assertIn(b"port 1028", p.stderr)
+        self.assertIn(b"port 1000", p.stderr)
         self.assertLess(time.time() - t, 8)
         self.docker("inspect", "refused", code=1)
         self.docker("run", "--rm", ALPINE, "true")
         self.guest(end)
         self.server("again", "-p", "127.0.0.1:18193:80")
         self.assertEqual(self.ask(18193), b"this is again\n")
+
+    def test_half_of_something_does_not_look_whole(self):
+        """Clients that reset while their stream moves to a ring, which is after 2 MB, and a server that resets a download."""
+        self.container("--name", "cut", *(x for k in range(3) for x in ("-p", f"127.0.0.1:{18194 + k}:{80 + k}")))
+        self.in_network_of("cut", """
+import socket, struct, threading
+ends = []
+def up(c):
+    n = 0
+    try:
+        while d := c.recv(1 << 16): n += len(d)
+        ends.append(n)
+    except ConnectionResetError: ends.append(-1)
+    c.close()
+def down(c): c.sendall(b"d" * 5_000_000); c.setsockopt(1, 13, struct.pack("ii", 1, 0)); c.close()
+def tell(c): c.sendall(repr(ends).encode()); c.close()
+def listen(port, what):
+    s = socket.create_server(("", port), backlog=128)
+    while True: c, _ = s.accept(); threading.Thread(target=what, args=(c,), daemon=True).start()
+for port, what in ((82, tell), (81, down)): threading.Thread(target=listen, args=(port, what)).start()
+listen(80, up)
+""")
+        end = time.time() + 20
+
+        def upload(k):
+            if time.time() > end:
+                return
+            with socket.create_connection(("127.0.0.1", 18194), 30) as s:
+                with contextlib.suppress(ConnectionError):
+                    s.sendall(bytes(2_050_000 + 850_000 * (k * 7 % 200) // 200))
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
+
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            list(pool.map(upload, range(200)))
+        time.sleep(1)
+        # macOS loses some of these resets for a while, and then nobody has heard of an end yet.
+        ends = eval(self.ask(18196))
+        self.assertGreater(len(ends), 60)
+        self.assertEqual([n for n in ends if n >= 0], [])
+        for _ in range(20):
+            got = 0
+            with socket.create_connection(("127.0.0.1", 18195), 10) as s:
+                try:
+                    while d := s.recv(1 << 16):
+                        got += len(d)
+                    self.assertEqual(got, 5_000_000)
+                except ConnectionResetError:
+                    pass
+
+    def test_every_question_of_a_connection_is_answered(self):
+        """Thousands are asked in one go, and the answers are read late, in small pieces and with pauses."""
+        self.network("many")
+        self.container("--name", "asks", "--network", "many")
+        self.in_network_of("asks", """
+import socket, struct, time
+q = b"\\x12\\x34\\1\\0\\0\\1\\0\\0\\0\\0\\0\\0\\4asks\\0\\0\\1\\0\\1"; q = struct.pack(">H", len(q)) + q; said = []
+for turn in range(6):
+    s = socket.socket(); s.setsockopt(1, 8, 4096); s.connect(("127.0.0.11", 53)); s.settimeout(4); s.sendall(q * 3000)
+    if turn % 2: s.shutdown(1)
+    b = b""; time.sleep(.2)
+    try:
+        while len(b) < 3000 * (len(q) + 16) and (d := s.recv(1000 + 3000 * turn)):
+            b += d
+            if len(b) // 65000 != (len(b) - len(d)) // 65000: time.sleep(.02)
+    except OSError: pass
+    said.append(len(b) / (len(q) + 16))
+open("/srv/asks.txt", "w").write(repr(said))
+""")
+        for _ in range(100):
+            said = self.guest("cat /srv/asks.txt 2>/dev/null || true")
+            if said:
+                break
+            time.sleep(.3)
+        self.guest("rm -f /srv/asks.txt")
+        self.assertEqual(eval(said), [3000] * 6)
 
     def test_names_over_connections_hold_up_nobody(self):
         self.network("busy")
@@ -2113,11 +2220,14 @@ for _ in range(8): threading.Thread(target=ask).start()
     def test_only_the_mac_opens_ports(self):
         """The line on which ports are opened belongs to the Mac, and not to a program in the workspace."""
         said = self.guest("""python3 -c '
-import socket
+import os, socket
 for cid in (1, 3, 0xffffffff):
     s = socket.socket(socket.AF_VSOCK); s.settimeout(1)
-    try: s.connect((cid, 1028)); print(s.recv(100))
+    try: s.connect((cid, 1000)); print(s.recv(100))
     except OSError: pass
+os.setuid(65534)
+try: socket.socket(socket.AF_VSOCK).bind((0xffffffff, 1000)); print("anybody can take it")
+except PermissionError: pass
 '""")
         self.assertEqual(said.replace("b''\n", ""), "")
         self.server("still", "-p", "127.0.0.1:18120:80")

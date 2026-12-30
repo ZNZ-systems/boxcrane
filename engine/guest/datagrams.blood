@@ -7,7 +7,7 @@ const CLIENTS: u64 = 960
 /// A client that is silent for so long is forgotten, in nanoseconds. Its next datagram comes from another port.
 const SILENT: u64 = 180_000_000_000
 
-priv struct Caller { number: u32, fd: i32, heard: u64 }
+priv struct Caller { number: u32, fd: i32, ip: u32, port: u16, heard: u64 }
 
 /// Passes datagrams on until the Mac hangs up.
 priv fn carry_datagrams(peer: i32) needs { Linux, Pty, std.sys.Clock } {
@@ -33,16 +33,27 @@ priv fn carry_datagrams(peer: i32) needs { Linux, Pty, std.sys.Clock } {
             }
         }
         if fds[0] >> 48 & 0x19 != 0 {
-            // There is something, or the end, so this does not wait.
-            let n = Linux.read(peer, mut piece.items.slice_mut(0, 262_144), 262_144)
-            if n <= 0 { break }
-            from.push_bytes(piece.view_of()[0..n.to_u64()])
+            // There is something, or the end, so this does not wait. All of it, because the last words may say that nobody
+            // may get the first ones any more.
+            let over = false
+            loop {
+                let n = Linux.read(peer, mut piece.items.slice_mut(0, 262_144), 262_144)
+                if n <= 0 { over = true; break }
+                from.push_bytes(piece.view_of()[0..n.to_u64()])
+                let more: [u64; 1] = [watch(peer, 1)]
+                if from.len() >= wire.DATAGRAMS_HELD || Pty.poll(mut more, 1, 0) <= 0 { break }
+            }
+            for g in wire.drop_for_gone(mut from) {
+                let k: u64 = 0
+                while k < callers.len() { if callers[k].ip == g.ip && callers[k].port == g.port { let _ = Pty.close(callers[k].fd); let _ = callers.swap_remove(k) catch { std.NotFound => break } } else { k += 1 } }
+            }
             let at: u64 = 0
             while wire.datagram_at(from, at) is .Some(d) {
                 if socket_for(mut callers, d, now) is .Some(fd) { let _ = try Linux.write_try(fd, from.view_range(at + 12, d.end), d.end - at - 12) }
                 at = d.end
             }
             from.consume(at)
+            if over { break }
         }
         if !to.is_empty() && !pour_out(peer, mut to) { break }
         let k: u64 = 0
@@ -71,7 +82,7 @@ priv fn socket_for(mut callers: Vec<Caller>, d: wire.Datagram, now: u64) -> Opti
     let fd = Linux.socket(2, 2 | 0x800 | 0x80000, 0)
     if fd < 0 { return .None }
     if Linux.connect(fd, address_bytes(d.ip, d.port), 16) != 0 { let _ = Pty.close(fd); return .None }
-    callers.push(Caller { number: d.client, fd, heard: now })
+    callers.push(Caller { number: d.client, fd, ip: d.ip, port: d.port, heard: now })
     .Some(fd)
 }
 
