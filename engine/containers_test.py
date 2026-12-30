@@ -2227,11 +2227,11 @@ listen(80, up)
 
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             list(pool.map(upload, range(200)))
+        # macOS loses some of these resets, and finds that out after 30 s. In a VM of Apple's these soon have most of its few
+        # places.
         time.sleep(1)
-        # macOS loses some of these resets for a while, and then nobody has heard of an end yet. In a VM of Apple's these
-        # soon have most of its few places.
+        self.until(lambda: len(eval(self.ask(18196))) > (25 if APPLE else 60), 45)
         ends = eval(self.ask(18196))
-        self.assertGreater(len(ends), 25 if APPLE else 60)
         self.assertEqual([n for n in ends if n >= 0], [])
         # The same for one with the network of the workspace.
         self.container("--name", "cuthost", "--network", "host", "-p", "127.0.0.1:18197:9080", "-p", "127.0.0.1:18198:9082")
