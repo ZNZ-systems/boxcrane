@@ -355,7 +355,8 @@ priv fn read_peer(mut st: Stream) -> bool needs { std.Unsafe, Sockets, std.sys.C
     true
 }
 
-priv fn read_tcp(mut st: Stream) -> bool needs { Sockets, std.sys.Clock } {
+/// `rest`: see pass_rest().
+priv fn read_tcp(mut st: Stream, rest: bool = false) -> bool needs { Sockets, std.sys.Clock } {
     let rounds: u64 = 0
     while rounds < 8 && !st.up_eof_sent && st.send_credit > 0 && peer_out_len(st.peer_out) <= 128 {
         let want = if st.send_credit < st.chunk { st.send_credit } else { st.chunk }
@@ -363,7 +364,7 @@ priv fn read_tcp(mut st: Stream) -> bool needs { Sockets, std.sys.Clock } {
         let base = st.peer_out.end
         match try Sockets.read(st.tcp, mut st.peer_out.buf.slice_mut(base + 4, base + 4 + want), want) {
             .Ok(raw) => {
-                if raw < 0 { return false }
+                if raw < 0 || raw == 0 && rest { return false }
                 if raw == 0 {
                     st.up_eof_sent = true
                     st.peer_out.buf.put_u32_le(base, 0)
@@ -501,6 +502,37 @@ pub fn stream_of(n: Numbers) -> Stream {
 
 /// Runs the stream until it needs something, see Step.
 pub fn go_on(mut st: Stream) -> Step needs { std.Unsafe, Sockets, std.sys.Clock } {
+    let step = run(mut st)
+    if st.patience > 0 && step is .Ended(drained) && !drained { pass_rest(mut st) }
+    step
+}
+
+/// A stream has broken off, see be_patient(). What is there already goes on its way all the same, above all what a server
+/// has said before it closed the connection, because it did not want to have all of an upload: that is a reset for Linux.
+/// None of this looks like an end.
+priv fn pass_rest(mut st: Stream) needs { std.Unsafe, Sockets, std.sys.Clock } {
+    if std.os.target() is .Linux {
+        for _ in 0..256 {
+            if st.up_eof_sent { return }
+            if peer_out_len(st.peer_out) > 0 {
+                let fds: [u64; 1] = [watch(st.peer, false, true)]
+                if (try Sockets.poll_linux(mut fds, 1, 1000)) is .Ok(n) && n > 0 && flush_peer(mut st.peer_out, st.peer) { continue }
+                return
+            }
+            let (credit, done) = (st.send_credit, st.slot.tx.done)
+            let moved = false
+            st.slot.dry = false
+            let more = if st.slot.tx.on { fill_ring(mut st, mut moved, true) } else { read_tcp(mut st, true) }
+            if !more && peer_out_len(st.peer_out) == 0 || st.send_credit == credit && st.slot.tx.done == done && peer_out_len(st.peer_out) == 0 { return }
+        }
+        return
+    }
+    // The guest has said that, and has left.
+    for _ in 0..8 { if !read_peer(mut st) { break } }
+    if st.slot.rx.on { st.slot.full = false; let _ = turn(mut st) } else if st.down.len > 0 { let _ = down_flush(mut st.down, st.tcp, mut st.down_credits) }
+}
+
+priv fn run(mut st: Stream) -> Step needs { std.Unsafe, Sockets, std.sys.Clock } {
     loop {
         if st.slot.asked is .Some(value) {
             st.slot.asked = .None
@@ -553,15 +585,8 @@ pub fn go_on(mut st: Stream) -> Step needs { std.Unsafe, Sockets, std.sys.Clock 
         }
         let x = fds[0] >> 48
         let y = fds[1] >> 48
-        // What somebody has said before they have reset the connection is still there, for example the answer to an upload
-        // that a server does not want to have.
-        let last_words = st.patience > 0 && want_tcp_r && x & 0x29 == 9 && y & 0x28 == 0
-        if ((x | y) & 0x28) != 0 && !last_words || (st.stop >= 0 && fds[2] >> 48 != 0) { return .Ended { drained: false } }
-        if !serve_events(mut st, x, y, want_peer_r) {
-            // The same in a ring, if the other side has left meanwhile.
-            if st.patience > 0 && st.slot.rx.on { let _ = turn(mut st) }
-            return .Ended { drained: false }
-        }
+        if ((x | y) & 0x28) != 0 || (st.stop >= 0 && fds[2] >> 48 != 0) { return .Ended { drained: false } }
+        if !serve_events(mut st, x, y, want_peer_r) { return .Ended { drained: false } }
     }
 }
 

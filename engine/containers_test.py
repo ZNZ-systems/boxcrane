@@ -2228,8 +2228,11 @@ threading.Thread(target=listen, args=(9082, tell)).start(); listen(9080, up)
             with socket.create_connection(("127.0.0.1", 18197), 10) as s:
                 s.sendall(bytes(300_000 * (k % 8 + 1)))
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
-        time.sleep(1)
-        ends = eval(self.ask(18198))
+        # Those that macOS has lost are found out after 30 s.
+        for _ in range(80):
+            if len(ends := eval(self.ask(18198))) > 4:
+                break
+            time.sleep(.5)
         self.assertGreater(len(ends), 4)
         self.assertEqual(set(ends), {-1})
         for _ in range(20):
