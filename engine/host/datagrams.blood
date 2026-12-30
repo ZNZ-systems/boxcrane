@@ -1,76 +1,158 @@
-/// The Mac's end of published UDP ports, see ../wire/datagrams.blood. Each port has a thread and one stream to the guest.
+/// The Mac's end of published UDP ports, see ../wire/datagrams.blood. One thread has all of them, and one stream to the
+/// guest. Docker's users publish whole ranges for voice and video, so nothing here may take a thread for each port.
 namespace engine
 
-const SENDERS: u64 = 1024
+const SENDERS: u64 = 4096
 /// A client that is silent for so long is forgotten, in nanoseconds.
 const SILENT: u64 = 180_000_000_000
 
-/// Who has sent something: its number, at which of the two sockets, and its address.
-@derive(Copy)
-priv struct Sender { number: u32, six: bool, address: [u8; 28], heard: u64 }
+/// A port: its sockets for IPv4 and IPv6, and the server in the guest. Without an address nobody gets anything.
+priv struct Post { id: u64, ends: [i32; 2], ip: u32, port: u16 }
 
-/// Passes datagrams on until `stop` ends, and closes the sockets then.
-priv fn pass_datagrams(vm: Vm, ends: [i32; 2], ip: u32, port: u16, stop: i32) needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
-    let senders: Vec<Sender> = []
-    let numbers: u32 = 0
-    let peer: i32 = -1
-    let from = std.bytes.Bytes.new()
-    let to = std.bytes.Bytes.new()
+/// Who has sent something: at which port and socket, from where, and the number that the guest knows.
+@derive(Copy)
+priv struct Sender { number: u32, post: u64, six: bool, address: [u8; 28], heard: u64 }
+
+// What containers.blood says, five words each, so that none is ever cut in half: what, the post's number, the two sockets,
+// the server's address and port. The answer is a byte, once it is done.
+const POST_UP: u64 = 1
+const POST_DOWN: u64 = 2
+const POST_MOVED: u64 = 3
+
+/// The ends of the pipes for that.
+@derive(Copy)
+priv struct Office { tell: i32, done: i32 }
+
+priv fn open_office(vm: Vm, qos: Obj) -> Office needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+    let orders: [i32; 2] = [-1, -1]
+    let done: [i32; 2] = [-1, -1]
+    if Mac.pipe(mut orders) != 0 || Mac.pipe(mut done) != 0 { return Office { tell: -1, done: -1 } }
+    let (heard, say) = (orders[0], done[1])
+    let work = Mac.once() { pass_datagrams(vm, heard, say) }
+    Mac.submit(Mac.queue(c"boxcrane.datagrams", .Some(qos)), work)
+    objc.once_block_release(move work)
+    Office { tell: orders[1], done: done[0] }
+}
+
+/// Has the thread do this, and waits until it has. Not for ever: it may be calling a guest that does not answer.
+priv fn order_office(o: Office, what: u64, id: u64, ends: [i32; 2], ip: u32, port: u16) needs { Mac } {
+    if Mac.write_words(o.tell, [what, id, ends[0].to_u32().to_u64() | ends[1].to_u32().to_u64() << 32, ip.to_u64(), port.to_u64()], 40) != 40 { return }
+    let fds: [u64; 1] = [watch(o.done)]
+    let word: [u8; 1] = [0]
+    if Mac.poll(mut fds, 1, 500) > 0 { let _ = Mac.read(o.done, mut word, 1) }
+}
+
+priv struct Mail {
+    posts: Vec<Post> = []
+    senders: Vec<Sender> = []
+    /// The place of the one who has sent the last datagram, who mostly sends the next one as well.
+    last: u64 = 0
+    numbers: u32 = 0
+    peer: i32 = -1
+    from: std.bytes.Bytes = std.bytes.Bytes.new()
+    to: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The guest is not called again before this.
+    again: u64 = 0
+}
+
+priv fn pass_datagrams(vm: Vm, orders: i32, say: i32) needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+    let m = Mail {}
     let piece = Vec.filled<u8>(262_144, 0)
-    loop {
-        let fds: [u64; 4] = [watch(stop), if ends[0] < 0 { 0xFFFF_FFFF } else { watch(ends[0]) }, if ends[1] < 0 { 0xFFFF_FFFF } else { watch(ends[1]) }, if peer < 0 { 0xFFFF_FFFF } else { watch(peer, if to.is_empty() { 1 } else { 5 }) }]
-        let n = Mac.poll(mut fds, 4, 60_000)
-        if n < 0 { continue }
-        if fds[0] >> 48 != 0 { break }
+    while std.sys.Clock.now() > 0 {
+        let fds: Vec<u64> = [watch(orders), if m.peer < 0 { 0xFFFF_FFFF } else { watch(m.peer, if m.to.is_empty() { 1 } else { 5 }) }]
+        for p in m.posts { for fd in p.ends { fds.push(if fd < 0 { 0xFFFF_FFFF } else { watch(fd) }) } }
+        let count = fds.len()
+        if Mac.poll(mut fds.items.slice_mut(0, count), count.to_u32(), 60_000) < 0 { continue }
         let now = std.sys.Clock.now()
-        for k in 0u64..2 {
-            if fds[k + 1] >> 48 == 0 { continue }
+        for k in 2..count {
+            if fds[k] >> 48 == 0 { continue }
+            let (post, six) = ((k - 2) / 2, k % 2 == 1)
+            let fd = m.posts[post].ends[k % 2]
             for _ in 0..64 {
                 let address: [u8; 28] = [0; 28]
                 let size: [u32; 1] = [28]
-                let got = Mac.receive_from(ends[k], mut piece.items.slice_mut(0, 65536), 65536, 0, mut address, mut size) catch { std.os.Errno { .. } => break }
-                // The guest is called only once somebody has something to say.
-                if peer < 0 {
-                    peer = open_peer(vm)
-                    if greet(peer, wire.DATAGRAMS, port, stop, ip) != wire.DATAGRAMS || !set_nonblock(peer) { if peer >= 0 { let _ = Mac.close(peer) }; peer = -1; break }
-                    from.clear()
-                    to.clear()
-                }
-                let _ = wire.add_datagram(mut to, number_for(mut senders, mut numbers, k == 1, address, now), piece.view_of()[0..got.to_u64()])
+                let got = Mac.receive_from(fd, mut piece.items.slice_mut(0, 65536), 65536, 0, mut address, mut size) catch { std.os.Errno { code } => {
+                    // The end of the VM closes all sockets of this process, see let_go().
+                    if code == std.os.EBADF { m.posts[post].ends[k % 2] = -1 }
+                    break
+                } }
+                let (id, ip, port) = (m.posts[post].id, m.posts[post].ip, m.posts[post].port)
+                if ip == 0 || m.peer < 0 && !call_guest(vm, mut m, now) { continue }
+                let number = m.number_for(id, six, address, now)
+                let _ = wire.add_datagram(mut m.to, number, ip, port, piece.view_of()[0..got.to_u64()])
             }
         }
-        if peer < 0 { continue }
-        if fds[3] >> 48 & 0x19 != 0 {
-            let got = Mac.read(peer, mut piece.items.slice_mut(0, 262_144), 262_144)
-            if got <= 0 { let _ = Mac.close(peer); peer = -1; continue }
-            from.push_bytes(piece.view_of()[0..got.to_u64()])
-            while wire.first_datagram(from) is .Some(d) {
-                if senders.find_index({ s => s.number == d.0 }) is .Some(i) {
-                    let s = senders[i]
-                    senders[i].heard = now
-                    let _ = try Mac.send_to(ends[if s.six { 1u64 } else { 0 }], from.view_range(6, d.1), d.1 - 6, 0, s.address, if s.six { 28 } else { 16 })
-                }
-                from.consume(d.1)
-            }
+        if m.peer >= 0 && fds[1] >> 48 & 0x19 != 0 { hear_guest(mut m, mut piece, now) }
+        while m.peer >= 0 && !m.to.is_empty() {
+            let sent = Mac.write_try(m.peer, m.to.view_of(), m.to.len()) catch { std.os.Errno { code } => { if code != std.os.EAGAIN && code != std.os.EINTR { hang_up_guest(mut m) }; break } }
+            m.to.consume(sent.to_u64())
         }
-        while !to.is_empty() {
-            let sent = Mac.write_try(peer, to.view_of(), to.len()) catch { std.os.Errno { code } => { if code != std.os.EAGAIN && code != std.os.EINTR { let _ = Mac.close(peer); peer = -1 }; break } }
-            to.consume(sent.to_u64())
-        }
-        senders.retain { s => now - s.heard <= SILENT }
+        if fds[0] >> 48 != 0 { obey_order(mut m, orders, say) }
+        m.senders.retain { s => now - s.heard <= SILENT }
     }
-    for fd in [ends[0], ends[1], peer] { if fd >= 0 { let _ = Mac.close(fd) } }
+}
+
+priv fn hang_up_guest(mut m: Mail) needs { Mac } { if m.peer >= 0 { let _ = Mac.close(m.peer) }; m.peer = -1; m.to.clear(); m.from.clear() }
+
+/// Only once somebody has something to say.
+priv fn call_guest(vm: Vm, mut m: Mail, now: u64) -> bool needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+    if now < m.again { return false }
+    m.peer = open_peer(vm)
+    if greet(m.peer, wire.DATAGRAMS) != wire.DATAGRAMS || !set_nonblock(m.peer) { hang_up_guest(mut m); m.again = now + 500_000_000; return false }
+    true
+}
+
+priv fn hear_guest(mut m: Mail, mut piece: Vec<u8>, now: u64) needs { Mac } {
+    let got = Mac.read(m.peer, mut piece.items.slice_mut(0, 262_144), 262_144)
+    if got <= 0 { hang_up_guest(mut m); return }
+    m.from.push_bytes(piece.view_of()[0..got.to_u64()])
+    let at: u64 = 0
+    while wire.datagram_at(m.from, at) is .Some(d) {
+        let begin = at + 12
+        at = d.end
+        // Whoever is not there any more gets nothing, and nobody else does.
+        let .Some(i) = m.senders.find_index({ s => s.number == d.client }) else { continue }
+        let s = m.senders[i]
+        let .Some(p) = m.posts.find_index({ x => x.id == s.post }) else { continue }
+        m.senders[i].heard = now
+        let _ = try Mac.send_to(m.posts[p].ends[if s.six { 1u64 } else { 0 }], m.from.view_range(begin, d.end), d.end - begin, 0, s.address, if s.six { 28 } else { 16 })
+    }
+    m.from.consume(at)
 }
 
 /// The number of a client. A new one gets one that nobody had before, so that no answer goes to the wrong one.
-priv fn number_for(mut senders: Vec<Sender>, mut numbers: u32, six: bool, address: [u8; 28], now: u64) -> u32 {
-    if senders.find_index({ s => s.six == six && s.address == address }) is .Some(i) { senders[i].heard = now; return senders[i].number }
-    if senders.len() >= SENDERS {
-        let oldest: u64 = 0
-        for i in 1..senders.len() { if senders[i].heard < senders[oldest].heard { oldest = i } }
-        let _ = senders.swap_remove(oldest) catch { std.NotFound => return 0 }
+priv fn Mail.number_for(mut m: Mail, post: u64, six: bool, address: [u8; 28], now: u64) -> u32 {
+    if m.last >= m.senders.len() || !is_same(m.senders[m.last], post, six, address) {
+        if m.senders.find_index({ s => is_same(s, post, six, address) }) is .Some(i) { m.last = i } else {
+            if m.senders.len() >= SENDERS {
+                let oldest: u64 = 0
+                for i in 1..m.senders.len() { if m.senders[i].heard < m.senders[oldest].heard { oldest = i } }
+                let _ = m.senders.swap_remove(oldest) catch { std.NotFound => return 0 }
+            }
+            m.numbers = if m.numbers == std.u32.MAX { 1 } else { m.numbers + 1 }
+            m.senders.push(Sender { number: m.numbers, post, six, address, heard: now })
+            m.last = m.senders.len() - 1
+        }
     }
-    numbers = if numbers == std.u32.MAX { 1 } else { numbers + 1 }
-    senders.push(Sender { number: numbers, six, address, heard: now })
-    numbers
+    m.senders[m.last].heard = now
+    m.senders[m.last].number
+}
+
+priv fn is_same(s: Sender, post: u64, six: bool, address: [u8; 28]) -> bool { s.post == post && s.six == six && s.address == address }
+
+priv fn obey_order(mut m: Mail, orders: i32, say: i32) needs { Mac } {
+    let w: [u64; 5] = [0; 5]
+    if Mac.read_words(orders, mut w, 40) != 40 { return }
+    let known = m.posts.find_index({ p => p.id == w[1] })
+    if w[0] == POST_UP { m.posts.push(Post { id: w[1], ends: [(w[2] & 0xFFFF_FFFF).to_u32().to_i32(), (w[2] >> 32).to_u32().to_i32()], ip: w[3].to_u32(), port: w[4].to_u16() }) }
+    if known is .Some(i) {
+        // The guest has a socket for each number, which leads to where the port has led until now.
+        m.senders.retain { s => s.post != w[1] }
+        if w[0] == POST_MOVED { m.posts[i].ip = w[3].to_u32(); m.posts[i].port = w[4].to_u16() }
+        if w[0] == POST_DOWN {
+            for fd in m.posts[i].ends { if fd >= 0 { let _ = Mac.close(fd) } }
+            let _ = m.posts.swap_remove(i) catch { std.NotFound => return }
+        }
+    }
+    let _ = Mac.write(say, [0], 1)
 }

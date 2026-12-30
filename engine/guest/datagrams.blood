@@ -2,14 +2,15 @@
 /// the server in the container can tell them apart and its answers find their way back.
 namespace guest
 
-const CLIENTS: u64 = 1024
+/// A process may have 1024 descriptors. Whoever was silent for the longest time goes first.
+const CLIENTS: u64 = 960
 /// A client that is silent for so long is forgotten, in nanoseconds. Its next datagram comes from another port.
 const SILENT: u64 = 180_000_000_000
 
 priv struct Caller { number: u32, fd: i32, heard: u64 }
 
-/// Passes datagrams on until the Mac hangs up. `address`: struct sockaddr_in of the server.
-priv fn carry_datagrams(peer: i32, address: [u8; 16]) needs { Linux, Pty, std.sys.Clock } {
+/// Passes datagrams on until the Mac hangs up.
+priv fn carry_datagrams(peer: i32) needs { Linux, Pty, std.sys.Clock } {
     let callers: Vec<Caller> = []
     let from = std.bytes.Bytes.new()
     let to = std.bytes.Bytes.new()
@@ -21,24 +22,27 @@ priv fn carry_datagrams(peer: i32, address: [u8; 16]) needs { Linux, Pty, std.sy
         let ready = Pty.poll(mut fds.items.slice_mut(0, count), count, 60_000)
         let now = std.sys.Clock.now()
         if ready < 0 { continue }
-        if fds[0] >> 48 & 1 != 0 || fds[0] >> 48 & 0x18 != 0 {
-            // There is something, or the end, so this does not wait.
-            let n = Linux.read(peer, mut piece.items.slice_mut(0, 262_144), 262_144)
-            if n <= 0 { break }
-            from.push_bytes(piece.view_of()[0..n.to_u64()])
-            while wire.first_datagram(from) is .Some(d) {
-                if socket_for(mut callers, d.0, address, now) is .Some(fd) { let _ = try Linux.write_try(fd, from.view_range(6, d.1), d.1 - 6) }
-                from.consume(d.1)
-            }
-        }
-        for i in 1..fds.len() {
+        // Answers before questions: a question can take the place of a client that is still in `fds`.
+        for i in 1..count {
             if fds[i] >> 48 == 0 { continue }
             // Not without end: the others wait, too.
             for _ in 0..64 {
                 let n = Linux.read_try(callers[i - 1].fd, mut piece.items.slice_mut(0, 65536), 65536) catch { std.os.Errno { .. } => break }
                 callers[i - 1].heard = now
-                let _ = wire.add_datagram(mut to, callers[i - 1].number, piece.view_of()[0..n.to_u64()])
+                let _ = wire.add_datagram(mut to, callers[i - 1].number, 0, 0, piece.view_of()[0..n.to_u64()])
             }
+        }
+        if fds[0] >> 48 & 0x19 != 0 {
+            // There is something, or the end, so this does not wait.
+            let n = Linux.read(peer, mut piece.items.slice_mut(0, 262_144), 262_144)
+            if n <= 0 { break }
+            from.push_bytes(piece.view_of()[0..n.to_u64()])
+            let at: u64 = 0
+            while wire.datagram_at(from, at) is .Some(d) {
+                if socket_for(mut callers, d, now) is .Some(fd) { let _ = try Linux.write_try(fd, from.view_range(at + 12, d.end), d.end - at - 12) }
+                at = d.end
+            }
+            from.consume(at)
         }
         if !to.is_empty() && !pour_out(peer, mut to) { break }
         let k: u64 = 0
@@ -56,8 +60,8 @@ priv fn pour_out(peer: i32, mut b: std.bytes.Bytes) -> bool needs { Linux } {
     true
 }
 
-priv fn socket_for(mut callers: Vec<Caller>, number: u32, address: [u8; 16], now: u64) -> Option<i32> needs { Linux, Pty } {
-    if callers.find_index({ c => c.number == number }) is .Some(i) { callers[i].heard = now; return .Some(callers[i].fd) }
+priv fn socket_for(mut callers: Vec<Caller>, d: wire.Datagram, now: u64) -> Option<i32> needs { Linux, Pty } {
+    if callers.find_index({ c => c.number == d.client }) is .Some(i) { callers[i].heard = now; return .Some(callers[i].fd) }
     if callers.len() >= CLIENTS {
         let oldest: u64 = 0
         for i in 1..callers.len() { if callers[i].heard < callers[oldest].heard { oldest = i } }
@@ -66,7 +70,29 @@ priv fn socket_for(mut callers: Vec<Caller>, number: u32, address: [u8; 16], now
     }
     let fd = Linux.socket(2, 2 | 0x800 | 0x80000, 0)
     if fd < 0 { return .None }
-    if Linux.connect(fd, address, 16) != 0 { let _ = Pty.close(fd); return .None }
-    callers.push(Caller { number, fd, heard: now })
+    if Linux.connect(fd, address_bytes(d.ip, d.port), 16) != 0 { let _ = Pty.close(fd); return .None }
+    callers.push(Caller { number: d.client, fd, heard: now })
     .Some(fd)
+}
+
+/// struct sockaddr_in
+priv fn address_bytes(ip: u32, port: u16) -> [u8; 16] { [2, 0, (port >> 8).to_u8(), (port & 255).to_u8(), (ip >> 24).to_u8(), (ip >> 16 & 255).to_u8(), (ip >> 8 & 255).to_u8(), (ip & 255).to_u8(), 0, 0, 0, 0, 0, 0, 0, 0] }
+
+/// Calls a server in a container, for a client who may leave meanwhile: `peer` says so. Then the call ends, too. It could
+/// otherwise reach somebody else who gets this address next. -1 if nobody takes it.
+priv fn dial_container(peer: i32, ip: u32, port: u16) -> i32 needs { Linux, Pty, wire.Sockets } {
+    let tcp = Linux.socket(2, 1 | 0x800 | 0x80000, 0)
+    if tcp < 0 { return -1 }
+    let _ = Linux.option(tcp, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, [1], 4)
+    // TCP_SYNCNT, as in dial().
+    let _ = Linux.option(tcp, std.os.IPPROTO_TCP, 7, [3], 4)
+    if Linux.connect(tcp, address_bytes(ip, port), 16) == 0 { return tcp }
+    let fds: [u64; 2] = [watch(tcp, 4), watch(peer, 1)]
+    let n = Pty.poll(mut fds, 2, 20_000)
+    let trouble: [i32; 1] = [1]
+    let size: [u32; 1] = [4]
+    // SO_ERROR
+    if n > 0 && fds[1] >> 48 == 0 && wire.Sockets.option_of(tcp, 1, 4, mut trouble, mut size) == 0 && trouble[0] == 0 { return tcp }
+    let _ = Pty.close(tcp)
+    -1
 }

@@ -78,8 +78,6 @@ pub struct Conn {
     log_tty: bool = false
     follows: u64 = NONE
     follows_turn: u64 = 0
-    /// It comes from the Mac and not from the workspace.
-    mac: bool = false
 }
 
 @derive(Copy, Eq)
@@ -251,6 +249,9 @@ pub struct Engine {
     /// See networks.blood, volumes.blood, dns.blood and publish.blood.
     nets: Vec<Network> = []
     volumes: Map<str, Volume> = Map.new()
+    names: Map<str, Vec<u32>> = Map.new()
+    owners: Map<str, str> = Map.new()
+    names_old: bool = true
     asks: Vec<Ask> = []
     talks: Vec<Talk> = []
     mac_ip: u32 = 0
@@ -327,7 +328,7 @@ priv fn take_calls(mut e: Engine, listener: i32, mac: bool) needs { Kernel, std.
         if mac && word(from + 8) & 0xFFFF_FFFF != 2 { let _ = Kernel.close(fd); continue }
         let .Some(i) = free_place(mut e) else { let _ = Kernel.close(fd); continue }
         let turn = e.conns[i].turn + 1
-        e.conns[i] = Conn { fd, turn, mac }
+        e.conns[i] = Conn { fd, turn }
         watch(mut e.area, e.epoll, fd, READABLE | WRITABLE | HALF_CLOSED | ONCE, tag(CONN, turn, i))
         // Its first request is often there already.
         hear(mut e, i)
@@ -723,7 +724,7 @@ priv fn give_orders(mut e: Engine, t: u64) -> Option<str> needs { Kernel, std.Un
     let mac = mac_address(mut e)
     if o != c { plan.hostname = e.tasks[own].setup.plan.hostname.clone() }
     plan.hosts = hosts_text(mut e.area, plan.hostname, net, e.boxes[o].host, more, lines, mac)
-    plan.names = if net == Net.Alone && lines.is_empty() { "" } else { names_text(get_file(mut e.area, "/etc/resolv.conf"), e.tasks[own].setup.names, net == Net.Alone) }
+    plan.names = names_text(get_file(mut e.area, "/etc/resolv.conf"), e.tasks[own].setup.names, net == Net.Alone && !lines.is_empty())
     let order = std.json.encode(plan)
     e.tasks[t].ordered = true
     let go = e.tasks[t].go
@@ -743,7 +744,7 @@ priv fn send_order(mut e: Engine, go: i32, order: str, more: Vec<i32>) -> bool n
 }
 
 /// Makes the process of a task, unless it is there, and lets it get ready.
-priv fn prepare(mut e: Engine, t: u64) -> Option<str> needs { Kernel, std.Unsafe, std.sys.Fs } {
+priv fn prepare(mut e: Engine, t: u64) -> Option<str> needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } {
     e.area.used = 0
     if e.tasks[t].command { return if is_made(e.tasks[t]) { .None } else { prepare_command(mut e, t) } }
     let c = e.tasks[t].owner
@@ -761,6 +762,7 @@ priv fn prepare(mut e: Engine, t: u64) -> Option<str> needs { Kernel, std.Unsafe
             joins = network_of(e.tasks[e.boxes[o].task].fd)
             if joins < 0 { return .Some("cannot join network of a non running container: $other") }
         }
+        if e.tasks[t].setup.unsettled && settle_again(mut e, c) is .Some(why) { return .Some(why) }
         make_sources(e.tasks[t].setup)
         match make_spare(mut e.area, e.at, id, net, host, name, privileged, Guess {}, joins) { .Ok(s) => adopt_box(mut e, c, s), .Err(why) => return .Some(why.clone()) }
     }
@@ -1402,6 +1404,8 @@ priv fn run_engine(doors: [i32; 2], me: i32, store: i32, alive: i32, turn: u32, 
     go_on_with_networks(mut e)
     e.area.used = 0
     let (mac, here) = (doors[0], doors[1])
+    let line = open_mac_door(mut e.area)
+    if line >= 0 { watch(mut e.area, epoll, line, READABLE, tag(CALL_LINE, 0, 0)) }
     watch(mut e.area, epoll, told, READABLE, tag(SIGNAL, 0, 0))
     if mac >= 0 { watch(mut e.area, epoll, mac, READABLE, tag(CALL_MAC, 0, 0)) }
     if here >= 0 { watch(mut e.area, epoll, here, READABLE, tag(CALL_HERE, 0, 0)) }
@@ -1440,6 +1444,7 @@ priv fn run_engine(doors: [i32; 2], me: i32, store: i32, alive: i32, turn: u32, 
             match what >> 56 {
                 CALL_MAC => take_calls(mut e, mac, true),
                 CALL_HERE => take_calls(mut e, here, false),
+                CALL_LINE => take_mac_line(mut e, line),
                 CONN => if i < e.conns.len() && e.conns[i].turn & 0xFF_FFFF == turn && e.conns[i].fd >= 0 {
                     if how & WRITABLE != 0 { flush(mut e, i) }
                     if e.conns[i].fd >= 0 && how & (READABLE | FAILED | HUNG_UP | HALF_CLOSED) != 0 { hear(mut e, i) }

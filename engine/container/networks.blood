@@ -598,6 +598,9 @@ priv fn prune_networks(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Un
 priv fn list_networks(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe } {
     let f = match filters_of(r, ["name", "id", "driver", "type", "label", "scope", "dangling"]) { .Ok(v) => v.clone(), .Err(x) => { let (code, why) = (x.code, x.why.clone()); refuse(mut e, i, code, why); return } }
     let (names, ids, drivers, kinds, labels, scopes, lonely) = (filter_words(f, "name"), filter_words(f, "id"), filter_words(f, "driver"), filter_words(f, "type"), filter_words(f, "label"), filter_words(f, "scope"), filter_words(f, "dangling"))
+    // Who is used by somebody that runs. Once, and not for each network.
+    let busy = Set.new<str>()
+    if !lonely.is_empty() { for b in e.boxes { if b.used && b.state == State.Running { for l in b.extra.links { if l.ip > 0 { busy.insert(l.network.clone()) } } } } }
     let w = std.json.Writer.new()
     w.begin_array()
     for k in 0..e.nets.len() {
@@ -605,7 +608,7 @@ priv fn list_networks(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Uns
         let fixed = is_predefined(n)
         if !names.is_empty() && !names.any({ x => n.name.contains(x) }) || !ids.is_empty() && !ids.any({ x => n.id.starts_with(x) }) || !drivers.is_empty() && !drivers.contains(n.driver) { continue }
         if !kinds.is_empty() && !kinds.contains(if fixed { "builtin" } else { "custom" }) || !scopes.is_empty() && !scopes.contains("local") || !has_labels(n.labels, labels) { continue }
-        if !lonely.is_empty() { let free = !fixed && members(e, k).is_empty(); if !lonely.contains(if free { "true" } else { "false" }) && !lonely.contains(if free { "1" } else { "0" }) { continue } }
+        if !lonely.is_empty() { let free = !fixed && !busy.contains(n.id); if !lonely.contains(if free { "true" } else { "false" }) && !lonely.contains(if free { "1" } else { "0" }) { continue } }
         describe_network(e, k, mut w, false)
     }
     w.end_array()
@@ -738,6 +741,7 @@ priv fn connect_to(mut e: Engine, i: u64, n: u64, r: Request) needs { Kernel, st
             refuse(mut e, i, 500, why)
             return
         }
+        move_ports(mut e, c)
     } else { undo(mut e, main) }
     remember(mut e, c)
     respond(mut e, i, 200, "")
@@ -759,6 +763,8 @@ priv fn disconnect_from(mut e: Engine, i: u64, n: u64, r: Request) needs { Kerne
     let before = way_out(e, c)
     if k is .Some(at) {
         let old = e.boxes[c].extra.links.remove(at) catch { std.NotFound => return }
+        // One without any network left is not one that was never to have one.
+        if e.tasks[main].setup.net == Net.Alone { e.boxes[c].extra.left = true }
         if running && !old.cable.is_empty() { unplug(e.at.route, old.cable) }
     } else {
         if running { drop_first_cable(mut e, c) }
@@ -774,6 +780,19 @@ priv fn disconnect_from(mut e: Engine, i: u64, n: u64, r: Request) needs { Kerne
     }
     remember(mut e, c)
     respond(mut e, i, 200, "")
+}
+
+/// An engine that was killed can have made a cable or a bridge that nobody has noted down yet, or have forgotten a network
+/// whose bridge is still there. `ls` of the folder of a bridge shows its cables.
+priv fn clear_strays(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let known = Set.new<str>()
+    for b in e.boxes { for l in b.extra.links { if !l.cable.is_empty() { known.insert(l.cable.clone()) } } }
+    for item in std.sys.Fs.list("/sys/class/net") ?? [] {
+        let group = std.num.parse_u64(get_file(mut e.area, "/sys/class/net/${item.name}/netdev_group").trim()) ?? 0
+        if group != GROUP.to_u64() && group != INTERNAL_GROUP.to_u64() || item.name == BRIDGE { continue }
+        for c in std.sys.Fs.list("/sys/class/net/${item.name}/brif") ?? [] { if !known.contains(c.name) { unplug(e.at.route, c.name) } }
+        if !e.nets.any({ n => n.bridge == item.name }) { unplug(e.at.route, item.name) }
+    }
 }
 
 /// Takes the cable to the usual network away. The engine does not know its name, so it goes from its other end, and

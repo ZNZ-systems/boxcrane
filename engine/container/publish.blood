@@ -28,7 +28,11 @@ pub struct Opened { pub key: str, pub guest: u16, pub udp: bool = false, pub add
 pub struct Opening { key: str, wish: Publish, times: u64 = 0 }
 
 /// What an engine has of the ports of a container. `holds`: sockets that keep others away from them in the workspace.
-pub struct Ports { waiting: Vec<Opening> = [], until: u64 = 0, holds: Vec<i32> = [], ready: bool = false }
+/// `ip`: where the Mac sends their clients.
+pub struct Ports { waiting: Vec<Opening> = [], until: u64 = 0, holds: Vec<i32> = [], ready: bool = false, ip: u32 = 0 }
+
+/// The Mac calls, see open_mac_door().
+const CALL_LINE: u64 = 25
 
 // ---- What a client wants
 
@@ -115,16 +119,24 @@ priv fn address_for_ports(e: Engine, c: u64) -> u32 {
 
 const LOCALHOST: u32 = 0x7F00_0001
 
-/// Opens the ports of a container that is about to start. True if that has to wait. It goes on, or fails, in hear_mac().
-priv fn waits_for_ports(mut e: Engine, c: u64) -> bool needs { Kernel, std.Unsafe, std.sys.Fs } {
+/// Opens the ports of a container that is about to start. True if that has to wait, or has failed. It goes on, or fails,
+/// in hear_mac().
+priv fn waits_for_ports(mut e: Engine, c: u64) -> bool needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let main = e.boxes[c].task
     if e.tasks[main].setup.ports.is_empty() || e.boxes[c].ports.ready { return false }
     if !e.boxes[c].ports.waiting.is_empty() { return true }
-    // The address comes with the sandbox. If there is none, the start finds the same and says so.
-    if prepare(mut e, main) is .Some(_) { return false }
+    // The address comes with the sandbox. To try that again in begin_task() could work, and then it would run without
+    // its ports.
+    if prepare(mut e, main) is .Some(why) {
+        e.tasks[main].starters = std.mem.take(mut e.boxes[c].start_after)
+        e.tasks[main].trouble = why
+        not_started(mut e, main)
+        return true
+    }
     let ip = address_for_ports(e, c)
     if ip == 0 { return false }
     e.boxes[c].ports.until = std.perf.now_ns() + MAC_LIMIT
+    e.boxes[c].ports.ip = ip
     e.opens = true
     for p in e.tasks[main].setup.ports.clone() {
         let key = "${new_id(mut e.area)[0..16]}"
@@ -167,7 +179,7 @@ priv fn gates_of(e: Engine) -> Vec<Gate> {
     for c in 0..e.boxes.len() {
         let b: view Container = e.boxes[c]
         if !b.used || b.extra.opened.is_empty() { continue }
-        let ip = address_for_ports(e, c)
+        let ip = b.ports.ip
         if ip == 0 || ip == LOCALHOST { continue }
         for o in b.extra.opened {
             let at = if o.address.is_empty() { 0 } else { parse_ip(o.address) ?? 1 }
@@ -193,7 +205,7 @@ priv fn note_trouble(what: str) needs { Kernel } { let line = "$what\n"; let _ =
 /// One answer of the Mac: a port is open.
 priv fn port_is_open(mut e: Engine, key: str, port: u16, how: str) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let .Some(c) = e.boxes.find_index({ b => b.used && b.ports.waiting.any({ o => o.key == key }) }) else {
-        // Nobody waits for it any more. One that has moved is known.
+        // Nobody waits for it any more. Or it is an answer that has come twice, after the line was broken.
         if !e.boxes.any({ b => b.used && b.extra.opened.any({ o => o.key == key }) }) { say_to_mac(mut e, "shut $key") }
         return
     }
@@ -276,15 +288,19 @@ priv fn close_ports(mut e: Engine, c: u64) needs { Kernel, std.Unsafe } {
     if mac_line(e) is .Some(_) { e.next_words.push(e.mac_line) }
 }
 
-/// After a change of its networks a container may have another address.
+/// After a change of its networks a container may have another address, or none that can be reached. From here on its ports
+/// lead there, or nowhere: somebody else may get the old address next. They stay its own all the time.
 priv fn move_ports(mut e: Engine, c: u64) needs { Kernel, std.Unsafe } {
     let ip = address_for_ports(e, c)
-    if e.boxes[c].extra.opened.is_empty() || ip == 0 { return }
-    for o in e.boxes[c].extra.opened.clone() {
-        let to = "${ip_text(ip)} ${o.guest}"
-        say_to_mac(mut e, if o.udp { "shut ${o.key}\nopen ${o.key} udp ${if o.address.is_empty() { "*" } else { o.address }} ${o.port} ${o.port} $to" } else { "move ${o.key} $to" })
-    }
+    if e.boxes[c].extra.opened.is_empty() || ip == e.boxes[c].ports.ip { return }
+    e.boxes[c].ports.ip = ip
     open_gates(mut e, c)
+    say_where(mut e, c)
+}
+
+priv fn say_where(mut e: Engine, c: u64) needs { Kernel, std.Unsafe } {
+    let to = ip_text(e.boxes[c].ports.ip)
+    for o in e.boxes[c].extra.opened.clone() { say_to_mac(mut e, "move ${o.key} $to ${o.guest}") }
 }
 
 /// When a start has waited for long enough for the Mac. The next such moment, or NONE.
@@ -302,17 +318,39 @@ priv fn look_at_ports(mut e: Engine, now: u64) -> u64 needs { Kernel, std.Unsafe
 
 // ---- The line to the Mac
 
-/// POST /boxcrane/ports: from here on the connection is the line to the process that owns the VM. Only the Mac can ask
-/// for it, and there is one. The last who asks has it, because the one before is gone then.
-priv fn take_mac_line(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    if !e.conns[i].mac { refuse(mut e, i, 403, "only the Mac can do this"); return }
-    if mac_line(e) is .Some(old) { if old != i { drop_conn(mut e, old) } }
+/// Where the process calls that owns the VM. This port is only for that: whoever has Docker's socket on the Mac reaches
+/// PORT, but not this one.
+priv fn open_mac_door(mut a: Area) -> i32 needs { Kernel, std.Unsafe } { listen_at(mut a, words(mut a, [40 | (LINE.to_u64() << 32), 0xFFFF_FFFF]), 16, 40) }
+
+/// As PORTS in ../wire/request.blood.
+pub const LINE: u32 = 1028
+
+/// There is one line. The last who calls has it, because the one before is gone then.
+priv fn take_mac_line(mut e: Engine, listener: i32) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let before = e.area.used
+    let from = words(mut e.area, [0, 0])
+    let fd = ask(ACCEPT, arg(listener), from, words(mut e.area, [16]), CLOEXEC | NONBLOCK).to_i32()
+    let caller = word(from + 8) & 0xFFFF_FFFF
+    e.area.used = before
+    if fd < 0 { return }
+    // Only the Mac, which has the number 2.
+    let i = if caller == 2 { free_place(mut e) } else { Option<u64>.None }
+    let .Some(i) = i else { let _ = Kernel.close(fd); return }
+    if mac_line(e) is .Some(old) { drop_conn(mut e, old) }
+    let turn = e.conns[i].turn + 1
+    // It is never idle, and what comes is no request.
+    e.conns[i] = Conn { fd, turn, busy: true }
     e.mac_line = ticket(e, i)
-    e.conns[i].to.push_str("HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: ports\r\n\r\n")
+    watch(mut e.area, e.epoll, fd, READABLE | WRITABLE | HALF_CLOSED | ONCE, tag(CONN, turn, i))
     let keys: Vec<str> = []
     for b in e.boxes { if b.used { for o in b.extra.opened { keys.push(o.key.clone()) } } }
     say_to_mac(mut e, "only ${std.text.join(keys, " ")}")
-    for c in 0..e.boxes.len() { for k in 0..e.boxes[c].ports.waiting.len() { ask_mac(mut e, c, k) } }
+    // What was said on the line before may be lost. To hear it twice changes nothing.
+    for c in 0..e.boxes.len() {
+        if e.boxes[c].used && e.boxes[c].ports.ready { say_where(mut e, c) }
+        for k in 0..e.boxes[c].ports.waiting.len() { ask_mac(mut e, c, k) }
+    }
+    hear(mut e, i)
 }
 
 /// Reads what the Mac has said, line by line.
@@ -333,7 +371,8 @@ priv fn hear_mac(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, 
 
 /// A new engine finds containers that run: their ports are open on the Mac, but what this side does for them is gone,
 /// and so are their ears.
-priv fn go_on_with_networks(mut e: Engine) needs { Kernel, std.Unsafe } {
+priv fn go_on_with_networks(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    clear_strays(mut e)
     for c in 0..e.boxes.len() {
         if !e.boxes[c].used { continue }
         if e.boxes[c].state != State.Running {
@@ -343,6 +382,7 @@ priv fn go_on_with_networks(mut e: Engine) needs { Kernel, std.Unsafe } {
             continue
         }
         e.boxes[c].ports.ready = true
+        e.boxes[c].ports.ip = address_for_ports(e, c)
         for l in e.boxes[c].extra.links.clone() {
             if find_network(e, l.network) is .Some(n) { if raise_network(mut e, n) is .Some(why) { note_trouble(why) } }
         }
@@ -363,6 +403,8 @@ priv fn describe_ports(e: Engine, c: u64, mut w: std.json.Writer) {
     if b.state != State.Running { return }
     for name in e.tasks[b.task].setup.exposed {
         let .Some((guest, udp)) = port_from(name) else { continue }
+        // In no network from which anybody could reach it, it has none.
+        if b.ports.ip == 0 { w.field_null(name); continue }
         let all = [o.clone() for o in b.extra.opened if o.guest == guest && o.udp == udp]
         if all.is_empty() { w.field_null(name); continue }
         w.field_array(name) { mut w =>
@@ -381,7 +423,7 @@ priv fn list_ports(e: Engine, c: u64, mut w: std.json.Writer) {
         let .Some((guest, udp)) = port_from(name) else { continue }
         let any = false
         for o in b.extra.opened {
-            if o.guest != guest || o.udp != udp { continue }
+            if o.guest != guest || o.udp != udp || b.ports.ip == 0 { continue }
             any = true
             for ip in addresses_shown(o) { w.object() { mut w => w.field_str("IP", ip); w.field_i64("PrivatePort", guest.to_i64()); w.field_i64("PublicPort", o.port.to_i64()); w.field_str("Type", if udp { "udp" } else { "tcp" }) } }
         }

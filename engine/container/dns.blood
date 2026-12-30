@@ -154,22 +154,46 @@ priv fn names_in(e: Engine, c: u64, l: Link) -> Vec<str> {
     all
 }
 
-/// Whom the container `c` can reach under this name. Only networks that both are in count, and the usual one has no names.
+/// Who has which name in which network, and which name an address there has: "NETWORK/NAME" and "NETWORK/ADDRESS". Every
+/// question looks here, and a container can ask thousands in a second, so nothing may depend on how many containers
+/// there are. It is made anew for the first question after something has changed: all changes are noted down, see
+/// jot_line() and remember().
+priv fn know_names(mut e: Engine) {
+    if !e.names_old { return }
+    e.names_old = false
+    e.names.clear()
+    e.owners.clear()
+    for k in 0..e.boxes.len() {
+        let b: view Container = e.boxes[k]
+        if !b.used || b.gone || b.state != State.Running { continue }
+        for l in b.extra.links {
+            if l.ip == 0 { continue }
+            let .Some(n) = find_network(e, l.network) else { continue }
+            // The usual one has no names.
+            if e.nets[n].name == "bridge" { continue }
+            e.owners.insert("${l.network}/${ip_text(l.ip)}", "${b.name}.${e.nets[n].name}")
+            let tail = lower(e.nets[n].name)
+            for name in names_in(e, k, l) {
+                for key in ["${l.network}/${lower(name)}", "${l.network}/${lower(name)}.$tail"] {
+                    let all = e.names.lookup(key) ?? Vec.new<u32>()
+                    if all.contains(l.ip) || all.len() >= MOST_ANSWERS { continue }
+                    all.push(l.ip)
+                    e.names.insert(key.clone(), all)
+                }
+            }
+        }
+    }
+}
+
+/// More addresses for one name do not fit into a packet.
+const MOST_ANSWERS: u64 = 24
+
+/// Whom the container `c` can reach under this name. Only networks that both are in count.
 priv fn addresses_of(e: Engine, c: u64, name: str) -> Vec<u32> {
     let found: Vec<u32> = []
     for mine in e.boxes[c].extra.links {
         if mine.ip == 0 { continue }
-        let .Some(n) = find_network(e, mine.network) else { continue }
-        if e.nets[n].name == "bridge" { continue }
-        let tail = ".${lower(e.nets[n].name)}"
-        for k in 0..e.boxes.len() {
-            let b: view Container = e.boxes[k]
-            if !b.used || b.gone || b.state != State.Running { continue }
-            for l in b.extra.links {
-                if l.ip == 0 || l.network != mine.network || found.contains(l.ip) { continue }
-                if names_in(e, k, l).any({ x => let y = lower(x); y == name || name.len() == y.len() + tail.len() && name.starts_with(y) && name.ends_with(tail) }) { found.push(l.ip) }
-            }
-        }
+        if e.names.get_view("${mine.network}/$name") is .Some(all) { for ip in all.view_of() { if !found.contains(ip) && found.len() < MOST_ANSWERS { found.push(ip) } } }
     }
     found
 }
@@ -187,12 +211,13 @@ const NO_SUCH_NAME: u8 = 3
 priv fn look_up(mut e: Engine, c: u64, q: Question) -> Found needs { Kernel, std.Unsafe } {
     let nothing: Vec<Vec<u8>> = []
     let nobody = Found.Known { code: NO_SUCH_NAME, records: [] }
+    know_names(mut e)
     if q.class == 1 && !q.odd {
         let all = addresses_of(e, c, q.name)
         if !all.is_empty() {
-            // Not always the same first, so that several containers with one name share the work. More do not fit into a packet.
+            // Not always the same first, so that several containers with one name share the work.
             let turn = std.perf.now_ns() / 1000 % all.len()
-            return .Known { code: 0, records: if q.kind == 1 { [sent(all[(i + turn) % all.len()]).to_vec() for i in 0..std.num.min(all.len(), 24)] } else { nothing } }
+            return .Known { code: 0, records: if q.kind == 1 { [sent(all[(i + turn) % all.len()]).to_vec() for i in 0..all.len()] } else { nothing } }
         }
         if is_mac(q.name) {
             let ip = if leads_out(e, c) { mac_address(mut e) } else { 0 }
@@ -200,12 +225,8 @@ priv fn look_up(mut e: Engine, c: u64, q: Question) -> Found needs { Kernel, std
         }
         if address_asked(q.name) is .Some(ip) {
             for mine in e.boxes[c].extra.links {
-                for k in 0..e.boxes.len() {
-                    let b: view Container = e.boxes[k]
-                    if !b.used || b.state != State.Running || mine.ip == 0 || !b.extra.links.any({ l => l.ip == ip && l.network == mine.network }) { continue }
-                    let .Some(n) = find_network(e, mine.network) else { continue }
-                    return .Known { code: 0, records: if q.kind == 12 { [name_bytes("${b.name}.${e.nets[n].name}")] } else { nothing } }
-                }
+                if mine.ip == 0 { continue }
+                if e.owners.get_view("${mine.network}/${ip_text(ip)}") is .Some(name) { return .Known { code: 0, records: if q.kind == 12 { [name_bytes(name)] } else { nothing } } }
             }
             // Somebody else's address here says nothing, and outside nobody can know it.
             if e.nets.any({ n => n.bits > 0 && overlap(ip, 32, n.base, n.bits) }) { return nobody }

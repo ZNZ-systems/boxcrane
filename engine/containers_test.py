@@ -1429,6 +1429,16 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
         self.assertEqual(self.guest("/opt/boxcrane/busybox nc -w 2 127.0.0.1 18092 </dev/null"), "this is bb\n")
         self.docker("rm", "-f", "bb")
         self.assertIsNone(self.ask(18092))
+        # What an engine has made and not noted down any more: a cable, and a bridge whose network is gone.
+        bridge = "br-" + self.docker("network", "inspect", "-f", "{{.Id}}", "left")[:12]
+        before = self.guest(f"ls /sys/class/net/{bridge}/brif")
+        self.guest(f"ip link add vethlost type veth peer name vethlost2 && ip link set vethlost master {bridge} up && ip link add br-lost type bridge && ip link set br-lost group 45252")
+        self.end("docker")
+        self.assertEqual(self.guest(f"ls /sys/class/net/{bridge}/brif; ls -d /sys/class/net/br-lost 2>/dev/null || true"), before)
+        self.assertEqual(self.says("aa", "nc -w 2 cc 80"), "this is cc\n")
+        # Names follow at once when somebody gets another one.
+        self.docker("rename", "cc", "dd")
+        self.assertEqual(self.says("aa", "nc -w 2 dd 80; nc -w 2 cc 80 2>/dev/null || echo gone"), "this is cc\ngone\n")
 
     # ---- Names
 
@@ -1493,6 +1503,7 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
         self.docker("run", "--rm", "-v", "data:/d", ALPINE, "sh", "-c", "echo kept > /d/file")
         self.assertEqual(self.docker("run", "--rm", "--mount", "type=volume,source=data,target=/d", ALPINE, "cat", "/d/file"), "kept\n")
         self.assertIn(b"Read-only", self.run_docker("run", "--rm", "-v", "data:/d:ro", ALPINE, "touch", "/d/no").stderr)
+        self.assertIn("nameserver", self.docker("run", "--rm", "--network", "none", ALPINE, "cat", "/etc/resolv.conf"))
         self.assertIn(b"Read-only", self.run_docker("run", "--rm", "--mount", "type=volume,source=data,target=/d,readonly", ALPINE, "rm", "/d/file").stderr)
         one = json.loads(self.docker("volume", "inspect", "data"))[0]
         self.assertEqual(self.guest(f"cat {one['Mountpoint']}/file"), "kept\n")
@@ -1550,7 +1561,7 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
 
     # ---- Ports of the Mac
 
-    def ask(self, port, host="127.0.0.1", data=b"", udp=False):
+    def ask(self, port, host="127.0.0.1", data=b"", udp=False, whole=False):
         """What a server says. None if nobody listens on the Mac. A container runs for a moment before its server listens."""
         end = time.time() + 3
         while True:
@@ -1560,6 +1571,8 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
                     s.connect((host, port))
                     s.sendall(data)
                     said = s.recv(65536)
+                    while whole and (more := s.recv(65536)):
+                        said += more
                 except ConnectionRefusedError:
                     return None
                 except ConnectionResetError:
@@ -1742,12 +1755,133 @@ while True:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.bind(("127.0.0.1", 18110))
 
+    def in_network_of(self, name, script, *args):
+        """Runs a Python program of the workspace in the network of a container, because the images have none."""
+        pid = self.docker("inspect", "-f", "{{.State.Pid}}", name).strip()
+        self.guest(f"cat > /srv/{name}.py", data=script.encode())
+        self.guest(f"(setsid nsenter -t {pid} -n python3 /srv/{name}.py {' '.join(args)} >/dev/null 2>&1 </dev/null &); sleep .4")
+
+    def test_ports_follow_their_container(self):
+        """Never to somebody else, who may have its address by now."""
+        self.network("here", "--subnet", "10.97.0.0/24")
+        self.network("there")
+        self.server("moves", "--network", "here", "--ip", "10.97.0.10", "-p", "127.0.0.1:18140:80")
+        self.assertEqual(self.ask(18140), b"this is moves\n")
+        self.docker("network", "disconnect", "here", "moves")
+        self.server("heir", "--network", "here", "--ip", "10.97.0.10")
+        inside = "/opt/boxcrane/busybox nc -w 1 127.0.0.1 18140 </dev/null || true"
+        self.assertEqual((self.ask(18140), self.guest(inside), self.docker("port", "moves")), (b"", "", ""))
+        # Still its own.
+        self.assertIn("already allocated", self.run_docker("run", "--rm", "-p", "18140:80", ALPINE, "true").stderr.decode())
+        self.docker("network", "connect", "there", "moves")
+        self.assertEqual((self.ask(18140), self.guest(inside)), (b"this is moves\n", "this is moves\n"))
+        self.end("docker")
+        self.assertEqual(self.ask(18140), b"this is moves\n")
+        self.docker("rm", "-f", "moves", "heir")
+        # Whoever is still on the way when a container ends does not arrive at the next one with that address.
+        self.container("--name", "full", "--network", "here", "--ip", "10.97.0.10", "-p", "127.0.0.1:18141:80")
+        self.in_network_of("full", "import socket, time\ns = socket.socket(); s.setsockopt(1, 2, 1); s.bind(('', 80)); s.listen(0); time.sleep(999)\n")
+        held = [socket.create_connection(("127.0.0.1", 18141)) for _ in range(4)]
+        time.sleep(.3)
+        self.docker("rm", "-f", "full")
+        self.server("heir", "--network", "here", "--ip", "10.97.0.10")
+        for s in held:
+            s.settimeout(4)
+            with contextlib.suppress(ConnectionResetError):
+                self.assertEqual(s.recv(100), b"")
+            s.close()
+
+    def test_ports_that_others_have(self):
+        lan = next((a for a in re.findall(r"inet (\d+\.\d+\.\d+\.\d+)", subprocess.run(["ifconfig"], capture_output=True, text=True).stdout) if not a.startswith("127.")), None)
+        def refused(*args):
+            p = self.run_docker("run", "--rm", *args, ALPINE, "true")
+            self.assertIn(b"already allocated", p.stderr, args)
+        # A program with a certain address of the Mac, however it has asked for that.
+        for options in ((), (socket.SO_REUSEADDR,), (socket.SO_REUSEPORT,), (socket.SO_REUSEADDR, socket.SO_REUSEPORT)):
+            for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1"), (socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::"), *([(socket.AF_INET, lan)] if lan else [])):
+                with socket.socket(family) as s:
+                    for o in options:
+                        s.setsockopt(socket.SOL_SOCKET, o, 1)
+                    s.bind((host, 0))
+                    s.listen()
+                    refused("-p", f"{s.getsockname()[1]}:80")
+        # Two containers.
+        for one, two in (("18150:80", "127.0.0.1:18150:80"), ("127.0.0.1:18150:80", "18150:80"), ("127.0.0.1:18150:80", "127.0.0.1:18150:80"), *([(f"{lan}:18150:80", "18150:80"), ("18150:80", f"{lan}:18150:80")] if lan else [])):
+            self.server("first", "-p", one)
+            refused("-p", two)
+            self.docker("rm", "-f", "first")
+        # Different ones, so that is fine.
+        self.server("first", "-p", "127.0.0.1:18150:80")
+        self.server("second", "-p", "[::1]:18150:80")
+        self.assertEqual((self.ask(18150), self.ask(18150, "::1")), (b"this is first\n", b"this is second\n"))
+        # bx forward does not take it away, either.
+        self.server("third", "-p", "18151:80")
+        p = subprocess.run([*self.machine_command("forward"), "18151:22"], env=self.env, capture_output=True, timeout=20)
+        self.assertIn(b"in use", p.stderr)
+        self.assertEqual(self.ask(18151), b"this is third\n")
+
+    def test_very_many_datagram_ports(self):
+        """Ranges for voice and video. They take nothing from anybody else, also if each of them is used."""
+        self.server("web", "-p", "127.0.0.1:18160:80")
+        self.docker("run", "-d", "--name", "range0", "-p", "127.0.0.1:21000-21249:21000-21249/udp", ALPINE, "sleep", "999")
+        self.docker("run", "-d", "--name", "range1", "-p", "127.0.0.1:22000-22249:21000-21249/udp", ALPINE, "sleep", "999")
+        self.addCleanup(self.run_docker, "rm", "-f", "range0", "range1")
+        self.in_network_of("range0", "import select, socket\nall = []\nfor p in range(21000, 21250): s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(('', p)); all.append(s)\nwhile True:\n    for s in select.select(all, [], [])[0]: d, a = s.recvfrom(65535); s.sendto(b'%d ' % s.getsockname()[1] + d * 2, a)\n")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(5)
+            for option in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+                s.setsockopt(socket.SOL_SOCKET, option, 1 << 20)
+            for p in range(21000, 21250):
+                s.sendto(b"x", ("127.0.0.1", p + 1000))
+                s.sendto(b"x", ("127.0.0.1", p))
+                self.assertEqual(s.recvfrom(100), (b"%d xx" % p, ("127.0.0.1", p)))
+            for size in (4000, 9000, 30000):
+                s.sendto(b"y" * size, ("127.0.0.1", 21000))
+                self.assertEqual(len(s.recv(65535)), 2 * size + 6)
+        # More clients than a process of the guest can have sockets. The last ones are served as well.
+        for _ in range(1100):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.settimeout(5)
+                s.sendto(b"z", ("127.0.0.1", 21001))
+                self.assertEqual(s.recv(100), b"21001 zz")
+        self.assertEqual(self.ask(18160), b"this is web\n")
+        t = time.time()
+        self.assertEqual(self.guest("echo hi"), "hi\n")
+        self.assertLess(time.time() - t, 1)
+
+    def test_very_many_clients_of_a_port(self):
+        """Whoever finds no place waits for one, and does not keep others from theirs."""
+        self.container("--name", "keeps", "-p", "127.0.0.1:18170:80")
+        self.server("web", "-p", "127.0.0.1:18171:80")
+        self.in_network_of("keeps", "import socket\ns = socket.create_server(('', 80), backlog=4096); all = []\nwhile True: c, _ = s.accept(); c.sendall(b'hi'); all.append(c)\n")
+        each = 32 if APPLE else 192
+        held = []
+        for _ in range(each + 100):
+            s = socket.create_connection(("127.0.0.1", 18170), 5)
+            held.append(s)
+        self.addCleanup(lambda: [s.close() for s in held])
+        for s in held[:each]:
+            s.settimeout(5)
+            self.assertEqual(s.recv(10), b"hi")
+        self.assertEqual(select.select(held[each:], [], [], .3)[0], [])
+        self.assertEqual(self.ask(18171), b"this is web\n")
+        self.assertEqual(self.guest("echo hi"), "hi\n")
+        self.docker("rm", "-f", "keeps")
+        for s in held[each:]:
+            s.settimeout(5)
+            with contextlib.suppress(ConnectionResetError):
+                self.assertEqual(s.recv(10), b"")
+
     def test_only_the_mac_opens_ports(self):
-        """The line on which ports are opened belongs to the Mac, not to whoever has Docker's socket in the workspace."""
+        """The line on which ports are opened belongs to the Mac, and not to a program in the workspace."""
         said = self.guest("""python3 -c '
 import socket
-s = socket.socket(socket.AF_UNIX); s.connect("/run/docker.sock"); s.sendall(b"POST /boxcrane/ports HTTP/1.1\\r\\nContent-Length: 0\\r\\n\\r\\n"); print(s.recv(100).decode().split("\\r\\n")[0])'""")
-        self.assertIn(" 403 ", said)
+for cid in (1, 3, 0xffffffff):
+    s = socket.socket(socket.AF_VSOCK); s.settimeout(1)
+    try: s.connect((cid, 1028)); print(s.recv(100))
+    except OSError: pass
+'""")
+        self.assertEqual(said.replace("b''\n", ""), "")
         self.server("still", "-p", "127.0.0.1:18120:80")
         self.assertEqual(self.ask(18120), b"this is still\n")
 
@@ -1755,16 +1889,15 @@ s = socket.socket(socket.AF_UNIX); s.connect("/run/docker.sock"); s.sendall(b"PO
         self.network("lasting", "--subnet", "10.96.0.0/24")
         self.volume("treasure")
         self.docker("run", "--rm", "-v", "treasure:/t", ALPINE, "sh", "-c", "echo gold > /t/chest")
-        self.container("--name", "comes", "--network", "lasting", "--network-alias", "back", "--ip", "10.96.0.40", "-v", "treasure:/t", "-v", "/own", "-p", "127.0.0.1:18130:80", command=("sh", "-c", "date +%N >> /own/runs; exec nc -lk -p 80 -e cat /t/chest /own/runs"))
-        first = self.ask(18130)
+        self.container("--name", "comes", "--network", "lasting", "--network-alias", "back", "--ip", "10.96.0.40", "-v", "treasure:/t", "-v", "/own", "-p", "127.0.0.1:18130:80", command=("sh", "-c", "echo run >> /own/runs; exec nc -lk -p 80 -e cat /t/chest /own/runs"))
+        first = self.ask(18130, whole=True)
         self.machine("stop")
         self.assertIsNone(self.ask(18130))
         self.start()
         self.assertIn("lasting", self.docker("network", "ls", "--format", "{{.Name}}").split())
         self.docker("start", "comes")
         time.sleep(.2)
-        again = self.ask(18130)
-        self.assertTrue(first.startswith(b"gold\n") and again.startswith(first) and len(again) > len(first), (first, again))
+        self.assertEqual((first, self.ask(18130, whole=True)), (b"gold\nrun\n", b"gold\nrun\nrun\n"))
         self.assertEqual(self.address("comes", "lasting"), "10.96.0.40")
         self.assertEqual(self.docker("run", "--rm", "--network", "lasting", ALPINE, "sh", "-c", "nc -w 2 back 80").splitlines()[0], "gold")
 

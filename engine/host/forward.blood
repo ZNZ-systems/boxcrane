@@ -38,7 +38,36 @@ const DESCRIPTORS: u64 = 4096
 /// those. `left` has a byte for each command whose client has left while it still holds its
 /// place, and `asked` has one once the workspace shall stop. All forwards and commands share them.
 @derive(Copy)
-priv struct Shared { free: i32, back: i32, calls: i32, done: i32, news: i32, idle_r: i32, idle_w: i32, cap_r: i32, cap_w: i32, left: i32, leaving: i32, asked: i32, ask: i32, slots: Slots }
+priv struct Shared { free: i32, back: i32, calls: i32, done: i32, news: i32, idle_r: i32, idle_w: i32, cap_r: i32, cap_w: i32, left: i32, leaving: i32, asked: i32, ask: i32, slots: Slots, claims: Claims }
+
+/// The ports of 127.0.0.1 that containers have, one bit each, as one message in a pipe: whoever takes it out has it alone
+/// until it is back. macOS lets a server for 127.0.0.1 take the place of one for all addresses, without a word to either.
+@derive(Copy)
+pub struct Claims { table: i32, back: i32 }
+
+priv fn open_claims() -> Claims needs { Mac } {
+    let ends: [i32; 2] = [-1, -1]
+    if Mac.pipe(mut ends) != 0 { return Claims { table: -1, back: -1 } }
+    let c = Claims { table: ends[0], back: ends[1] }
+    c.put([0; 1024])
+    c
+}
+
+pub fn Claims.take(c: Claims) -> [u64; 1024] needs { Mac } {
+    let all: [u64; 1024] = [0; 1024]
+    let _ = Mac.read_words(c.table, mut all, 8192)
+    all
+}
+
+pub fn Claims.put(c: Claims, all: [u64; 1024]) needs { Mac } { let _ = Mac.write_words(c.back, all, 8192) }
+
+priv fn set_claim(c: Claims, port: u16, on: bool) needs { Mac } {
+    let all = c.take()
+    let bit = 1u64 << (port & 63).to_u64()
+    let at = (port >> 6).to_u64()
+    if on { all[at] |= bit } else { all[at] &= ~bit }
+    c.put(all)
+}
 
 /// The folder of a machine is private to its user. Its path can be too long for a
 /// socket address, so both sides go there and use the bare name.
@@ -73,7 +102,7 @@ pub fn serve_forwards(vm: Vm, dir: str, slots: Slots, containers: bool = false) 
     for _ in 0..LINES { let _ = Mac.write(lines[1], [0], 1) }
     for _ in 0..CALLS { let _ = Mac.write(calls[1], [0], 1) }
     for _ in 0..POOL_LIMIT { let _ = Mac.write(cap[1], [0], 1) }
-    let shared = Shared { free: lines[0], back: lines[1], calls: calls[0], done: calls[1], news: news[1], idle_r: idle[0], idle_w: idle[1], cap_r: cap[0], cap_w: cap[1], left: leaving[0], leaving: leaving[1], asked: asked[0], ask: asked[1], slots }
+    let shared = Shared { free: lines[0], back: lines[1], calls: calls[0], done: calls[1], news: news[1], idle_r: idle[0], idle_w: idle[1], cap_r: cap[0], cap_w: cap[1], left: leaving[0], leaving: leaving[1], asked: asked[0], ask: asked[1], slots, claims: open_claims() }
     if containers { serve_containers(vm, shared) }
     let addr = door(dir)
     let _ = Mac.unlink(c"forward.sock")
@@ -265,8 +294,12 @@ priv fn forward(vm: Vm, caller: i32, ports: [u8; 4], qos: Obj, shared: Shared) n
     let _ = Mac.option(listener, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, [1], 4)
     let slots: [i32; 2] = [-1, -1]
     let stop: [i32; 2] = [-1, -1]
-    let ok = listener >= 0 && Mac.bind(listener, addr, 16) == 0 && Mac.listen(listener, 128) == 0 && set_nonblock(listener)
+    // While this has the table, no container can get the port.
+    let taken = shared.claims.take()
+    let on_mac = ports[0].to_u64() | ports[1].to_u64() << 8
+    let ok = taken[on_mac >> 6] >> (on_mac & 63) & 1 == 0 && listener >= 0 && Mac.bind(listener, addr, 16) == 0 && Mac.listen(listener, 128) == 0 && set_nonblock(listener)
         && Mac.pipe(mut slots) == 0 && Mac.pipe(mut stop) == 0
+    shared.claims.put(taken)
     let slots_r = slots[0]
     let slots_w = slots[1]
     let ended = stop[0]
