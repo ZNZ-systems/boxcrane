@@ -235,6 +235,8 @@ class Containers(unittest.TestCase):
         # What a run before this has left in a HOME that is kept.
         for c in cls.docker("ps", "-aq").split():
             cls.docker("rm", "-f", c)
+        cls.docker("network", "prune", "-f")
+        cls.docker("volume", "prune", "-af")
         for image in (ALPINE, UBUNTU):
             if not cls.docker("images", "-q", image).strip():
                 cls.docker("pull", "-q", image)
@@ -1549,15 +1551,22 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
     # ---- Ports of the Mac
 
     def ask(self, port, host="127.0.0.1", data=b"", udp=False):
-        """What a server says. None if nobody listens."""
-        with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as s:
-            s.settimeout(5)
-            try:
-                s.connect((host, port))
-                s.sendall(data)
-                return s.recv(65536)
-            except ConnectionRefusedError:
-                return None
+        """What a server says. None if nobody listens on the Mac. A container runs for a moment before its server listens."""
+        end = time.time() + 3
+        while True:
+            with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as s:
+                s.settimeout(5)
+                try:
+                    s.connect((host, port))
+                    s.sendall(data)
+                    said = s.recv(65536)
+                except ConnectionRefusedError:
+                    return None
+                except ConnectionResetError:
+                    said = b""
+            if said or time.time() > end:
+                return said
+            time.sleep(.02)
 
     def vm_files(self):
         """Open sockets and pipes of the process that owns the VM, and the ports on which it listens."""

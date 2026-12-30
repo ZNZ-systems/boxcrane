@@ -14,6 +14,7 @@ const MAC_LIMIT: u64 = 5_000_000_000
 /// How long the end of a container waits until its ports are shut, in milliseconds.
 const SHUT_LIMIT: u64 = 50
 const MOST_PORTS: u64 = 256
+const TOO_MANY_PORTS: str = "a container cannot publish more than 256 ports"
 
 /// A port that a request wants: any of the Mac's from `first` to `last`, 0 for any at all. No address stands for all.
 @derive(std.Json, Eq)
@@ -61,13 +62,15 @@ pub struct PortWish { ports: Vec<Publish> = [], exposed: Vec<str> = [] }
 
 pub fn ports_wanted(body: std.json.Value, host: std.json.Value, image: std.json.Value) -> Result<PortWish, str> {
     let w = PortWish {}
+    // Some images name ten thousand ports, and a client can send more.
+    let known = Set.new<str>()
     for k in 0..2 {
         let from: view std.json.Value = if k == 0 { image } else { body }
         let .Some(v) = from.get_view("ExposedPorts") else { continue }
         let std.json.Value.Object { keys, .. } = v else { continue }
         for i in 0..keys.len() {
             let key = keys.get(i).clone()
-            if port_from(key) is .Some((port, udp)) { let name = "$port/${if udp { "udp" } else { "tcp" }}"; if !w.exposed.contains(name) { w.exposed.push(name) } }
+            if port_from(key) is .Some((port, udp)) { let name = "$port/${if udp { "udp" } else { "tcp" }}"; if known.insert(name.clone()) { w.exposed.push(name) } }
             else if key.ends_with("/sctp") { return .Err(not_known("SCTP")) } else { return .Err("invalid port specification: \"$key\"") }
         }
     }
@@ -76,7 +79,7 @@ pub fn ports_wanted(body: std.json.Value, host: std.json.Value, image: std.json.
             let key = keys.get(i).clone()
             let .Some((guest, udp)) = port_from(key) else { return .Err(if key.ends_with("/sctp") { not_known("SCTP") } else { "invalid port specification: \"$key\"" }) }
             let name = "$guest/${if udp { "udp" } else { "tcp" }}"
-            if !w.exposed.contains(name) { w.exposed.push(name) }
+            if known.insert(name.clone()) { w.exposed.push(name) }
             let all: view std.json.Value = values.get(i)
             if all.is_null() { continue }
             if !all.is_array() { return .Err("invalid port binding for $key") }
@@ -86,13 +89,13 @@ pub fn ports_wanted(body: std.json.Value, host: std.json.Value, image: std.json.
                 if !address.is_empty() && !is_address(address) { return .Err("invalid IP address: $address") }
                 let .Some((first, last)) = ports_between(port) else { return .Err("invalid port specification: \"$port\"") }
                 w.ports.push(Publish { guest, udp, address, first, last })
+                if w.ports.len() > MOST_PORTS { return .Err(TOO_MANY_PORTS) }
             }
         }
     } }
     if flag(host, "PublishAllPorts") {
-        for name in w.exposed { if port_from(name) is .Some((guest, udp)) { if !w.ports.any({ p => p.guest == guest && p.udp == udp }) { w.ports.push(Publish { guest, udp }) } } }
+        for name in w.exposed { if port_from(name) is .Some((guest, udp)) { if !w.ports.any({ p => p.guest == guest && p.udp == udp }) { w.ports.push(Publish { guest, udp }) }; if w.ports.len() > MOST_PORTS { return .Err(TOO_MANY_PORTS) } } }
     }
-    if w.ports.len() > MOST_PORTS { return .Err("a container cannot publish more than $MOST_PORTS ports") }
     .Ok(w)
 }
 
@@ -359,7 +362,8 @@ priv fn describe_ports(e: Engine, c: u64, mut w: std.json.Writer) {
     let b: view Container = e.boxes[c]
     if b.state != State.Running { return }
     for name in e.tasks[b.task].setup.exposed {
-        let all = [o.clone() for o in b.extra.opened if "${o.guest}/${if o.udp { "udp" } else { "tcp" }}" == name]
+        let .Some((guest, udp)) = port_from(name) else { continue }
+        let all = [o.clone() for o in b.extra.opened if o.guest == guest && o.udp == udp]
         if all.is_empty() { w.field_null(name); continue }
         w.field_array(name) { mut w =>
             for o in all { for ip in addresses_shown(o) { w.object() { mut w => w.field_str("HostIp", ip); w.field_str("HostPort", "${o.port}") } } }

@@ -53,6 +53,16 @@ WHOLE = [
     request("POST", "/containers/create", b'1a;x=y\r\n{"Image":"a","Cmd":["b","c"\r\n2\r\n]}\r\n0\r\n\r\n', "Transfer-Encoding: chunked"),
     request("POST", "/build?t=x", b"no tar at all"), request("GET", "/events"), request("GET", "/networks"), request("PUT", "/containers/there/archive?path=/", b"\0" * 600),
 ]
+# Networks, volumes and ports. No fixed port of the Mac: a damaged one would be another one, which somebody may need.
+NET = {"Image": ALPINE, "Cmd": ["true"], "Volumes": {"/v": {}}, "ExposedPorts": {"80/tcp": {}}, "NetworkingConfig": {"EndpointsConfig": {"net": {"Aliases": ["a", "b"], "IPAMConfig": {"IPv4Address": "10.88.0.9"}, "MacAddress": "02:00:00:00:00:09"}}},
+       "HostConfig": {"NetworkMode": "net", "Binds": ["vol:/d:ro"], "PortBindings": {"80/tcp": [{"HostIp": "127.0.0.1", "HostPort": ""}]}, "Dns": ["1.1.1.1"], "DnsSearch": ["a.b"], "Mounts": [{"Type": "volume", "Source": "vol2", "Target": "/e", "VolumeOptions": {"NoCopy": True, "Labels": {"a": "b"}}}]}}
+WHOLE += [
+    request("POST", "/networks/create", {"Name": "n1", "Driver": "bridge", "Internal": True, "Labels": {"a": "b"}, "Options": {"com.docker.network.bridge.name": "br-x"}, "IPAM": {"Driver": "default", "Config": [{"Subnet": "10.99.0.0/24", "Gateway": "10.99.0.1", "IPRange": "10.99.0.0/25"}]}}),
+    request("POST", "/networks/create", {"Name": "n2"}), request("GET", '/networks?filters={"name":{"n":true},"label":{"a=b":true}}'), request("GET", "/networks/net"), request("DELETE", "/networks/n1"), request("DELETE", "/networks/n2"),
+    request("POST", "/networks/net/connect", {"Container": "there", "EndpointConfig": {"Aliases": ["x"], "IPAMConfig": {"IPv4Address": "10.88.0.7"}}}), request("POST", "/networks/net/disconnect", {"Container": "there", "Force": True}), request("POST", "/networks/prune?filters={}"),
+    request("POST", "/volumes/create", {"Name": "v1", "Labels": {"a": "b"}}), request("POST", "/volumes/create", {}), request("GET", '/volumes?filters={"dangling":{"true":true}}'), request("GET", "/volumes/vol"), request("DELETE", "/volumes/v1?force=1"), request("POST", "/volumes/prune"),
+    request("POST", "/containers/create?name=net1", NET), request("POST", "/containers/net1/start"), request("DELETE", "/containers/net1?force=1&v=1"), request("POST", "/containers/create", {**NET, "HostConfig": {"NetworkMode": "container:there"}}), request("POST", "/boxcrane/ports"),
+]
 PIECES = [b"\0", b"%00", b"\r\n", b"\r\n\r\n", b"\n", b"../", b"/../../../etc/passwd", b"..%2f..%2f", b"%", b"%zz", b"?", b"&", b"=", b" ", b"HTTP/1.1", b"HTTP/9.9", b"Content-Length: 99999999999999999999\r\n",
           b"Content-Length: -1\r\n", b"Content-Length: 4194305\r\n", b"Content-Length: 1\r\nContent-Length: 2\r\n", b"Transfer-Encoding: chunked\r\n", b"ffffffffffffffff\r\n", b"0\r\n\r\n", b"-1", b"9223372036854775808",
           b"1e400", b'"', b"{", b"}", b"[" * 200, b"null", b"\\u0000", b"\\ud800", b"\xff\xfe\x80", "ß€😀".encode(), b"A" * 5000, b'"HostConfig":', b'"Binds":["/:/x"]', b"Connection: close\r\n", b"Expect: 100-continue\r\n"]
@@ -79,6 +89,12 @@ KNOWN = {
     "deep JSON in the right place": request("POST", "/containers/create", b'{"Image":"' + ALPINE.encode() + b'","Labels":' + b'{"a":' * 100_000 + b"1" + b"}" * 100_000 + b"}"),
     "very many variables": request("POST", "/containers/create", {**BODY, "Env": [f"V{k}=" for k in range(250_000)]}),
     "very many folders": request("POST", "/containers/create", {**BODY, "HostConfig": {"Binds": [f"/a{k}:b" for k in range(150_000)]}}),
+    "very many ports": request("POST", "/containers/create", {**NET, "HostConfig": {"PortBindings": {f"{k}/tcp": [{}] for k in range(1, 60_000)}}}),
+    "very many volumes": request("POST", "/containers/create", {**NET, "Volumes": {f"/v{k}": {} for k in range(100_000)}}),
+    "very many networks": request("POST", "/containers/create", {**NET, "NetworkingConfig": {"EndpointsConfig": {f"n{k}": {} for k in range(100_000)}}}),
+    "very many names": request("POST", "/networks/net/connect", {"Container": "there", "EndpointConfig": {"Aliases": [f"a{k}" for k in range(200_000)]}}),
+    "a way out in a volume": request("POST", "/volumes/create", {"Name": "../../x"}),
+    "a way out in the name of a bridge": request("POST", "/networks/create", {"Name": "b", "Options": {"com.docker.network.bridge.name": "../../x"}}),
     "a 0 in a folder": request("POST", "/containers/create", {**BODY, "HostConfig": {"Binds": ["/tmp\0/x:/y"]}}),
     "no HTTP": b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03" * 20 + b"\r\n\r\n",
     "HTTP/2": b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
@@ -216,6 +232,9 @@ time.sleep(1); print("fine")
         print(f"seed {SEED}, {SECONDS:.0f} s", flush=True)
         Containers.setUpClass()
         try:
+            for what in ("network", "volume"):
+                Containers.docker(what, "prune", "-f", *(["-a"] if what == "volume" else []))
+            Containers.docker("network", "create", "--subnet", "10.88.0.0/24", "net")
             Containers.docker("run", "-d", "--name", "there", "--memory", "64m", ALPINE, "sleep", "9999")
             Containers.docker("run", "--rm", ALPINE, "true")
             time.sleep(1.5)
@@ -225,7 +244,10 @@ time.sleep(1); print("fine")
             rss = memory()
             for name, data in KNOWN.items():
                 t = time.time()
-                out = self.ask(data)
+                try:
+                    out = self.ask(data)
+                except socket.timeout:
+                    out = b"nothing for a long time"
                 if time.time() - t > 2 or out and not (out.startswith(b"HTTP/1.1 4") or out.startswith(b"HTTP/1.1 5") or b'"error"' in out):
                     self.wrong.append((name, time.time() - t, out[:200]))
             self.stop = time.time() + SECONDS
@@ -244,7 +266,11 @@ time.sleep(1); print("fine")
                 left = Containers.docker("ps", "-aq", "--no-trunc", "--filter", "status=created", "--filter", "status=exited").split()
                 ids += len(left)
                 for k in range(0, len(left), 50):
-                    Containers.run_docker("rm", "-f", *left[k:k + 50])
+                    Containers.run_docker("rm", "-fv", *left[k:k + 50])
+                Containers.run_docker("rm", "-fv", "net1")
+                Containers.run_docker("network", "disconnect", "net", "there")
+                for what in ("network", "volume"):
+                    Containers.docker(what, "prune", "-f", *(["-a"] if what == "volume" else []))
                 sizes.append(memory()["docker"])
             for t in others:
                 t.join()
