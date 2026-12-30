@@ -74,6 +74,8 @@ KNOWN = {
     "an option of curl in an image": request("POST", "/images/create?fromImage=-K/etc/passwd&tag=1"),
     "deep JSON": request("POST", "/containers/create", b"[" * 1_000_000),
     "deep JSON in the right place": request("POST", "/containers/create", b'{"Image":"' + ALPINE.encode() + b'","Labels":' + b'{"a":' * 100_000 + b"1" + b"}" * 100_000 + b"}"),
+    "very many variables": request("POST", "/containers/create", {**BODY, "Env": [f"V{k}=" for k in range(250_000)]}),
+    "very many folders": request("POST", "/containers/create", {**BODY, "HostConfig": {"Binds": [f"/a{k}:b" for k in range(150_000)]}}),
     "a 0 in a folder": request("POST", "/containers/create", {**BODY, "HostConfig": {"Binds": ["/tmp\0/x:/y"]}}),
     "no HTTP": b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03" * 20 + b"\r\n\r\n",
     "HTTP/2": b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",

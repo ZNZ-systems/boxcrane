@@ -65,7 +65,7 @@ pub fn find_image(all: Vec<Image>, wanted: str) -> Option<u64> {
     let full = if name_of(wanted) is .Some(n) { n.full() } else { "" }
     for i in 0..all.len() { if all[i].names.contains(full) { return .Some(i) } }
     if name_of(wanted) is .Some(n) { if !n.digest.is_empty() { for i in 0..all.len() { if all[i].digest == n.digest { return .Some(i) } } } }
-    if hex.len() >= 4 && std.enc.is_lower_hex(hex) { for i in 0..all.len() { if all[i].id[7..all[i].id.len()].starts_with(hex) { return .Some(i) } } }
+    if hex.len() >= 4 && std.enc.is_lower_hex(hex) { for i in 0..all.len() { if all[i].id.starts_with("sha256:$hex") { return .Some(i) } } }
     .None
 }
 
@@ -101,10 +101,17 @@ priv struct Registry { base: str, path: str, token: str = "", work: str }
 
 priv struct Reply { code: u64, head: str, body: str }
 
-/// One request. What curl shall send is in a file, because everybody in the workspace can read arguments.
-priv fn fetch(r: Registry, url: str, accept: str, into: str = "") -> Reply needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+/// All that is not a layer has to fit into memory, also into that of the engine. Docker takes no larger ones, either.
+const LARGEST: u64 = 4_194_304
+/// As many as Docker allows.
+const MOST_LAYERS: u64 = 127
+
+/// One request. What curl shall send is in a file, because everybody in the workspace can read arguments. `any`: the
+/// answer may have any size.
+priv fn fetch(r: Registry, url: str, accept: str, into: str = "", any: bool = false) -> Reply needs { std.sys.Fs, std.sys.Process } fails { Refused } {
     let body = if into.is_empty() { "${r.work}/body" } else { into.clone() }
     let lines = "url = \"$url\"\noutput = \"$body\"\ndump-header = \"${r.work}/head\"\nheader = \"Accept: $accept\"\n"
+    if !any { lines.push("max-filesize = $LARGEST\n") }
     if !r.token.is_empty() { lines.push("header = \"Authorization: Bearer ${r.token}\"\n") }
     std.sys.write_text("${r.work}/request", lines) catch { std.sys.IoError { .. } => fail Refused { why: "cannot write to $STORE" } }
     let cmd = std.sys.command("/usr/bin/curl")
@@ -200,6 +207,7 @@ pub fn pull(name: Name, work: str, tell: (str, str) -> ()) -> Image needs { Kern
     let config = std.sys.Fs.read_text(file) ?? ""
     let image = Image { id, names: [name.full()], digest, config }
     let .Some(layers) = m.get_view("layers") else { fail Refused { why: "this image has no layers" } }
+    if layers.len() > MOST_LAYERS { fail Refused { why: "max depth exceeded: this image has ${layers.len()} layers" } }
     for i in 0..layers.len() {
         let .Some(l) = layers.at_view(i) else { continue }
         let sum = txt(l, "digest")
@@ -211,7 +219,7 @@ pub fn pull(name: Name, work: str, tell: (str, str) -> ()) -> Image needs { Kern
         if std.sys.Fs.exists("$LAYERS/$folder") ?? false { tell("Already exists", short); continue }
         tell("Downloading", short)
         let blob = "$work/$folder"
-        let got = fetch(r, "${r.base}/v2/${r.path}/blobs/$sum", "*/*", blob)?
+        let got = fetch(r, "${r.base}/v2/${r.path}/blobs/$sum", "*/*", blob, true)?
         if got.code != 200 { fail Refused { why: "the registry says ${got.code} for layer $short" } }
         if checksum(blob) != sum { fail Refused { why: "layer $short has another checksum than it should" } }
         tell("Extracting", short)

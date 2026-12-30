@@ -43,9 +43,9 @@ priv fn hex_value(b: u8) -> u64 {
 
 priv fn is_version(s: str) -> bool { s.len() >= 4 && s.byte(0) == 'v' && s.byte(1) >= '0' && s.byte(1) <= '9' && s.contains(".") }
 
-/// Where the empty line is that ends the head, or how far there is none.
-priv fn head_end(b: [u8]) -> Option<u64> {
-    let i: u64 = 0
+/// Where the empty line is that ends the head, or how far there is none. `from`: before that it was looked for already.
+priv fn head_end(b: [u8], from: u64) -> Option<u64> {
+    let i = from
     while i + 3 < b.len() {
         if b[i] == '\r' && b[i + 1] == '\n' && b[i + 2] == '\r' && b[i + 3] == '\n' { return .Some(i) }
         i += 1
@@ -53,63 +53,88 @@ priv fn head_end(b: [u8]) -> Option<u64> {
     .None
 }
 
+/// What is known already of a request whose end has not arrived. Without that a client who sends byte by byte would
+/// have all of it read again each time.
+pub struct Part {
+    looked: u64 = 0
+    /// The rest only counts once the head is there.
+    request: Option<Request> = .None
+    length: u64 = 0
+    chunked: bool = false
+    /// Where the body goes on: at its beginning, or with the next chunk.
+    at: u64 = 0
+}
+
 /// The first request in what has arrived.
-pub fn parse_request(b: [u8]) -> Parsed {
-    let .Some(end) = head_end(b) else { return if b.len() > HEAD_LIMIT { .Bad("the head of the request is too long") } else { .More(b.len() + 1) } }
+pub fn parse_request(b: [u8]) -> Parsed { let p = Part {}; parse_more(b, mut p) }
+
+/// The same, if `p` knows what an earlier call has found in the beginning of `b`.
+pub fn parse_more(b: [u8], mut p: Part) -> Parsed {
+    if p.request is .None {
+        let .Some(end) = head_end(b, p.looked) else {
+            p.looked = std.num.max(b.len(), 3) - 3
+            return if b.len() > HEAD_LIMIT { .Bad("the head of the request is too long") } else { .More(b.len() + 1) }
+        }
+        if read_head(b, end, mut p) is .Some(why) { return .Bad(why) }
+    }
+    let .Some(r) = p.request.take() else { return .Bad("this is no HTTP request") }
+    if !p.chunked {
+        if b.len() < p.at + p.length { p.request = .Some(r); return .More(p.at + p.length) }
+        for i in p.at..p.at + p.length { r.body.push(b[i]) }
+        return .Whole { request: r, used: p.at + p.length }
+    }
+    loop {
+        // A length in hex, a line end, so many bytes, a line end. 0 is the last.
+        let start = p.at
+        let from = start
+        let n: u64 = 0
+        while from < b.len() && hex_value(b[from]) < 16 && from < start + 8 { n = n * 16 + hex_value(b[from]); from += 1 }
+        if from == start && from < b.len() { return .Bad("a chunk without a length") }
+        while from < b.len() && b[from] != '\n' && from < start + 256 { from += 1 }
+        if from >= b.len() { p.request = .Some(r); return .More(b.len() + 1) }
+        if b[from] != '\n' { return .Bad("a chunk whose length has no end") }
+        if r.body.len() + n > BODY_LIMIT { return .Bad("the body of the request is too long") }
+        from += 1
+        if b.len() < from + n + 2 { p.request = .Some(r); return .More(from + n + 2) }
+        if b[from + n] != '\r' || b[from + n + 1] != '\n' { return .Bad("a chunk that is longer than it says") }
+        for i in from..from + n { r.body.push(b[i]) }
+        p.at = from + n + 2
+        if n == 0 { return .Whole { request: r, used: p.at } }
+    }
+}
+
+/// Reads the lines before `end`. What is wrong with them, if anything is.
+priv fn read_head(b: [u8], end: u64, mut p: Part) -> Option<str> {
     let lines = std.text.from_utf8_lossy(b[0..end]).split("\r\n")
     let first = lines[0].split(" ")
-    if first.len() != 3 || !first[2].starts_with("HTTP/1.") || !first[1].starts_with("/") { return .Bad("this is no HTTP request") }
+    if first.len() != 3 || !first[2].starts_with("HTTP/1.") || !first[1].starts_with("/") { return .Some("this is no HTTP request") }
     let r = Request { method: first[0].clone(), last: first[2] == "HTTP/1.0" }
-    let length: u64 = 0
-    let chunked = false
+    let known = false
     for i in 1..lines.len() {
         let at = lines[i].find(":") catch { NotFound => continue }
         let name = std.text.lower(lines[i][0..at])
         let value = "${lines[i][at + 1..lines[i].len()]}".trim()
-        if name == "content-length" { if !is_number(value) || length > 0 { return .Bad("the length of the request is no number") }; length = std.num.parse_u64(value) ?? std.u64.MAX }
-        else if name == "transfer-encoding" { chunked = std.text.lower(value).contains("chunked") }
+        if name == "content-length" {
+            if !is_number(value) || known { return .Some("the length of the request is no number") }
+            p.length = std.num.parse_u64(value) ?? std.u64.MAX
+            known = true
+        } else if name == "transfer-encoding" { p.chunked = std.text.lower(value).contains("chunked") }
         else if name == "connection" { let v = std.text.lower(value); if v.contains("close") { r.last = true }; if v.contains("upgrade") { r.upgrade = true } }
     }
+    if !p.chunked && p.length > BODY_LIMIT { return .Some("the body of the request is too long") }
     let target = first[1].clone()
     let query = ""
     if (try target.find("?")) is .Ok(at) { query = "${target[at + 1..target.len()]}"; target = "${target[0..at]}" }
-    for p in target.split("/") { if !p.is_empty() { r.path.push(decoded(p, false)) } }
+    for part in target.split("/") { if !part.is_empty() { r.path.push(decoded(part, false)) } }
     if !r.path.is_empty() && is_version(r.path[0]) { let _ = r.path.remove(0) ?? "" }
     for pair in query.split("&") {
         if pair.is_empty() { continue }
         let at = pair.find("=") catch { NotFound => pair.len() }
         r.query.push((decoded("${pair[0..at]}", true), if at < pair.len() { decoded("${pair[at + 1..pair.len()]}", true) } else { "" }))
     }
-    let from = end + 4
-    if !chunked {
-        if length > BODY_LIMIT { return .Bad("the body of the request is too long") }
-        if b.len() < from + length { return .More(from + length) }
-        for i in from..from + length { r.body.push(b[i]) }
-        return .Whole { request: r, used: from + length }
-    }
-    // Where each chunk begins and ends. They are only put together once all are there.
-    let chunks: Vec<(u64, u64)> = []
-    let whole: u64 = 0
-    loop {
-        // A length in hex, a line end, so many bytes, a line end. 0 is the last.
-        let start = from
-        let n: u64 = 0
-        while from < b.len() && hex_value(b[from]) < 16 && from < start + 8 { n = n * 16 + hex_value(b[from]); from += 1 }
-        if from == start && from < b.len() { return .Bad("a chunk without a length") }
-        while from < b.len() && b[from] != '\n' && from < start + 256 { from += 1 }
-        if from >= b.len() { return .More(b.len() + 1) }
-        if b[from] != '\n' { return .Bad("a chunk whose length has no end") }
-        whole += n
-        if whole > BODY_LIMIT { return .Bad("the body of the request is too long") }
-        from += 1
-        if b.len() < from + n + 2 { return .More(from + n + 2) }
-        if b[from + n] != '\r' || b[from + n + 1] != '\n' { return .Bad("a chunk that is longer than it says") }
-        chunks.push((from, from + n))
-        from += n + 2
-        if n == 0 { break }
-    }
-    for (x, y) in chunks { for i in x..y { r.body.push(b[i]) } }
-    .Whole { request: r, used: from }
+    p.request = .Some(r)
+    p.at = end + 4
+    .None
 }
 
 priv fn is_number(s: str) -> bool { !s.is_empty() && std.bytes.of_str(s).all({ c => c >= '0' && c <= '9' }) }

@@ -113,14 +113,19 @@ export DOCKER_HOST="unix://$HOME/Library/Application Support/boxcrane/machines/d
 docker run --rm alpine echo hello   # on the Mac
 ```
 
-- **One process, no daemon on the Mac.** `docker.sock` is there as long as the workspace runs. The VM socket device answers it, so nothing lies between the `docker` command and the engine.
+- **No daemon on the Mac.** `docker.sock` is there as long as the workspace runs. The VM socket device answers it, so nothing lies between the `docker` command and the engine. In a VM of Apple's framework a relay does that, and at most 24 clients fit in at once.
+- **Containers do not depend on the engine.** If it crashes, `keeper.blood` starts the next one, which goes on with all containers that have run for more than 2 ms: their output, input, exit codes and logs. Commands of `docker exec` go on too, but nobody hears what they print from then on. What the engine writes about itself is in `/var/log/boxcrane-docker.log` in the workspace.
+- **Rights are those of Docker:** 14 capabilities, no devices of the workspace, and a filter for system calls. Programs with the setuid bit, such as `sudo`, work. `--security-opt no-new-privileges` prevents that.
 - **Works:** `run`, `create`, `start`, `stop`, `restart`, `kill`, `rm`, `exec`, `attach`, `logs`, `ps`, `inspect`, `wait`, `rename`, `pull` of public images, `images`, `rmi`. Networks `bridge`, `none` and `host`, folders of the workspace with `-v`, limits for memory, CPUs and processes, `--init`, `--privileged`.
 - **Not yet:** `-p`, volumes, networks of your own, `--restart`, `build`, `compose`, `login`. The engine refuses what it does not know and says so.
 - **It has a store of its own** below `/var/lib/boxcrane/docker`. It does not see the images and containers of Docker's engine, and does not touch them.
-- **`sudo` does not work inside its containers**, because no program in there can get more rights than it began with. `--security-opt no-new-privileges=false` allows it.
 - A workspace does not remember the choice. `BOXCRANE_DOCKER=moby` is Docker's engine, as without the variable.
 
-`DOCKER=/path/to/docker python3 engine/containers_test.py` tests it from the Mac.
+Three programs test it from the Mac. All need `DOCKER=/path/to/docker` and Docker Hub:
+
+- `containers_test.py`: what a container is, what Docker's users expect, and what happens when a part of the engine ends.
+- `containers_fuzz.py [SECONDS] [SEED]`: clients that send nonsense, never finish, or are too many.
+- `containers_stress.py [CONTAINERS]`: ten thousand containers, and whether anything is left of them.
 
 ## Scope
 
