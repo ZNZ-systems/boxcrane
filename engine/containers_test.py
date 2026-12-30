@@ -2179,9 +2179,10 @@ listen(80, up)
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             list(pool.map(upload, range(200)))
         time.sleep(1)
-        # macOS loses some of these resets for a while, and then nobody has heard of an end yet.
+        # macOS loses some of these resets for a while, and then nobody has heard of an end yet. In a VM of Apple's these
+        # soon have most of its few places.
         ends = eval(self.ask(18196))
-        self.assertGreater(len(ends), 60)
+        self.assertGreater(len(ends), 25 if APPLE else 60)
         self.assertEqual([n for n in ends if n >= 0], [])
         for _ in range(20):
             got = 0
