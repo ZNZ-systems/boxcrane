@@ -439,6 +439,9 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
                 self.assertEqual(int(seen["CapInh"], 16) | int(seen["CapAmb"], 16), 0, line)
                 self.assertEqual(seen["Seccomp"], "2", line)
                 open_files = {k: v for k, v in seen.items() if re.fullmatch(r"fd\d+", k)}
+                # In the last moment before the program begins, the container's own /dev/null is there for what it does not
+                # have. It is caught so rarely that this test needs a very long PATH to see it each time.
+                open_files = {k: v for k, v in open_files.items() if v != "/dev/null"}
                 self.assertLessEqual(len(open_files), 9, line)
                 for v in open_files.values():
                     # No socket: through that, somebody could send descriptors to the engine.
