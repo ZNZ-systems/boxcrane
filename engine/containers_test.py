@@ -1964,6 +1964,109 @@ while True:
             time.sleep(.5)
         self.assertEqual(said, {b"a": "1500000 end", b"b": "reset", b"c": "reset"})
 
+    def test_a_server_that_ends_its_side_first(self):
+        """`nc -l > file` does, because nothing comes from its stdin. It still gets all of an upload, however slowly it reads."""
+        self.container("--name", "file", "-p", "127.0.0.1:18190:80", command=("sh", "-c", "nc -l -p 80 > /tmp/file; wc -c < /tmp/file; sleep 999"))
+        self.docker("exec", "file", "sh", "-c", "until netstat -ln | grep -q :80; do sleep .05; done")
+        self.container("--name", "half", "-p", "127.0.0.1:18191:80")
+        self.in_network_of("half", """
+import socket, threading, time
+s = socket.create_server(("", 80), backlog=64); said = {}
+def serve(c):
+    name = c.recv(1); n = 1
+    if name == b"b": time.sleep(1.5)
+    c.shutdown(socket.SHUT_WR)
+    if name == b"b": time.sleep(1.5)
+    try:
+        while d := c.recv(1 << 16): n += len(d); time.sleep(.002)
+        said[name] = f"{n} end"
+    except ConnectionResetError: said[name] = "reset"
+    c.close()
+while True:
+    c, _ = s.accept()
+    if c.recv(1, socket.MSG_PEEK) == b"?": c.recv(1); c.sendall(repr(said).encode()); c.close()
+    else: threading.Thread(target=serve, args=(c,)).start()
+""")
+
+        def upload(port, data, reset=False):
+            with socket.create_connection(("127.0.0.1", port), 5) as s:
+                s.settimeout(30)
+                s.sendall(data)
+                if reset:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
+                else:
+                    s.shutdown(socket.SHUT_WR)
+                    self.assertEqual(s.recv(1), b"")
+
+        upload(18190, bytes(60_000_000))
+        # The second client has finished before the server ends its side, and the third is cut off after that.
+        for name, size, reset in ((b"a", 20_000_000, False), (b"b", 1_500_000, False), (b"c", 20_000_000, True)):
+            upload(18191, name * size, reset)
+        for _ in range(100):
+            said, file = eval(self.ask(18191, data=b"?")), self.docker("logs", "file").strip()
+            if len(said) == 3 and file:
+                break
+            time.sleep(.5)
+        self.assertEqual((said, file), ({b"a": "20000000 end", b"b": "1500000 end", b"c": "reset"}, "60000000"))
+
+    def test_datagrams_that_wait_do_not_reach_the_next(self):
+        """The workspace is slow to take the Mac's call. Meanwhile the container is gone, and another one has its address."""
+        slow = self.guest("""python3 - <<'E'
+import ctypes, os, socket
+libc = ctypes.CDLL(None)
+for p in filter(str.isdigit, os.listdir("/proc")):
+    try: k, all = os.pidfd_open(int(p)), os.listdir(f"/proc/{p}/fd")
+    except OSError: continue
+    for fd in (libc.syscall(438, k, int(n), 0) for n in all):
+        if fd < 0: continue
+        try:
+            with socket.socket(fileno=fd) as s:
+                if s.family == socket.AF_VSOCK and s.getsockopt(1, 30) and s.getsockname()[1] == 1025: print(p)
+        except OSError: pass
+    os.close(k)
+E""").split()[-1]
+        self.network("next", "--subnet", "10.97.0.0/24")
+        self.container("--name", "first", "--network", "next", "--ip", "10.97.0.10", "-p", "127.0.0.1:18192:53/udp")
+        self.guest(f"(setsid sh -c 'kill -STOP {slow}; sleep 3; kill -CONT {slow}' >/dev/null 2>&1 </dev/null &); sleep .3")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            for k in range(20):
+                s.sendto(b"secret %d\n" % k, ("127.0.0.1", 18192))
+                time.sleep(.005)
+        # In a VM of Apple's this waits as well, because Docker's socket goes the same way.
+        self.docker("rm", "-f", "first")
+        self.container("--name", "second", "--network", "next", "--ip", "10.97.0.10", command=("nc", "-ul", "-p", "53"))
+        time.sleep(3.5)
+        self.assertEqual(self.docker("logs", "second"), "")
+
+    def test_the_port_for_the_mac_is_taken(self):
+        """Somebody with root has the port at which the Mac calls the engine. A start with a port fails soon, and says why."""
+        self.guest("cat > /srv/squat.py", data=b"""import socket, time
+while True:
+    s = socket.socket(40, 1)
+    try: s.bind((0xFFFFFFFF, 1028)); s.listen(); break
+    except OSError: s.close()
+print("mine", flush=True); time.sleep(999)
+""")
+        end = "pkill -f '^python3 /srv/squat[.]py' || true"
+        self.addCleanup(self.guest, end)
+        self.guest("(setsid python3 /srv/squat.py >/srv/squat.log 2>&1 </dev/null &); sleep .3")
+        for _ in range(8):
+            self.end("docker")
+            if self.guest("cat /srv/squat.log"):
+                break
+        else:
+            self.fail("the engine was always faster")
+        t = time.time()
+        p = self.run_docker("run", "-d", "--rm", "--name", "none", "-p", "127.0.0.1:18193:80", ALPINE, "sleep", "99", timeout=20)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn(b"port 1028", p.stderr)
+        self.assertLess(time.time() - t, 8)
+        self.docker("inspect", "none", code=1)
+        self.docker("run", "--rm", ALPINE, "true")
+        self.guest(end)
+        self.server("again", "-p", "127.0.0.1:18193:80")
+        self.assertEqual(self.ask(18193), b"this is again\n")
+
     def test_names_over_connections_hold_up_nobody(self):
         self.network("busy")
         self.container("--name", "asks", "--network", "busy")

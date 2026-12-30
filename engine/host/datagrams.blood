@@ -56,6 +56,8 @@ priv struct Mail {
     peer: i32 = -1
     from: std.bytes.Bytes = std.bytes.Bytes.new()
     to: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// So much at the start of `to` is the rest of a datagram that the stream has begun with.
+    begun: u64 = 0
     /// The guest is not called again before this.
     again: u64 = 0
     /// Another thread is calling it. It writes the descriptor, or -1, into this pipe.
@@ -98,13 +100,13 @@ priv fn pass_datagrams(vm: Vm, orders: i32, say: i32) needs { Mac, objc.BlockRun
         if m.peer >= 0 && (fds[1] & 0xFFFF_FFFF).to_u32().to_i32() == m.peer && fds[1] >> 48 & 0x19 != 0 { hear_guest(mut m, mut piece, now) }
         while m.peer >= 0 && !m.to.is_empty() {
             let sent = Mac.write_try(m.peer, m.to.view_of(), m.to.len()) catch { std.os.Errno { code } => { if code != std.os.EAGAIN && code != std.os.EINTR { hang_up_guest(mut m) }; break } }
-            m.to.consume(sent.to_u64())
+            m.begun = wire.take_datagrams(mut m.to, m.begun, sent.to_u64())
         }
         m.senders.retain { s => now - s.heard <= SILENT }
     }
 }
 
-priv fn hang_up_guest(mut m: Mail) needs { Mac } { if m.peer >= 0 { let _ = Mac.close(m.peer) }; m.peer = -1; m.to.clear(); m.from.clear() }
+priv fn hang_up_guest(mut m: Mail) needs { Mac } { if m.peer >= 0 { let _ = Mac.close(m.peer) }; m.peer = -1; m.to.clear(); m.begun = 0; m.from.clear() }
 
 /// How long the guest has for its answer, in milliseconds.
 const CALL_LIMIT: i32 = 10_000
@@ -183,6 +185,8 @@ priv fn obey_order(mut m: Mail, orders: i32, say: i32) needs { Mac } {
     if known is .Some(i) {
         // The guest has a socket for each number, which leads to where the port has led until now.
         m.senders.retain { s => s.post != w[1] }
+        // Nor may anything still go there. Somebody else can have that address next.
+        wire.drop_datagrams(mut m.to, m.begun, m.posts[i].ip, m.posts[i].port)
         if w[0] == POST_MOVED { m.posts[i].ip = w[3].to_u32(); m.posts[i].port = w[4].to_u16() }
         if w[0] == POST_DOWN {
             for fd in m.posts[i].ends { if fd >= 0 { let _ = Mac.close(fd) } }
