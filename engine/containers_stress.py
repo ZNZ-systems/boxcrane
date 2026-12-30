@@ -219,6 +219,7 @@ def main():
         if said:
             mistakes.append(("log", said[-1000:]))
     finally:
+        Containers.run_docker("network", "rm", "stress")
         Containers.doClassCleanups()
     for m in mistakes[:10]:
         print("WRONG", m)

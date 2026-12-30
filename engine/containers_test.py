@@ -1393,6 +1393,34 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
         self.assertIn("non running", self.run_docker("start", "joins2").stderr.decode())
         self.assertIn("non running", self.run_docker("run", "--rm", "--network", "container:owner", ALPINE, "true").stderr.decode())
 
+    def test_nobody_gets_onto_a_network_without_walls(self):
+        """Somebody else has the table of the rules. Then the engine cannot put up its own, and says so instead of going on without."""
+        self.container("--name", "stays")
+        self.guest("cat > /srv/owner.py", data=b"""
+import os, socket, struct
+s = socket.socket(16, 3, 12); s.bind((0, 0))
+def say(kind, flags, body): return struct.pack("=LHHLL", 16 + len(body), kind, flags, 1, 0) + body
+def text(kind, data): return struct.pack("=HH", 4 + len(data), kind) + data + bytes(-len(data) % 4)
+batch, table = struct.pack(">BBH", 0, 0, 10), struct.pack(">BBH", 2, 0, 0) + text(1, b"boxcrane" + bytes(1))
+s.send(say(16, 1, batch) + say(0xA02, 1, table) + say(0xA00, 0x405, table + text(2, struct.pack(">L", 2))) + say(17, 1, batch))
+code = struct.unpack("=l", s.recv(4096)[16:20])[0]; assert code == 0, code
+open("/srv/owner.ready", "w").close(); import time; time.sleep(60)
+""")
+        self.addCleanup(self.guest, "pkill -f '^python3 /srv/owner[.]py'; rm -f /srv/owner.ready")
+        self.guest("rm -f /srv/owner.ready; (setsid python3 /srv/owner.py >/srv/owner.log 2>&1 </dev/null &); for i in $(seq 60); do [ -e /srv/owner.ready ] && exit; sleep .05; done; cat /srv/owner.log; exit 1")
+        try:
+            self.end("docker")
+            self.assertIn("cannot separate", self.run_docker("run", "--rm", ALPINE, "true").stderr.decode())
+            self.network("bare")
+            self.assertIn("cannot separate", self.run_docker("run", "--rm", "--network", "bare", ALPINE, "true").stderr.decode())
+            self.docker("run", "--rm", "--network", "none", ALPINE, "true")
+            self.docker("exec", "stays", "true")
+        finally:
+            self.guest("pkill -f '^python3 /srv/owner[.]py'; sleep .1; true")
+            self.end("docker")
+        self.docker("run", "--rm", ALPINE, "true")
+        self.guest(": > /var/log/boxcrane-docker.log")
+
     def test_walls_between_networks(self):
         """Somebody in one network tries to reach another one, with all rights that a container can have over its own."""
         self.network("red", "--subnet", "10.91.0.0/24")
@@ -1770,6 +1798,7 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
         port = int(self.docker("port", "small", "80").split(":")[1])
         self.guest("cat > /srv/small.py", data=b"import socket\ns = socket.create_server(('', 80), backlog=1024)\nwhile True: c, _ = s.accept(); c.sendall(b'this is small\\n'); c.close()\n")
         pid = self.docker("inspect", "-f", "{{.State.Pid}}", "small").strip()
+        self.addCleanup(self.guest, "pkill -f '^python3 /srv/small[.]py' || true")
         self.guest(f"(setsid nsenter -t {pid} -n python3 /srv/small.py >/dev/null 2>&1 </dev/null &); sleep .4")
         with concurrent.futures.ThreadPoolExecutor(64) as pool:
             self.assertEqual(set(pool.map(lambda _: self.ask(port), range(600))), {b"this is small\n"})
@@ -1783,6 +1812,7 @@ while True:
     d, a = s.recvfrom(65535); seen.setdefault(a, len(seen)); s.sendto(b"%d:" % seen[a] + d, a)
 """)
         pid = self.docker("inspect", "-f", "{{.State.Pid}}", "echo").strip()
+        self.addCleanup(self.guest, "pkill -f '^python3 /srv/udp/echo[.]py' || true")
         self.guest(f"(setsid nsenter -t {pid} -n python3 /srv/udp/echo.py >/dev/null 2>&1 </dev/null &)")
         time.sleep(.4)
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as a, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as b, socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as c:
@@ -2019,6 +2049,16 @@ for id, wish in zip({[self.docker("inspect", "-f", "{{.Id}}", n).strip() for n i
         p = subprocess.run([*self.machine_command("forward"), "18151:22"], env=self.env, capture_output=True, timeout=20)
         self.assertIn(b"in use", p.stderr)
         self.assertEqual(self.ask(18151), b"this is third\n")
+        # Nor a container what a forward has, as long as that runs.
+        p = subprocess.Popen([*self.machine_command("forward"), "18152:22"], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.until(lambda: (self.ask(18152) or b"").startswith(b"SSH"))
+            for wish in ("18152:80", "127.0.0.1:18152:80"):
+                refused("-p", wish)
+            self.assertTrue(self.ask(18152).startswith(b"SSH"))
+        finally:
+            p.terminate()
+            p.wait(10)
 
     def test_very_many_datagram_ports(self):
         """Ranges for voice and video. They take nothing from anybody else, also if each of them is used."""

@@ -286,6 +286,8 @@ time.sleep(1); print("fine")
                 Containers.run_docker("network", "disconnect", "net", "there")
                 for what in ("network", "volume"):
                     Containers.docker(what, "prune", "-f", *(["-a"] if what == "volume" else []))
+                # That took this one as well, and the next round needs it.
+                Containers.docker("network", "create", "--subnet", "10.88.0.0/24", "net")
                 # And what images came of it.
                 keep = {Containers.docker("inspect", "-f", "{{.Id}}", x).strip() for x in (ALPINE, UBUNTU)}
                 made = {x for x in Containers.docker("images", "-aq", "--no-trunc").split()} - keep
