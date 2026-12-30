@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 
-from containers_test import ALPINE, AT_ONCE as USUAL, NAME, Containers
+from containers_test import ALPINE, AT_ONCE as USUAL, BOX, NAME, Containers
 
 COUNT = int(sys.argv[1]) if len(sys.argv) > 1 else 10_000
 AT_ONCE = int(sys.argv[2]) if len(sys.argv) > 2 else USUAL
@@ -147,7 +147,7 @@ def look():
             break
         before = same
     sizes = []
-    for vm in subprocess.run(["pgrep", "-f", f"boxcrane-vm --serve start {NAME}( |$)"], capture_output=True, text=True).stdout.split():
+    for vm in subprocess.run(["pgrep", "-f", f"^{BOX.parent}/boxcrane-vm --serve start {NAME}( |$)"], capture_output=True, text=True).stdout.split():
         now["files on the Mac"] = len(subprocess.run(["lsof", "-nP", "-a", "-p", vm], capture_output=True, text=True).stdout.splitlines())
         said = subprocess.run(["footprint", "-p", vm], capture_output=True, text=True).stdout
         if found := re.search(r"phys_footprint: ([\d.]+) (\w+)", said):
