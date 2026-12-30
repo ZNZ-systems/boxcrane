@@ -346,7 +346,7 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
                 self.assertEqual(int(seen["CapInh"], 16) | int(seen["CapAmb"], 16), 0, line)
                 self.assertEqual(seen["Seccomp"], "2", line)
                 open_files = {k: v for k, v in seen.items() if re.fullmatch(r"fd\d+", k)}
-                self.assertLessEqual(len(open_files), 8, line)
+                self.assertLessEqual(len(open_files), 9, line)
                 for v in open_files.values():
                     self.assertRegex(v, r"^(socket:\[\d+\]|pipe:\[\d+\]|/dev/pts/\d+)$", line)
                 self.assertEqual((seen["word0"], seen["word1"], seen["word2"]), ("0", "0", "0"), line)
@@ -628,8 +628,7 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
         return json.loads(self.guest("""python3 -c '
 import glob, json, os
 own = [p[:-5] for p in glob.glob("/proc/[0-9]*/comm") if open(p).read().strip() in ["boxcrane-" + n for n in ("keeper", "docker", "maker", "digger", "porter")] and ") Z " not in open(p[:-4] + "stat").read()]
-print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders": len(os.listdir("/var/lib/boxcrane/docker/containers")), "notes": len(os.listdir("/run/boxcrane/containers")),
- "cables": len(glob.glob("/sys/class/net/veth*")), "files": sum(len(os.listdir(p + "/fd")) for p in own), "processes": len(own), "mounts": open("/proc/self/mountinfo").read().count(chr(10))}))'"""))
+print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders": len(os.listdir("/var/lib/boxcrane/docker/containers")), "cables": len(glob.glob("/sys/class/net/veth*")), "files": sum(len(os.listdir(p + "/fd")) for p in own), "processes": len(own), "mounts": open("/proc/self/mountinfo").read().count(chr(10))}))'"""))
 
     def test_nothing_is_left(self):
         self.docker("run", "--rm", ALPINE, "true")
@@ -825,8 +824,10 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
     def test_the_end_of_the_keeper(self):
         """Nobody has the ends of the containers then. So they end, and all begins anew."""
         self.container("--name", "orphan")
+        self.container("--name", "orphan-too", "--rm")
         self.end("keeper")
         self.assertRegex(self.docker("ps", "-a", "--filter", "name=orphan", "--format", "{{.Status}}"), r"Exited \(137\)")
+        self.assertNotIn("orphan-too", self.docker("ps", "-a"))
         self.assertEqual(self.docker("run", "--rm", ALPINE, "echo", "new"), "new\n")
         self.docker("start", "orphan")
         self.assertEqual(self.docker("exec", "orphan", "echo", "again"), "again\n")

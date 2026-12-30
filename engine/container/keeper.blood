@@ -21,17 +21,24 @@ const LOG_FILE: str = "/var/log/boxcrane-docker.log"
 /// The engine and its helpers, so that they can be ended together.
 const OWN_GROUP: str = "/sys/fs/cgroup/boxcrane-engine"
 
-/// What is held of one container: its first process, its input, output and errors, or its terminal as output.
-pub struct Held { pub id: str, pub fds: [i32; 4] = [-1; 4] }
+/// What is held of one container: its first process, its input, output and errors, or its terminal as output. The
+/// last three only come after a moment, see hold_ends(). `whole`: they have.
+pub struct Held { pub id: str, pub fds: [i32; 4] = [-1; 4], pub whole: bool = false }
 
-// Messages to the keeper: a letter and the container's name. H holds four descriptors, each + or - for one that is
-// missing. T holds a terminal instead of the three ends. I lets go of the input, so that a program sees its end. D
-// lets go of all. Without a name: S, the workspace stops, with the seconds that this may take. X, all is done.
+// Messages to the keeper: a letter and the container's name. H holds its process. O holds input, output and errors,
+// each + or - for one that is missing. D lets go of all. Without a name: S, the workspace stops, with the seconds that
+// this may take. X, all is done.
+//
+// Nobody waits for the keeper to hear any of that. It only counts once the engine has ended, and then the keeper reads
+// all that is left first. So it does not wake up for each message, see AT_REST.
 
 /// Tells the keeper to hold this. Before anybody else hears of the container, so that nothing can overtake it.
-priv fn hold(mut a: Area, store: i32, id: str, fds: [i32; 4]) needs { Kernel, std.Unsafe } {
+priv fn hold(mut a: Area, store: i32, id: str, process: i32) needs { Kernel, std.Unsafe } { send_surely(mut a, store, "H$id", [process]) }
+
+/// Has the keeper hold these too: input, output, errors.
+priv fn hold_ends(mut a: Area, store: i32, id: str, fds: [i32; 3]) needs { Kernel, std.Unsafe } {
     let there: Vec<i32> = [fd for fd in fds if fd >= 0]
-    let word = "H$id"
+    let word = "O$id"
     for fd in fds { word.push(if fd >= 0 { "+" } else { "-" }) }
     send_surely(mut a, store, word, there)
 }
@@ -56,21 +63,19 @@ pub fn note_held(mut all: Vec<Held>, data: str, fds: Vec<i32>) -> Vec<i32> {
     let id = "${data[1..65]}"
     let known = all.find_index({ h => h.id == id })
     let kind = data.byte(0)
-    if kind == 'H' && data.len() == 69 {
-        let h = Held { id }
-        let k: u64 = 0
-        for i in 0..4 { if data.byte(65 + i) == '+' && k < fds.len() { h.fds[i] = fds[k]; k += 1 } }
-        while k < fds.len() { old.push(fds[k]); k += 1 }
+    if kind == 'H' && fds.len() == 1 {
+        let h = Held { id, fds: [fds[0], -1, -1, -1] }
         if known is .Some(i) { for fd in all[i].fds { old.push(fd) }; all[i] = h } else { all.push(h) }
         return old
     }
     let .Some(i) = known else { return fds.clone() }
-    if kind == 'T' && fds.len() == 1 {
-        for k in 1..4 { old.push(all[i].fds[k]); all[i].fds[k] = -1 }
-        all[i].fds[2] = fds[0]
+    if kind == 'O' && data.len() == 68 && !all[i].whole {
+        let k: u64 = 0
+        for n in 0..3 { if data.byte(65 + n) == '+' && k < fds.len() { all[i].fds[n + 1] = fds[k]; k += 1 } }
+        while k < fds.len() { old.push(fds[k]); k += 1 }
+        all[i].whole = true
         return old
     }
-    if kind == 'I' { old.push(all[i].fds[1]); all[i].fds[1] = -1 }
     if kind == 'D' { for fd in all[i].fds { old.push(fd) }; let _ = all.swap_remove(i) catch { std.NotFound => return old } }
     for fd in fds { old.push(fd) }
     old
@@ -80,7 +85,10 @@ pub fn note_held(mut all: Vec<Held>, data: str, fds: Vec<i32>) -> Vec<i32> {
 pub fn pause_after(quick: u64) -> u64 { if quick < 3 { 0 } else { std.num.min(100 << std.num.min(quick - 3, 10), 5000) } }
 
 /// An engine that ran for less than this has ended soon. What it could not deal with is then probably in its files.
-const SOON: u64 = 1_000_000_000
+const SOON: u64 = 250_000_000
+/// After it has read what the engine has to say, the keeper does not listen for so long. With many containers one
+/// after the other it would otherwise take a CPU that they could use.
+const AT_REST: u64 = 50_000_000
 /// The helpers of an engine that is gone have so long to finish what they are doing.
 const LAST_WORK: u64 = 10_000_000_000
 
@@ -97,7 +105,7 @@ pub fn begin_engine(group: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.
     let log = open_file(mut a, LOG_FILE, 0x641, 0o644) // O_APPEND too, because several processes write
     for (fd, to) in [(nothing, 0u64), (log, 1), (log, 2)] { let _ = ask(DUP3, arg(fd), to, 0) }
     for fd in [nothing, log] { let _ = Kernel.close(fd) }
-    let _ = tell(mut a, "/proc/self/comm", "boxcrane-keeper")
+    call_it(mut a, "boxcrane-keeper")
     // When memory runs out, Linux shall end a program and not this. See settle_down().
     let _ = tell(mut a, "/proc/self/oom_score_adj", "-999")
     let _ = make_dir(mut a, "/run/boxcrane")
@@ -108,7 +116,7 @@ pub fn begin_engine(group: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.
     Kernel.exit(0)
 }
 
-priv fn write_note(why: str) needs { Kernel, std.sys.Clock } { let line = "${stamp()} $why\n"; let _ = Kernel.write(2, line, line.len()) ?? 0 }
+priv fn log_line(why: str) needs { Kernel, std.sys.Clock } { let line = "${stamp()} $why\n"; let _ = Kernel.write(2, line, line.len()) ?? 0 }
 
 priv fn listen_at(mut a: Area, address: u64, size: u64, family: u64) -> i32 needs { Kernel, std.Unsafe } {
     let fd = ask(SOCKET, family, 1 | CLOEXEC | NONBLOCK, 0).to_i32()
@@ -169,7 +177,7 @@ priv fn keep(group: u64, mut a: Area) needs { Kernel, std.Unsafe, std.sys.Fs, st
     let _ = ask(PRLIMIT, 0, 7, words(mut a, [1_048_576, 1_048_576]), 0)
     // This program, by a mount that nobody can write to. A container with --init has it as its first process and
     // could otherwise change the mode of the file, and one that may trace sees it when a command begins.
-    let me = open_tree(mut a, "/proc/self/exe", true) catch { Trouble { what, .. } => { write_note(what); return } }
+    let me = open_tree(mut a, "/proc/self/exe", true) catch { Trouble { what, .. } => { log_line(what); return } }
     // If there was a keeper before this one.
     empty_group(mut a, OWN_GROUP)
     empty_group(mut a, CONTAINERS)
@@ -183,6 +191,8 @@ priv fn keep(group: u64, mut a: Area) needs { Kernel, std.Unsafe, std.sys.Fs, st
     loop {
         a.used = 0
         let store = new_pair(mut a)
+        // Room for what comes while the keeper rests (SO_SNDBUFFORCE), some thousand messages.
+        let _ = ask(208, arg(store.to), 1, 32, words(mut a, [4_194_304]), 4)
         let alive = new_pipe(mut a)
         let began = std.perf.now_ns()
         let folder = open_file(mut a, OWN_GROUP, 0x20_0000)
@@ -191,9 +201,9 @@ priv fn keep(group: u64, mut a: Area) needs { Kernel, std.Unsafe, std.sys.Fs, st
         let pid = ask(CLONE3, words(mut a, [0x2_0000_1000, process, 0, 0, 17, 0, 0, 0, 0, 0, arg(folder)]), 88)
         if pid == 0 {
             for fd in [store.from, alive.from, told, folder] { let _ = Kernel.close(fd) }
-            let _ = tell(mut a, "/proc/self/comm", "boxcrane-docker")
+            call_it(mut a, "boxcrane-docker")
             let why = run_engine(doors, me, store.to, alive.to, turn, all)
-            if !why.is_empty() { write_note(why) }
+            if !why.is_empty() { log_line(why) }
             if why == KEEPER_GONE {
                 for fd in doors { if fd >= 0 { let _ = Kernel.close(fd) } }
                 // The next keeper must not be in the cgroup that it clears.
@@ -203,6 +213,7 @@ priv fn keep(group: u64, mut a: Area) needs { Kernel, std.Unsafe, std.sys.Fs, st
             Kernel.exit(if why.is_empty() { 0 } else { 1 })
         }
         for fd in [store.to, alive.to, folder] { let _ = Kernel.close(fd) }
+        let rest: u64 = 0
         let engine = if pid < 0 { -1 } else { (word(process) & 0xFFFF_FFFF).to_i32() }
         let done = false
         // When the engine has to be through with its end, and when its helpers have.
@@ -213,11 +224,13 @@ priv fn keep(group: u64, mut a: Area) needs { Kernel, std.Unsafe, std.sys.Fs, st
             let now = std.perf.now_ns()
             if now >= limit {
                 // Something hangs. All that belongs to this engine ends now.
-                write_note("the engine or a helper of it does not end, so it is ended")
+                log_line("the engine or a helper of it does not end, so it is ended")
                 let _ = tell(mut a, "$OWN_GROUP/cgroup.kill", "1")
                 limit = now + LAST_WORK
             }
-            let ready = poll(mut a, [told, store.from, alive.from, if gone { -1 } else { engine }], std.num.min((limit - now) / 1_000_000 + 1, 1_000_000))
+            // Once somebody waits for the end, it listens all the time.
+            let resting = now < rest && limit == std.u64.MAX
+            let ready = poll(mut a, [told, if resting { -1 } else { store.from }, alive.from, if gone { -1 } else { engine }], std.num.min(((if resting { rest } else { limit }) - now) / 1_000_000 + 1, 1_000_000))
             if ready[0] {
                 let note: [u8; 128] = [0; 128]
                 let _ = Kernel.read(told, mut note, 128) ?? 0
@@ -227,8 +240,8 @@ priv fn keep(group: u64, mut a: Area) needs { Kernel, std.Unsafe, std.sys.Fs, st
                 limit = std.num.min(limit, std.perf.now_ns() + LAST_WORK)
             }
             // Whether all that this engine and its helpers had to say was read.
-            let quiet = !ready[1]
-            while ready[1] {
+            let quiet = false
+            while ready[1] || ready[2] {
                 let note = receive_with(mut a, store.from)
                 if note.over { quiet = true }
                 if note.data.is_empty() { break }
@@ -237,6 +250,7 @@ priv fn keep(group: u64, mut a: Area) needs { Kernel, std.Unsafe, std.sys.Fs, st
                     limit = std.perf.now_ns() + (std.num.parse_u64("${text[1..text.len()]}") ?? 0) * 1_000_000_000 + LAST_WORK
                 } else { for fd in note_held(mut all, text, note.fds) { if fd >= 0 { let _ = Kernel.close(fd) } } }
             }
+            if ready[1] { rest = std.perf.now_ns() + AT_REST }
             if !gone && end_of(mut a, engine) is .Some(_) {
                 gone = true
                 limit = std.num.min(limit, std.perf.now_ns() + LAST_WORK)
@@ -248,7 +262,7 @@ priv fn keep(group: u64, mut a: Area) needs { Kernel, std.Unsafe, std.sys.Fs, st
             // Its files close a moment before Linux says how it has ended.
             for _ in 0..1000 { if end_of(mut a, engine) is .Some(_) { break }; nap(mut a, 1_000_000) }
             let status = end_of(mut a, engine) ?? 0
-            write_note("the engine has ended ${if status & 127 != 0 { "by signal ${status & 127}" } else { "with ${status >> 8 & 255}" }}")
+            log_line("the engine has ended ${if status & 127 != 0 { "by signal ${status & 127}" } else { "with ${status >> 8 & 255}" }}")
         }
         for fd in [store.from, alive.from, engine] { if fd >= 0 { let _ = Kernel.close(fd) } }
         // Also a download that nobody waits for any more.

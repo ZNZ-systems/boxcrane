@@ -43,7 +43,9 @@ priv fn helper(mut a: Area, name: str, more: [i32; 3], work: (i32, mut Area) -> 
     let child = ask(220, 17)
     if child == 0 {
         only_keep([ends.to, more[0], more[1], more[2], -1, -1, -1])
-        let _ = tell(mut a, "/proc/self/comm", name)
+        call_it(mut a, name)
+        // Unlike the engine, these may be ended when memory runs out, and what comes from them, too.
+        let _ = tell(mut a, "/proc/self/oom_score_adj", "0")
         work(ends.to, mut a)
         Kernel.exit(0)
     }
@@ -51,10 +53,21 @@ priv fn helper(mut a: Area, name: str, more: [i32; 3], work: (i32, mut Area) -> 
     ends.from
 }
 
-/// What it takes to make sandboxes: the own network, a socket to Linux in there, the bridge, the keeper, and this
-/// program as a file, for --init.
+/// What each new process needs of the engine: this program as a file, for --init, and the usual filter for calls,
+/// ready for Linux at an address in memory. To make it takes a while, and so does sending it as text.
 @derive(Copy)
-pub struct Place { home: i32, route: i32, bridge: u32, store: i32, me: i32 }
+pub struct Kit { me: i32 = -1, filter: u64 = 0, steps: u64 = 0 }
+
+priv fn usual_kit() -> Kit needs { Kernel, std.Unsafe } {
+    let rules = filter(USUAL_CAPS)
+    // In memory of its own, which stays.
+    let a = new_area()
+    Kit { filter: words(mut a, rules), steps: rules.len() }
+}
+
+/// What it takes to make sandboxes: the own network, a socket to Linux in there, the bridge, and the keeper.
+@derive(Copy)
+pub struct Place { home: i32, route: i32, bridge: u32, store: i32, kit: Kit }
 
 /// A sandbox with the engine's ends of all that leads into it.
 pub struct Spare {
@@ -116,7 +129,7 @@ pub fn make_spare(mut a: Area, at: Place, id: str, net: Net, host: u32, cable: s
     let how = words(mut a, [flags, process, 0, 0, 17, 0, 0, 0, 0, 0, arg(folder)])
     let pid = if folder < 0 || errors.to < 0 || output.to < 0 || input.to < 0 || spoke.to < 0 || go.to < 0 { -24 } else { ask(CLONE3, how, 88) }
     if pid == 0 {
-        become_spare(network, Wires { go: go.from, ready: spoke.to, input: input.from, output: output.to, errors: errors.to, me: at.me }, privileged, guess, mut a)
+        become_spare(network, Wires { go: go.from, ready: spoke.to, input: input.from, output: output.to, errors: errors.to, kit: at.kit }, privileged, guess, mut a)
         Kernel.exit(127)
     }
     for fd in [folder, network, go.from, spoke.to, input.from, output.to, errors.to] { if fd >= 0 { let _ = Kernel.close(fd) } }
@@ -127,7 +140,7 @@ pub fn make_spare(mut a: Area, at: Place, id: str, net: Net, host: u32, cable: s
     }
     let fd = (word(process) & 0xFFFF_FFFF).to_i32()
     a.used = before
-    hold(mut a, at.store, id, [fd, input.to, output.from, errors.from])
+    hold(mut a, at.store, id, fd)
     // PIDFD_GET_MNT_NAMESPACE
     .Ok(Spare { id: id.clone(), net, host, pid, fd, go: go.to, spoke: spoke.from, input: input.to, output: output.from, errors: errors.from, mounts: ask(IOCTL, arg(fd), 0xFF03, 0).to_i32(), lower: guess.lower.clone(), throwaway: guess.throwaway })
 }
@@ -137,7 +150,7 @@ pub fn make_spare(mut a: Area, at: Place, id: str, net: Net, host: u32, cable: s
 /// has failed, the number of its process, its name and what was said about the image, and all descriptors.
 pub fn outfitter(mut a: Area, at: Place, turn: u32, alive: i32) -> i32 needs { Kernel, std.Unsafe } {
     let engine = at
-    helper(mut a, "boxcrane-maker", [at.store, alive, at.me]) { from, mut a =>
+    helper(mut a, "boxcrane-maker", [at.store, alive, at.kit.me]) { from, mut a =>
         let at = Place { home: open_file(mut a, "/proc/self/ns/net", 0), route: open_netlink(0), ..engine }
         loop {
             a.used = 0
@@ -193,11 +206,6 @@ pub fn undertaker(mut a: Area, store: i32, alive: i32) -> i32 needs { Kernel, st
 
 pub fn group_of(id: str) -> str { "/sys/fs/cgroup/docker/$id" }
 pub fn folder_of(id: str) -> str { "$STORE/containers/$id" }
-/// Notes for the next engine, in memory: a throwaway container's state, and that a container runs. They are gone
-/// with the VM, as their containers are.
-pub const LIVE: str = "/run/boxcrane/containers"
-pub fn live_file(id: str) -> str { "$LIVE/$id.json" }
-pub fn run_file(id: str) -> str { "$LIVE/$id.run" }
 
 /// Removes a cgroup with all parts that the container has made of it, the innermost first.
 priv fn remove_group(mut a: Area, group: str) -> i64 needs { Kernel, std.Unsafe, std.sys.Fs } {
@@ -223,12 +231,9 @@ pub fn bury(mut a: Area, store: i32, id: str, mounts: i32, files: bool) needs { 
     }
     let last = mounts
     close(mut last)
-    // Not earlier: until here the next engine has to find it, or nobody would bury it.
-    let _ = ask(UNLINKAT, HERE, text(mut a, run_file(id)), 0)
     let dir = folder_of(id)
     if files {
         std.sys.Fs.remove_tree(dir) ?? ()
-        let _ = ask(UNLINKAT, HERE, text(mut a, live_file(id)), 0)
         send_surely(mut a, store, "D$id", [])
         return
     }

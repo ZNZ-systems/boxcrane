@@ -194,6 +194,16 @@ pub struct Engine {
     host: u32 = 1
     cables: u32 = 0
     leaving: bool = false
+    /// The file for the next engine, see notes.blood, how long it is, and when to begin a new one.
+    notes: i32 = -1
+    notes_size: u64 = 0
+    notes_limit: u64 = std.u64.MAX
+    /// Containers that run only since then, as tasks with their turn, see keep_ends().
+    young: Vec<(u64, u64, u64)> = []
+    /// Throwaway containers that are not in there, with their turn, and since when.
+    unnoted: Vec<(u64, u64, u64)> = []
+    /// A courier that waits in the container that had the last command, see porter.blood.
+    courier: Courier = Courier {}
     /// Why there is no bridge, if there is none.
     no_bridge: str = ""
     boot: str = ""
@@ -446,15 +456,18 @@ priv fn next_host(mut e: Engine) -> u32 {
 /// is for a container with folders of the workspace: it has the mounts of the moment when it was made, so it would
 /// show, and fill, what lies below a disk that was mounted since.
 priv fn take_spare(mut e: Engine, net: Net, lower: str, throwaway: bool, binds: bool) -> Option<Spare> needs { Kernel, std.Unsafe, std.sys.Fs } {
-    // When memory runs out Linux may have ended one.
-    while e.spares.find_index({ s => end_of(mut e.area, s.fd) is .Some(_) }) is .Some(i) { let s = e.spares.remove(i) ?? Spare {}; discard(mut e, s) }
     e.used_at = std.perf.now_ns()
     if binds { return .None }
     if e.last.lower != lower || e.last.throwaway != throwaway { e.last = Guess { lower: lower.clone(), throwaway } }
-    let exact = e.spares.find_index({ s => s.net == net && s.lower == lower && s.throwaway == throwaway })
-    let found = if exact is .Some(_) { exact } else { e.spares.find_index({ s => s.net == net && s.lower.is_empty() }) }
-    let .Some(i) = found else { return .None }
-    .Some(e.spares.remove(i) ?? Spare {})
+    loop {
+        let exact = e.spares.find_index({ s => s.net == net && s.lower == lower && s.throwaway == throwaway })
+        let found = if exact is .Some(_) { exact } else { e.spares.find_index({ s => s.net == net && s.lower.is_empty() }) }
+        let .Some(i) = found else { return .None }
+        let s = e.spares.remove(i) ?? Spare {}
+        // When memory runs out Linux may have ended it.
+        if end_of(mut e.area, s.fd) is .Some(_) { discard(mut e, s); continue }
+        return .Some(s)
+    }
 }
 
 /// Kills a process that has not become a program. Linux clears it away.
@@ -598,18 +611,18 @@ priv fn give_orders(mut e: Engine, t: u64) -> Option<str> needs { Kernel, std.Un
     let plan = e.tasks[t].setup.plan.clone()
     plan.lower = e.boxes[c].lower.clone()
     plan.dir = folder_of(id)
-    plan.rules = rules_for(mut e, plan.caps)
+    if plan.caps != USUAL_CAPS { plan.rules = rules_for(mut e, plan.caps) }
     let (net, more) = (e.tasks[t].setup.net, e.tasks[t].setup.hosts.clone())
     plan.hosts = hosts_text(mut e.area, plan.hostname, net, e.boxes[c].host, more)
     plan.names = if net == Net.Alone { "" } else { get_file(mut e.area, "/etc/resolv.conf") }
     let order = std.json.encode(plan)
     e.tasks[t].ordered = true
-    if send_order(mut e, t, order, []) { .None } else { .Some("the sandbox of the container has ended") }
+    let go = e.tasks[t].go
+    if send_order(mut e, go, order, []) { .None } else { .Some("the sandbox of the container has ended") }
 }
 
 /// Sends a plan, and descriptors that belong to it.
-priv fn send_order(mut e: Engine, t: u64, order: str, more: Vec<i32>) -> bool needs { Kernel, std.Unsafe } {
-    let go = e.tasks[t].go
+priv fn send_order(mut e: Engine, go: i32, order: str, more: Vec<i32>) -> bool needs { Kernel, std.Unsafe } {
     if order.len() <= LONGEST - 1024 { return send_with(mut e.area, go, order, more) }
     let file = unnamed_file(mut e.area, order)
     if file < 0 { return false }
@@ -636,32 +649,70 @@ priv fn prepare(mut e: Engine, t: u64) -> Option<str> needs { Kernel, std.Unsafe
     if e.tasks[t].ordered { .None } else { give_orders(mut e, t) }
 }
 
-/// Has the porter start a command, see porter.blood. Its process comes with its first message.
-priv fn prepare_command(mut e: Engine, t: u64) -> Option<str> needs { Kernel, std.Unsafe } {
-    let c = e.tasks[t].owner
+/// A courier that has entered a container and waits there for its command.
+pub struct Courier { id: str = "", go: i32 = -1, spoke: i32 = -1, until: u64 = 0, usual: bool = false }
+
+/// Has the porter send one into a container that runs, see porter.blood. `usual`: only for commands with the usual rights.
+priv fn send_courier_to(mut e: Engine, c: u64, usual: bool) -> Courier needs { Kernel, std.Unsafe } {
     let main = e.boxes[c].task
-    if e.tasks[main].fd < 0 { return .Some("container ${e.boxes[c].id} is not running") }
-    let plan = e.tasks[t].setup.plan.clone()
-    plan.rules = rules_for(mut e, plan.caps)
     let folder = open_file(mut e.area, group_of(e.boxes[c].id), 0x20_0000)
     let (go, spoke) = (new_pair(mut e.area), new_pair(mut e.area))
+    let sent = folder >= 0 && spoke.to >= 0 && send_with(mut e.area, e.porter, "${e.tasks[main].pid}", [go.from, spoke.to, folder])
+    for fd in [go.from, spoke.to, folder] { if fd >= 0 { let _ = Kernel.close(fd) } }
+    if sent && send_with(mut e.area, go.to, if usual { "usual" } else { "any" }, [e.tasks[main].fd]) { return Courier { id: e.boxes[c].id.clone(), go: go.to, spoke: spoke.from, usual } }
+    for fd in [go.to, spoke.from] { if fd >= 0 { let _ = Kernel.close(fd) } }
+    Courier {}
+}
+
+/// Whoever starts a command in a container often starts another one soon, and that does not have to wait then. Only
+/// if the container may have as many processes as it likes, because this is one of them.
+priv fn send_ahead(mut e: Engine, c: u64) needs { Kernel, std.Unsafe } {
+    let until = std.perf.now_ns() + RARE
+    if e.courier.go >= 0 && e.courier.id == e.boxes[c].id { e.courier.until = until; return }
+    call_back(mut e)
+    if e.leaving || e.boxes[c].state != State.Running || e.tasks[e.boxes[c].task].setup.limits.any({ l => l.0 == "pids.max" }) { return }
+    let usual = is_usual(e.tasks[e.boxes[c].task].setup.plan)
+    e.courier = send_courier_to(mut e, c, usual)
+    e.courier.until = until
+}
+
+/// It ends when nobody can send it orders any more.
+priv fn call_back(mut e: Engine) needs { Kernel } {
+    close(mut e.courier.go)
+    close(mut e.courier.spoke)
+    e.courier = Courier {}
+}
+
+/// Has a courier start a command. Its process comes with a message, see hear_task().
+priv fn prepare_command(mut e: Engine, t: u64) -> Option<str> needs { Kernel, std.Unsafe } {
+    let c = e.tasks[t].owner
+    if e.tasks[e.boxes[c].task].fd < 0 { return .Some("container ${e.boxes[c].id} is not running") }
+    let plan = e.tasks[t].setup.plan.clone()
+    if plan.caps != USUAL_CAPS { plan.rules = rules_for(mut e, plan.caps) }
     let input = if plan.has_input && !plan.tty { new_pipe(mut e.area) } else { Ends {} }
     let output = if plan.tty { Ends {} } else { new_pipe(mut e.area) }
     let errors = if plan.tty { Ends {} } else { new_pipe(mut e.area) }
-    let fds: Vec<i32> = []
-    let word = ""
-    for fd in [go.from, spoke.to, input.from, output.to, errors.to, folder] { if fd >= 0 { fds.push(fd) }; word.push(if fd >= 0 { "+" } else { "-" }) }
-    word.push("${e.tasks[main].pid}")
-    let sent = folder >= 0 && spoke.to >= 0 && (plan.tty || errors.to >= 0) && send_with(mut e.area, e.porter, word, fds)
-    for fd in fds { let _ = Kernel.close(fd) }
+    let theirs: Vec<i32> = [fd for fd in [output.to, errors.to, input.from] if fd >= 0]
+    let order = std.json.encode(plan)
+    let usual = is_usual(plan)
+    let there = e.courier.go >= 0 && e.courier.id == e.boxes[c].id && (usual || !e.courier.usual)
+    let k = if there { std.mem.replace(mut e.courier, Courier {}) } else { send_courier_to(mut e, c, usual) }
+    let whole = plan.tty || errors.to >= 0 && (input.to >= 0 || !plan.has_input)
+    let sent = whole && k.go >= 0 && send_order(mut e, k.go, order, theirs)
+    if whole && !sent && there {
+        // It has waited and is gone by now, for example because the container had no memory left.
+        for fd in [k.go, k.spoke] { let _ = Kernel.close(fd) }
+        k = send_courier_to(mut e, c, usual)
+        sent = k.go >= 0 && send_order(mut e, k.go, order, theirs)
+    }
+    for fd in theirs { let _ = Kernel.close(fd) }
     if !sent {
-        for fd in [go.to, spoke.from, input.to, output.from, errors.from] { if fd >= 0 { let _ = Kernel.close(fd) } }
+        for fd in [k.go, k.spoke, input.to, output.from, errors.from] { if fd >= 0 { let _ = Kernel.close(fd) } }
         return .Some("cannot start another process in the container just now")
     }
-    adopt(mut e, t, Spare { go: go.to, spoke: spoke.from, input: input.to, output: output.from, errors: errors.from })
+    adopt(mut e, t, Spare { go: k.go, spoke: k.spoke, input: input.to, output: output.from, errors: errors.from })
     e.tasks[t].ordered = true
-    let inside = e.tasks[main].fd
-    if send_order(mut e, t, std.json.encode(plan), [inside]) { .None } else { release_task(mut e, t); .Some("cannot start another process in the container just now") }
+    .None
 }
 
 /// Takes back what prepare() has done, because nobody has asked for the start in time or things changed.
@@ -720,8 +771,6 @@ priv fn hear_task(mut e: Engine, t: u64) needs { Kernel, std.Unsafe, std.sys.Fs,
         let fd = note.fds[0]
         let (alone, early) = (note.fds.len() == 1, e.tasks[t].fd < 0)
         if alone && note.data[0] == 'T' && tty && early == command && e.tasks[t].output < 0 {
-            let id = e.boxes[e.tasks[t].owner].id.clone()
-            if !command { send_surely(mut e.area, e.at.store, "T$id", [fd]) }
             let _ = ask(FCNTL, arg(fd), 4, NONBLOCK | 2)
             e.tasks[t].output = fd
             watch(mut e.area, e.epoll, fd, READABLE | WRITABLE | ONCE, tag(OUTPUT, turn, t))
@@ -740,22 +789,16 @@ priv fn hear_task(mut e: Engine, t: u64) needs { Kernel, std.Unsafe, std.sys.Fs,
         e.boxes[c].state = .Running
         e.boxes[c].started = stamp()
         e.boxes[c].start_time = std.perf.now_ns()
+        e.young.push((t, turn, e.boxes[c].start_time))
         // Before anybody hears of it: from here on the next engine, should there be one, goes on with it.
-        let _ = put_file(mut e.area, run_file(e.boxes[c].id), "${e.boxes[c].host} ${e.boxes[c].started}", 0o600)
+        jot(mut e, c)
     }
     let starter = e.tasks[t].starter
     e.tasks[t].starter = NONE
     // Whoever watches a command has its answer already.
     if place(e, starter) is .Some(i) && (!e.tasks[t].command || e.tasks[t].detached) { respond(mut e, i, if e.tasks[t].command { 200 } else { 204 }, "") }
-    if !e.tasks[t].command && !e.tasks[t].setup.remove { remember(mut e, c) }
-}
-
-/// The program shall see the end of its input. The keeper has a copy of that end.
-priv fn close_input(mut e: Engine, t: u64) needs { Kernel, std.Unsafe } {
-    if e.tasks[t].input < 0 { return }
-    close(mut e.tasks[t].input)
-    let c = e.tasks[t].owner
-    if !e.tasks[t].command { send_surely(mut e.area, e.at.store, "I${e.boxes[c].id}", []) }
+    // The next command in there probably comes soon.
+    if e.tasks[t].command { send_ahead(mut e, c) } else if !e.tasks[t].setup.remove { remember(mut e, c) }
 }
 
 /// The exit code that a shell would have for this, which clients look for in the text.
@@ -838,12 +881,12 @@ priv fn type_in(mut e: Engine, t: u64) needs { Kernel, std.Unsafe } {
     let sent: u64 = 0
     while sent < e.tasks[t].typed.len() {
         let n = Kernel.write(fd, e.tasks[t].typed.view_range(sent, e.tasks[t].typed.len()), e.tasks[t].typed.len() - sent) catch {
-            std.os.Errno { code } => { if code == 11 { break }; if code == 4 { continue }; sent = e.tasks[t].typed.len(); if !tty { close_input(mut e, t) }; break }
+            std.os.Errno { code } => { if code == 11 { break }; if code == 4 { continue }; sent = e.tasks[t].typed.len(); if !tty { close(mut e.tasks[t].input) }; break }
         }
         sent += n.to_u64()
     }
     if sent > 0 { e.tasks[t].typed.consume(sent) }
-    if e.tasks[t].typed.is_empty() && e.tasks[t].typed_all && e.tasks[t].setup.input_once && !tty { close_input(mut e, t) }
+    if e.tasks[t].typed.is_empty() && e.tasks[t].typed_all && e.tasks[t].setup.input_once && !tty { close(mut e.tasks[t].input) }
 }
 
 /// The client that could not send more may go on.
@@ -911,6 +954,7 @@ priv fn read_last(mut e: Engine, t: u64) needs { Kernel, std.Unsafe } {
 
 priv fn container_ended(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let ran = e.boxes[c].state == State.Running
+    if e.courier.id == e.boxes[c].id { call_back(mut e) }
     if ran { e.boxes[c].state = .Exited }
     e.boxes[c].finished = stamp()
     e.boxes[c].kill_at = 0
@@ -919,12 +963,43 @@ priv fn container_ended(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.s
     let gone = e.tasks[e.boxes[c].task].setup.remove && !e.boxes[c].again
     tell_waiters(mut e, c, false)
     // Its notes first: once it is cleared away, only they say how it has ended.
-    if gone { remove_container(mut e, c) } else { remember(mut e, c); give_to_undertaker(mut e, c, false) }
+    if gone { remove_container(mut e, c) } else {
+        remember(mut e, c)
+        let id = e.boxes[c].id.clone()
+        jot_end(mut e, id)
+        give_to_undertaker(mut e, c, false)
+    }
     if e.boxes[c].used && e.boxes[c].again {
         e.boxes[c].again = false
         let conn = e.boxes[c].start_after
         e.boxes[c].start_after = NONE
         start_container(mut e, c, conn)
+    }
+}
+
+/// Notes down throwaway containers that nobody has started at once. For the others that would be work for nothing.
+priv fn note_new_ones(mut e: Engine) needs { Kernel } {
+    let now = std.perf.now_ns()
+    if now < e.calm_at && now < e.unnoted[0].2 + 10_000_000 { return }
+    for (c, turn, _) in std.mem.take(mut e.unnoted) { if e.boxes[c].used && e.boxes[c].turn == turn && e.boxes[c].state == State.Created { jot(mut e, c) } }
+}
+
+/// A container is no longer young after so long.
+const YOUNG: u64 = 2_000_000
+
+/// Has the keeper hold what leads into containers, so that they can go on without this engine. Not at once: most
+/// containers have ended by then, and to hold their pipes for any longer than they live would slow down those that
+/// come after them by 5%. If the engine ends before this, the next one ends the container.
+priv fn keep_ends(mut e: Engine, now: u64) needs { Kernel, std.Unsafe } {
+    while !e.young.is_empty() && now >= e.young[0].2 + YOUNG {
+        let (t, turn, _) = e.young.remove(0) ?? (0, 0, 0)
+        let k: view Task = e.tasks[t]
+        if k.turn != turn || !k.running { continue }
+        // With `docker run -di` the input stays open without a client, so also without this engine. Any other
+        // program would never see the end of its input if somebody else had that, too.
+        let input = if k.setup.open_input && !k.setup.input_once { k.input } else { -1 }
+        let (id, ends) = (e.boxes[k.owner].id.clone(), [input, k.output, k.errors])
+        hold_ends(mut e.area, e.at.store, id, ends)
     }
 }
 
@@ -978,6 +1053,9 @@ priv fn remove_container(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.
     e.boxes[c].name = ""
     e.boxes[c].gone = true
     tell_waiters(mut e, c, true)
+    let id = e.boxes[c].id.clone()
+    if e.courier.id == id { call_back(mut e) }
+    jot_end(mut e, id)
     give_to_undertaker(mut e, c, true)
     e.boxes[c] = Container { turn: e.boxes[c].turn + 1 }
 }
@@ -988,29 +1066,6 @@ pub fn start_container(mut e: Engine, c: u64, conn: u64) needs { Kernel, std.Uns
     let t = e.boxes[c].task
     e.boxes[c].error = ""
     begin_task(mut e, t, conn)
-}
-
-/// What the next engine needs to know. Throwaway containers end with the VM, so for those it is only in memory.
-pub fn remember(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.sys.Fs } {
-    let b = e.boxes[c].clone()
-    let w = std.json.Writer.new()
-    w.begin_object()
-    w.field_str("id", b.id)
-    w.field_str("name", b.name)
-    w.field_str("image", b.image)
-    w.field_str("image_id", b.image_id)
-    w.field_str("lower", b.lower)
-    w.field_str("created", b.created)
-    w.field_str("started", b.started)
-    w.field_str("finished", b.finished)
-    w.field_bool("ran", b.state != State.Created)
-    w.field_bool("running", b.state == State.Running)
-    w.field_i64("code", b.code)
-    w.field_str("error", b.error)
-    w.field_str("request", b.request)
-    w.end_object()
-    let path = if e.tasks[b.task].setup.remove { live_file(b.id) } else { "${folder_of(b.id)}/state.json" }
-    if put_file(mut e.area, "$path.new", w.finish(), 0o600) == 0 { std.sys.Fs.rename("$path.new", path) ?? () }
 }
 
 /// Whether Linux would drop this signal for the first process of a container, because nothing in there
@@ -1046,6 +1101,8 @@ pub fn stop_container(mut e: Engine, c: u64, seconds: i64, signal: u64) needs { 
 priv fn look_at_clock(mut e: Engine) -> i64 needs { Kernel, std.Unsafe, std.sys.Fs } {
     let now = std.perf.now_ns()
     let next = NONE
+    keep_ends(mut e, now)
+    if !e.young.is_empty() { next = e.young[0].2 + YOUNG }
     for t in 0..e.tasks.len() {
         if !e.tasks[t].used || !is_made(e.tasks[t]) || e.tasks[t].begun { continue }
         if now - e.tasks[t].since >= PATIENCE { undo(mut e, t) } else { next = std.num.min(next, e.tasks[t].since + PATIENCE) }
@@ -1054,6 +1111,7 @@ priv fn look_at_clock(mut e: Engine) -> i64 needs { Kernel, std.Unsafe, std.sys.
         if now >= e.sweep_at { sweep(mut e, now) }
         if e.sweep_at > 0 { next = std.num.min(next, e.sweep_at) }
     }
+    if e.courier.go >= 0 { if now >= e.courier.until { call_back(mut e) } else { next = std.num.min(next, e.courier.until) } }
     if e.rest_until > now { next = std.num.min(next, e.rest_until) }
     if e.spares.len() > 1 { next = std.num.min(next, std.num.max(e.used_at + RARE, now + 1_000_000)) }
     for c in 0..e.boxes.len() {
@@ -1089,7 +1147,7 @@ priv fn run_engine(doors: [i32; 2], me: i32, store: i32, alive: i32, turn: u32, 
     let a = new_area()
     let signals = words(mut a, [1 << 14 | 1 << 1])
     let told = ask(SIGNALFD, std.u64.MAX, signals, 8, CLOEXEC | NONBLOCK).to_i32()
-    for dir in ["/run/boxcrane", LIVE, ROOT, "/var/lib/boxcrane", STORE, "$STORE/containers"] { let _ = make_dir(mut a, dir, if dir.starts_with("/var/lib/boxcrane/") || dir == LIVE { 0o700 } else { 0o755 }) }
+    for dir in ["/run/boxcrane", ROOT, "/var/lib/boxcrane", STORE, "$STORE/containers"] { let _ = make_dir(mut a, dir, if dir.starts_with("/var/lib/boxcrane/") { 0o700 } else { 0o755 }) }
     // Limits only count below a group that hands them down.
     let _ = tell(mut a, "/sys/fs/cgroup/cgroup.subtree_control", "+cpu +memory +pids +io +cpuset")
     let _ = make_dir(mut a, "/sys/fs/cgroup/docker")
@@ -1098,7 +1156,7 @@ priv fn run_engine(doors: [i32; 2], me: i32, store: i32, alive: i32, turn: u32, 
     let r = attach_rules(mut a, "/sys/fs/cgroup/docker", device_rules(), 1)
     if r < 0 { return "cannot limit the devices of containers: ${error_name(-r)}" }
     let epoll = ask(EPOLL_CREATE, CLOEXEC).to_i32()
-    let e = Engine { area: a, epoll, turn, at: Place { home: open_file(mut a, "/proc/self/ns/net", 0), route: open_netlink(0), bridge: 0, store, me }, boot: stamp() }
+    let e = Engine { area: a, epoll, turn, at: Place { home: open_file(mut a, "/proc/self/ns/net", 0), route: open_netlink(0), bridge: 0, store, kit: Kit { me, ..usual_kit() } }, boot: stamp() }
     match build_bridge(mut e.area) { .Ok(b) => e.at = Place { bridge: b, ..e.at }, .Err(why) => e.no_bridge = why.clone() }
     e.porter = porter(mut e.area, e.at, alive)
     e.digger = undertaker(mut e.area, store, alive)
@@ -1129,6 +1187,8 @@ priv fn run_engine(doors: [i32; 2], me: i32, store: i32, alive: i32, turn: u32, 
         e.area.used = 0
         ask_for_spares(mut e)
         let wait = look_at_clock(mut e)
+        if !e.unnoted.is_empty() { note_new_ones(mut e) }
+        if e.notes_size > e.notes_limit { begin_notes(mut e) }
         // Come back for what had to wait.
         let now = std.perf.now_ns()
         if now < e.calm_at { let rest = ((e.calm_at - now) / 1_000_000 + 1).to_i64(); wait = if wait < 0 { rest } else { std.num.min(wait, rest) } }
@@ -1173,6 +1233,7 @@ priv fn leave(mut e: Engine, told: i32) needs { Kernel, std.Unsafe, std.sys.Fs }
     let _ = Kernel.read(told, mut note, 128) ?? 0
     if e.leaving { return }
     e.leaving = true
+    call_back(mut e)
     for t in 0..e.tasks.len() { undo(mut e, t) }
     for s in std.mem.take(mut e.spares) { discard(mut e, s) }
     // How long the containers may take, together with what comes after them.
@@ -1184,105 +1245,4 @@ priv fn leave(mut e: Engine, told: i32) needs { Kernel, std.Unsafe, std.sys.Fs }
         longest = std.num.max(longest, if s.stop_seconds < 0 { YEAR } else { std.num.min(s.stop_seconds, YEAR) })
     }
     send_surely(mut e.area, e.at.store, "S$longest", [])
-}
-
-/// Whether anybody has noted down what this container is. If not, it was never whole, and nobody has its name.
-priv fn is_known(id: str) -> bool needs { std.sys.Fs } { (std.sys.Fs.exists("${folder_of(id)}/state.json") ?? true) || (std.sys.Fs.exists(live_file(id)) ?? true) }
-
-/// What is on the disk and in the notes of the last engine: containers that were kept, throwaway ones if the VM has
-/// not ended since, and pieces of those that were never whole.
-priv fn load_containers(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs } {
-    // Downloads that nobody has finished.
-    for item in std.sys.Fs.list(STORE) ?? [] { if item.name.starts_with("pull-") { std.sys.Fs.remove_tree("$STORE/${item.name}") ?? () } }
-    for item in std.sys.Fs.list("$STORE/containers") ?? [] {
-        let dir = "$STORE/containers/${item.name}"
-        let text = std.sys.Fs.read_text("$dir/state.json") ?? std.sys.Fs.read_text(live_file(item.name)) ?? ""
-        let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
-        let image = e.images.find_index({ m => m.id == txt(v, "image_id") })
-        let made: Result<Setup, str> = if image is .Some(m) { setup_of(std.json.Value.parse(txt(v, "request")) ?? std.json.Value.Null, e.images[m].config) } else { .Err("") }
-        if txt(v, "id") != item.name || !(made is .Ok(_)) {
-            // Its folder holds what a user may want back.
-            if !is_known(item.name) { let _ = dig(mut e, item.name, -1, true) }
-            continue
-        }
-        let c = e.boxes.len()
-        let setup = match made { .Ok(s) => s.clone(), .Err(_) => Setup { plan: Plan {} } }
-        if setup.plan.hostname.is_empty() { setup.plan.hostname = "${item.name[0..12]}" }
-        let t = new_task(mut e, move setup, c, item.name, false)
-        let log = open_file(mut e.area, "$dir/log", 0x442, 0o600) // O_RDWR, for mend_log()
-        e.boxes.push(Container {
-            used: true, id: item.name.clone(), name: txt(v, "name"), image: txt(v, "image"), image_id: txt(v, "image_id"), lower: txt(v, "lower"), request: txt(v, "request"),
-            created: txt(v, "created"), started: txt(v, "started"), finished: txt(v, "finished"), state: if flag(v, "ran") { .Exited } else { .Created },
-            code: num(v, "code"), error: txt(v, "error"), task: t, log, lost: flag(v, "running"),
-        })
-    }
-}
-
-/// Goes on with the containers that run, and clears away what the last engine was working on when it ended.
-priv fn take_over(mut e: Engine, all: Vec<Held>) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let seen: Vec<str> = []
-    for h in all {
-        let c = e.boxes.find_index({ b => b.used && b.id == h.id })
-        // "172 2026-12-29T22:25:21Z": the end of its address, and when it has started. Only there while it runs.
-        let run = get_file(mut e.area, run_file(h.id)).split(" ")
-        if c is .Some(c) && run.len() == 2 { seen.push(h.id.clone()); go_on_with(mut e, c, h, (std.num.parse_u64(run[0]) ?? 0).to_u32(), run[1]); continue }
-        // A sandbox that nobody has used yet, or one that was just being started or cleared away.
-        end_process(h.fds[0])
-        for fd in h.fds { if fd >= 0 { let _ = Kernel.close(fd) } }
-        seen.push(h.id.clone())
-        let at_work = dig(mut e, h.id, -1, !is_known(h.id))
-        if c is .Some(c) { e.boxes[c].burying = at_work }
-    }
-    // What the keeper does not know of. That should not happen, and nobody could tell how such a container ends.
-    for item in std.sys.Fs.list("/sys/fs/cgroup/docker") ?? [] {
-        if item.kind != .Dir || item.name.len() != 64 || seen.contains(item.name) { continue }
-        let c = e.boxes.find_index({ b => b.used && b.id == item.name })
-        let at_work = dig(mut e, item.name, -1, !is_known(item.name))
-        if c is .Some(c) { e.boxes[c].burying = at_work }
-    }
-    // Nobody has seen how these have ended, for example because the Mac was switched off.
-    for c in 0..e.boxes.len() {
-        if !e.boxes[c].lost { continue }
-        e.boxes[c].lost = false
-        if e.boxes[c].state != State.Exited { continue }
-        e.boxes[c].code = 137
-        e.boxes[c].finished = stamp()
-        remember(mut e, c)
-    }
-}
-
-priv fn go_on_with(mut e: Engine, c: u64, h: Held, host: u32, started: str) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } {
-    let t = e.boxes[c].task
-    let tty = e.tasks[t].setup.plan.tty
-    let turn = e.tasks[t].turn + 1
-    mend_log(mut e.area, e.boxes[c].log)
-    e.tasks[t].turn = turn
-    e.tasks[t].pid = number_of(mut e.area, h.fds[0]) ?? 0
-    e.tasks[t].fd = h.fds[0]
-    e.tasks[t].input = h.fds[1]
-    e.tasks[t].output = h.fds[2]
-    e.tasks[t].errors = h.fds[3]
-    e.tasks[t].started = true
-    e.tasks[t].begun = true
-    e.tasks[t].running = true
-    e.boxes[c].state = .Running
-    e.boxes[c].started = started.clone()
-    e.boxes[c].host = host
-    // If it has ended by now, its mounts went with the last engine.
-    e.boxes[c].mounts = ask(IOCTL, arg(h.fds[0]), 0xFF03, 0).to_i32()
-    let ago = seconds_since(started) * 1_000_000_000
-    let now = std.perf.now_ns()
-    e.boxes[c].start_time = now - std.num.min(ago, now)
-    // Whoever typed is gone with the last engine, as if they had hung up.
-    if e.tasks[t].setup.input_once || !e.tasks[t].setup.plan.has_input { close_input(mut e, t) }
-    for (end, kind) in [(e.tasks[t].output, OUTPUT), (e.tasks[t].errors, ERRORS), (e.tasks[t].input, INPUT), (h.fds[0], ENDED)] {
-        if end >= 0 { watch(mut e.area, e.epoll, end, (if kind == INPUT { WRITABLE } else if kind == OUTPUT && tty { READABLE | WRITABLE } else { READABLE }) | ONCE, tag(kind, turn, t)) }
-    }
-}
-
-/// An engine that was killed can have written half a piece. What comes after that could not be read any more.
-priv fn mend_log(mut a: Area, log: i32) needs { Kernel, std.Unsafe } {
-    if log < 0 { return }
-    let end = tail_of(log, 0)
-    let _ = ask(46, arg(log), end) // ftruncate
 }

@@ -31,7 +31,7 @@ pub struct Plan {
     /// can, sudo for example, but never more than `caps`.
     pub no_new_rights: bool = false
     pub filtered: bool = true
-    /// The filter for its calls, see confine.blood. The engine makes each only once.
+    /// The filter for its calls, see confine.blood, if its capabilities are not the usual ones.
     pub rules: Vec<u64> = []
     pub privileged: bool = false
     pub read_only: bool = false
@@ -48,9 +48,8 @@ pub struct Plan {
 }
 
 /// The child's ends. `go` gives the word to begin, `ready` hears what is wrong, and ends when the program runs.
-/// `me` is this program as a file, for --init.
 @derive(Copy)
-pub struct Wires { pub go: i32, pub ready: i32, pub input: i32, pub output: i32, pub errors: i32, pub me: i32 = -1 }
+pub struct Wires { pub go: i32, pub ready: i32, pub input: i32, pub output: i32, pub errors: i32, pub kit: Kit = Kit {} }
 
 pub struct Trouble { what: str, code: i32 = 126 }
 
@@ -102,9 +101,10 @@ priv fn settle_down(ready: i32, mut a: Area) needs { Kernel, std.Unsafe } {
     // program should fail in the child, what it says about that goes to the engine.
     for fd in 0u64..3 { let _ = ask(DUP3, arg(ready), fd, 0) }
     usual_signals(mut a)
-    // The engine is spared when memory runs out. A container is not.
-    let _ = tell(mut a, "/proc/self/oom_score_adj", "0")
 }
+
+/// What `ps` shows for this process. At most 15 letters (PR_SET_NAME).
+priv fn call_it(mut a: Area, name: str) needs { Kernel, std.Unsafe } { let _ = ask(PRCTL, 15, text(mut a, name)) }
 
 /// The engine holds signals back, and ignores SIGPIPE and SIGCHLD. A program would inherit all that.
 priv fn usual_signals(mut a: Area) needs { Kernel, std.Unsafe } {
@@ -131,9 +131,11 @@ priv fn take_orders(w: Wires, mut a: Area) -> (Plan, Vec<i32>) needs { Kernel, s
 /// its orders: a Plan, and after it the word to begin. It serves one container, or none, and has never run
 /// anything else. Never returns.
 pub fn become_spare(network: i32, w: Wires, privileged: bool, guess: Guess, mut a: Area) needs { Kernel, std.Unsafe } {
-    only_keep([w.go, w.ready, w.input, w.output, w.errors, network, w.me])
+    only_keep([w.go, w.ready, w.input, w.output, w.errors, network, w.kit.me])
     settle_down(w.ready, mut a)
-    let _ = tell(mut a, "/proc/self/comm", "boxcrane-spare")
+    call_it(mut a, "boxcrane-spare")
+    // The engine is spared when memory runs out. A container is not.
+    let _ = tell(mut a, "/proc/self/oom_score_adj", "0")
     try {
         let around = surround(network, privileged, mut a)?
         if !guess.lower.is_empty() { enter(guess, around, mut a)? }
@@ -147,7 +149,7 @@ pub fn become_spare(network: i32, w: Wires, privileged: bool, guess: Guess, mut 
             let _ = ask(IOCTL, arg(mine.input), 0x540E, 0) // TIOCSCTTY
         }
         let who = find_user(p, mut a)?
-        limit(p, who, mine, mut a)?
+        limit(p, who, mine, false, mut a)?
         wait_and_start(p, who, mine, mut a)?
     } catch { Trouble { what, code } => give_up(w, what, code) }
 }
@@ -424,20 +426,27 @@ priv fn find_user(p: Plan, mut a: Area) -> User needs { Kernel, std.Unsafe } fai
     }
 }
 
-/// From here on it has only the rights of the container.
-priv fn limit(p: Plan, who: User, w: Wires, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
+/// Gives up calls and capabilities, for this process and all that come from it. What `caps` leaves out, no program
+/// can ever get.
+priv fn narrow(caps: u64, filtered: bool, rules: Vec<u64>, kit: Kit, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
+    // While it still has CAP_SYS_ADMIN, which a filter needs without PR_SET_NO_NEW_PRIVS.
+    if filtered {
+        let usual = rules.is_empty()
+        if usual && (caps != USUAL_CAPS || kit.steps == 0) { fail Trouble { what: "there is no filter for calls" } }
+        let program = if usual { words(mut a, [kit.steps, kit.filter]) } else { let steps = words(mut a, rules); words(mut a, [rules.len(), steps]) }
+        let _ = must(ask(SECCOMP, 1, 0, program), "cannot filter calls")?
+    }
+    for cap in 0..CAPABILITIES.len() { if !has(caps, cap) { let _ = must(ask(PRCTL, 24, cap), "cannot drop a capability")? } }
+}
+
+/// From here on it has only the rights of the container. `narrowed`: narrow() has done its part before.
+priv fn limit(p: Plan, who: User, w: Wires, narrowed: bool, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
     if who.id != 0 && !p.tty { for fd in [w.input, w.output, w.errors] { if fd >= 0 { let _ = ask(FCHOWN, arg(fd), who.id.to_u64(), std.u64.MAX) } } }
     // Open files: 1024, and up to 524288 for programs that ask, as with Docker.
     let files = words(mut a, [1024, 524_288])
     let _ = ask(PRLIMIT, 0, 7, files, 0)
     if p.no_new_rights { let _ = must(ask(PRCTL, 38, 1), "cannot give up new rights")? }
-    // While it still has CAP_SYS_ADMIN, which a filter needs without the line above.
-    if p.filtered {
-        let steps = words(mut a, p.rules)
-        let program = words(mut a, [p.rules.len(), steps])
-        let _ = must(ask(SECCOMP, 1, 0, program), "cannot filter calls")?
-    }
-    for cap in 0..CAPABILITIES.len() { if !has(p.caps, cap) { let _ = must(ask(PRCTL, 24, cap), "cannot drop a capability")? } }
+    if !narrowed { narrow(p.caps, p.filtered, p.rules, w.kit, mut a)? }
     let ids = std.bytes.Bytes.new()
     for g in who.others { ids.push_u32_le(g) }
     let _ = must(ask(SETGROUPS, who.others.len(), bytes(mut a, ids.view_of())), "cannot set groups")?
@@ -469,7 +478,7 @@ priv fn start(p: Plan, who: User, w: Wires, mut a: Area) needs { Kernel, std.Uns
         let child = must(ask(220, 17), "cannot start the program")?
         if child > 0 {
             // As a new program, or everything that this process has seen until now would stay in its memory.
-            let _ = run_self(mut a, w.me, ["init", INIT_WORD, "$child"])
+            let _ = run_self(mut a, w.kit.me, ["init", INIT_WORD, "$child"])
             Kernel.exit(126)
         }
     }
