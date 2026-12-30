@@ -1,0 +1,317 @@
+/// Networks for containers: a bridge, a rule that gives them the address of the workspace when they
+/// leave it, and for each container a network of its own with a cable to the bridge. All of it goes to
+/// Linux directly (netlink), because a program for each step would take longer than the container.
+///
+/// Linux takes 0.3 ms to make such a network and up to 5 ms while it clears older ones away. So a
+/// process beside the engine keeps some ready, see spare.blood. Each is used once.
+namespace container
+
+pub const BRIDGE: str = "docker0"
+/// 172.17.0.0/16, as Docker has it. The bridge is .0.1.
+const RANGE: u32 = 0xAC11_0000
+const GATEWAY: u32 = 0xAC11_0001
+/// Addresses for containers: 172.17.0.2 to 172.17.255.254.
+const FIRST: u32 = 2
+const LAST: u32 = 65534
+
+const NEW_NETWORK: u64 = 0x4000_0000
+
+pub fn address(host: u32) -> str {
+    let ip = RANGE | host
+    "${ip >> 24}.${ip >> 16 & 255}.${ip >> 8 & 255}.${ip & 255}"
+}
+
+/// Follows from the address, so that whoever has seen the address before is not misled.
+priv fn hardware(host: u32) -> [u8; 6] {
+    let ip = RANGE | host
+    [2, 0x42, (ip >> 24).to_u8(), (ip >> 16 & 255).to_u8(), (ip >> 8 & 255).to_u8(), (ip & 255).to_u8()]
+}
+
+pub fn hardware_text(host: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in hardware(host) {
+        if !out.is_empty() { out.push_byte(':') }
+        out.push_hex(b.to_u64(), 2, .Lower)
+    }
+    out.into_str_lossy()
+}
+
+// ---- Messages
+
+const REQUEST: u16 = 1
+const ACK: u16 = 4
+const EXCLUSIVE: u16 = 0x200
+const CREATE: u16 = 0x400
+const APPEND: u16 = 0x800
+const NESTED: u16 = 0x8000
+
+/// struct nlmsghdr. Its length comes with done().
+priv fn begin(mut b: std.bytes.Bytes, kind: u16, flags: u16) -> u64 {
+    let at = b.len()
+    b.push_u32_le(0)
+    b.push_u16_le(kind)
+    b.push_u16_le(REQUEST | flags)
+    b.push_u32_le(1)
+    b.push_u32_le(0)
+    at
+}
+
+priv fn done(mut b: std.bytes.Bytes, at: u64) { let n = (b.len() - at).to_u32(); b.put_u32_le(at, n) }
+
+priv fn pad(mut b: std.bytes.Bytes) { while b.len() % 4 != 0 { b.push_byte(0) } }
+
+priv fn attr(mut b: std.bytes.Bytes, kind: u16, data: [u8]) {
+    b.push_u16_le((data.len() + 4).to_u16())
+    b.push_u16_le(kind)
+    b.push_bytes(data)
+    pad(mut b)
+}
+
+priv fn attr_text(mut b: std.bytes.Bytes, kind: u16, s: str) {
+    b.push_u16_le((s.len() + 5).to_u16())
+    b.push_u16_le(kind)
+    b.push_str(s)
+    b.push_byte(0)
+    pad(mut b)
+}
+
+priv fn attr_u32(mut b: std.bytes.Bytes, kind: u16, x: u32) {
+    b.push_u16_le(8)
+    b.push_u16_le(kind)
+    b.push_u32_le(x)
+}
+
+priv fn attr_net(mut b: std.bytes.Bytes, kind: u16, x: u32) {
+    b.push_u16_le(8)
+    b.push_u16_le(kind)
+    b.push_u32_be(x)
+}
+
+priv fn open_nest(mut b: std.bytes.Bytes, kind: u16) -> u64 {
+    let at = b.len()
+    b.push_u16_le(0)
+    b.push_u16_le(kind)
+    at
+}
+
+priv fn close_nest(mut b: std.bytes.Bytes, at: u64) { let n = (b.len() - at).to_u16(); b.put_u16_le(at, n) }
+
+/// struct ifinfomsg
+priv fn link_head(mut b: std.bytes.Bytes, index: u32, up: bool) {
+    b.push_u32_le(0)
+    b.push_u32_le(index)
+    b.push_u32_le(if up { 1 } else { 0 })
+    b.push_u32_le(if up { 1 } else { 0 })
+}
+
+priv fn link_up(index: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let m = begin(mut b, 16, ACK) // RTM_NEWLINK
+    link_head(mut b, index, true)
+    done(mut b, m)
+    b
+}
+
+priv fn bridge_message() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let m = begin(mut b, 16, ACK | CREATE | EXCLUSIVE)
+    link_head(mut b, 0, true)
+    attr_text(mut b, 3, BRIDGE)
+    // With an address of its own it does not take that of its first cable, and change with it.
+    attr(mut b, 1, hardware(1))
+    let info = open_nest(mut b, 18)
+    attr_text(mut b, 1, "bridge")
+    close_nest(mut b, info)
+    done(mut b, m)
+    b
+}
+
+/// The number that the end of the cable has in each container's network, where it is the first after lo.
+const INSIDE: u32 = 2
+
+/// Both ends of a cable: one at the bridge, and eth0 in the network `net`.
+priv fn cable_message(name: str, bridge: u32, net: i32, host: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let m = begin(mut b, 16, ACK | CREATE | EXCLUSIVE)
+    link_head(mut b, 0, true)
+    attr_text(mut b, 3, name)
+    attr_u32(mut b, 10, bridge)
+    let info = open_nest(mut b, 18)
+    attr_text(mut b, 1, "veth")
+    let data = open_nest(mut b, 2)
+    let peer = open_nest(mut b, 1)
+    // It cannot be up yet, because the other end is not there.
+    link_head(mut b, INSIDE, false)
+    attr_text(mut b, 3, "eth0")
+    attr(mut b, 1, hardware(host))
+    attr_u32(mut b, 28, net.to_u32())
+    close_nest(mut b, peer)
+    close_nest(mut b, data)
+    close_nest(mut b, info)
+    done(mut b, m)
+    b
+}
+
+priv fn address_message(index: u32, ip: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let m = begin(mut b, 20, ACK | CREATE)
+    b.push_bytes([2, 16, 0, 0]) // IPv4, /16
+    b.push_u32_le(index)
+    attr_net(mut b, 1, ip)
+    attr_net(mut b, 2, ip)
+    attr_net(mut b, 4, ip | 0xFFFF)
+    done(mut b, m)
+    b
+}
+
+priv fn route_message() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let m = begin(mut b, 24, ACK | CREATE)
+    b.push_bytes([2, 0, 0, 0, 254, 3, 0, 1]) // IPv4, table main, by whoever starts the machine, to one host
+    b.push_u32_le(0)
+    attr_net(mut b, 5, GATEWAY)
+    done(mut b, m)
+    b
+}
+
+/// One step of a rule of nftables: its name, and what `fill` puts into it.
+priv fn expression(mut b: std.bytes.Bytes, name: str, fill: (mut std.bytes.Bytes) -> ()) {
+    let e = open_nest(mut b, 1 | NESTED)
+    attr_text(mut b, 1, name)
+    let d = open_nest(mut b, 2 | NESTED)
+    fill(mut b)
+    close_nest(mut b, d)
+    close_nest(mut b, e)
+}
+
+priv fn compare(mut b: std.bytes.Bytes, op: u32, value: [u8]) {
+    expression(mut b, "cmp") { mut b =>
+        attr_net(mut b, 1, 1)
+        attr_net(mut b, 2, op)
+        let v = open_nest(mut b, 3 | NESTED)
+        attr(mut b, 1, value)
+        close_nest(mut b, v)
+    }
+}
+
+/// table ip boxcrane { chain leave { type nat hook postrouting priority srcnat; ip saddr 172.17.0.0/16 oif != BRIDGE masquerade } }
+///
+/// All of it or nothing: Linux takes what is between the first and the last message as one step.
+priv fn nat_message(bridge: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let head = b"\x02\x00\x00\x00" // IPv4
+    let first = begin(mut b, 16, 0)
+    b.push_bytes([0, 0, 0, 10])
+    done(mut b, first)
+    // Made, removed and made: so it is new, whether an earlier engine has left one or not.
+    for kind in [0xA00u16, 0xA02, 0xA00] {
+        let table = begin(mut b, kind, if kind == 0xA02 { ACK } else { CREATE | ACK })
+        b.push_bytes(head)
+        attr_text(mut b, 1, "boxcrane")
+        done(mut b, table)
+    }
+    let chain = begin(mut b, 0xA03, CREATE | ACK)
+    b.push_bytes(head)
+    attr_text(mut b, 1, "boxcrane")
+    attr_text(mut b, 3, "leave")
+    let hook = open_nest(mut b, 4 | NESTED)
+    attr_net(mut b, 1, 4) // postrouting
+    attr_net(mut b, 2, 100)
+    close_nest(mut b, hook)
+    attr_text(mut b, 7, "nat")
+    done(mut b, chain)
+    let rule = begin(mut b, 0xA06, CREATE | APPEND | ACK)
+    b.push_bytes(head)
+    attr_text(mut b, 1, "boxcrane")
+    attr_text(mut b, 2, "leave")
+    let steps = open_nest(mut b, 4 | NESTED)
+    expression(mut b, "payload") { mut b =>
+        attr_net(mut b, 1, 1)
+        attr_net(mut b, 2, 1) // of the IP header
+        attr_net(mut b, 3, 12) // the sender
+        attr_net(mut b, 4, 2) // the first half, for /16
+    }
+    compare(mut b, 0, [(RANGE >> 24).to_u8(), (RANGE >> 16 & 255).to_u8()])
+    expression(mut b, "meta") { mut b =>
+        attr_net(mut b, 2, 5) // the interface on which it leaves
+        attr_net(mut b, 1, 1)
+    }
+    compare(mut b, 1, [(bridge & 255).to_u8(), (bridge >> 8 & 255).to_u8(), (bridge >> 16 & 255).to_u8(), (bridge >> 24).to_u8()])
+    expression(mut b, "masq") { mut b => pad(mut b) }
+    close_nest(mut b, steps)
+    done(mut b, rule)
+    let last = begin(mut b, 17, 0)
+    b.push_bytes([0, 0, 0, 10])
+    done(mut b, last)
+    b
+}
+
+// ---- Linux
+
+/// NETLINK_ROUTE is 0, NETLINK_NETFILTER 12.
+priv fn open_netlink(kind: u64) -> i32 needs { Kernel } { ask(SOCKET, 16, 3 | CLOEXEC, kind).to_i32() }
+
+/// Sends one message, or several as one, and waits for `answers` of them. The first error, or 0.
+priv fn talk(fd: i32, message: std.bytes.Bytes, answers: u64 = 1) -> i64 needs { Kernel } {
+    let _ = Kernel.write(fd, message.view_of(), message.len()) catch { std.os.Errno { code } => return -code.to_i64() }
+    let answer: [u8; 4096] = [0; 4096]
+    let seen: u64 = 0
+    while seen < answers {
+        let n = Kernel.read(fd, mut answer, 4096) catch { std.os.Errno { code } => return -code.to_i64() }
+        let at: u64 = 0
+        while at + 20 <= n.to_u64() {
+            // NLMSG_ERROR, with 0 for "done".
+            if answer[at + 4] == 2 && answer[at + 5] == 0 {
+                let code = std.bytes.load_i32_le(answer, at + 16)
+                if code != 0 { return code.to_i64() }
+                seen += 1
+            }
+            at += (std.bytes.load_i32_le(answer, at).to_u64() + 3) / 4 * 4
+        }
+    }
+    0
+}
+
+/// The number of an interface in the network of this process, or 0.
+priv fn index_of(mut a: Area, name: str) -> u32 needs { Kernel, std.Unsafe } {
+    (std.num.parse_u64(get_file(mut a, "/sys/class/net/$name/ifindex").trim()) ?? 0).to_u32()
+}
+
+/// Makes the bridge and lets containers out through the workspace. Answers the bridge's number, or an error.
+pub fn build_bridge(mut a: Area) -> Result<u32, str> needs { Kernel, std.Unsafe } {
+    let _ = tell(mut a, "/proc/sys/net/ipv4/ip_forward", "1")
+    let route = open_netlink(0)
+    // An earlier engine can have left all of this or a part of it. EEXIST is as good as done.
+    let made = talk(route, bridge_message())
+    let bridge = index_of(mut a, BRIDGE)
+    if bridge == 0 { close(mut route); return .Err("cannot make the bridge $BRIDGE, error ${-made}") }
+    let r = talk(route, address_message(bridge, GATEWAY))
+    if r < 0 && r != -17 { close(mut route); return .Err("cannot give $BRIDGE its address, error ${-r}") }
+    let filter = open_netlink(12)
+    r = talk(filter, nat_message(bridge), 5)
+    close(mut filter)
+    if r < 0 { close(mut route); return .Err("cannot set up NAT for containers, error ${-r}") }
+    close(mut route)
+    .Ok(bridge)
+}
+
+/// Makes a new network with a cable to the bridge, an address and a way out. Nothing has ever run in it.
+/// Answers its descriptor, or an error. This process is in the new network for a moment, so it must have
+/// only one thread. `home` is a descriptor of its own network, `route` a netlink socket there.
+pub fn make_network(mut a: Area, home: i32, route: i32, bridge: u32, host: u32, name: str) -> i64 needs { Kernel, std.Unsafe } {
+    let r = ask(UNSHARE, NEW_NETWORK)
+    if r < 0 { return r }
+    let net = open_file(mut a, "/proc/self/ns/net", 0)
+    // As Docker does for a network without IPv6. Only lo keeps it.
+    let _ = tell(mut a, "/proc/sys/net/ipv6/conf/default/disable_ipv6", "1")
+    // Everybody in a container may ping and use ports below 1024. Nobody else has this network.
+    let _ = tell(mut a, "/proc/sys/net/ipv4/ping_group_range", "0 2147483647")
+    let _ = tell(mut a, "/proc/sys/net/ipv4/ip_unprivileged_port_start", "0")
+    let inside = open_netlink(0)
+    r = talk(route, cable_message(name, bridge, net, host))
+    for m in [link_up(1), address_message(INSIDE, RANGE | host), link_up(INSIDE), route_message()] { if r == 0 { r = talk(inside, m) } }
+    close(mut inside)
+    assert ask(SETNS, arg(home), NEW_NETWORK) == 0
+    if r < 0 { close(mut net); return r }
+    net.to_i64()
+}

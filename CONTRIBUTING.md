@@ -11,7 +11,7 @@ blood run -- --demo    # the interface on made-up containers
 Before opening a pull request, run `blood check && blood test`. On Apple silicon macOS, also check the VM engine:
 
 ```sh
-(cd engine && blood pkg fetch && blood check engine.main && blood check guest.main && blood check wire && blood check pair && blood check hv && blood test hv)
+(cd engine && blood pkg fetch && blood check engine.main && blood check guest.main && blood check wire && blood check pair && blood check hv && blood check container && blood test wire && blood test hv && blood test container)
 (cd tools/site && blood pkg fetch && blood check && blood test && blood run)
 ```
 
@@ -29,6 +29,8 @@ done
 ```
 
 Each round uses about 40 of the 253 network addresses that macOS lends to VMs for an hour.
+
+After a change to `engine/container`, also run `containers_test.py`, `containers_fuzz.py` and `containers_stress.py` in `engine/` with both VM programs. They need a `docker` command, see [Who runs the containers](engine/README.md#who-runs-the-containers).
 
 ## Where things are
 

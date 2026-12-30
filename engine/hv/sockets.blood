@@ -56,6 +56,9 @@ pub shareable extern service Unix {
     fn pipe(@ptr mut ends: [i32]) -> i32 = "pipe";
     fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
     fn close(fd: i32) -> i32 = "close";
+    fn accept(fd: i32, address: Option<std.ffi.Ptr<u8>>, len: Option<std.ffi.Ptr<u8>>) -> i32 = "accept";
+    fn peer_user(fd: i32, @ptr mut uid: [u32], @ptr mut gid: [u32]) -> i32 = "getpeereid";
+    fn my_user() -> u32 = "geteuid";
     fn read(fd: i32, @ptr mut into: [u8], n: u64) -> i64 fails { std.os.Errno } = "read";
     fn write(fd: i32, @ptr from: [u8], n: u64) -> i64 fails { std.os.Errno } = "write";
     fn into_guest(fd: i32, @ptr pieces: [hv.Piece], count: i32) -> i64 fails { std.os.Errno } = "readv";
@@ -80,6 +83,11 @@ const ONCE: u16 = 0x20
 const ENDED: u16 = 0x8000
 
 const SHUT_RD: i32 = 0
+
+/// In the word for a port: the descriptor is a listener, and everybody who calls there wants this port.
+const LISTENER: u32 = 0x8000_0000
+/// Events of listeners have numbers from here on, above all slots.
+const LISTENERS: u64 = 1 << 32
 
 /// For all other threads: calls a port, or says that the guest did something.
 @derive(Copy)
@@ -120,11 +128,14 @@ priv struct Wire {
     /// Some of its data is lost, so it has to end now, and nobody may take that for the end of
     /// a stream.
     broken: bool = false
+    /// The other end belongs to a client of ours, who does not expect the byte TAKEN.
+    direct: bool = false
 }
 
 /// For a new connection. The vectors of the last one are empty, and large enough.
-priv fn Wire.begin(mut w: Wire, fd: i32) {
+priv fn Wire.begin(mut w: Wire, fd: i32, direct: bool) {
     w.fd = fd
+    w.direct = direct
     w.full = false
     w.mute = false
     w.over = false
@@ -222,6 +233,8 @@ pub struct Device {
     priv table: Table
     priv wires: Vec<Wire> = []
     priv door: Door
+    /// Listening sockets of the Mac, each with the port of the guest that it stands for.
+    priv listeners: Vec<(i32, u32)> = []
     /// Connections with something for their descriptor.
     priv due: Vec<u32> = []
     priv buffers: std.VecDeque<Buffer> = std.VecDeque.new()
@@ -358,6 +371,17 @@ pub fn Door.begin(d: Door, port: u32) -> i32 needs { Unix } {
     near
 }
 
+/// Whoever calls at `listener`, a Unix socket, is connected with a port of the guest. The device answers
+/// the call itself and works on the client's own socket. So no thread and no copy lies between that and
+/// the memory of the guest. Only for clients of this process's user. The device owns the listener from here on.
+pub fn Door.serve(d: Door, listener: i32, port: u32) -> bool needs { Unix } {
+    never_block(listener)
+    let call = std.bytes.Bytes.new()
+    call.push_u32_le(port | LISTENER)
+    call.push_u32_le(listener.to_u32())
+    (Unix.write(d.calls, call.view_of(), 8) ?? 0) == 8
+}
+
 /// Ends the thread of the device, and with it all connections.
 pub fn Door.close(d: Door) needs { Unix } { let _ = try Unix.write(d.calls, [255, 255, 255, 255, 255, 255, 255, 255], 8) }
 
@@ -376,8 +400,9 @@ pub fn Device.serve(mut d: Device, v: hv.Virtio) needs { Unix, hv.Memory, hv.Lin
     // Nobody may wait for a VM that is gone. The pipe comes last, see takes().
     for i in 0..d.wires.len() {
         let open = d.table.all[i].phase is .Open
-        if d.wires[i].fd >= 0 && (d.door.cuts || !open) { let _ = Unix.close(d.wires[i].fd) }
+        if d.wires[i].fd >= 0 && (d.door.cuts || !open || d.wires[i].direct) { let _ = Unix.close(d.wires[i].fd) }
     }
+    for (fd, _) in d.listeners { let _ = Unix.close(fd) }
     let _ = Unix.close(d.door.heard)
 }
 
@@ -452,7 +477,9 @@ priv fn Device.listen(mut d: Device, wait: bool) -> bool needs { Unix } {
     for i in 0..count {
         let e = d.notices[i]
         if e.filter == BELL { continue }
-        if e.slot >= d.wires.len() { d.take_calls(); continue }
+        if e.slot == std.u64.MAX { d.take_calls(); continue }
+        if e.slot >= LISTENERS { d.take_clients(e.slot - LISTENERS); continue }
+        if e.slot >= d.wires.len() { continue }
         let slot = e.slot.to_u32()
         // It may be about a connection that was closed a moment ago.
         if d.wires[e.slot].fd.to_i64() != e.ident.to_i64() { continue }
@@ -480,10 +507,43 @@ priv fn Device.take_calls(mut d: Device) needs { Unix } {
             let port = number(words, 8 * i, 4).to_u32()
             let fd = number(words, 8 * i + 4, 4).to_u32().to_i32()
             if fd < 0 { d.shut = true; continue }
-            let .Some(slot) = d.table.call(port, std.perf.now_ns() + PATIENCE) else { let _ = Unix.close(fd); continue }
-            while d.wires.len() <= slot.to_u64() { d.wires.push(Wire {}) }
-            d.wires[slot.to_u64()].begin(fd)
+            if (port & LISTENER) != 0 {
+                let none: [Notice; 1] = [Notice {}]
+                // As long as somebody waits, not just once: accept() can fail for want of descriptors.
+                let _ = Unix.kevent(d.door.bell, [Notice { ident: fd.to_u64(), filter: READABLE, flags: ADD, slot: LISTENERS + d.listeners.len() }], 1, mut none, 0, 0, .None)
+                d.listeners.push((fd, port & ~LISTENER))
+                continue
+            }
+            d.connect(fd, port, false)
         }
+    }
+}
+
+priv fn Device.connect(mut d: Device, fd: i32, port: u32, direct: bool) needs { Unix } {
+    let .Some(slot) = d.table.call(port, std.perf.now_ns() + PATIENCE) else { let _ = Unix.close(fd); return }
+    while d.wires.len() <= slot.to_u64() { d.wires.push(Wire {}) }
+    d.wires[slot.to_u64()].begin(fd, direct)
+}
+
+/// Clients in one go. The others come with the next event.
+const CLIENTS: u64 = 16
+
+priv fn Device.take_clients(mut d: Device, which: u64) needs { Unix } {
+    if which >= d.listeners.len() { return }
+    let (listener, port) = d.listeners[which]
+    for _ in 0..CLIENTS {
+        let fd = Unix.accept(listener, .None, .None)
+        if fd < 0 { return }
+        stay_ours(fd)
+        never_block(fd)
+        let uid: [u32; 1] = [0]
+        let gid: [u32; 1] = [0]
+        if Unix.peer_user(fd, mut uid, mut gid) != 0 || uid[0] != Unix.my_user() { let _ = Unix.close(fd); continue }
+        let most = room(fd)
+        let _ = Unix.option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [most], 4)
+        let _ = Unix.option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, [most / 2], 4)
+        let _ = Unix.option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
+        d.connect(fd, port, true)
     }
 }
 
@@ -501,7 +561,7 @@ priv fn Device.hear(mut d: Device, slot: u32, news: News) needs { Unix } {
         .Taken => {
             let fd = d.wires[i].fd
             // A caller that has left already is no trouble. It may even have sent something.
-            let lost = if (try Unix.write(fd, [TAKEN], 1)) is .Err(e) { !is_gone(e.code) } else { false }
+            let lost = if d.wires[i].direct { false } else if (try Unix.write(fd, [TAKEN], 1)) is .Err(e) { !is_gone(e.code) } else { false }
             let none: [Notice; 1] = [Notice {}]
             let both: [Notice; 2] = [
                 Notice { ident: fd.to_u64(), filter: READABLE, flags: ADD | ONCE, slot: i },

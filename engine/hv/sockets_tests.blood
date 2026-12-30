@@ -749,52 +749,70 @@ test "sockets: the thread can sleep while only one queue is open, whatever is in
     }
 }
 
-test "sockets: random packets of a hostile guest, with real descriptors behind them" (seed: u64) {
-    provide { hv.Memory, hv.Lines.Loose, Unix, std.sys.Stdio.Null } {
-        let r = std.rand.seeded(seed)
-        let g = some_guest()?
-        let v = hv.Virtio.new(g.ram, kind(), 0)
-        defer hv.Virtio.drop(move v)
-        let d = start(mut g, v)?
-        let open: Vec<i32> = []
-        let word: [u8; 4096] = [0; 4096]
-        for step in 0u64..4000 {
-            if open.len() < 20 { let fd = d.door.begin(r.below(4).to_u32()); if fd >= 0 { never_block(fd); open.push(fd) } }
-            // It answers calls only by accident, and its packets are of all kinds.
-            for _ in 0..r.below(4) {
-                if g.free.is_empty() || d.table.all.is_empty() { break }
-                let c = d.table.all[r.below(d.table.all.len())]
-                let _ = g.packet(Header {
-                    from_cid: GUEST, to_cid: MAC, from: c.port, to: if r.below(20) == 0 { r.next().to_u32() } else { c.number },
-                    op: if r.below(3) == 0 { r.below(9).to_u16() } else if c.phase is .Calling { RESPONSE } else { DATA },
-                    len: r.below(65_536).to_u32(), flags: r.below(4).to_u32(), room: r.next().to_u32(), taken: if r.below(2) == 0 { c.sent } else { r.next().to_u32() },
-                }, d.door)?
-            }
-            let k = r.below(open.len() + 1)
-            if k < open.len() {
-                match r.below(4) {
-                    0 => { let _ = try Unix.write(open[k], word, 4096) },
-                    1 => { let _ = Unix.close(open[k]); let _ = try open.swap_remove(k) },
-                    2 => { let _ = Unix.shutdown(open[k], r.below(2).to_i32()) },
-                    _ => { let _ = try Unix.read(open[k], mut word, 4096) },
-                }
-            }
-            let _ = d.round(v)
-            let _ = d.may_sleep(v)
-            // Returns the buffers without a look at them.
-            while g.returned != g.ram.load16(area(FROM_GUEST, 2) + 2)? {
-                g.free.push(g.ram.load32(area(FROM_GUEST, 2) + 4 + 8 * (g.returned.to_u64() % 1024))?.to_u64() / 2)
-                g.returned = g.returned.wrapping_add(1)
-            }
-            while g.filled != g.ram.load16(area(TO_GUEST, 2) + 2)? && r.below(5) != 0 {
-                g.offer(g.ram.load32(area(TO_GUEST, 2) + 4 + 8 * (g.filled.to_u64() % 256))?.to_u64())?
-                g.filled = g.filled.wrapping_add(1)
-            }
-            if step % 256 == 0 { assert sound(d.table) }
+/// Random packets of a hostile guest, with real descriptors behind them: some of the Mac's own, or, with a path,
+/// clients that call there.
+priv fn attack(seed: u64, path: str) needs { hv.Memory, hv.Lines, Unix, Caller, std.sys.Stdio } fails { hv.Broken } {
+    let r = std.rand.seeded(seed)
+    let g = some_guest()?
+    let v = hv.Virtio.new(g.ram, kind(), 0)
+    defer hv.Virtio.drop(move v)
+    let d = start(mut g, v)?
+    if !path.is_empty() { assert d.door.serve(listener_at(path), 1027) }
+    let open: Vec<i32> = []
+    let word: [u8; 4096] = [0; 4096]
+    for step in 0u64..4000 {
+        if open.len() < 20 {
+            let fd = if path.is_empty() { d.door.begin(r.below(4).to_u32()) } else if d.table.all.len() < 24 { client_of(path) } else { -1 }
+            if fd >= 0 { never_block(fd); open.push(fd) }
         }
-        for fd in open { let _ = Unix.close(fd) }
-        for _ in 0u64..50 { let _ = d.round(v) }
-        assert sound(d.table) && d.kept <= 1024
+        // It answers calls only by accident, and its packets are of all kinds.
+        for _ in 0..r.below(4) {
+            if g.free.is_empty() || d.table.all.is_empty() { break }
+            let c = d.table.all[r.below(d.table.all.len())]
+            let _ = g.packet(Header {
+                from_cid: GUEST, to_cid: MAC, from: c.port, to: if r.below(20) == 0 { r.next().to_u32() } else { c.number },
+                op: if r.below(3) == 0 { r.below(9).to_u16() } else if c.phase is .Calling { RESPONSE } else { DATA },
+                len: r.below(65_536).to_u32(), flags: r.below(4).to_u32(), room: r.next().to_u32(), taken: if r.below(2) == 0 { c.sent } else { r.next().to_u32() },
+            }, d.door)?
+        }
+        let k = r.below(open.len() + 1)
+        if k < open.len() {
+            match r.below(4) {
+                0 => { let _ = try Unix.write(open[k], word, 4096) },
+                1 => { let _ = Unix.close(open[k]); let _ = try open.swap_remove(k) },
+                2 => { let _ = Unix.shutdown(open[k], r.below(2).to_i32()) },
+                _ => { let _ = try Unix.read(open[k], mut word, 4096) },
+            }
+        }
+        let _ = d.round(v)
+        let _ = d.may_sleep(v)
+        // Returns the buffers without a look at them.
+        while g.returned != g.ram.load16(area(FROM_GUEST, 2) + 2)? {
+            g.free.push(g.ram.load32(area(FROM_GUEST, 2) + 4 + 8 * (g.returned.to_u64() % 1024))?.to_u64() / 2)
+            g.returned = g.returned.wrapping_add(1)
+        }
+        while g.filled != g.ram.load16(area(TO_GUEST, 2) + 2)? && r.below(5) != 0 {
+            g.offer(g.ram.load32(area(TO_GUEST, 2) + 4 + 8 * (g.filled.to_u64() % 256))?.to_u64())?
+            g.filled = g.filled.wrapping_add(1)
+        }
+        if step % 256 == 0 { assert sound(d.table) }
+    }
+    for fd in open { let _ = Unix.close(fd) }
+    for _ in 0u64..50 { let _ = d.round(v) }
+    assert sound(d.table) && d.kept <= 1024
+}
+
+test "sockets: random packets of a hostile guest, with real descriptors behind them" (seed: u64) {
+    provide { hv.Memory, hv.Lines.Loose, Unix, Caller, std.sys.Stdio.Null } { attack(seed, "")? }
+}
+
+test "clients: random packets of a hostile guest, with programs behind them that talk to Docker" (seed: u64) {
+    provide { hv.Memory, hv.Lines.Loose, Unix, Caller, std.sys.Host } {
+        // The folder for temporary files has a name that is too long for a socket.
+        let path = "/tmp/bx-test-${std.sys.Process.pid()}-3"
+        std.sys.Fs.remove(path) ?? ()
+        defer std.sys.Fs.remove(path) ?? ()
+        attack(seed, path)?
     }
 }
 
@@ -1011,4 +1029,125 @@ priv fn talk(mut g: Guest, door: Door, fd: i32) -> bool needs { hv.Memory, Unix,
 priv fn serve_all(door: Door, v: hv.Virtio) needs { hv.Memory, hv.Lines, Unix, std.sys.Stdio } {
     let d = Device.new(door)
     d.serve(v)
+}
+
+// ---- Clients that call at a Unix socket which the device answers itself, see Door.serve() ----
+
+pub extern service Caller {
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket";
+    fn bind(fd: i32, @ptr address: [u8], len: u32) -> i32 = "bind";
+    fn listen(fd: i32, waiting: i32) -> i32 = "listen";
+    fn connect(fd: i32, @ptr address: [u8], len: u32) -> i32 = "connect";
+}
+
+priv fn place(path: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([106, 1])
+    b.push_str(path)
+    while b.len() < 106 { b.push_byte(0) }
+    b
+}
+
+priv fn listener_at(path: str) -> i32 needs { Caller } {
+    let fd = Caller.socket(1, 1, 0)
+    assert fd >= 0 && Caller.bind(fd, place(path).view_of(), 106) == 0 && Caller.listen(fd, 16) == 0
+    fd
+}
+
+/// A client's own end, which never blocks in these tests.
+priv fn client_of(path: str) -> i32 needs { Caller, Unix } {
+    let fd = Caller.socket(1, 1, 0)
+    assert fd >= 0 && Unix.option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4) == 0 && Caller.connect(fd, place(path).view_of(), 106) == 0
+    never_block(fd)
+    fd
+}
+
+priv fn living(g: Guest) -> u64 { g.peers.filter({ p => !p.gone }).len() }
+
+test "clients: one is connected, and hears only the guest" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, Caller, std.sys.Host } {
+        // The folder for temporary files has a name that is too long for a socket.
+        let path = "/tmp/bx-test-${std.sys.Process.pid()}-0"
+        defer std.sys.Fs.remove(path) ?? ()
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        assert d.door.serve(listener_at(path), 1027)
+        settle(mut d, v, mut g)?
+        // Nobody has called yet.
+        assert g.peers.is_empty()
+        let fd = client_of(path)
+        assert blurt(fd, 1027, 0, 3000) == 3000
+        settle(mut d, v, mut g)?
+        let i: u64 = 0
+        assert g.peers.len() == 1 && g.peers[i].port == 1027 && g.peers[i].got == 3000 && g.peers[i].wrong == 0
+        assert g.say(i, 5000, d.door)? == 5000
+        settle(mut d, v, mut g)?
+        let wrong: u64 = 0
+        // The very first byte is the guest's.
+        assert sip(fd, 1027, 0, 9000, mut wrong) == 5000 && wrong == 0
+        // Its input ends, and the guest still has something to say.
+        let _ = Unix.shutdown(fd, 1)
+        settle(mut d, v, mut g)?
+        assert g.peers[i].mac_ended == MUTE && !g.peers[i].gone
+        assert g.say(i, 100, d.door)? == 100
+        let _ = g.word(i, SHUTDOWN, BOTH, d.door)?
+        settle(mut d, v, mut g)?
+        assert sip(fd, 1027, 5000, 9000, mut wrong) == 100 && sip(fd, 1027, 5100, 10, mut wrong) == 0 && wrong == 0
+        let _ = Unix.close(fd)
+        settle(mut d, v, mut g)?
+        assert g.peers[i].gone && clean(d)
+    }
+}
+
+test "clients: many at once" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, Caller, std.sys.Host } {
+        // The folder for temporary files has a name that is too long for a socket.
+        let path = "/tmp/bx-test-${std.sys.Process.pid()}-1"
+        defer std.sys.Fs.remove(path) ?? ()
+        let g = some_guest()?
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        assert d.door.serve(listener_at(path), 1027)
+        settle(mut d, v, mut g)?
+        let all = [client_of(path) for _ in 0..12]
+        for fd in all { assert blurt(fd, 1027, 0, 500) == 500 }
+        settle(mut d, v, mut g)?
+        assert g.peers.filter({ p => p.got == 500 && p.wrong == 0 }).len() == 12
+        for fd in all { let _ = Unix.close(fd) }
+        settle(mut d, v, mut g)?
+        assert living(g) == 0 && clean(d)
+    }
+}
+
+test "clients: a guest that does not listen, and one that hangs up" {
+    provide { hv.Memory, hv.Lines.Loose, Unix, Caller, std.sys.Host } {
+        // The folder for temporary files has a name that is too long for a socket.
+        let path = "/tmp/bx-test-${std.sys.Process.pid()}-2"
+        defer std.sys.Fs.remove(path) ?? ()
+        let g = some_guest()?
+        g.accepts = false
+        let v = hv.Virtio.new(g.ram, kind(), 0)
+        defer hv.Virtio.drop(move v)
+        let d = start(mut g, v)?
+        assert d.door.serve(listener_at(path), 1027)
+        // A client hears of both at once and does not hang.
+        let first = client_of(path)
+        settle(mut d, v, mut g)?
+        let wrong: u64 = 0
+        assert sip(first, 0, 0, 10, mut wrong) == 0
+        g.accepts = true
+        let second = client_of(path)
+        settle(mut d, v, mut g)?
+        assert living(g) == 1
+        let _ = g.word(1, RESET, 0, d.door)?
+        g.peers[1].gone = true
+        settle(mut d, v, mut g)?
+        assert sip(second, 0, 0, 10, mut wrong) == 0
+        for fd in [first, second] { let _ = Unix.close(fd) }
+        settle(mut d, v, mut g)?
+        assert clean(d)
+    }
 }

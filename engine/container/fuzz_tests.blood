@@ -1,0 +1,153 @@
+/// What clients send is damaged at random here. Nothing of it may end the engine, take long, or be read in two ways.
+namespace container
+
+const REQUESTS: [str; 6] = [
+    "GET /v1.47/containers/json?all=1&filters=%7B%22name%22%3A%7B%22x%22%3Atrue%7D%7D HTTP/1.1\r\nHost: docker\r\nUser-Agent: Docker-Client\r\n\r\n",
+    "POST /v1.47/containers/create?name=web HTTP/1.1\r\nHost: docker\r\nContent-Type: application/json\r\nContent-Length: 27\r\n\r\n{\"Image\":\"alpine\",\"Tty\":0}\n",
+    "POST /v1.47/exec/0123/start HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n1a;x=y\r\nabcdefghijklmnopqrstuvwxyz\r\n0\r\n\r\n",
+    "DELETE /containers/../../etc/passwd?force=1&v=%00%zz%f HTTP/1.0\r\n\r\n",
+    "HEAD /_ping HTTP/1.1\r\nConnection: close\r\n\r\nGET /_ping HTTP/1.1\r\n\r\n",
+    "POST /images/create?fromImage=alpine&tag=3.22 HTTP/1.1\r\nContent-Length: 0\r\n\r\n",
+]
+
+/// What a damaged request has more often than chance would give it.
+const PIECES: [str; 22] = [
+    "\r\n", "\r\n\r\n", "\n", "\0", "%", "%00", "../", "/", "?", "&", "=", ":", " ", "0\r\n\r\n", "ffffffff\r\n", "FFFFFFFFFFFFFFFFFF\r\n",
+    "Content-Length: 18446744073709551615\r\n", "Content-Length: -1\r\n", "Content-Length: 5\r\nContent-Length: 6\r\n", "Transfer-Encoding: chunked\r\n", "HTTP/1.1", "\u{fffd}",
+]
+
+/// Changes a few places: a byte, a piece more, a part less, a part twice, or the end is missing.
+priv fn damage(mut r: std.rand.Rng, whole: [u8], pieces: Vec<str>) -> Vec<u8> {
+    let now: Vec<u8> = []
+    for b in whole { now.push(b) }
+    for _ in 0..r.below(4) + 1 {
+        if now.is_empty() { break }
+        let at = r.below(now.len())
+        let end = std.num.min(at + r.below(24), now.len())
+        let next: Vec<u8> = []
+        for i in 0..at { next.push(now[i]) }
+        match r.below(6) {
+            0 => { next.push(r.below(256).to_u8()); for i in at + 1..now.len() { next.push(now[i]) } },
+            1 => { for b in std.bytes.of_str(pieces[r.below(pieces.len())]) { next.push(b) }; for i in at..now.len() { next.push(now[i]) } },
+            2 => { for i in end..now.len() { next.push(now[i]) } },
+            3 => { for i in at..end { next.push(now[i]) }; for i in at..now.len() { next.push(now[i]) } },
+            4 => {},
+            _ => { for i in at..now.len() { next.push(now[i] ^ (if i == at { (1u64 << r.below(8)).to_u8() } else { 0 })) } },
+        }
+        now = next
+    }
+    now
+}
+
+test "damaged requests" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let pieces = [p.clone() for p in PIECES]
+    let whole: u64 = 0
+    let bad: u64 = 0
+    for _ in 0..2000 {
+        let data = damage(mut r, REQUESTS[r.below(6)], pieces)
+        match parse_request(data.view_of()) {
+            .Whole { request, used } => {
+                whole += 1
+                assert used > 0 && used <= data.len() && request.body.len() <= used
+                let _ = request.ask("name").len() + reason(200).len()
+                let _ = request.wants("all")
+                // The same, with something behind it.
+                let more = data.clone()
+                for b in std.bytes.of_str("GET / HTTP/1.1") { more.push(b) }
+                assert parse_request(more.view_of()) is .Whole { used: again, .. } && again == used
+            },
+            .More { need } => {
+                assert need > data.len()
+                // It is true that less is not enough: any byte that is not there yet could change nothing.
+                let more = data.clone()
+                while more.len() + 1 < std.num.min(need, data.len() + 40) { more.push('x') }
+                assert !(parse_request(more.view_of()) is .Whole { .. })
+            },
+            .Bad { why } => { bad += 1; assert !why.is_empty() },
+        }
+    }
+    // It has seen all of them.
+    assert whole > 50 && bad > 50
+}
+
+test "damaged requests in pieces mean the same as at once" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let pieces = [p.clone() for p in PIECES]
+    for _ in 0..500 {
+        let data = damage(mut r, REQUESTS[r.below(6)], pieces)
+        let part = Part {}
+        let at: u64 = 0
+        let known = false
+        while at < data.len() && !known {
+            at = std.num.min(at + r.below(30) + 1, data.len())
+            let now = parse_more(data.view_of()[0..at], mut part)
+            known = !(now is .More(_))
+            let whole = parse_request(data.view_of()[0..at])
+            match now {
+                .More { need } => assert whole is .More { need: other } && other == need,
+                .Bad { why } => assert whole is .Bad { why: other } && other == why,
+                .Whole { request, used } => assert whole is .Whole { request: other, used: n } && n == used && other.body == request.body && other.path == request.path && other.query == request.query && other.last == request.last,
+            }
+        }
+    }
+}
+
+test "bytes that are no request at all" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..500 {
+        let data = [r.below(256).to_u8() for _ in 0..r.below(300)]
+        assert !(parse_request(data.view_of()) is .Whole { .. })
+    }
+}
+
+test "a head, a chunk and a body without end are refused" {
+    let long = std.bytes.Bytes.new()
+    long.push_str("GET / HTTP/1.1\r\nX: ")
+    while long.len() <= HEAD_LIMIT { long.push_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") }
+    assert parse_request(long.view_of()) is .Bad(_)
+    let start = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let name = std.bytes.Bytes.new()
+    name.push_str("${start}5;")
+    assert parse_request(name.view_of()) is .More(_)
+    for _ in 0..300 { name.push_byte('a') }
+    assert parse_request(name.view_of()) is .Bad(_)
+    assert parse_request("${start}400001\r\n") is .Bad(_) && parse_request("${start}400000\r\n") is .More { need } && need == start.len() + 8 + 4_194_304 + 2
+    assert parse_request("${start}2\r\nabc\r\n") is .Bad(_)
+}
+
+const BODIES: [str; 3] = [
+    "{\"Image\":\"alpine\",\"Cmd\":[\"sh\",\"-c\",\"echo hello\"],\"Env\":[\"A=1\"],\"Tty\":false,\"OpenStdin\":true,\"StdinOnce\":true,\"User\":\"1000:1000\",\"WorkingDir\":\"/tmp\",\"StopSignal\":\"INT\",\"StopTimeout\":3,\"HostConfig\":{\"AutoRemove\":true,\"NetworkMode\":\"none\",\"Binds\":[\"/home:/data:ro\"],\"CapAdd\":[\"NET_ADMIN\"],\"CapDrop\":[\"ALL\"],\"Memory\":67108864,\"MemorySwap\":-1,\"NanoCpus\":1500000000,\"CpuShares\":512,\"PidsLimit\":100,\"ShmSize\":1048576,\"Tmpfs\":{\"/run\":\"size=1m\"},\"SecurityOpt\":[\"no-new-privileges\"]}}",
+    "{\"Image\":\"x\",\"Entrypoint\":[\"\"],\"HostConfig\":{\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"/a\",\"Target\":\"/b\",\"ReadOnly\":true},{\"Type\":\"tmpfs\",\"Target\":\"/c\"}],\"ExtraHosts\":[\"a:1.2.3.4\",\"b:host-gateway\"],\"GroupAdd\":[\"6\"],\"RestartPolicy\":{\"Name\":\"no\",\"MaximumRetryCount\":0}}}",
+    "{\"AttachStdin\":true,\"AttachStdout\":true,\"Cmd\":[\"id\"],\"Privileged\":true,\"Tty\":true,\"User\":\"root\",\"WorkingDir\":\"/\"}",
+]
+
+test "damaged configurations" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let pieces = ["\"", "{", "}", "[", "]", ",", ":", "null", "true", "-1", "1e999", "9223372036854775807", "-9223372036854775808", "18446744073709551616", "\\u0000", "\\ud800", "\\", "..", "/", ":ro", "\"HostConfig\":", "[[[[[[[["]
+    let words = [p.clone() for p in pieces]
+    let base = match setup_from("{}") { .Ok(s) => s.clone(), .Err(_) => Setup { plan: Plan {} } }
+    let good: u64 = 0
+    for _ in 0..2000 {
+        let k = r.below(3)
+        let text = std.text.from_utf8_lossy(damage(mut r, BODIES[k], words).view_of())
+        let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => continue }
+        let made = if k == 2 { command_of(v, base) } else { setup_of(v, ALPINE) }
+        let .Ok(s) = made else { continue }
+        good += 1
+        // What the sandbox reads is what was decided here.
+        let p = std.json.decode<Plan>(std.json.encode(s.plan)) catch { std.json.Bad { .. } => Plan {} }
+        assert p.args == s.plan.args && p.env == s.plan.env && p.caps == s.plan.caps && p.filtered == s.plan.filtered && p.no_new_rights == s.plan.no_new_rights && !p.args.is_empty()
+        for x in s.plan.args { assert !x.contains("\0") }
+        for b in s.plan.binds { assert b.from.starts_with("/") && b.to.starts_with("/") && !b.from.contains("\0") && !b.to.contains("\0") }
+        for (file, value) in s.limits { assert !file.contains("/") && !value.contains("\n") }
+    }
+    assert good > 30
+}
+
+test "a deep configuration" {
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..200_000 { deep.push_byte('[') }
+    let v = std.json.Value.parse(deep.into_str_lossy()) catch { std.json.Bad { .. } => std.json.Value.Null }
+    assert !v.is_object()
+}

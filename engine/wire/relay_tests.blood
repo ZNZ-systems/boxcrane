@@ -1,0 +1,102 @@
+/// The other side of a stream is hostile here: a guest that sends whatever it likes to the Mac.
+namespace wire
+
+/// One frame of a stream, or something that only looks like one.
+priv fn add_frame(mut to: std.bytes.Bytes, mut r: std.rand.Rng) {
+    let short = r.below(300)
+    let head: u64 = short + 1
+    let n: u64 = short + 1
+    match r.below(10) {
+        0 => { head = 0; n = 0 },
+        1 => { head = r.next() & 0xFFFF_FFFF; n = r.below(64) },
+        2 => { head = HDR_CREDIT.to_u64() | r.below(2_000_000); n = 0 },
+        3 => { head = HDR_CREDIT.to_u64(); n = 0 },
+        4 => { head = HDR_EOF_ACK.to_u64() | r.below(3) * 524_288; n = 0 },
+        5 => { head = HDR_RING.to_u64() | (r.next() & 0xFFFF); n = 0 },
+        6 => { head = 262_144 + r.below(2) },
+        // It says more than comes.
+        7 => { head = n + r.below(100) },
+        _ => {},
+    }
+    to.push_u32_le(head.to_u32())
+    for _ in 0..n { to.push_byte((r.next() & 255).to_u8()) }
+}
+
+/// The relay has to end by itself, whatever has come, once the other side is gone.
+test "a stream from a hostile guest ends, and nothing else happens" (seed: u64) {
+    provide { std.Unsafe, Sockets, Test, std.sys.Host } {
+        let r = std.rand.seeded(seed)
+        for turn in 0u64..60 {
+            let (client, guest) = (pair(), pair())
+            let frames = std.bytes.Bytes.new()
+            // What fits into a socket of macOS at once.
+            while frames.len() < 6000 && r.below(12) != 0 { add_frame(mut frames, mut r) }
+            let n = std.num.min(frames.len(), 7000)
+            assert Sockets.write(guest[1], frames.view_of(), n) == n.to_i64()
+            if r.below(2) == 0 { let _ = Sockets.write(client[1], frames.view_of(), n / 2) }
+            // The guest is gone, or only says no more. Then the client leaves.
+            if r.below(2) == 0 { let _ = Sockets.close(guest[1]) } else { let _ = Sockets.shutdown(guest[1], 1) }
+            let _ = Sockets.shutdown(client[1], 1)
+            let size = [PLAIN, WIDE, DOCKER][turn % 3]
+            let _ = relay(client[0], guest[0], size)
+            for fd in [client[1], guest[0], guest[1]] { let _ = Sockets.close(fd) }
+        }
+    }
+}
+
+/// A client that waits for something may be ended. Its place is needed for others, see DOCKER_CLIENTS.
+/// Says that after a moment, and nothing else.
+priv fn answer_with(peer: i32, data: std.bytes.Bytes) needs { Sockets, std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(100))
+    let _ = Sockets.write(peer, data.view_of(), data.len())
+}
+
+test "a stream ends with its client, although the guest has no answer" {
+    provide { Test, Sockets, std.Unsafe, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let (client, guest) = (pair(), pair())
+        assert Sockets.write(client[1], b"wait", 4) == 4
+        let _ = Sockets.close(client[1])
+        // The guest says that it has taken all of it. Without that, the relay waits for a while, see LAST_ROOM.
+        let ack = std.bytes.Bytes.new()
+        ack.push_u32_le(HDR_EOF_ACK | 4)
+        scope {
+            let g = fork { answer_with(guest[1], ack.clone()) }
+            assert !relay(client[0], guest[0], DOCKER, -1, -1, true)
+            g.join_ok()
+        }
+        // What it has said has arrived: a head, the four bytes, and the end.
+        let got: [u8; 64] = [0; 64]
+        assert (Sockets.read(guest[1], mut got, 64) ?? 0) == 12 && got[0] == 4 && got[4] == 'w' && got[8] == 0
+        for fd in guest { let _ = Sockets.close(fd) }
+    }
+}
+
+/// The guest answers once it has heard that no more comes, and that after a while.
+priv fn answer_late(peer: i32) needs { Sockets, std.sys.Clock } {
+    let got: [u8; 64] = [0; 64]
+    let _ = Sockets.read(peer, mut got, 64) ?? 0
+    // The other side has asked several times by now whether its client is still there.
+    std.sys.Clock.sleep(std.time.millis(600))
+    // Data, the end, and that all has arrived.
+    let frames = std.bytes.Bytes.new()
+    frames.push_u32_le(5)
+    frames.push_str("hello")
+    frames.push_u32_le(0)
+    frames.push_u32_le(HDR_EOF_ACK)
+    let _ = Sockets.write(peer, frames.view_of(), frames.len())
+}
+
+test "whoever only sends no more still gets the answer" {
+    provide { Test, Sockets, std.Unsafe, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let (client, guest) = (pair(), pair())
+        let _ = Sockets.shutdown(client[1], 1)
+        scope {
+            let g = fork { answer_late(guest[1]) }
+            assert relay(client[0], guest[0], DOCKER, -1, -1, true)
+            g.join_ok()
+        }
+        let got: [u8; 64] = [0; 64]
+        assert (Sockets.read(client[1], mut got, 64) ?? 0) == 5 && got[0] == 'h'
+        for fd in [client[1], guest[0], guest[1]] { let _ = Sockets.close(fd) }
+    }
+}

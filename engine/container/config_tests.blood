@@ -1,0 +1,116 @@
+namespace container
+
+const ALPINE: str = "{\"config\":{\"Cmd\":[\"/bin/sh\"],\"Env\":[\"PATH=/bin\",\"A=1\"],\"WorkingDir\":\"/\"}}"
+
+priv fn setup_from(body: str, image: str = ALPINE) -> Result<Setup, str> { setup_of(std.json.Value.parse(body) ?? std.json.Value.Null, image) }
+
+priv fn plan_from(body: str, image: str = ALPINE) -> Plan {
+    match setup_from(body, image) { .Ok(s) => s.plan.clone(), .Err(why) => Plan { args: ["refused", why.clone()] } }
+}
+
+priv fn refusal(body: str) -> str { match setup_from(body) { .Ok(_) => "", .Err(why) => why.clone() } }
+
+test "a request, with what the image says" {
+    let p = plan_from("{\"Cmd\":[\"true\"],\"Env\":[\"A=2\",\"B=3\"],\"Entrypoint\":null,\"HostConfig\":{\"AutoRemove\":true,\"NetworkMode\":\"none\"}}")
+    assert p.args == ["true"] && p.env == ["PATH=/bin", "A=2", "B=3"] && p.cwd == "/" && p.throwaway
+    assert p.caps == USUAL_CAPS && !p.no_new_rights && p.filtered && !p.privileged
+    assert plan_from("{}").args == ["/bin/sh"]
+    assert setup_from("{\"HostConfig\":{\"NetworkMode\":\"none\"}}") is .Ok(s) && s.net == Net.Alone && !s.remove
+    assert setup_from("{}") is .Ok(s) && s.net == Net.Bridge
+}
+
+test "entrypoint and command" {
+    let image = "{\"config\":{\"Entrypoint\":[\"run\"],\"Cmd\":[\"a\"]}}"
+    assert plan_from("{}", image).args == ["run", "a"]
+    assert plan_from("{\"Cmd\":[\"b\"]}", image).args == ["run", "b"]
+    assert plan_from("{\"Entrypoint\":[\"x\"]}", image).args == ["x"]
+    assert plan_from("{\"Entrypoint\":[\"\"],\"Cmd\":[\"b\"]}", image).args == ["b"]
+    assert plan_from("{\"Entrypoint\":[\"\"]}", image).args == ["refused", "no command specified"]
+}
+
+test "nothing is left out without a word" {
+    assert refusal("{\"HostConfig\":{\"PortBindings\":{\"80/tcp\":[{\"HostPort\":\"8080\"}]}}}").contains("PortBindings")
+    assert refusal("{\"HostConfig\":{\"PortBindings\":{},\"Devices\":[],\"PidMode\":\"\"}}") == ""
+    assert refusal("{\"HostConfig\":{\"PidMode\":\"host\"}}").contains("PidMode")
+    assert refusal("{\"HostConfig\":{\"RestartPolicy\":{\"Name\":\"always\"}}}").contains("--restart")
+    assert refusal("{\"HostConfig\":{\"SecurityOpt\":[\"seccomp={}\"]}}").contains("--security-opt")
+    assert refusal("{\"HostConfig\":{\"NetworkMode\":\"mine\"}}") == "network mine not found"
+    assert refusal("{\"HostConfig\":{\"CapAdd\":[\"WHAT\"]}}").contains("WHAT")
+    assert refusal("{\"HostConfig\":{\"Binds\":[\"data:/data\"]}}").contains("named volumes")
+    assert refusal("{\"HostConfig\":{\"Binds\":[\"/a/../..:/data\"]}}").contains("invalid volume")
+    assert refusal("{\"WorkingDir\":\"../x\"}").contains("absolute")
+    // Also what nobody here has ever heard of.
+    assert refusal("{\"HostConfig\":{\"NewIn2030\":true}}").contains("HostConfig.NewIn2030") && refusal("{\"Volumes\":{\"/data\":{}}}").contains("Volumes")
+    assert refusal("{\"HostConfig\":{\"OomScoreAdj\":-500}}").contains("OomScoreAdj") && refusal("{\"HostConfig\":{\"Dns\":[\"1.1.1.1\"]}}").contains("Dns")
+    assert refusal("{\"HostConfig\":{\"LogConfig\":{\"Type\":\"none\"}}}").contains("logs")
+    assert refusal("{\"NetworkingConfig\":{\"EndpointsConfig\":{\"default\":{\"MacAddress\":\"02:00:00:00:00:01\"}}}}").contains("MacAddress")
+    // But not what every client sends.
+    assert refusal("{\"Domainname\":\"\",\"Volumes\":{},\"Labels\":{\"a\":\"b\"},\"NetworkingConfig\":{\"EndpointsConfig\":{\"default\":{\"IPAMConfig\":null,\"MacAddress\":\"\"}}},\"HostConfig\":{\"LogConfig\":{\"Type\":\"\",\"Config\":{}},\"MemorySwappiness\":-1,\"CgroupnsMode\":\"private\",\"ConsoleSize\":[24,80],\"OomKillDisable\":false}}") == ""
+    assert refusal("{\"Cmd\":[1]}").contains("list of strings") && refusal("{\"Env\":\"A=1\"}").contains("must be a list")
+    assert refusal("{\"HostConfig\":{\"CapDrop\":[null]}}").contains("list of strings")
+    // Linux would read less of it than was checked here.
+    assert refusal("{\"HostConfig\":{\"Binds\":[\"/a\\u0000/b:/c\"]}}") == ZERO && refusal("{\"Hostname\":\"a\\u0000b\"}") == ZERO && refusal("{\"Cmd\":[\"a\\u0000b\"]}") == ZERO
+}
+
+test "rights" {
+    let p = plan_from("{\"HostConfig\":{\"Privileged\":true}}")
+    assert p.caps == ALL_CAPS && !p.filtered && p.privileged
+    for way in ["no-new-privileges", "no-new-privileges=true", "no-new-privileges:true"] {
+        let r = plan_from("{\"HostConfig\":{\"SecurityOpt\":[\"$way\"]}}")
+        assert r.no_new_rights && r.filtered && r.caps == USUAL_CAPS
+    }
+    let q = plan_from("{\"HostConfig\":{\"SecurityOpt\":[\"no-new-privileges=false\",\"seccomp=unconfined\"],\"CapDrop\":[\"ALL\"]}}")
+    assert q.caps == 0 && !q.no_new_rights && !q.filtered
+}
+
+test "limits" {
+    assert setup_from("{\"HostConfig\":{\"Memory\":67108864,\"NanoCpus\":1500000000,\"PidsLimit\":50,\"CpuShares\":1024}}") is .Ok(s)
+        && s.limits == [("memory.max", "67108864"), ("memory.swap.max", "67108864"), ("cpu.max", "150000 100000"), ("cpu.weight", "39"), ("pids.max", "50")]
+    assert refusal("{\"HostConfig\":{\"Memory\":1000}}").contains("6MB")
+}
+
+test "signals by name and number" {
+    assert signal_of("SIGTERM") == .Some(15) && signal_of("kill") == .Some(9) && signal_of("2") == .Some(2) && signal_of("WINCH") == .Some(28)
+    assert signal_of("NOPE") is .None && signal_of("65") is .None && signal_of("") is .None
+}
+
+priv fn full(s: str) -> str { if name_of(s) is .Some(n) { n.full() } else { "none" } }
+
+test "names of images" {
+    assert full("alpine") == "docker.io/library/alpine:latest" && full("alpine:3.21") == "docker.io/library/alpine:3.21"
+    assert full("docker.io/library/alpine:3.21") == "docker.io/library/alpine:3.21"
+    assert full("a/b") == "docker.io/a/b:latest" && full("ghcr.io/a/b:c") == "ghcr.io/a/b:c" && full("localhost:5000/x") == "localhost:5000/x:latest"
+    assert full("a b") == "none" && full("a\"b") == "none" && full("") == "none" && full("a/../b") == "none"
+    assert short("docker.io/library/alpine:3.21") == "alpine:3.21" && short("ghcr.io/a/b:c") == "ghcr.io/a/b:c"
+}
+
+test "variables: the last value counts, at the place of the first, however many there are" {
+    let env: Vec<str> = ["PATH=/a", "B=1", "AB=2"]
+    merge(mut env, ["B=3", "C=", "nothing", "PATH=/b", "B=4", "A=5", "C=6"])
+    assert env == ["PATH=/b", "B=4", "AB=2", "C=6", "A=5"]
+    let none: Vec<str> = []
+    merge(mut none, [])
+    merge(mut none, ["=x", "=y"])
+    assert none == ["=y"]
+    let many: Vec<str> = []
+    for i in 0..90_000 { many.push("V${i % 60_000}=$i") }
+    let all: Vec<str> = []
+    let since = std.perf.now_ns()
+    merge(mut all, many)
+    assert all.len() == 60_000 && all[0] == "V0=60000" && all[59_999] == "V59999=59999" && std.perf.now_ns() - since < 2_000_000_000
+}
+
+test "an image whose checksum is none" {
+    assert find_image([Image { id: "x", names: [], digest: "", config: "{}" }], "abcd") is .None
+    assert find_image([Image { id: "sha256:abcdef", names: [], digest: "", config: "{}" }], "abcd") is .Some(0)
+}
+
+test "what is no name of an image" {
+    assert name_of("alpine") is .Some(n) && n.full() == "docker.io/library/alpine:latest"
+    assert name_of("me/my_app-2.x:V1.0-rc_1") is .Some(n) && n.full() == "docker.io/me/my_app-2.x:V1.0-rc_1"
+    assert name_of("localhost:5000/a/b/c") is .Some(n) && n.host == "localhost:5000" && n.path == "a/b/c" && n.tag == "latest"
+    assert name_of("ghcr.io/x/y:1@sha256:${"0123456789abcdef".repeat(4)}") is .Some(n) && n.host == "ghcr.io" && n.digest.len() == 71
+    for bad in ["", ":", "a:", "/a", "a/", "a//b", "-K/etc/passwd", "Alpine", "../../etc/passwd:1", "a/../b", "a:../../../b", "a:b/c", "a b", "a\nurl = \"x\"", "a\"", "a@sha256:12", "a@md5:x", "-x.io/a", "a%2fb", "a:-1", "a_", ".a"] {
+        assert name_of(bad) is .None
+    }
+}

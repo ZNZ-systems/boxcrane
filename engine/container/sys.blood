@@ -1,0 +1,330 @@
+/// Linux, one call at a time. All that needs an address in memory goes through an Area, so the
+/// child between fork and exec only fills memory that is already there and makes calls.
+namespace container
+
+pub extern service Kernel {
+    fn call(number: i64, ...a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 fails { std.os.Errno } = "syscall";
+    fn read(fd: i32, @ptr mut into: [u8], n: u64) -> i64 fails { std.os.Errno } = "read";
+    fn write(fd: i32, @ptr from: [u8], n: u64) -> i64 fails { std.os.Errno } = "write";
+    fn read_at(fd: i32, @ptr mut into: [u8], n: u64, from: i64) -> i64 fails { std.os.Errno } = "pread";
+    fn close(fd: i32) -> i32 = "close";
+    fn exit(code: i32) = "_exit";
+    fn option_of(fd: i32, layer: i32, name: i32, @ptr mut value: [i32], @ptr mut n: [u32]) -> i32 = "getsockopt";
+}
+
+// The numbers of the calls on arm64.
+const EPOLL_CREATE: i64 = 20
+const EPOLL_CTL: i64 = 21
+const EPOLL_WAIT: i64 = 22
+const DUP3: i64 = 24
+const FCNTL: i64 = 25
+const IOCTL: i64 = 29
+const MKNODAT: i64 = 33
+const MKDIRAT: i64 = 34
+const UNLINKAT: i64 = 35
+const SYMLINKAT: i64 = 36
+const UMOUNT: i64 = 39
+const MOUNT: i64 = 40
+const PIVOT_ROOT: i64 = 41
+const CHDIR: i64 = 49
+const FCHOWN: i64 = 55
+const OPENAT: i64 = 56
+const PIPE2: i64 = 59
+const SIGNALFD: i64 = 74
+const CAPSET: i64 = 91
+const UNSHARE: i64 = 97
+const SETGID: i64 = 144
+const SETUID: i64 = 146
+const SETSID: i64 = 157
+const SETGROUPS: i64 = 159
+const SETHOSTNAME: i64 = 161
+const UMASK: i64 = 166
+const PRCTL: i64 = 167
+const SOCKET: i64 = 198
+const SOCKETPAIR: i64 = 199
+const BIND: i64 = 200
+const LISTEN: i64 = 201
+const SENDMSG: i64 = 211
+const RECVMSG: i64 = 212
+const KEYCTL: i64 = 219
+const EXECVE: i64 = 221
+const MMAP: i64 = 222
+const ACCEPT: i64 = 242
+const WAIT: i64 = 260
+const PRLIMIT: i64 = 261
+const SETNS: i64 = 268
+const SECCOMP: i64 = 277
+const GETRANDOM: i64 = 278
+const BPF: i64 = 280
+const SIGNAL_OPEN: i64 = 424
+const CLONE3: i64 = 435
+const CLOSE_RANGE: i64 = 436
+const SIGPROCMASK: i64 = 135
+const SIGACTION: i64 = 134
+
+const HERE: u64 = 0xFFFF_FFFF_FFFF_FF9C // AT_FDCWD
+const CLOEXEC: u64 = 0x80000
+const NONBLOCK: u64 = 0x800
+const EAGAIN: i64 = -11
+const EINTR: i64 = -4
+
+/// The result, or the error as a negative number.
+priv fn ask(number: i64, a: u64 = 0, b: u64 = 0, c: u64 = 0, d: u64 = 0, e: u64 = 0, f: u64 = 0) -> i64 needs { Kernel } {
+    Kernel.call(number, a.to_i64(), b.to_i64(), c.to_i64(), d.to_i64(), e.to_i64(), f.to_i64()) catch { std.os.Errno { code } => -code.to_i64() }
+}
+
+/// A descriptor as an argument of ask().
+priv fn arg(fd: i32) -> u64 { fd.to_i64().to_u64() }
+
+priv fn close(mut fd: i32) needs { Kernel } {
+    if fd >= 0 { let _ = Kernel.close(fd) }
+    fd = -1
+}
+
+/// Memory at an address that does not move, for what calls want pointers to.
+@derive(Copy)
+pub struct Area { at: u64, size: u64, used: u64 = 0 }
+
+/// More than the largest thing that goes in, see TOO_LONG in config.blood. Linux only gives what is touched.
+const AREA: u64 = 8_388_608
+
+priv fn new_area() -> Area needs { Kernel } {
+    // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS
+    let at = ask(MMAP, 0, AREA, 3, 0x22, std.u64.MAX, 0)
+    assert at > 0
+    Area { at: at.to_u64(), size: AREA }
+}
+
+/// `n` bytes, on a boundary of 8. What is in there from before stays.
+priv fn room(mut a: Area, n: u64) -> u64 {
+    let at = a.used
+    assert n <= a.size && at <= a.size - n - 8
+    a.used = (at + n + 7) / 8 * 8
+    a.at + at
+}
+
+priv fn bytes(mut a: Area, data: [u8]) -> u64 needs { std.Unsafe } {
+    let at = room(mut a, data.len())
+    let to = std.ffi.MutPtr.from_raw<u8>(at)
+    for i in 0..data.len() { to.write_at(i, data[i]) }
+    at
+}
+
+/// With the 0 at the end that C wants.
+priv fn text(mut a: Area, s: str) -> u64 needs { std.Unsafe } {
+    let data: [u8] = s
+    let at = room(mut a, data.len() + 1)
+    let to = std.ffi.MutPtr.from_raw<u8>(at)
+    for i in 0..data.len() { to.write_at(i, data[i]) }
+    to.write_at(data.len(), 0)
+    at
+}
+
+priv fn words(mut a: Area, data: [u64]) -> u64 needs { std.Unsafe } {
+    let at = room(mut a, 8 * data.len())
+    let to = std.ffi.MutPtr.from_raw<u64>(at)
+    for i in 0..data.len() { to.write_at(i, data[i]) }
+    at
+}
+
+/// The array of pointers that execve() wants.
+priv fn list(mut a: Area, items: Vec<str>) -> u64 needs { std.Unsafe } {
+    let all: Vec<u64> = []
+    for s in items { all.push(text(mut a, s)) }
+    all.push(0)
+    words(mut a, all)
+}
+
+priv fn word(at: u64) -> u64 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).read() }
+
+priv fn copy_out(at: u64, n: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out = Vec.with_capacity<u8>(n)
+    let from = std.ffi.MutPtr.from_raw<u8>(at)
+    for i in 0..n { out.push(from.read_at(i)) }
+    out
+}
+
+// ---- Files. The names come from this program or were checked, and hold no 0.
+
+priv fn open_file(mut a: Area, path: str, flags: u64, mode: u64 = 0) -> i32 needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let fd = ask(OPENAT, HERE, text(mut a, path), flags | CLOEXEC, mode)
+    a.used = before
+    fd.to_i32()
+}
+
+priv fn make_dir(mut a: Area, path: str, mode: u64 = 0o755) -> i64 needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let r = ask(MKDIRAT, HERE, text(mut a, path), mode)
+    a.used = before
+    r
+}
+
+/// Writes into a file of the kernel. The error, or 0.
+priv fn tell(mut a: Area, path: str, value: str) -> i64 needs { Kernel, std.Unsafe } {
+    let fd = open_file(mut a, path, 1)
+    if fd < 0 { return fd.to_i64() }
+    let r = Kernel.write(fd, value, value.len()) catch { std.os.Errno { code } => -code.to_i64() }
+    close(mut fd)
+    if r < 0 { r } else { 0 }
+}
+
+/// A new file, or a new content for it. Not safe against a crash.
+priv fn put_file(mut a: Area, path: str, value: str, mode: u64 = 0o644) -> i64 needs { Kernel, std.Unsafe } {
+    let fd = open_file(mut a, path, 0x241, mode) // O_WRONLY | O_CREAT | O_TRUNC
+    if fd < 0 { return fd.to_i64() }
+    let r = Kernel.write(fd, value, value.len()) catch { std.os.Errno { code } => -code.to_i64() }
+    close(mut fd)
+    // Linux writes a part if there is not enough room for all.
+    if r < 0 { r } else if r < value.len().to_i64() { -28 } else { 0 }
+}
+
+/// Adds this to the end of a file, all of it or nothing: whoever reads it finds the next piece by the length of this.
+priv fn add_whole(fd: i32, data: [u8]) needs { Kernel } {
+    let n = Kernel.write(fd, data, data.len()) ?? 0
+    // lseek() to the end, and ftruncate().
+    if n > 0 && n < data.len().to_i64() { let _ = ask(46, arg(fd), (ask(62, arg(fd), 0, 2) - n).to_u64()) }
+}
+
+/// A small file, or "" if it is not there. Never waits, and stops at 4 MB: it may be a pipe or a device
+/// that somebody has put into an image.
+priv fn get_file(mut a: Area, path: str) -> str needs { Kernel, std.Unsafe } {
+    let fd = open_file(mut a, path, NONBLOCK)
+    if fd < 0 { "" } else { read_whole(fd) }
+}
+
+/// The rest of a file, which is closed after that.
+priv fn read_whole(file: i32) -> str needs { Kernel } {
+    let fd = file
+    let out = std.bytes.Bytes.new()
+    let piece = Vec.filled<u8>(16384, 0)
+    loop {
+        let n = Kernel.read(fd, mut piece.items.slice_mut(0, 16384), 16384) catch { std.os.Errno { .. } => 0 }
+        if n <= 0 { break }
+        out.push_bytes(piece.view_of()[0..n.to_u64()])
+        if out.len() > 4_194_304 { break }
+    }
+    close(mut fd)
+    out.into_str_lossy()
+}
+
+// ---- Descriptors
+
+@derive(Copy)
+priv struct Ends { from: i32 = -1, to: i32 = -1 }
+
+priv fn new_pipe(mut a: Area, flags: u64 = 0) -> Ends needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let at = room(mut a, 8)
+    a.used = before
+    if ask(PIPE2, at, CLOEXEC | flags) < 0 { return Ends {} }
+    let both = word(at)
+    Ends { from: (both & 0xFFFF_FFFF).to_i32(), to: (both >> 32).to_i32() }
+}
+
+/// Two ends that keep messages apart (SOCK_SEQPACKET) and can carry descriptors.
+priv fn new_pair(mut a: Area) -> Ends needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let at = room(mut a, 8)
+    a.used = before
+    if ask(SOCKETPAIR, 1, 5 | CLOEXEC, 0, at) < 0 { return Ends {} }
+    let both = word(at)
+    Ends { from: (both & 0xFFFF_FFFF).to_i32(), to: (both >> 32).to_i32() }
+}
+
+/// struct msghdr with one piece of data and room for so many descriptors. Answers its address.
+priv fn message(mut a: Area, data: u64, n: u64, fds: [i32], places: u64) -> u64 needs { std.Unsafe } {
+    let piece = words(mut a, [data, n])
+    // struct cmsghdr: length, SOL_SOCKET and SCM_RIGHTS, then the descriptors.
+    let head = std.bytes.Bytes.new()
+    head.push_u64_le(16 + 4 * places)
+    head.push_u32_le(1)
+    head.push_u32_le(1)
+    for fd in fds { head.push_u32_le(fd.to_u32()) }
+    while head.len() < 16 + 4 * places || head.len() % 8 != 0 { head.push_byte(0) }
+    let extra = bytes(mut a, head.view_of())
+    words(mut a, [0, 0, piece, 1, extra, if places == 0 { 0 } else { head.len() }, 0])
+}
+
+/// The most descriptors in one message.
+const MANY: u64 = 8
+
+/// Sends a message and perhaps descriptors. Never waits. False if the other side is slow or gone.
+priv fn send_with(mut a: Area, to: i32, data: [u8], fds: [i32]) -> bool needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let at = bytes(mut a, data)
+    let m = message(mut a, at, data.len(), fds, fds.len())
+    // MSG_DONTWAIT | MSG_NOSIGNAL
+    let n = ask(SENDMSG, arg(to), m, 0x4040)
+    a.used = before
+    n == data.len().to_i64()
+}
+
+priv struct Note { data: Vec<u8> = [], fds: Vec<i32> = [], over: bool = false }
+
+/// The next message. No data: there is none for now, or, if `over`, the other side is gone.
+priv fn receive_with(mut a: Area, from: i32, wait: bool = false) -> Note needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let at = room(mut a, LONGEST)
+    let m = message(mut a, at, LONGEST, [], MANY)
+    // MSG_CMSG_CLOEXEC, MSG_DONTWAIT
+    let n = ask(RECVMSG, arg(from), m, 0x4000_0000 | (if wait { 0 } else { 0x40 }))
+    let note = Note { over: n == 0 || n < 0 && n != EAGAIN && n != EINTR }
+    if n > 0 {
+        note.data = copy_out(at, n.to_u64())
+        let extra = word(m + 32)
+        // How much of the room Linux has used, and the length of what is there.
+        if word(m + 40) >= 20 {
+            for i in 0..std.num.min((word(extra) - 16) / 4, MANY) { note.fds.push((word(extra + 16 + i / 2 * 8) >> (32 * (i % 2)) & 0xFFFF_FFFF).to_i32()) }
+        }
+    }
+    a.used = before
+    note
+}
+
+/// The longest message between processes of this program.
+const LONGEST: u64 = 65536
+
+// ---- Waiting
+
+const READABLE: u64 = 1
+const WRITABLE: u64 = 4
+const FAILED: u64 = 8
+const HUNG_UP: u64 = 16
+const HALF_CLOSED: u64 = 0x2000
+/// Report a change once, not a state as long as it lasts.
+const ONCE: u64 = 0x8000_0000
+
+priv fn watch(mut a: Area, epoll: i32, fd: i32, events: u64, tag: u64) needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let event = words(mut a, [events, tag])
+    let _ = ask(EPOLL_CTL, arg(epoll), 1, arg(fd), event)
+    a.used = before
+}
+
+/// A file in memory without a name, with this in it, to be read from its start. Below 0 if there is none.
+priv fn unnamed_file(mut a: Area, value: str) -> i32 needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let fd = ask(279, text(mut a, "plan"), 1).to_i32() // memfd_create, MFD_CLOEXEC
+    a.used = before
+    if fd < 0 { return fd }
+    let done: u64 = 0
+    while done < value.len() {
+        let n = Kernel.write(fd, std.bytes.of_str(value).view_of()[done..value.len()], value.len() - done) catch { std.os.Errno { .. } => 0 }
+        if n <= 0 { let _ = Kernel.close(fd); return -28 }
+        done += n.to_u64()
+    }
+    let _ = ask(62, arg(fd), 0, 0) // lseek
+    fd
+}
+
+/// 32 random bytes as 64 letters: the name of a container or a command.
+priv fn new_id(mut a: Area) -> str needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let at = room(mut a, 32)
+    a.used = before
+    assert ask(GETRANDOM, at, 32, 0) == 32
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..4 { out.push_hex(word(at + 8 * i), 16, .Lower) }
+    out.into_str_lossy()
+}

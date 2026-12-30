@@ -1,0 +1,778 @@
+/// Docker's API: which request does what. What this engine does not have yet is answered with 501 and says so.
+namespace container
+
+const OWN: str = "Boxcrane's engine does not have this yet. BOXCRANE_DOCKER=moby starts the workspace with Docker's own engine"
+
+priv fn answer(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let n = r.path.len()
+    let first = if n > 0 { r.path[0].clone() } else { "" }
+    let last = if n > 0 { r.path[n - 1].clone() } else { "" }
+    let get = r.method == "GET" || r.method == "HEAD"
+    let post = r.method == "POST"
+    if first == "_ping" && n == 1 { respond(mut e, i, 200, "OK", "text/plain; charset=utf-8"); return }
+    if first == "version" && get { respond(mut e, i, 200, version(mut e)); return }
+    if first == "info" && get { respond(mut e, i, 200, info(mut e)); return }
+    if first == "containers" && n == 2 && last == "create" && post { create(mut e, i, r); return }
+    if first == "containers" && n == 2 && last == "json" && get { list_containers(mut e, i, r); return }
+    if first == "exec" && n == 3 { about_command(mut e, i, r); return }
+    if first == "images" { about_images(mut e, i, r); return }
+    if first == "containers" && n >= 2 {
+        let .Some(c) = find_container(e, r.path[1]) else { refuse(mut e, i, 404, "No such container: ${r.path[1]}"); return }
+        if n == 2 && r.method == "DELETE" { remove(mut e, i, c, r); return }
+        if n == 3 && get && last == "json" { respond(mut e, i, 200, inspect(e, c)); return }
+        if n == 3 && get && last == "logs" { logs(mut e, i, c, r); return }
+        if n == 3 && post { about_container(mut e, i, c, r, last); return }
+    }
+    refuse(mut e, i, 501, "${r.method} /${std.text.join(r.path, "/")}: $OWN")
+}
+
+/// By name, or by the beginning of its number if only one begins like that.
+pub fn find_container(e: Engine, wanted: str) -> Option<u64> {
+    let name: view str = if wanted.starts_with("/") { wanted[1..wanted.len()] } else { wanted[0..wanted.len()] }
+    if name.is_empty() { return .None }
+    let found: Option<u64> = .None
+    for c in 0..e.boxes.len() {
+        if !e.boxes[c].used || e.boxes[c].gone { continue }
+        if e.boxes[c].name == name || e.boxes[c].id == name { return .Some(c) }
+        if e.boxes[c].id.starts_with(name) { if found is .Some(_) { return .None }; found = .Some(c) }
+    }
+    found
+}
+
+priv fn one(s: str) -> Vec<str> { [s.clone()] }
+
+priv fn body_of(r: Request) -> std.json.Value { std.json.Value.parse_bytes(r.body) catch { std.json.Bad { .. } => std.json.Value.Null } }
+
+const FIRST_NAMES: [str; 24] = ["amber", "bold", "brisk", "calm", "clever", "cosy", "eager", "fair", "gentle", "happy", "jolly", "keen", "kind", "lively", "lucky", "mellow", "nimble", "proud", "quick", "quiet", "sharp", "sunny", "swift", "warm"]
+const LAST_NAMES: [str; 24] = ["anchor", "beacon", "bridge", "cargo", "crane", "deck", "dock", "ferry", "gantry", "harbour", "hoist", "jetty", "keel", "lantern", "mast", "pallet", "pier", "port", "quay", "rudder", "sail", "tide", "tugboat", "wharf"]
+
+priv fn is_name(s: str) -> bool {
+    let data: [u8] = s
+    for k in 0..data.len() {
+        let b = data[k]
+        let plain = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
+        if !plain && (k == 0 || b != '_' && b != '.' && b != '-') { return false }
+    }
+    data.len() >= 2 && data.len() <= 255
+}
+
+priv fn create(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if e.leaving { refuse(mut e, i, 503, "the workspace is stopping"); return }
+    let body = body_of(r)
+    if !body.is_object() { refuse(mut e, i, 400, "invalid JSON"); return }
+    let wanted = txt(body, "Image")
+    let .Some(m) = find_image(e.images, wanted) else { refuse(mut e, i, 404, "No such image: $wanted"); return }
+    let setup = match setup_of(body, e.images[m].config) { .Ok(s) => s.clone(), .Err(why) => { refuse(mut e, i, if why.contains("BOXCRANE_DOCKER") || why.contains(" yet") { 501 } else { 400 }, why); return } }
+    // It has a name already.
+    let spare: Option<Spare> = if setup.plan.privileged { .None } else { take_spare(mut e, setup.net, lower_of(e.images[m]), setup.remove, !setup.plan.binds.is_empty()) }
+    let id = if spare is .Some(s) { s.id.clone() } else { new_id(mut e.area) }
+    let name = r.ask("name")
+    if name.starts_with("/") { name = "${name[1..name.len()]}" }
+    if name.is_empty() {
+        let pick = std.bytes.of_str(id)
+        for k in 0..60 {
+            let x = hex_value(pick[k]) * 256 + hex_value(pick[k + 1]) * 16 + hex_value(pick[k + 2])
+            name = "${FIRST_NAMES[x % 24]}_${LAST_NAMES[x / 24 % 24]}${if k > 20 { "$k" } else { "" }}"
+            if !e.boxes.any({ b => b.used && b.name == name }) { break }
+        }
+    } else if !is_name(name) { give_back(mut e, spare); refuse(mut e, i, 400, "Invalid container name ($name), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed"); return }
+    if e.boxes.find_index({ b => b.used && b.name == name }) is .Some(other) {
+        give_back(mut e, spare)
+        refuse(mut e, i, 409, "Conflict. The container name \"/$name\" is already in use by container \"${e.boxes[other].id}\". You have to remove (or rename) that container to be able to reuse that name.")
+        return
+    }
+    if setup.plan.hostname.is_empty() { setup.plan.hostname = "${id[0..12]}" }
+    let dir = folder_of(id)
+    e.area.used = 0
+    if spare is .None && !make_folders(mut e.area, id) { refuse(mut e, i, 500, "cannot make $dir, is the disk full?"); return }
+    let log = open_file(mut e.area, "$dir/log", 0x442, 0o600) // O_RDWR | O_CREAT | O_APPEND
+    let early = setup.plan.binds.is_empty()
+    let throwaway = setup.remove
+    let c = e.boxes.find_index({ b => !b.used }) ?? e.boxes.len()
+    let turn = if c < e.boxes.len() { e.boxes[c].turn } else { 0 }
+    let t = new_task(mut e, move setup, c, id, false)
+    let fresh = Container { used: true, turn, id: id.clone(), name, image: wanted, image_id: e.images[m].id.clone(), lower: lower_of(e.images[m]), request: std.text.from_utf8_lossy(r.body), created: stamp(), task: t, log }
+    if c < e.boxes.len() { e.boxes[c] = fresh } else { e.boxes.push(fresh) }
+    if spare is .Some(s) { adopt_box(mut e, c, s) }
+    // Before the client can rely on it. A throwaway container has less to lose, and most are started at once.
+    if throwaway { e.unnoted.push((c, turn, std.perf.now_ns())) } else {
+        remember(mut e, c)
+        if !e.boxes[c].filed { remove_container(mut e, c); refuse(mut e, i, 500, "cannot write to $dir, is the disk full?"); return }
+    }
+    respond(mut e, i, 201, "{\"Id\":\"$id\",\"Warnings\":[]}")
+    // While the client is busy with that. A folder of the workspace is looked up at the start and not before,
+    // because it may be another one by then. What goes wrong here goes wrong again at the start.
+    if early && prepare(mut e, t) is .Some(_) { undo(mut e, t); if !is_made(e.tasks[t]) { give_to_undertaker(mut e, c, false) } }
+}
+
+/// Nothing has happened in it, so the next container can have it.
+priv fn give_back(mut e: Engine, spare: Option<Spare>) { if spare is .Some(s) { e.spares.push(s.clone()) } }
+
+priv fn about_container(mut e: Engine, i: u64, c: u64, r: Request, what: str) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let running = e.boxes[c].state == State.Running
+    let me = ticket(e, i)
+    let t = e.boxes[c].task
+    let name = e.boxes[c].id.clone()
+    match what {
+        "start" => {
+            if e.leaving { refuse(mut e, i, 503, "the workspace is stopping") }
+            else if running { respond(mut e, i, 304, "") }
+            else if is_starting(e, c) { refuse(mut e, i, 409, "container $name is starting already") }
+            else { start_container(mut e, c, [me]) }
+        },
+        "wait" => {
+            let until = r.ask("condition")
+            promise(mut e, i)
+            if e.conns[i].fd < 0 { return }
+            if (until.is_empty() || until == "not-running") && !running && !e.tasks[t].begun {
+                add_piece(mut e, i, "{\"StatusCode\":${e.boxes[c].code}}")
+                end_pieces(mut e, i)
+            } else { wait_for(mut e, i, c, Waiter { conn: me, removed: until == "removed" }) }
+        },
+        "attach" => {
+            let typing = r.wants("stdin") && e.tasks[t].setup.open_input
+            hijack(mut e, i, t, r, typing)
+        },
+        "kill" => {
+            let wanted = if r.ask("signal").is_empty() { "KILL" } else { r.ask("signal") }
+            let .Some(signal) = signal_of(wanted) else { refuse(mut e, i, 400, "Invalid signal: $wanted"); return }
+            if !running { refuse(mut e, i, 409, "cannot kill container: $name: container $name is not running"); return }
+            let _ = ask(SIGNAL_OPEN, arg(e.tasks[t].fd), signal, 0, 0)
+            respond(mut e, i, 204, "")
+        },
+        "stop" => {
+            if e.tasks[t].begun && !running {
+                // It will run in a moment.
+                e.boxes[c].stop_soon = .Some(wish_of(e, c, r))
+                wait_for(mut e, i, c, Waiter { conn: me, stop: true })
+                return
+            }
+            // Whoever asks for the end last is right, also if somebody waits for a restart.
+            let waiting = !e.boxes[c].start_after.is_empty()
+            cancel_start(mut e, c, "was stopped")
+            if !running { respond(mut e, i, if waiting { 204 } else { 304 }, ""); return }
+            wait_for(mut e, i, c, Waiter { conn: me, stop: true })
+            end_as_asked(mut e, c, r)
+        },
+        "restart" => {
+            if is_starting(e, c) && !running { refuse(mut e, i, 409, "container $name is starting already"); return }
+            if !running { start_container(mut e, c, [me]); return }
+            e.boxes[c].again = true
+            e.boxes[c].start_after.push(me)
+            end_as_asked(mut e, c, r)
+        },
+        "rename" => {
+            let wanted = r.ask("name")
+            if !is_name(wanted) { refuse(mut e, i, 400, "Invalid container name ($wanted), only [a-zA-Z0-9][a-zA-Z0-9_.-] are allowed"); return }
+            if e.boxes.any({ b => b.used && b.name == wanted }) { refuse(mut e, i, 409, "Conflict. The container name \"/$wanted\" is already in use."); return }
+            e.boxes[c].name = wanted
+            remember(mut e, c)
+            respond(mut e, i, 204, "")
+        },
+        "resize" => resize(mut e, i, t, r),
+        "exec" => {
+            if !running { refuse(mut e, i, 409, "container $name is not running"); return }
+            let setup = match command_of(body_of(r), e.tasks[t].setup) { .Ok(s) => s.clone(), .Err(why) => { refuse(mut e, i, 400, why); return } }
+            forget_old_commands(mut e)
+            let id = new_id(mut e.area)
+            let made = new_task(mut e, move setup, c, id, true)
+            // Also one that nobody ever starts.
+            note_end(mut e, made)
+            respond(mut e, i, 201, "{\"Id\":\"$id\"}")
+            // As with a new container: nobody has to wait for this.
+            if prepare(mut e, made) is .Some(_) { undo(mut e, made) }
+        },
+        other => refuse(mut e, i, 501, "$other: $OWN"),
+    }
+}
+
+/// Whether its program is about to begin, or will as soon as the last run is cleared away.
+priv fn is_starting(e: Engine, c: u64) -> bool { e.tasks[e.boxes[c].task].begun || !e.boxes[c].start_after.is_empty() }
+
+/// The client is noted on both sides, so that it is forgotten if it leaves.
+priv fn wait_for(mut e: Engine, i: u64, c: u64, w: Waiter) {
+    e.conns[i].waits = c
+    e.conns[i].waits_turn = e.boxes[c].turn
+    e.boxes[c].waiters.push(w)
+}
+
+priv fn end_as_asked(mut e: Engine, c: u64, r: Request) needs { Kernel, std.Unsafe } { let (seconds, signal) = wish_of(e, c, r); stop_container(mut e, c, seconds, signal) }
+
+/// After how many seconds a container shall be killed, and the signal that it gets before that.
+priv fn wish_of(e: Engine, c: u64, r: Request) -> (i64, u64) {
+    let s = e.tasks[e.boxes[c].task].setup.clone()
+    let seconds = if r.ask("t").is_empty() { s.stop_seconds } else { std.num.parse_i64(r.ask("t")) ?? s.stop_seconds }
+    let signal = if r.ask("signal").is_empty() { s.stop_signal } else { signal_of(r.ask("signal")) ?? s.stop_signal }
+    (seconds, signal)
+}
+
+priv fn resize(mut e: Engine, i: u64, t: u64, r: Request) needs { Kernel, std.Unsafe } {
+    let rows = std.num.parse_u64(r.ask("h")) ?? 0
+    let columns = std.num.parse_u64(r.ask("w")) ?? 0
+    // TIOCSWINSZ. If there is no terminal yet, it begins like that.
+    e.tasks[t].window = rows & 0xFFFF | (columns & 0xFFFF) << 16
+    if e.tasks[t].setup.plan.tty && e.tasks[t].output >= 0 { let _ = ask(IOCTL, arg(e.tasks[t].output), 0x5414, words(mut e.area, [e.tasks[t].window])) }
+    respond(mut e, i, 200, "")
+}
+
+/// From now on the connection is a stream to and from a program.
+priv fn hijack(mut e: Engine, i: u64, t: u64, r: Request, typing: bool) needs { Kernel, std.Unsafe } {
+    let kind = if e.tasks[t].setup.plan.tty { "raw-stream" } else { "multiplexed-stream" }
+    e.conns[i].to.push_str(if r.upgrade { "HTTP/1.1 101 UPGRADED\r\n${COMMON}Content-Type: application/vnd.docker.$kind\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n" } else { "HTTP/1.1 200 OK\r\n${COMMON}Content-Type: application/vnd.docker.$kind\r\nConnection: close\r\n\r\n" })
+    let me = ticket(e, i)
+    e.conns[i].task = t
+    e.tasks[t].viewers.push(me)
+    // From now on what waits in the socket is for the program.
+    if e.conns[i].full { e.conns[i].full = false; e.next_words.push(me) }
+    if typing {
+        e.tasks[t].typist = me
+        e.tasks[t].typed_all = false
+        // It may have sent something right behind its request.
+        e.tasks[t].typed.push_bytes(e.conns[i].from.view_of())
+        e.conns[i].from.clear()
+    }
+    flush(mut e, i)
+}
+
+/// A command stays known after its end, because clients ask for its exit code: for a minute, unless there are very many.
+priv fn forget_old_commands(mut e: Engine) {
+    let now = std.perf.now_ns()
+    while e.done.len() > 512 {
+        let .Some(first) = e.done.front() else { return }
+        let (t, turn, when) = (first.0, first.1, first.2)
+        if now - when < 60_000_000_000 && e.done.len() < 8192 { return }
+        let _ = e.done.pop_front()
+        // It may have begun since, or somebody else has its place.
+        if !e.tasks[t].used || !e.tasks[t].command || e.tasks[t].turn != turn || is_made(e.tasks[t]) { continue }
+        if e.tasks[t].viewers.is_empty() { e.tasks[t].used = false } else { e.done.push_back((t, turn, now)); return }
+    }
+}
+
+priv fn about_command(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let wanted = r.path[1].clone()
+    let .Some(t) = e.tasks.find_index({ x => x.used && x.command && x.id == wanted }) else { refuse(mut e, i, 404, "No such exec instance: $wanted"); return }
+    let what = r.path[2].clone()
+    if what == "json" && r.method == "GET" { respond(mut e, i, 200, inspect_command(e, t)); return }
+    if what == "resize" && r.method == "POST" { resize(mut e, i, t, r); return }
+    if what != "start" || r.method != "POST" { refuse(mut e, i, 501, "$what: $OWN"); return }
+    let c = e.tasks[t].owner
+    if e.boxes[c].state != State.Running { refuse(mut e, i, 409, "container ${e.boxes[c].id} is not running"); return }
+    if e.tasks[t].started { refuse(mut e, i, 409, "exec command $wanted is already running or has run"); return }
+    e.tasks[t].detached = flag(body_of(r), "Detach")
+    if !e.tasks[t].detached { hijack(mut e, i, t, r, e.tasks[t].setup.open_input) }
+    begin_task(mut e, t, [ticket(e, i)])
+}
+
+priv fn inspect_command(e: Engine, t: u64) -> str {
+    let k: view Task = e.tasks[t]
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("ID", k.id)
+    w.field_bool("Running", k.running)
+    if k.begun { w.field_null("ExitCode") } else { w.field_i64("ExitCode", k.code) }
+    w.field_object("ProcessConfig") { mut w =>
+        w.field_bool("tty", k.setup.plan.tty)
+        w.field_str("entrypoint", k.setup.plan.args[0])
+        w.field("arguments", k.setup.plan.args.slice(1, k.setup.plan.args.len()))
+        w.field_bool("privileged", k.setup.plan.caps == ALL_CAPS)
+    }
+    w.field_bool("OpenStdin", k.setup.open_input)
+    w.field_bool("OpenStdout", true)
+    w.field_bool("OpenStderr", true)
+    w.field_bool("CanRemove", false)
+    w.field_str("ContainerID", e.boxes[k.owner].id)
+    w.field_str("DetachKeys", "")
+    w.field_i64("Pid", if k.running { k.pid } else { 0 })
+    w.end_object()
+    w.finish()
+}
+
+priv fn remove(mut e: Engine, i: u64, c: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let me = ticket(e, i)
+    let (running, force) = (e.boxes[c].state == State.Running, r.wants("force"))
+    if !running && (force || !is_starting(e, c)) {
+        remove_container(mut e, c)
+        respond(mut e, i, 204, "")
+        return
+    }
+    if !force { refuse(mut e, i, 409, "cannot remove container \"/${e.boxes[c].name}\": container is running: stop the container before removing or force remove"); return }
+    let t = e.boxes[c].task
+    e.tasks[t].setup.remove = true
+    cancel_start(mut e, c, "is being removed")
+    wait_for(mut e, i, c, Waiter { conn: me, removed: true, stop: true })
+    let _ = ask(SIGNAL_OPEN, arg(e.tasks[t].fd), 9, 0, 0)
+}
+
+priv fn state_word(s: State) -> str { match s { .Created => "created", .Running => "running", .Exited => "exited" } }
+
+const NEVER: str = "0001-01-01T00:00:00Z"
+
+pub fn inspect(e: Engine, c: u64) -> str {
+    let b: view Container = e.boxes[c]
+    let t: view Task = e.tasks[b.task]
+    let running = b.state == State.Running
+    let config = std.json.Value.parse(t.setup.config) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Id", b.id)
+    w.field_str("Created", b.created)
+    w.field_str("Path", t.setup.plan.args[0])
+    w.field("Args", t.setup.plan.args.slice(1, t.setup.plan.args.len()))
+    w.field_object("State") { mut w =>
+        w.field_str("Status", state_word(b.state))
+        w.field_bool("Running", running)
+        for key in ["Paused", "Restarting", "OOMKilled", "Dead"] { w.field_bool(key, false) }
+        w.field_i64("Pid", if running { t.pid } else { 0 })
+        w.field_i64("ExitCode", if running { 0 } else { b.code })
+        w.field_str("Error", b.error)
+        w.field_str("StartedAt", if b.started.is_empty() { NEVER } else { b.started })
+        w.field_str("FinishedAt", if b.finished.is_empty() { NEVER } else { b.finished })
+    }
+    w.field_str("Image", b.image_id)
+    w.field_str("Name", "/${b.name}")
+    w.field_i64("RestartCount", 0)
+    w.field_str("Driver", "overlayfs")
+    w.field_str("Platform", "linux")
+    w.field_str("LogPath", "${folder_of(b.id)}/log")
+    w.field_raw("HostConfig", t.setup.host_config) ?? ()
+    w.field_object("Config") { mut w =>
+        if config is std.json.Value.Object { keys, values } {
+            for k in 0..keys.len() {
+                if !one_of(keys.get(k), ["Hostname", "Env", "Image", "WorkingDir", "User"]) { w.field(keys.get(k), values.get(k)) }
+            }
+        }
+        w.field_str("Hostname", t.setup.plan.hostname)
+        w.field("Env", t.setup.plan.env)
+        w.field_str("Image", b.image)
+        w.field_str("WorkingDir", t.setup.plan.cwd)
+        w.field_str("User", t.setup.plan.user)
+    }
+    w.field_object("NetworkSettings") { mut w =>
+        w.field_object("Ports") { mut w => {} }
+        w.field_object("Networks") { mut w =>
+            let name = match t.setup.net { .Bridge => "bridge", .Alone => "none", .Host => "host" }
+            let here = running && t.setup.net == Net.Bridge
+            w.field_object(name) { mut w =>
+                w.field_str("IPAddress", if here { address(b.host) } else { "" })
+                w.field_i64("IPPrefixLen", if here { 16 } else { 0 })
+                w.field_str("Gateway", if here { address(1) } else { "" })
+                w.field_str("MacAddress", if here { hardware_text(b.host) } else { "" })
+                w.field_str("NetworkID", name)
+            }
+        }
+    }
+    w.field_array("Mounts") { mut w =>
+        for m in t.setup.plan.binds {
+            w.object() { mut w =>
+                w.field_str("Type", "bind")
+                w.field_str("Source", m.from)
+                w.field_str("Destination", m.to)
+                w.field_bool("RW", !m.read_only)
+            }
+        }
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn seconds_since(when: str) -> u64 needs { std.sys.Clock } {
+    let then = std.time.parse_rfc3339(when) catch { _ => return 0 }
+    std.num.max(std.sys.Clock.wall().ns - then.ns, 0).to_u64() / 1_000_000_000
+}
+
+priv fn how_long(s: u64) -> str {
+    if s < 1 { "Less than a second" } else if s == 1 { "1 second" } else if s < 60 { "$s seconds" } else if s < 120 { "About a minute" } else if s < 3600 { "${s / 60} minutes" }
+    else if s < 7200 { "About an hour" } else if s < 172_800 { "${s / 3600} hours" } else { "${s / 86400} days" }
+}
+
+priv fn list_containers(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Clock } {
+    let filters = std.json.Value.parse(if r.ask("filters").is_empty() { "{}" } else { r.ask("filters") }) catch { std.json.Bad { .. } => { refuse(mut e, i, 400, "invalid filters"); return } }
+    if filters is std.json.Value.Object { keys, .. } { for k in 0..keys.len() { if !one_of(keys.get(k), ["name", "id", "status"]) { refuse(mut e, i, 501, "the filter ${keys.get(k)}: $OWN"); return } } }
+    // {"name":{"x":true}}, or a list of them from older clients
+    let names = filter_words(filters, "name")
+    let ids = filter_words(filters, "id")
+    let states = filter_words(filters, "status")
+    if (names.len() + ids.len() + states.len()) * (e.boxes.len() + 1) > 1_000_000 { refuse(mut e, i, 400, "too many filters"); return }
+    let every = r.wants("all") || !states.is_empty()
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for k in 0..e.boxes.len() {
+        let b: view Container = e.boxes[e.boxes.len() - 1 - k]
+        if !b.used || b.gone { continue }
+        if !every && b.state != State.Running { continue }
+        if !names.is_empty() && !names.any({ x => b.name.contains(if x.starts_with("/") { x[1..x.len()] } else { x[0..x.len()] }) }) { continue }
+        if !ids.is_empty() && !ids.any({ x => b.id.starts_with(x) }) { continue }
+        if !states.is_empty() && !states.contains(state_word(b.state)) { continue }
+        let t: view Task = e.tasks[b.task]
+        let status = match b.state {
+            .Created => "Created",
+            .Running => "Up ${how_long((std.perf.now_ns() - b.start_time) / 1_000_000_000)}",
+            .Exited => "Exited (${b.code}) ${how_long(seconds_since(b.finished))} ago",
+        }
+        w.object() { mut w =>
+            w.field_str("Id", b.id)
+            w.field("Names", one("/${b.name}"))
+            w.field_str("Image", b.image)
+            w.field_str("ImageID", b.image_id)
+            w.field_str("Command", std.text.join(t.setup.plan.args, " "))
+            w.field_i64("Created", (std.time.parse_rfc3339(b.created) catch { _ => std.time.Timestamp { ns: 0 } }).ns / 1_000_000_000)
+            w.field_array("Ports") { mut w => {} }
+            w.field_object("Labels") { mut w => {} }
+            w.field_str("State", state_word(b.state))
+            w.field_str("Status", status)
+            w.field_array("Mounts") { mut w => {} }
+        }
+    }
+    w.end_array()
+    respond(mut e, i, 200, w.finish())
+}
+
+priv fn filter_words(filters: std.json.Value, key: str) -> Vec<str> {
+    let .Some(v) = filters.get_view(key) else { return [] }
+    if v is std.json.Value.Object { keys, .. } { return [keys.get(k).clone() for k in 0..keys.len()] }
+    texts(filters, key)
+}
+
+/// What the program has printed until now, and with `follow` also what comes. A log can be larger than all
+/// memory, so it goes out in pieces, each once the client has taken the one before.
+priv fn logs(mut e: Engine, i: u64, c: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    for key in ["timestamps", "since", "until"] { if r.wants(key) { refuse(mut e, i, 501, "$key for logs: $OWN"); return } }
+    let t = e.boxes[c].task
+    let tty = e.tasks[t].setup.plan.tty
+    let log = open_file(mut e.area, "${folder_of(e.boxes[c].id)}/log", 0)
+    if log < 0 { refuse(mut e, i, 500, "cannot open the log of the container"); return }
+    e.conns[i].to.push_str("HTTP/1.1 200 OK\r\n${COMMON}Content-Type: application/vnd.docker.${if tty { "raw-stream" } else { "multiplexed-stream" }}\r\nConnection: close\r\n\r\n")
+    e.conns[i].log = log
+    e.conns[i].log_wants = [r.wants("stdout"), r.wants("stderr")]
+    e.conns[i].log_tty = tty
+    // The container and not its task: by the time all of the log is read, somebody else may have that.
+    e.conns[i].follows = if r.wants("follow") { c } else { NONE }
+    e.conns[i].follows_turn = e.boxes[c].turn
+    let tail = r.ask("tail")
+    if !tail.is_empty() && tail != "all" { e.conns[i].log_at = tail_of(log, std.num.parse_u64(tail) ?? 0) }
+    flush(mut e, i)
+}
+
+/// So much of a log is read at once. More than the longest piece in it, which has 64 KB and a head of 8 bytes.
+const LOG_PART: u64 = 1_048_576
+
+/// How long the piece at `at` is with its head. 0 if not all of it is in `part`.
+priv fn piece_length(part: [u8], at: u64) -> u64 {
+    if at + 8 > part.len() { return 0 }
+    let n = 8 + std.bytes.load_i32_be(part, at + 4).to_u32().to_u64()
+    if n > 65544 || at + n > part.len() { 0 } else { n }
+}
+
+/// Where the last lines of a log begin. Each piece has its length in front, so they can only be found from the
+/// start, and this reads the whole log, 1 GB in about 0.06 s. An index would save that.
+priv fn tail_of(log: i32, lines: u64) -> u64 needs { Kernel } {
+    let buffer = Vec.filled<u8>(LOG_PART, 0)
+    // The pieces that may be among the last ones: where each is, and how many lines it ends.
+    let last = std.VecDeque.new<(u64, u64)>()
+    let kept: u64 = 0
+    let from: u64 = 0
+    loop {
+        let got = Kernel.read_at(log, mut buffer.items.slice_mut(0, LOG_PART), LOG_PART, from.to_i64()) ?? 0
+        let at: u64 = 0
+        loop {
+            let part: [u8] = buffer.view_of()[0..std.num.max(got, 0).to_u64()]
+            let n = piece_length(part, at)
+            if n == 0 { break }
+            let ended = std.bytes.count_byte(part[at + 8..at + n], '\n')
+            // A piece that ends no line belongs to the one that follows it.
+            let open = if last.back() is .Some(b) { b.1 == 0 } else { false }
+            if open { let b = last.pop_back() ?? (0, 0); last.push_back((b.0, ended)) } else { last.push_back((from + at, ended)) }
+            kept += ended
+            at += n
+            while last.front() is .Some(first) {
+                if kept - first.1 < lines { break }
+                kept -= first.1
+                let _ = last.pop_front()
+            }
+        }
+        if at == 0 { break }
+        from += at
+    }
+    if last.front() is .Some(first) { first.0 } else { from }
+}
+
+/// The next part of a log, once the client has taken the last one.
+priv fn send_log(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let log = e.conns[i].log
+    if log < 0 { return }
+    let buffer = Vec.filled<u8>(LOG_PART, 0)
+    let got = Kernel.read_at(log, mut buffer.items.slice_mut(0, LOG_PART), LOG_PART, e.conns[i].log_at.to_i64()) ?? 0
+    let part: [u8] = buffer.view_of()[0..std.num.max(got, 0).to_u64()]
+    let (tty, wants) = (e.conns[i].log_tty, e.conns[i].log_wants)
+    let at: u64 = 0
+    loop {
+        let n = piece_length(part, at)
+        if n == 0 { break }
+        let stream: u64 = if part[at] == 2 { 1 } else { 0 }
+        let from: u64 = if tty { 8 } else { 0 }
+        if tty || wants[stream] { e.conns[i].to.push_bytes(part[at + from..at + n]) }
+        at += n
+    }
+    e.conns[i].log_at += at
+    if at == 0 {
+        // That was all, or the last piece was only half written when the workspace ended.
+        let c = e.conns[i].follows
+        let t = if c != NONE && e.boxes[c].turn == e.conns[i].follows_turn { e.boxes[c].task } else { NONE }
+        close(mut e.conns[i].log)
+        // Nothing can have come in between: this process writes the log itself.
+        if t != NONE && e.tasks[t].used && e.tasks[t].running {
+            e.conns[i].task = t
+            e.tasks[t].viewers.push(ticket(e, i))
+        } else { e.conns[i].ending = true }
+    }
+    flush(mut e, i)
+}
+
+// ---- About the engine
+
+priv fn kernel_version(mut a: Area) -> str needs { Kernel, std.Unsafe } { get_file(mut a, "/proc/sys/kernel/osrelease").trim().clone() }
+
+const VERSION: str = "27.0.0-boxcrane"
+
+priv fn version(mut e: Engine) -> str needs { Kernel, std.Unsafe } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_object("Platform") { mut w => w.field_str("Name", "Boxcrane") }
+    w.field_array("Components") { mut w => {} }
+    for (key, value) in [("Version", VERSION), ("ApiVersion", "1.47"), ("MinAPIVersion", "1.24"), ("GitCommit", ""), ("GoVersion", ""), ("Os", "linux"), ("Arch", "arm64"), ("BuildTime", "")] { w.field_str(key, value) }
+    w.field_str("KernelVersion", kernel_version(mut e.area))
+    w.end_object()
+    w.finish()
+}
+
+priv fn info(mut e: Engine) -> str needs { Kernel, std.Unsafe } {
+    let cpus = get_file(mut e.area, "/proc/cpuinfo").split("\nprocessor").len()
+    let memory: u64 = 0
+    for line in get_file(mut e.area, "/proc/meminfo").split("\n") { if line.starts_with("MemTotal:") { memory = (std.num.parse_u64("${line[9..line.len()]}".replace("kB", "").trim()) ?? 0) * 1024 } }
+    let (all, running, created) = (e.boxes.filter({ b => b.used }).len(), e.boxes.filter({ b => b.used && b.state == State.Running }).len(), e.boxes.filter({ b => b.used && b.state == State.Created }).len())
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_u64("Containers", all)
+    w.field_u64("ContainersRunning", running)
+    w.field_u64("ContainersPaused", 0)
+    w.field_u64("ContainersStopped", all - running - created)
+    w.field_u64("Images", e.images.len())
+    w.field_u64("NCPU", cpus)
+    w.field_u64("MemTotal", memory)
+    for (key, value) in [("Driver", "overlayfs"), ("LoggingDriver", "json-file"), ("CgroupDriver", "cgroupfs"), ("CgroupVersion", "2"), ("OperatingSystem", "Boxcrane"), ("OSType", "linux"), ("Architecture", "aarch64"), ("ServerVersion", VERSION), ("DockerRootDir", STORE), ("DefaultRuntime", "boxcrane"), ("InitBinary", "boxcrane")] { w.field_str(key, value) }
+    w.field_str("KernelVersion", kernel_version(mut e.area))
+    w.field_str("Name", get_file(mut e.area, "/proc/sys/kernel/hostname").trim())
+    w.field_array("SecurityOptions") { mut w => for o in ["name=seccomp,profile=builtin", "name=cgroupns"] { w.str(o) } }
+    for key in ["MemoryLimit", "SwapLimit", "CpuCfsPeriod", "CpuCfsQuota", "CPUShares", "PidsLimit", "IPv4Forwarding"] { w.field_bool(key, true) }
+    if !e.no_bridge.is_empty() { w.field("Warnings", one(e.no_bridge)) }
+    w.end_object()
+    w.finish()
+}
+
+// ---- Images
+
+priv fn about_images(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let n = r.path.len()
+    let last = r.path[n - 1].clone()
+    if r.method == "GET" && n == 2 && last == "json" { respond(mut e, i, 200, list_images(e)); return }
+    if r.method == "POST" && n == 2 && last == "create" { start_pull(mut e, i, r); return }
+    let end = if r.method == "DELETE" { n } else { n - 1 }
+    if n >= 2 && end > 1 && (r.method == "DELETE" || r.method == "GET" && last == "json") {
+        let name = std.text.join(r.path.slice(1, end), "/")
+        let .Some(m) = find_image(e.images, name) else { refuse(mut e, i, 404, "No such image: $name"); return }
+        if r.method == "GET" { respond(mut e, i, 200, inspect_image(e.images[m])); return }
+        remove_image(mut e, i, m, name)
+        return
+    }
+    refuse(mut e, i, 501, "${r.method} /${std.text.join(r.path, "/")}: $OWN")
+}
+
+priv fn created_at(image: Image) -> str {
+    let v = std.json.Value.parse(image.config) catch { std.json.Bad { .. } => return NEVER }
+    if txt(v, "created").is_empty() { NEVER } else { txt(v, "created") }
+}
+
+priv fn list_images(e: Engine) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for m in e.images {
+        w.object() { mut w =>
+            w.field_str("Id", m.id)
+            w.field_str("ParentId", "")
+            w.field("RepoTags", [short(n) for n in m.names])
+            w.field("RepoDigests", [("${short(n).split(":")[0]}@${m.digest}") for n in m.names])
+            w.field_i64("Created", (std.time.parse_rfc3339(created_at(m)) catch { _ => std.time.Timestamp { ns: 0 } }).ns / 1_000_000_000)
+            w.field_u64("Size", m.size)
+            w.field_i64("SharedSize", -1)
+            w.field_i64("Containers", -1)
+            w.field_object("Labels") { mut w => {} }
+        }
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn inspect_image(m: Image) -> str {
+    let v = std.json.Value.parse(m.config) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Id", m.id)
+    w.field("RepoTags", [short(n) for n in m.names])
+    w.field("RepoDigests", [("${short(n).split(":")[0]}@${m.digest}") for n in m.names])
+    w.field_str("Created", created_at(m))
+    w.field_str("Architecture", "arm64")
+    w.field_str("Os", "linux")
+    w.field_u64("Size", m.size)
+    if v.get_view("config") is .Some(c) { w.field("Config", c) }
+    if v.get_view("rootfs") is .Some(f) { w.field_object("RootFS") { mut w => w.field_str("Type", "layers"); w.field("Layers", texts(f, "diff_ids")) } }
+    w.end_object()
+    w.finish()
+}
+
+priv fn remove_image(mut e: Engine, i: u64, m: u64, name: str) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let id = e.images[m].id.clone()
+    let full = if name_of(name) is .Some(n) { n.full() } else { "" }
+    let done: Vec<str> = []
+    if e.images[m].names.contains(full) && e.images[m].names.len() > 1 {
+        e.images[m].names.retain { n => n != full }
+        done.push("{\"Untagged\":\"${short(full)}\"}")
+    } else {
+        if e.boxes.find_index({ b => b.used && b.image_id == id }) is .Some(c) { refuse(mut e, i, 409, "conflict: unable to delete $name: container ${e.boxes[c].id[0..12]} is using its image"); return }
+        for n in e.images[m].names { done.push("{\"Untagged\":\"${short(n)}\"}") }
+        done.push("{\"Deleted\":\"$id\"}")
+        // Spares have it mounted.
+        if e.last.lower == lower_of(e.images[m]) { e.last = Guess {}; for s in std.mem.take(mut e.spares) { discard(mut e, s) } }
+        let _ = e.images.remove(m) catch { std.NotFound => return }
+    }
+    // First, so that no image is ever there without all of its layers. If the disk is full, it can only be written once
+    // they are gone.
+    if !save_images(e.images) { e.save_at = std.perf.now_ns() + 1_000_000_000 }
+    clear_layers(mut e)
+    respond(mut e, i, 200, "[${std.text.join(done, ",")}]")
+}
+
+@derive(std.Json)
+priv struct Progress { status: str, @std.Json(omit_empty) id: str = "" }
+
+@derive(std.Json)
+priv struct Problem { message: str }
+@derive(std.Json)
+priv struct Failed { @std.Json(rename: "errorDetail") detail: Problem, error: str }
+
+/// Deletes what no image needs. Not while something is downloaded, because that may count on a layer that it has seen.
+priv fn clear_layers(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    if e.keeps_layers || e.pulls.any({ p => p.fd >= 0 }) { return }
+    let needed = Set.new<str>()
+    for m in e.images { for l in m.layers { needed.insert(l.clone()) } }
+    for item in std.sys.Fs.list(LAYERS) ?? [] {
+        if needed.contains(item.name) { continue }
+        // Under another name first: half a layer must never look like a whole one.
+        let name = "trash-${new_id(mut e.area)}"
+        std.sys.Fs.rename("$LAYERS/${item.name}", "$STORE/$name") ?? ()
+        throw_away(mut e, name)
+    }
+    for item in std.sys.Fs.list(SUMS) ?? [] { if !needed.contains(item.name) { std.sys.Fs.remove("$SUMS/${item.name}") ?? () } }
+}
+
+/// Has the undertaker delete a folder of the store. That can take long, and what it does not get done, the next engine
+/// finds.
+priv fn throw_away(mut e: Engine, name: str) needs { Kernel, std.Unsafe } { let _ = send_with(mut e.area, e.digger, "-$name", []) }
+
+/// The download runs in a process of its own. It writes a line for each step, which goes to the client, and
+/// at the end the image, which begins with an equals sign.
+priv fn start_pull(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Process } {
+    let label = r.ask("tag")
+    let wanted = r.ask("fromImage")
+    if wanted.is_empty() { refuse(mut e, i, 501, "docker import: $OWN"); return }
+    let .Some(name) = name_of(if label.is_empty() { wanted } else if label.starts_with("sha256:") { "$wanted@$label" } else { "$wanted:$label" }) else { refuse(mut e, i, 400, "invalid reference format"); return }
+    let line = new_pipe(mut e.area)
+    if line.from < 0 { refuse(mut e, i, 500, "too many open files"); return }
+    let work = "$STORE/pull-${new_id(mut e.area)}"
+    let process = words(mut e.area, [0])
+    // CLONE_PIDFD, whose place is the third argument
+    let child = ask(220, 0x1000 | 17, 0, process)
+    if child == 0 {
+        // Others may not hang on what the engine has open.
+        only_keep([line.to, -1, -1, -1, -1, -1, -1])
+        call_it(mut e.area, "boxcrane-pull")
+        let _ = tell(mut e.area, "/proc/self/oom_score_adj", "0")
+        // The download, and curl and tar, which it starts, are one group and end with SIGTERM. This process holds
+        // that signal back and clears up after them, however they end.
+        usual_signals(mut e.area)
+        let _ = ask(SIGPROCMASK, 2, words(mut e.area, [1 << 14]), 0, 8)
+        let worker = ask(220, 17)
+        if worker == 0 {
+            usual_signals(mut e.area)
+            download(name, work, line.to)
+            Kernel.exit(0)
+        }
+        close(mut line.to)
+        let _ = ask(WAIT, worker.to_u64(), 0, 0, 0)
+        std.sys.Fs.remove_tree(work) ?? ()
+        Kernel.exit(0)
+    }
+    let _ = Kernel.close(line.to)
+    // By its parent, so that it is done before anybody can send a signal.
+    if child > 0 { let _ = ask(154, child.to_u64(), 0) } // setpgid
+    if child < 0 { let _ = Kernel.close(line.from); refuse(mut e, i, 500, "cannot start a download: ${error_name(-child)}"); return }
+    promise(mut e, i)
+    let p = e.pulls.find_index({ x => x.fd < 0 }) ?? e.pulls.len()
+    if p == e.pulls.len() { e.pulls.push(Pull {}) }
+    let turn = e.pulls[p].turn + 1
+    e.pulls[p] = Pull { fd: line.from, turn, conn: ticket(e, i), process: (word(process) & 0xFFFF_FFFF).to_i32() }
+    let _ = ask(FCNTL, arg(line.from), 4, NONBLOCK)
+    watch(mut e.area, e.epoll, line.from, READABLE, tag(PULLED, turn, p))
+}
+
+priv fn download(name: Name, work: str, out: i32) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Process } {
+    let last = try {
+        let image = pull(name, work) { what, id => write_line(out, std.json.encode(Progress { status: what.clone(), id: id.clone() })) }?
+        write_line(out, std.json.encode(Progress { status: "Digest: ${image.digest}" }))
+        "=${std.json.encode(image)}"
+    } catch { Refused { why } => failed(why) }
+    write_line(out, last)
+}
+
+priv fn failed(why: str) -> str { std.json.encode(Failed { detail: Problem { message: why.clone() }, error: why.clone() }) }
+
+priv fn write_line(fd: i32, line: str) needs { Kernel } { let all = "$line\n"; let _ = Kernel.write(fd, all, all.len()) ?? 0 }
+
+priv fn hear_pull(mut e: Engine, p: u64, turn: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if p >= e.pulls.len() || e.pulls[p].turn & 0xFF_FFFF != turn || e.pulls[p].fd < 0 { return }
+    let piece: [u8; 16384] = [0; 16384]
+    let n = Kernel.read(e.pulls[p].fd, mut piece, 16384) catch { std.os.Errno { code } => { if code == 11 || code == 4 { return }; 0 } }
+    let conn = place(e, e.pulls[p].conn)
+    if n > 0 {
+        e.pulls[p].rest.push_bytes(piece[0..n.to_u64()])
+        // No line is that long, see LARGEST in images.blood.
+        if e.pulls[p].rest.len() > 4 * LARGEST { let _ = ask(SIGNAL_OPEN, arg(e.pulls[p].process), 15, 0, 4); e.pulls[p].rest.clear() }
+        while std.bytes.count_byte(e.pulls[p].rest.view_of(), '\n') > 0 {
+            let end: u64 = 0
+            while e.pulls[p].rest.byte(end) != '\n' { end += 1 }
+            let line = std.text.from_utf8_lossy(e.pulls[p].rest.view_range(0, end))
+            e.pulls[p].rest.consume(end + 1)
+            if line.starts_with("=") {
+                e.pulls[p].said = true
+                let image = std.json.decode<Image>("${line[1..line.len()]}") catch { std.json.Bad { .. } => { if conn is .Some(i) { add_piece(mut e, i, "${failed("the image cannot be read")}\r\n") }; continue } }
+                let name = image.names[0].clone()
+                let before = e.images.clone()
+                add_image(mut e.images, move image)
+                // An image that is not in the list on the disk would be gone with the next start, and its containers with it.
+                if save_images(e.images) { line = std.json.encode(Progress { status: "Status: Downloaded newer image for ${short(name)}" }) }
+                else { e.images = before; line = failed("cannot write the list of images, is the disk full?") }
+            }
+            if line.starts_with("{\"errorDetail\"") { e.pulls[p].said = true }
+            if conn is .Some(i) { add_piece(mut e, i, "$line\r\n"); flush(mut e, i) }
+        }
+        return
+    }
+    close(mut e.pulls[p].fd)
+    close(mut e.pulls[p].process)
+    if place(e, e.pulls[p].conn) is .Some(i) {
+        // It has not said how it went, so it was ended.
+        if !e.pulls[p].said { add_piece(mut e, i, "${failed("the download has ended")}\r\n") }
+        end_pieces(mut e, i)
+    }
+    // Also what it had fetched for an image that does not come.
+    clear_layers(mut e)
+}

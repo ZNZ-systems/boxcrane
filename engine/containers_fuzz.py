@@ -1,0 +1,278 @@
+"""Clients that Boxcrane's own engine for containers has not deserved: damaged requests, some that never end, and too many.
+
+    DOCKER=/path/to/docker python3 engine/containers_fuzz.py [SECONDS] [SEED]
+
+It uses the workspace of containers_test.py, see there. In all that time every other client must be answered soon. In the
+end the same processes must be there, with nothing in their log and nothing left open."""
+import errno
+import json
+import os
+import random
+import select
+import signal
+import socket
+import sys
+import threading
+import time
+
+import containers_test
+from containers_test import ALPINE, APPLE, Containers
+
+SECONDS = float(sys.argv[1]) if len(sys.argv) > 1 else 66
+SEED = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(1 << 32)
+ROUNDS = 3
+# A request that is not whole ends after 60 s, see SLOW in engine.blood.
+SLOW = 60
+# In a VM of Apple's, 24 clients can talk to Docker at once.
+SLOW_ONES, THREADS = (8, 4) if APPLE else (1500, 6)
+
+
+def request(method, path, body=None, *more):
+    data = body if isinstance(body, bytes) else json.dumps(body).encode() if body is not None else b""
+    head = [f"{method} {path} HTTP/1.1", "Host: docker", "Content-Type: application/json", *more]
+    if not any(x.startswith("Transfer-Encoding") for x in more):
+        head.append(f"Content-Length: {len(data)}")
+    return "\r\n".join(head).encode() + b"\r\n\r\n" + data
+
+
+BODY = {"Image": ALPINE, "Cmd": ["true"], "Env": ["A=1"], "Tty": False, "OpenStdin": True, "StdinOnce": True, "User": "1000:1000", "WorkingDir": "/tmp", "Hostname": "h", "StopSignal": "INT", "StopTimeout": 3,
+        "HostConfig": {"AutoRemove": True, "NetworkMode": "none", "Binds": ["/tmp:/data:ro"], "CapAdd": ["NET_ADMIN"], "CapDrop": ["ALL"], "Memory": 67108864, "MemorySwap": -1, "NanoCpus": 1500000000, "CpuShares": 512, "PidsLimit": 100,
+                       "ShmSize": 1048576, "Tmpfs": {"/run": "size=1m"}, "SecurityOpt": ["no-new-privileges"], "Mounts": [{"Type": "tmpfs", "Target": "/c"}], "ExtraHosts": ["a:1.2.3.4"], "GroupAdd": ["6"]}}
+# `there` is a container that runs all the time.
+WHOLE = [
+    request("GET", "/_ping"), request("HEAD", "/_ping"), request("GET", "/v1.47/version"), request("GET", "/info"),
+    request("GET", '/v1.47/containers/json?all=1&filters={"name":{"there":true}}'), request("GET", "/containers/there/json"),
+    request("GET", "/containers/there/logs?stdout=1&stderr=1&tail=5"), request("POST", "/containers/there/resize?h=24&w=80"),
+    request("POST", "/v1.47/containers/create?name=x", BODY), request("POST", "/v1.47/containers/create", {"Image": ALPINE, "Cmd": ["true"], "HostConfig": {"AutoRemove": True, "NetworkMode": "bridge"}}),
+    request("POST", "/containers/there/exec", {"Cmd": ["true"], "AttachStdout": True, "Tty": True}), request("POST", "/containers/there/exec", {"Cmd": ["true"], "Env": ["X=1"], "User": "nobody", "Privileged": True}),
+    request("POST", "/exec/0123456789/start", {"Detach": False}, "Connection: Upgrade", "Upgrade: tcp"), request("GET", "/exec/0123456789/json"),
+    request("POST", "/containers/nobody/start"), request("POST", "/containers/nobody/stop?t=1"), request("POST", "/containers/nobody/kill?signal=KILL"), request("DELETE", "/containers/nobody?force=1&v=1"),
+    request("POST", "/containers/nobody/wait?condition=removed"), request("POST", "/containers/nobody/rename?name=b"),
+    request("GET", "/images/json"), request("GET", f"/images/{ALPINE}/json"), request("DELETE", "/images/nothing:1"),
+    # No download, because a damaged address would be that of somebody else.
+    request("POST", "/containers/create", b'1a;x=y\r\n{"Image":"a","Cmd":["b","c"\r\n2\r\n]}\r\n0\r\n\r\n', "Transfer-Encoding: chunked"),
+    request("POST", "/build?t=x", b"no tar at all"), request("GET", "/events"), request("GET", "/networks"), request("PUT", "/containers/there/archive?path=/", b"\0" * 600),
+]
+PIECES = [b"\0", b"%00", b"\r\n", b"\r\n\r\n", b"\n", b"../", b"/../../../etc/passwd", b"..%2f..%2f", b"%", b"%zz", b"?", b"&", b"=", b" ", b"HTTP/1.1", b"HTTP/9.9", b"Content-Length: 99999999999999999999\r\n",
+          b"Content-Length: -1\r\n", b"Content-Length: 4194305\r\n", b"Content-Length: 1\r\nContent-Length: 2\r\n", b"Transfer-Encoding: chunked\r\n", b"ffffffffffffffff\r\n", b"0\r\n\r\n", b"-1", b"9223372036854775808",
+          b"1e400", b'"', b"{", b"}", b"[" * 200, b"null", b"\\u0000", b"\\ud800", b"\xff\xfe\x80", "ß€😀".encode(), b"A" * 5000, b'"HostConfig":', b'"Binds":["/:/x"]', b"Connection: close\r\n", b"Expect: 100-continue\r\n"]
+# Each of these gets an answer, or the end of the connection, at once.
+KNOWN = {
+    "a length that is no number": b"POST /containers/create HTTP/1.1\r\nContent-Length: ten\r\n\r\n",
+    "a length below 0": b"POST /containers/create HTTP/1.1\r\nContent-Length: -5\r\n\r\n",
+    "a huge length": b"POST /containers/create HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n{}",
+    "two lengths": b"POST /containers/create HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}x",
+    "a huge chunk": b"POST /containers/create HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nffffffff\r\n",
+    "a chunk without a length": b"POST /containers/create HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\nhello\r\n",
+    "a chunk that is longer": b"POST /containers/create HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}{}\r\n0\r\n\r\n",
+    "a chunk whose length does not end": b"POST /containers/create HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n2;" + b"a" * 1000,
+    "a head without end": b"GET / HTTP/1.1\r\nX: " + b"a" * 70000,
+    "many lines": b"GET / HTTP/1.1\r\n" + b"a: b\r\n" * 12000,
+    "a 0 in the path": b"GET /containers/a\0b/json HTTP/1.1\r\n\r\n",
+    "a 0 in the path, as text": b"GET /containers/there%00/json HTTP/1.1\r\n\r\n",
+    "a way out of the folder": b"GET /containers/..%2f..%2f..%2fetc/json HTTP/1.1\r\n\r\n",
+    "a way out in a name": request("POST", "/containers/create?name=../../x", BODY),
+    "a way out in an image": request("POST", "/images/create?fromImage=../../etc/passwd&tag=.."),
+    "a way out in a tag": request("POST", "/images/create?fromImage=a&tag=../../../b"),
+    "an option of curl in an image": request("POST", "/images/create?fromImage=-K/etc/passwd&tag=1"),
+    "deep JSON": request("POST", "/containers/create", b"[" * 1_000_000),
+    "deep JSON in the right place": request("POST", "/containers/create", b'{"Image":"' + ALPINE.encode() + b'","Labels":' + b'{"a":' * 100_000 + b"1" + b"}" * 100_000 + b"}"),
+    "very many variables": request("POST", "/containers/create", {**BODY, "Env": [f"V{k}=" for k in range(250_000)]}),
+    "very many folders": request("POST", "/containers/create", {**BODY, "HostConfig": {"Binds": [f"/a{k}:b" for k in range(150_000)]}}),
+    "a 0 in a folder": request("POST", "/containers/create", {**BODY, "HostConfig": {"Binds": ["/tmp\0/x:/y"]}}),
+    "no HTTP": b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03" * 20 + b"\r\n\r\n",
+    "HTTP/2": b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+}
+
+
+def damage(r, data):
+    for _ in range(r.randint(1, 4)):
+        at = r.randrange(len(data) + 1)
+        end = min(at + r.randrange(40), len(data))
+        data = r.choice([
+            lambda: data[:at] + bytes([r.randrange(256)]) + data[at + 1:], lambda: data[:at] + r.choice(PIECES) + data[at:], lambda: data[:at] + data[end:],
+            lambda: data[:at] + data[at:end] + data[at:], lambda: data[:at], lambda: data + r.choice(WHOLE)])()
+    return data
+
+
+class Fuzz:
+    def __init__(self):
+        self.sent = self.answers = self.none = 0
+        self.wrong = []
+        self.longest = 0
+        self.stop = time.time() + SECONDS
+        self.round = 0
+
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(10)
+        s.connect(Containers.socket)
+        return s
+
+    def ask(self, data, r=None):
+        """What comes back, all of it, after the client has said that it sends no more."""
+        with self.connect() as s:
+            try:
+                while data:
+                    n = len(data) if r is None else r.choice([len(data), len(data), r.randint(1, 50)])
+                    s.sendall(data[:n])
+                    data = data[n:]
+                if r is not None and r.random() < .15:
+                    return None  # It leaves without a word.
+                s.shutdown(socket.SHUT_WR)
+                out = b""
+                while piece := s.recv(65536):
+                    out += piece
+                    if len(out) > 1 << 24:
+                        break
+                return out
+            except (BrokenPipeError, ConnectionResetError):
+                return b""
+            except OSError as e:
+                if e.errno != errno.ENOTCONN:  # macOS says that when the other end has gone
+                    raise
+                return b""
+
+    def guard(self, work, *args):
+        try:
+            work(*args)
+        except Exception as e:
+            self.wrong.append((work.__name__, repr(e)[-1500:]))
+
+    def damaged(self, k):
+        r = random.Random(SEED * 100 + 10 * self.round + k)
+        while time.time() < min(self.stop, self.round_end):
+            data = damage(r, r.choice(WHOLE))
+            try:
+                out = self.ask(data, r)
+            except socket.timeout:
+                self.wrong.append(("no answer", data[:300]))
+                continue
+            self.sent += 1
+            if out:
+                self.answers += 1
+                if not out.startswith(b"HTTP/1.1 ") or b" 500 " in out[:20]:
+                    self.wrong.append((out[:100], data[:300]))
+            elif out is not None:
+                self.none += 1
+
+    def innocent(self):
+        """Somebody who only wants to work."""
+        while time.time() < self.stop:
+            t = time.time()
+            out = Containers.docker("run", "--rm", ALPINE, "echo", "hello", timeout=20)
+            self.longest = max(self.longest, time.time() - t)
+            if out != "hello\n":
+                self.wrong.append(("run", out))
+            time.sleep(.05)
+
+    def slow(self):
+        """Clients that send a byte now and then, and never a whole request. All of them have to go after a while, or
+        earlier if there are too many clients, see crowd()."""
+        all = []
+        for k in range(SLOW_ONES):
+            s = self.connect()
+            s.setblocking(False)
+            s.send((b"POST /containers/create HTTP/1.1\r\nContent-Length: 100\r\n\r\n{", b"GET /_ping HT", b"POST /exec/1/start HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n64\r\n")[k % 3])
+            all.append(s)
+        since = time.time()
+        while time.time() < since + SLOW + 4 and all:
+            time.sleep(3)
+            for s in all[:]:
+                try:
+                    s.send(b"a")
+                except (BrokenPipeError, ConnectionResetError):
+                    s.close()
+                    all.remove(s)
+        if all and SECONDS > SLOW:
+            self.wrong.append(("slow clients that are still there", len(all)))
+        for s in all:
+            s.close()
+
+    # Runs in the workspace: more clients than the engine lets in, some without a word and some that do not read.
+    CROWD = r'''
+import resource, socket, time
+resource.setrlimit(resource.RLIMIT_NOFILE, (20000, 20000))
+def connect():
+    s = socket.socket(socket.AF_UNIX); s.connect("/run/docker.sock"); s.settimeout(10); return s
+all = [connect() for _ in range(6000)]
+s = connect(); s.sendall(b"GET /_ping HTTP/1.1\r\n\r\n"); assert s.recv(100).startswith(b"HTTP/1.1 200"), "a full house"
+deaf = [connect() for _ in range(50)]
+for s in deaf:
+    s.setblocking(False)
+    try:
+        for _ in range(2000): s.send(b"GET /containers/json?all=1 HTTP/1.1\r\n\r\n" * 50)
+    except (BlockingIOError, BrokenPipeError): pass
+s = connect(); s.sendall(b"GET /_ping HTTP/1.1\r\n\r\n"); assert s.recv(100).startswith(b"HTTP/1.1 200"), "deaf ones"
+time.sleep(1); print("fine")
+'''
+
+    def crowd(self):
+        out = Containers.guest("python3 -", data=self.CROWD.encode())
+        if out != "fine\n":
+            self.wrong.append(("crowd", out))
+
+    def run(self):
+        print(f"seed {SEED}, {SECONDS:.0f} s", flush=True)
+        Containers.setUpClass()
+        try:
+            Containers.docker("run", "-d", "--name", "there", "--memory", "64m", ALPINE, "sleep", "9999")
+            Containers.docker("run", "--rm", ALPINE, "true")
+            time.sleep(1.5)
+            test = Containers()
+            before, processes, log = test.left(), test.processes(), Containers.guest("cat /var/log/boxcrane-docker.log")
+            memory = lambda: {k: int(Containers.guest(f"grep VmRSS /proc/{p}/status").split()[1]) for k, p in test.processes().items() if p}
+            rss = memory()
+            for name, data in KNOWN.items():
+                t = time.time()
+                out = self.ask(data)
+                if time.time() - t > 2 or out and not (out.startswith(b"HTTP/1.1 4") or out.startswith(b"HTTP/1.1 5") or b'"error"' in out):
+                    self.wrong.append((name, time.time() - t, out[:200]))
+            self.stop = time.time() + SECONDS
+            others = [threading.Thread(target=self.guard, args=(f,)) for f in (self.innocent, self.slow, self.crowd)]
+            for t in others:
+                t.start()
+            # What the first round takes for its tables stays. It must not become more each time.
+            sizes, ids = [], 0
+            for self.round in range(ROUNDS):
+                self.round_end = time.time() + SECONDS / ROUNDS - 2
+                threads = [threading.Thread(target=self.guard, args=(self.damaged, k)) for k in range(THREADS)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                left = Containers.docker("ps", "-aq", "--no-trunc", "--filter", "status=created", "--filter", "status=exited").split()
+                ids += len(left)
+                for k in range(0, len(left), 50):
+                    Containers.run_docker("rm", "-f", *left[k:k + 50])
+                sizes.append(memory()["docker"])
+            for t in others:
+                t.join()
+            if sizes[-1] > sizes[0] * 1.3 + 4096:
+                self.wrong.append(("memory", sizes))
+            Containers.docker("run", "--rm", ALPINE, "true")
+            for _ in range(80):
+                after = test.left()
+                if all(after[k] <= before[k] + (12 if k == "files" else 2) for k in before):
+                    break
+                time.sleep(.1)
+            else:
+                self.wrong.append(("left behind", before, after))
+            if test.processes() != processes:
+                self.wrong.append(("processes", processes, test.processes()))
+            said = Containers.guest("cat /var/log/boxcrane-docker.log")
+            if said != log:
+                self.wrong.append(("log", said[-2000:]))
+            print(f"{self.sent} damaged requests: {self.answers} answers, {self.none} connections ended without one. {ids} containers came of them.")
+            print(f"longest `docker run` of an innocent client {self.longest * 1000:.0f} ms. KB of memory before {rss}, of the engine after each round {sizes}, after {memory()}. Left {before}, then {after}")
+        finally:
+            Containers.doClassCleanups()
+        for w in self.wrong[:10]:
+            print("WRONG", w)
+        print("ok" if not self.wrong else f"{len(self.wrong)} mistakes", flush=True)
+        return not self.wrong
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit("ended by SIGTERM")))
+    raise SystemExit(0 if Fuzz().run() else 1)
