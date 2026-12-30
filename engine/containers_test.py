@@ -1797,6 +1797,31 @@ while True:
             self.assertEqual(self.ask(18190 + k), b"this is new%d\n" % k)
             self.assertLess(time.time() - t, 1)
 
+    def test_an_address_goes_on_at_once(self):
+        """Many containers have the same address one after the other, and with it the same hardware address. The others in
+        the network reach the one that is there, and Linux takes the cables of those before away in the end."""
+        self.network("turns", "--subnet", "10.95.0.0/24")
+        self.container("--name", "asks", "--network", "turns")
+        cables = "ls /sys/class/net | grep -c '^veth'"
+        before = int(self.guest(cables))
+        for k in range(20):
+            # Now and then a process of the workspace holds the old network for a while.
+            if k % 5 == 4:
+                pid = self.docker("inspect", "-f", "{{.State.Pid}}", f"turn{k - 1}").strip()
+                self.guest(f"(setsid nsenter -t {pid} -n sleep 2 >/dev/null 2>&1 </dev/null &); sleep .1")
+            self.run_docker("rm", "-f", f"turn{k - 1}")
+            self.server(f"turn{k}", "--network", "turns", "--ip", "10.95.0.9")
+            t = time.time()
+            said = self.says("asks", "for i in 1 2 3 4 5 6 7 8 9; do nc -w 1 10.95.0.9 80 && break; sleep .02; done")
+            self.assertEqual(said, f"this is turn{k}\n")
+            self.assertLess(time.time() - t, .9)
+        self.docker("rm", "-f", "turn19")
+        for _ in range(60):
+            if (now := int(self.guest(cables))) <= before:
+                break
+            time.sleep(.1)
+        self.assertLessEqual(now, before)
+
     def test_ports_follow_their_container(self):
         """Never to somebody else, who may have its address by now."""
         self.network("here", "--subnet", "10.97.0.0/24")
