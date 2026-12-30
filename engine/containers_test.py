@@ -2693,7 +2693,10 @@ except PermissionError: pass
         self.addCleanup(self.guest, "ip link del mine1 2>/dev/null || true")
         self.docker("network", "create", "-o", "com.docker.network.bridge.name=mine1", "again")
         self.guest("ip link add mine1 type bridge")
-        self.assertIn(b"not of this network", self.run_docker("run", "--rm", "--network", "again", ALPINE, "true").stderr)
+        # Always for this reason. Now and then it was another one: what was made ahead of the start was cleared away twice, and
+        # the second time together with what the start had made.
+        for _ in range(40):
+            self.assertIn(b"not of this network", self.run_docker("run", "--rm", "--network", "again", ALPINE, "true").stderr)
         self.docker("network", "rm", "again")
         self.assertIn("mine1", self.guest("ip link show mine1"))
 
