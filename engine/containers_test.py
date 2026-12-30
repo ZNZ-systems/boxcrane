@@ -1840,6 +1840,22 @@ while True:
         self.end("docker")
         self.assertEqual(self.ask(18140), b"this is moves\n")
         self.docker("rm", "-f", "moves", "heir")
+        # One that nobody outside can reach has no ports, until it gets a network that leads there.
+        self.network("inside", "--internal")
+        self.server("late", "--network", "inside", "-p", "127.0.0.1:18142:80", "-p", "127.0.0.1:18143:80")
+        self.assertEqual((self.ask(18142), self.docker("port", "late")), (None, ""))
+        with socket.create_server(("127.0.0.1", 18143)):
+            p = self.run_docker("network", "connect", "there", "late")
+            self.assertIn(b"already allocated", p.stderr)
+        self.assertEqual((self.ask(18142), self.docker("port", "late")), (None, ""))
+        self.assertEqual(self.says("late", "ls /sys/class/net | tr '\\n' ' '"), "eth0 lo ")
+        self.docker("network", "connect", "there", "late")
+        self.assertEqual((self.ask(18142), self.ask(18143)), (b"this is late\n", b"this is late\n"))
+        self.assertEqual(len(self.docker("port", "late").splitlines()), 2)
+        self.end("docker")
+        self.assertEqual(self.ask(18142), b"this is late\n")
+        self.docker("rm", "-f", "late")
+        self.assertIsNone(self.ask(18142))
         # Whoever is still on the way when a container ends does not arrive at the next one with that address.
         self.container("--name", "full", "--network", "here", "--ip", "10.97.0.10", "-p", "127.0.0.1:18141:80")
         self.in_network_of("full", "import socket, time\ns = socket.socket(); s.setsockopt(1, 2, 1); s.bind(('', 80)); s.listen(0); time.sleep(999)\n")

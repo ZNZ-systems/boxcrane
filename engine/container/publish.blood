@@ -28,8 +28,9 @@ pub struct Opened { pub key: str, pub guest: u16, pub udp: bool = false, pub add
 pub struct Opening { key: str, wish: Publish, times: u64 = 0 }
 
 /// What an engine has of the ports of a container. `holds`: sockets that keep others away from them in the workspace.
-/// `ip`: where the Mac sends their clients.
-pub struct Ports { waiting: Vec<Opening> = [], until: u64 = 0, holds: Vec<i32> = [], ready: bool = false, ip: u32 = 0 }
+/// `ip`: where the Mac sends their clients. `asked`: who has connected a container that runs with its first network that
+/// leads outside, and waits until its ports are open.
+pub struct Ports { waiting: Vec<Opening> = [], until: u64 = 0, holds: Vec<i32> = [], ready: bool = false, ip: u32 = 0, asked: Vec<u64> = [] }
 
 /// The Mac calls, see open_mac_door().
 const CALL_LINE: u64 = 25
@@ -135,14 +136,28 @@ priv fn waits_for_ports(mut e: Engine, c: u64) -> bool needs { Kernel, std.Unsaf
     }
     let ip = address_for_ports(e, c)
     if ip == 0 { return false }
+    ask_for_ports(mut e, c, ip)
+    true
+}
+
+priv fn ask_for_ports(mut e: Engine, c: u64, ip: u32) needs { Kernel, std.Unsafe } {
     e.boxes[c].ports.until = std.perf.now_ns() + MAC_LIMIT
     e.boxes[c].ports.ip = ip
     e.opens = true
-    for p in e.tasks[main].setup.ports.clone() {
+    for p in e.tasks[e.boxes[c].task].setup.ports.clone() {
         let key = "${new_id(mut e.area)[0..16]}"
         e.boxes[c].ports.waiting.push(Opening { key, wish: p.clone() })
     }
     for o in 0..e.boxes[c].ports.waiting.len() { ask_mac(mut e, c, o) }
+}
+
+/// A container that runs has been in no network that leads outside until now, so nobody has opened its ports. True if
+/// `client` gets its answer once they are.
+priv fn opens_ports_late(mut e: Engine, c: u64, client: u64) -> bool needs { Kernel, std.Unsafe } {
+    let ip = address_for_ports(e, c)
+    if ip == 0 || !e.boxes[c].extra.opened.is_empty() || e.tasks[e.boxes[c].task].setup.ports.is_empty() { return false }
+    e.boxes[c].ports.asked.push(client)
+    ask_for_ports(mut e, c, ip)
     true
 }
 
@@ -231,7 +246,9 @@ priv fn port_is_open(mut e: Engine, key: str, port: u16, how: str) needs { Kerne
     if !e.boxes[c].ports.waiting.is_empty() { return }
     e.boxes[c].ports.ready = true
     open_gates(mut e, c)
-    start_container(mut e, c, [])
+    if e.boxes[c].state != State.Running { start_container(mut e, c, []); return }
+    remember(mut e, c)
+    for s in std.mem.take(mut e.boxes[c].ports.asked) { if place(e, s) is .Some(i) { respond(mut e, i, 200, "") } }
 }
 
 priv fn port_is_refused(mut e: Engine, key: str, why: str) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
@@ -251,11 +268,19 @@ priv fn port_is_refused(mut e: Engine, key: str, why: str) needs { Kernel, std.U
     })
 }
 
-/// A port cannot be had, so the container does not start.
+/// A port cannot be had, so the container does not start. Or it is not connected, if it runs: see opens_ports_late().
 priv fn ports_failed(mut e: Engine, c: u64, why: str) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let b: view Container = e.boxes[c]
     let text = "failed to set up container networking: driver failed programming external connectivity on endpoint ${b.name} (${b.id}): $why"
+    let asked = std.mem.take(mut e.boxes[c].ports.asked)
     close_ports(mut e, c)
+    if e.boxes[c].state == State.Running {
+        let last = e.boxes[c].extra.links.pop() ?? Link { network: "" }
+        if !last.cable.is_empty() { unplug(e.at.route, last.cable) }
+        remember(mut e, c)
+        for s in asked { if place(e, s) is .Some(i) { refuse(mut e, i, 500, text) } }
+        return
+    }
     let all = std.mem.take(mut e.boxes[c].start_after)
     undo(mut e, e.boxes[c].task)
     e.boxes[c].error = text.clone()
@@ -273,6 +298,8 @@ priv fn close_ports(mut e: Engine, c: u64) needs { Kernel, std.Unsafe } {
     let keys = both([o.key.clone() for o in e.boxes[c].extra.opened], [o.key.clone() for o in e.boxes[c].ports.waiting])
     let had_gates = !e.boxes[c].extra.opened.is_empty()
     for fd in e.boxes[c].ports.holds { let _ = Kernel.close(fd) }
+    // It has ended meanwhile. The network is noted all the same.
+    for s in std.mem.take(mut e.boxes[c].ports.asked) { if place(e, s) is .Some(i) { respond(mut e, i, 200, "") } }
     e.boxes[c].ports = Ports {}
     e.boxes[c].extra.opened = []
     if had_gates { let _ = renew_walls(mut e) }
