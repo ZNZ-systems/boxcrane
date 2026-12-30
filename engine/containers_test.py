@@ -1654,8 +1654,6 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
                 if how[0] == "restart":
                     self.assertEqual(self.ask(18100), b"this is short\n")
                     self.docker("rm", "-f", "short")
-                if how[0] == "kill":
-                    self.docker("wait", "short")
                 self.assertIsNone(self.ask(18100), how)
                 for kind, port in ((socket.SOCK_STREAM, 18100), (socket.SOCK_STREAM, 18101), (socket.SOCK_DGRAM, 18102)):
                     with socket.socket(socket.AF_INET, kind) as s:
@@ -1890,18 +1888,25 @@ while True:
                 s.setblocking(False)
                 s.connect_ex(("127.0.0.1", port))
                 held.append(s)
-        for _ in range(20):
+        for k in range(20):
             t = time.time()
-            self.assertEqual(self.ask(18180), b"this is web\n")
-            self.assertLess(time.time() - t, 1)
-        # Those who reset while they wait or upload do not stay.
+            try:
+                said = self.ask(18180)
+            except OSError as e:
+                said = repr(e)
+            took = time.time() - t
+            if said != b"this is web\n" or took > 1:
+                pid = self.docker("inspect", "-f", "{{.State.Pid}}", "web").strip()
+                here = self.guest(f"cat /proc/loadavg; ps -eo stat,wchan:20,args | grep -c '/init'; ss -tnp state syn-sent | grep -v ':8[01] ' | head -3; ip neigh | grep 172.17; bridge fdb show br docker0 2>/dev/null | grep -v permanent; nsenter -t {pid} -n ss -tna")
+                self.fail(f"question {k}: {said} after {took:.1f} s, {self.vm_files()[0]} files. {here}")
+        # Those who reset while they wait or upload do not stay. macOS loses some of these resets, and only asks after 30 s.
         for s in held:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
             s.close()
         for _ in range(100):
             if self.vm_files()[0] < 300:
                 break
-            time.sleep(.1)
+            time.sleep(.5)
         self.assertLess(self.vm_files()[0], 300)
 
     def test_a_client_that_is_cut_off_or_leaves_early(self):
@@ -1930,11 +1935,12 @@ while True:
             if reset:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
             s.close()
-        for _ in range(60):
+        # macOS loses a reset now and then, and only asks after 30 s whether a silent client is still there.
+        for _ in range(100):
             said = eval(self.ask(18183, data=b"?"))
             if len(said) == 3:
                 break
-            time.sleep(.1)
+            time.sleep(.5)
         self.assertEqual(said, {b"a": "1500000 end", b"b": "reset", b"c": "reset"})
 
     def test_names_over_connections_hold_up_nobody(self):
