@@ -1761,8 +1761,29 @@ while True:
         pid = self.docker("inspect", "-f", "{{.State.Pid}}", name).strip()
         self.guest(f"cat > /srv/{name}.py", data=script.encode())
         self.guest(f"(setsid nsenter -t {pid} -n python3 /srv/{name}.py {' '.join(args)} >/dev/null 2>&1 </dev/null &)")
+        # It would outlive its container, and keep the network of that with it.
+        self.addCleanup(self.guest, f"pkill -f '^python3 /srv/{name}[.]py' || true")
         # Until it listens. On a busy Mac that can take a while.
         self.guest(f"for i in $(seq 100); do [ -n \"$(nsenter -t {pid} -n ss -Hlnut)\" ] && exit; sleep .05; done; exit 1")
+
+    def test_an_address_that_somebody_still_has(self):
+        """A process of the workspace keeps the network of a container that is gone. After an engine has ended, the next one
+        must not give the same address to somebody else, who would then hear nothing."""
+        self.container("--name", "gone")
+        address = lambda c: self.docker("inspect", "-f", "{{.NetworkSettings.IPAddress}}", c).strip()
+        pid = self.docker("inspect", "-f", "{{.State.Pid}}", "gone").strip()
+        old = address("gone")
+        self.guest(f"(setsid nsenter -t {pid} -n sleep 987 >/dev/null 2>&1 </dev/null &); sleep .2")
+        self.addCleanup(self.guest, "pkill -f '^sleep 987' || true")
+        self.docker("rm", "-f", "gone")
+        self.end("docker")
+        self.assertIn("veth", self.guest("ls /sys/class/net/docker0/brif"))
+        for k in range(5):
+            self.server(f"new{k}", "-p", f"127.0.0.1:{18190 + k}:80")
+            self.assertNotEqual(address(f"new{k}"), old)
+            t = time.time()
+            self.assertEqual(self.ask(18190 + k), b"this is new%d\n" % k)
+            self.assertLess(time.time() - t, 1)
 
     def test_ports_follow_their_container(self):
         """Never to somebody else, who may have its address by now."""
