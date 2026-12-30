@@ -14,7 +14,8 @@ pub struct Request {
     pub upgrade: bool = false
 }
 
-pub enum Parsed { More, Bad { why: str }, Whole { request: Request, used: u64 } }
+/// `need`: with less than that there is no whole request.
+pub enum Parsed { More { need: u64 }, Bad { why: str }, Whole { request: Request, used: u64 } }
 
 const HEAD_LIMIT: u64 = 65536
 const BODY_LIMIT: u64 = 4_194_304
@@ -54,7 +55,7 @@ priv fn head_end(b: [u8]) -> Option<u64> {
 
 /// The first request in what has arrived.
 pub fn parse_request(b: [u8]) -> Parsed {
-    let .Some(end) = head_end(b) else { return if b.len() > HEAD_LIMIT { .Bad("the head of the request is too long") } else { .More } }
+    let .Some(end) = head_end(b) else { return if b.len() > HEAD_LIMIT { .Bad("the head of the request is too long") } else { .More(b.len() + 1) } }
     let lines = std.text.from_utf8_lossy(b[0..end]).split("\r\n")
     let first = lines[0].split(" ")
     if first.len() != 3 || !first[2].starts_with("HTTP/1.") || !first[1].starts_with("/") { return .Bad("this is no HTTP request") }
@@ -65,7 +66,7 @@ pub fn parse_request(b: [u8]) -> Parsed {
         let at = lines[i].find(":") catch { NotFound => continue }
         let name = std.text.lower(lines[i][0..at])
         let value = "${lines[i][at + 1..lines[i].len()]}".trim()
-        if name == "content-length" { length = std.num.parse_u64(value) ?? std.u64.MAX }
+        if name == "content-length" { if !is_number(value) || length > 0 { return .Bad("the length of the request is no number") }; length = std.num.parse_u64(value) ?? std.u64.MAX }
         else if name == "transfer-encoding" { chunked = std.text.lower(value).contains("chunked") }
         else if name == "connection" { let v = std.text.lower(value); if v.contains("close") { r.last = true }; if v.contains("upgrade") { r.upgrade = true } }
     }
@@ -82,26 +83,36 @@ pub fn parse_request(b: [u8]) -> Parsed {
     let from = end + 4
     if !chunked {
         if length > BODY_LIMIT { return .Bad("the body of the request is too long") }
-        if b.len() < from + length { return .More }
+        if b.len() < from + length { return .More(from + length) }
         for i in from..from + length { r.body.push(b[i]) }
         return .Whole { request: r, used: from + length }
     }
+    // Where each chunk begins and ends. They are only put together once all are there.
+    let chunks: Vec<(u64, u64)> = []
+    let whole: u64 = 0
     loop {
         // A length in hex, a line end, so many bytes, a line end. 0 is the last.
+        let start = from
         let n: u64 = 0
-        let digits: u64 = 0
-        while from < b.len() && hex_value(b[from]) < 16 && digits < 8 { n = n * 16 + hex_value(b[from]); from += 1; digits += 1 }
-        while from < b.len() && b[from] != '\n' { from += 1 }
-        if from >= b.len() { return .More }
-        if digits == 0 { return .Bad("a chunk without a length") }
-        if r.body.len() + n > BODY_LIMIT { return .Bad("the body of the request is too long") }
+        while from < b.len() && hex_value(b[from]) < 16 && from < start + 8 { n = n * 16 + hex_value(b[from]); from += 1 }
+        if from == start && from < b.len() { return .Bad("a chunk without a length") }
+        while from < b.len() && b[from] != '\n' && from < start + 256 { from += 1 }
+        if from >= b.len() { return .More(b.len() + 1) }
+        if b[from] != '\n' { return .Bad("a chunk whose length has no end") }
+        whole += n
+        if whole > BODY_LIMIT { return .Bad("the body of the request is too long") }
         from += 1
-        if b.len() < from + n + 2 { return .More }
-        for i in from..from + n { r.body.push(b[i]) }
+        if b.len() < from + n + 2 { return .More(from + n + 2) }
+        if b[from + n] != '\r' || b[from + n + 1] != '\n' { return .Bad("a chunk that is longer than it says") }
+        chunks.push((from, from + n))
         from += n + 2
-        if n == 0 { return .Whole { request: r, used: from } }
+        if n == 0 { break }
     }
+    for (x, y) in chunks { for i in x..y { r.body.push(b[i]) } }
+    .Whole { request: r, used: from }
 }
+
+priv fn is_number(s: str) -> bool { !s.is_empty() && std.bytes.of_str(s).all({ c => c >= '0' && c <= '9' }) }
 
 pub fn Request.ask(r: Request, name: str) -> str {
     for (k, v) in r.query { if k == name { return v.clone() } }

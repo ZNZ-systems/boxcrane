@@ -1,12 +1,14 @@
 /// Two processes beside the engine do what nobody should wait for: one makes sandboxes before they are
-/// needed, the other one clears away what a container leaves behind. Both are this program, after a fork.
+/// needed, the other one clears away what a container leaves behind. A third one is in porter.blood. All are this
+/// program, after a fork.
 ///
 /// A sandbox is a new process in new namespaces, in a cgroup and a network of its own, with /proc, /sys and
-/// /dev in place, and mostly with the root of the image that was used last, see become_spare(). It has a container's name already, and nothing has ever run in it. A
-/// container takes one, adds its image and its rights, and keeps it to the end. None is used twice.
+/// /dev in place, and mostly with the root of the image that was used last, see become_spare(). It has a
+/// container's name already, and nothing has ever run in it. A container takes one, adds its image and its
+/// rights, and keeps it to the end. None is used twice.
 ///
-/// They talk in messages and descriptors that travel with them. If one of the two is slow or gone, the
-/// engine does the work itself: it takes longer, and nothing else changes.
+/// They talk in messages and descriptors that travel with them. If one is slow, the engine does the work itself: it
+/// takes longer, and nothing else changes. If one is gone, the engine ends and the keeper starts all anew.
 namespace container
 
 /// Sandboxes that wait, with the usual network and without one. Each takes about 1 MB. Linux needs
@@ -23,23 +25,25 @@ priv fn two(x: u32, y: u32) -> std.bytes.Bytes {
     b
 }
 
-/// The name of the end of a cable at the bridge.
-pub fn cable(count: u32) -> str {
+/// The name of the end of a cable at the bridge, 15 letters. Those of an earlier engine can still be in use, so each
+/// engine has names of its own.
+pub fn cable(turn: u32, count: u32) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("veth")
-    b.push_hex(count.to_u64(), 7, .Lower)
+    b.push_hex((turn & 0xFFF).to_u64(), 3, .Lower)
+    b.push_hex(count.to_u64(), 8, .Lower)
     b.into_str_lossy()
 }
 
-/// Forks, and gives both sides their end. The child runs `work` until the engine is gone.
-priv fn helper(mut a: Area, work: (i32, mut Area) -> ()) -> i32 needs { Kernel, std.Unsafe } {
+/// Forks, and gives both sides their end. The child runs `work` until the engine is gone. Of all that the engine
+/// has open it keeps only these: the way to the keeper, the end of the pipe that says it is alive, and this program.
+priv fn helper(mut a: Area, name: str, more: [i32; 3], work: (i32, mut Area) -> ()) -> i32 needs { Kernel, std.Unsafe } {
     let ends = new_pair(mut a)
     if ends.from < 0 { return -1 }
     let child = ask(220, 17)
     if child == 0 {
-        // PR_SET_PDEATHSIG: ends with the engine, however that ends.
-        let _ = ask(PRCTL, 1, 9)
-        let _ = Kernel.close(ends.from)
+        only_keep([ends.to, more[0], more[1], more[2], -1, -1, -1])
+        let _ = tell(mut a, "/proc/self/comm", name)
         work(ends.to, mut a)
         Kernel.exit(0)
     }
@@ -47,9 +51,10 @@ priv fn helper(mut a: Area, work: (i32, mut Area) -> ()) -> i32 needs { Kernel, 
     ends.from
 }
 
-/// What it takes to make networks: the own one, a socket to Linux in there, and the bridge.
+/// What it takes to make sandboxes: the own network, a socket to Linux in there, the bridge, the keeper, and this
+/// program as a file, for --init.
 @derive(Copy)
-pub struct Place { home: i32, route: i32, bridge: u32 }
+pub struct Place { home: i32, route: i32, bridge: u32, store: i32, me: i32 }
 
 /// A sandbox with the engine's ends of all that leads into it.
 pub struct Spare {
@@ -89,9 +94,8 @@ pub fn hosts_text(mut a: Area, hostname: str, net: Net, host: u32, more: Vec<str
     hosts
 }
 
-/// Makes a sandbox for the container `id`, whose folders exist. `sibling`: it becomes a child of the caller's
-/// parent, so that the engine hears of its end whoever has made it.
-pub fn make_spare(mut a: Area, at: Place, id: str, net: Net, host: u32, cable: str, privileged: bool, sibling: bool, guess: Guess) -> Result<Spare, str> needs { Kernel, std.Unsafe } {
+/// Makes a sandbox for the container `id`, whose folders exist.
+pub fn make_spare(mut a: Area, at: Place, id: str, net: Net, host: u32, cable: str, privileged: bool, guess: Guess) -> Result<Spare, str> needs { Kernel, std.Unsafe } {
     let before = a.used
     let group = group_of(id)
     let _ = make_dir(mut a, group)
@@ -105,16 +109,14 @@ pub fn make_spare(mut a: Area, at: Place, id: str, net: Net, host: u32, cable: s
         if r < 0 { return .Err("cannot make a network: ${error_name(-r)}") }
         network = r.to_i32()
     }
-    // CLONE_PARENT. Its signal then is that of the caller.
-    if sibling { flags |= 0x8000 }
     let folder = open_file(mut a, group, 0x20_0000) // O_PATH
     let (go, spoke, input, output, errors) = (new_pair(mut a), new_pair(mut a), new_pipe(mut a), new_pipe(mut a), new_pipe(mut a))
     let process = words(mut a, [0])
     // struct clone_args: flags, where the pidfd goes, two more places, SIGCHLD, stack, its size, TLS, two for set_tid, cgroup
-    let how = words(mut a, [flags, process, 0, 0, if sibling { 0 } else { 17 }, 0, 0, 0, 0, 0, arg(folder)])
+    let how = words(mut a, [flags, process, 0, 0, 17, 0, 0, 0, 0, 0, arg(folder)])
     let pid = if folder < 0 || errors.to < 0 || output.to < 0 || input.to < 0 || spoke.to < 0 || go.to < 0 { -24 } else { ask(CLONE3, how, 88) }
     if pid == 0 {
-        become_spare(network, Wires { go: go.from, ready: spoke.to, input: input.from, output: output.to, errors: errors.to }, privileged, guess, mut a)
+        become_spare(network, Wires { go: go.from, ready: spoke.to, input: input.from, output: output.to, errors: errors.to, me: at.me }, privileged, guess, mut a)
         Kernel.exit(127)
     }
     for fd in [folder, network, go.from, spoke.to, input.from, output.to, errors.to] { if fd >= 0 { let _ = Kernel.close(fd) } }
@@ -125,6 +127,7 @@ pub fn make_spare(mut a: Area, at: Place, id: str, net: Net, host: u32, cable: s
     }
     let fd = (word(process) & 0xFFFF_FFFF).to_i32()
     a.used = before
+    hold(mut a, at.store, id, [fd, input.to, output.from, errors.from])
     // PIDFD_GET_MNT_NAMESPACE
     .Ok(Spare { id: id.clone(), net, host, pid, fd, go: go.to, spoke: spoke.from, input: input.to, output: output.from, errors: errors.from, mounts: ask(IOCTL, arg(fd), 0xFF03, 0).to_i32(), lower: guess.lower.clone(), throwaway: guess.throwaway })
 }
@@ -132,9 +135,10 @@ pub fn make_spare(mut a: Area, at: Place, id: str, net: Net, host: u32, cable: s
 /// Each message asks for a sandbox: the last two bytes of its address, or 0 for one without a network, and a
 /// number for its cable. Then 1 for a throwaway container, and the image. The answer has the address, 1 if that
 /// has failed, the number of its process, its name and what was said about the image, and all descriptors.
-pub fn outfitter(mut a: Area, bridge: u32) -> i32 needs { Kernel, std.Unsafe } {
-    helper(mut a) { from, mut a =>
-        let at = Place { home: open_file(mut a, "/proc/self/ns/net", 0), route: open_netlink(0), bridge }
+pub fn outfitter(mut a: Area, at: Place, turn: u32, alive: i32) -> i32 needs { Kernel, std.Unsafe } {
+    let engine = at
+    helper(mut a, "boxcrane-maker", [at.store, alive, at.me]) { from, mut a =>
+        let at = Place { home: open_file(mut a, "/proc/self/ns/net", 0), route: open_netlink(0), ..engine }
         loop {
             a.used = 0
             let note = receive_with(mut a, from, true)
@@ -144,15 +148,15 @@ pub fn outfitter(mut a: Area, bridge: u32) -> i32 needs { Kernel, std.Unsafe } {
             let id = new_id(mut a)
             let image = std.text.from_utf8_lossy(note.data.view_of()[8..note.data.len()])
             let guess = Guess { lower: "${image[1..image.len()]}", throwaway: image.starts_with("1"), dir: folder_of(id) }
-            let made: Result<Spare, str> = if make_folders(mut a, id) { make_spare(mut a, at, id, if host == 0 { Net.Alone } else { Net.Bridge }, host, cable(word_of(note.data, 4)), false, true, guess) } else { .Err("") }
+            let made: Result<Spare, str> = if make_folders(mut a, id) { make_spare(mut a, at, id, if host == 0 { Net.Alone } else { Net.Bridge }, host, cable(turn, word_of(note.data, 4)), false, guess) } else { .Err("") }
             let s = match made { .Ok(x) => x.clone(), .Err(_) => Spare { id } }
             let answer = two(host, if s.fd < 0 { 1 } else { 0 })
             answer.push_u64_le(s.pid.to_u64())
             answer.push_str(s.id)
             answer.push_str(image)
             let all: Vec<i32> = if s.fd < 0 { [] } else { [s.fd, s.go, s.spoke, s.input, s.output, s.errors, s.mounts] }
-            // Waits, so that none is lost.
-            while !send_with(mut a, from, answer.view_of(), all) { let _ = ask(101, words(mut a, [0, 1_000_000]), 0); a.used = 0 }
+            // Waits, so that none is lost, unless the engine is gone.
+            while !send_with(mut a, from, answer.view_of(), all) { if poll(mut a, [from], 1)[0] && receive_with(mut a, from).over { return } }
             for fd in all { if fd >= 0 { let _ = Kernel.close(fd) } }
         }
     }
@@ -172,15 +176,16 @@ priv fn spare_from(note: Note) -> Option<Spare> {
 
 /// Each message names a container, with 1 in front if its files go too. The descriptor that comes with it
 /// is the last hold on its mounts, so they end here. The answer is the name.
-pub fn undertaker(mut a: Area) -> i32 needs { Kernel, std.Unsafe, std.sys.Fs } {
-    helper(mut a) { from, mut a =>
+pub fn undertaker(mut a: Area, store: i32, alive: i32) -> i32 needs { Kernel, std.Unsafe, std.sys.Fs } {
+    helper(mut a, "boxcrane-digger", [store, alive, -1]) { from, mut a =>
         loop {
             let note = receive_with(mut a, from, true)
             if note.over { return }
             if note.data.len() != 65 { continue }
             let id = std.text.from_utf8_lossy(note.data.view_of()[1..65])
-            bury(mut a, id, if note.fds.is_empty() { -1 } else { note.fds[0] }, note.data[0] == '1')
-            while !send_with(mut a, from, id, []) { let _ = ask(101, words(mut a, [0, 1_000_000]), 0); a.used = 0 }
+            bury(mut a, store, id, if note.fds.is_empty() { -1 } else { note.fds[0] }, note.data[0] == '1')
+            // If the engine is gone, there is still the rest of what it has said to do.
+            for _ in 0..1000 { if send_with(mut a, from, id, []) || poll(mut a, [from], 0)[0] { break }; nap(mut a, 1_000_000) }
             a.used = 0
         }
     }
@@ -188,6 +193,11 @@ pub fn undertaker(mut a: Area) -> i32 needs { Kernel, std.Unsafe, std.sys.Fs } {
 
 pub fn group_of(id: str) -> str { "/sys/fs/cgroup/docker/$id" }
 pub fn folder_of(id: str) -> str { "$STORE/containers/$id" }
+/// Notes for the next engine, in memory: a throwaway container's state, and that a container runs. They are gone
+/// with the VM, as their containers are.
+pub const LIVE: str = "/run/boxcrane/containers"
+pub fn live_file(id: str) -> str { "$LIVE/$id.json" }
+pub fn run_file(id: str) -> str { "$LIVE/$id.run" }
 
 /// Removes a cgroup with all parts that the container has made of it, the innermost first.
 priv fn remove_group(mut a: Area, group: str) -> i64 needs { Kernel, std.Unsafe, std.sys.Fs } {
@@ -202,20 +212,27 @@ priv fn remove_group(mut a: Area, group: str) -> i64 needs { Kernel, std.Unsafe,
 }
 
 /// What is left of a container after its first process.
-pub fn bury(mut a: Area, id: str, mounts: i32, files: bool) needs { Kernel, std.Unsafe, std.sys.Fs } {
+pub fn bury(mut a: Area, store: i32, id: str, mounts: i32, files: bool) needs { Kernel, std.Unsafe, std.sys.Fs } {
     let group = group_of(id)
     // First, because once this has worked no process is left. A command that was just being started can still
     // be in there, and one that Linux takes a while to end.
     for i in 0..2000 {
         if remove_group(mut a, group) == 0 { break }
         if i == 0 { let _ = tell(mut a, "$group/cgroup.kill", "1") }
-        let _ = ask(101, words(mut a, [0, 1_000_000]), 0)
-        a.used = 0
+        nap(mut a, 1_000_000)
     }
-    let hold = mounts
-    close(mut hold)
+    let last = mounts
+    close(mut last)
+    // Not earlier: until here the next engine has to find it, or nobody would bury it.
+    let _ = ask(UNLINKAT, HERE, text(mut a, run_file(id)), 0)
     let dir = folder_of(id)
-    if files { std.sys.Fs.remove_tree(dir) ?? (); return }
+    if files {
+        std.sys.Fs.remove_tree(dir) ?? ()
+        let _ = ask(UNLINKAT, HERE, text(mut a, live_file(id)), 0)
+        send_surely(mut a, store, "D$id", [])
+        return
+    }
+    send_surely(mut a, store, "D$id", [])
     // overlayfs refuses to use the folder for its work again after a mount with `volatile`. It holds nothing
     // between two runs.
     std.sys.Fs.remove_tree("$dir/work") ?? ()

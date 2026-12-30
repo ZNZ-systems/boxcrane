@@ -27,8 +27,9 @@ pub struct Plan {
     pub user: str = ""
     pub groups: Vec<str> = []
     pub caps: u64 = USUAL_CAPS
-    /// No program can get more rights than it began with (PR_SET_NO_NEW_PRIVS).
-    pub no_new_rights: bool = true
+    /// No program can get more rights than it began with (PR_SET_NO_NEW_PRIVS). Otherwise one with the setuid bit
+    /// can, sudo for example, but never more than `caps`.
+    pub no_new_rights: bool = false
     pub filtered: bool = true
     /// The filter for its calls, see confine.blood. The engine makes each only once.
     pub rules: Vec<u64> = []
@@ -42,13 +43,14 @@ pub struct Plan {
     pub shm: u64 = USUAL_SHM
     /// It has an input that is not empty.
     pub has_input: bool = false
-    /// For a command: the container's first process.
-    pub inside: i32 = -1
+    /// It is a command in a container that runs.
+    pub command: bool = false
 }
 
 /// The child's ends. `go` gives the word to begin, `ready` hears what is wrong, and ends when the program runs.
+/// `me` is this program as a file, for --init.
 @derive(Copy)
-pub struct Wires { pub go: i32, pub ready: i32, pub input: i32, pub output: i32, pub errors: i32 }
+pub struct Wires { pub go: i32, pub ready: i32, pub input: i32, pub output: i32, pub errors: i32, pub me: i32 = -1 }
 
 pub struct Trouble { what: str, code: i32 = 126 }
 
@@ -93,25 +95,35 @@ pub fn error_name(code: i64) -> str {
     }
 }
 
-/// What every new process does first.
-priv fn settle_down(mut a: Area) needs { Kernel, std.Unsafe } {
+/// What every new process does first, after only_keep().
+priv fn settle_down(ready: i32, mut a: Area) needs { Kernel, std.Unsafe } {
     let _ = ask(SETSID)
-    // PR_SET_PDEATHSIG: nothing may go on without the engine, which alone knows of it.
-    let _ = ask(PRCTL, 1, 9)
-    // The engine holds signals back and ignores SIGPIPE. A program must not inherit that.
-    let zero = words(mut a, [0, 0, 0, 0])
-    let _ = ask(SIGPROCMASK, 2, zero, 0, 8)
-    let _ = ask(SIGACTION, 13, zero, 0, 8)
+    // Until its own input and output come, it has nothing of the workspace there, not even /dev/null. And if this
+    // program should fail in the child, what it says about that goes to the engine.
+    for fd in 0u64..3 { let _ = ask(DUP3, arg(ready), fd, 0) }
+    usual_signals(mut a)
+    // The engine is spared when memory runs out. A container is not.
+    let _ = tell(mut a, "/proc/self/oom_score_adj", "0")
 }
 
-/// The child of clone3() for a command in a container. Never returns.
-pub fn become_command(p: Plan, w: Wires, mut a: Area) needs { Kernel, std.Unsafe } {
-    only_keep([w.go, w.ready, w.input, w.output, w.errors, p.inside, -1])
-    settle_down(mut a)
-    try {
-        join(p, mut a)?
-        go_on(p, w, mut a)?
-    } catch { Trouble { what, code } => give_up(w, what, code) }
+/// The engine holds signals back, and ignores SIGPIPE and SIGCHLD. A program would inherit all that.
+priv fn usual_signals(mut a: Area) needs { Kernel, std.Unsafe } {
+    let zero = words(mut a, [0, 0, 0, 0])
+    let _ = ask(SIGPROCMASK, 2, zero, 0, 8)
+    for signal in [13u64, 17] { let _ = ask(SIGACTION, signal, zero, 0, 8) }
+}
+
+/// What a sandbox or a command is for, and the descriptors that came with it.
+priv fn take_orders(w: Wires, mut a: Area) -> (Plan, Vec<i32>) needs { Kernel, std.Unsafe } fails { Trouble } {
+    let order = receive_with(mut a, w.go, true)
+    if order.over { Kernel.exit(0) }
+    let more = order.fds.clone()
+    let text = std.text.from_utf8_lossy(order.data)
+    // One that is too long for a message is in a file that comes with it. It has no name, because this process may
+    // not see the workspace any more.
+    if text == "file" { text = read_whole(more.pop() catch { std.NotFound => -1 }) }
+    let p = std.json.decode<Plan>(text) catch { std.json.Bad { .. } => fail Trouble { what: "the order for the container cannot be read" } }
+    (p, more)
 }
 
 /// The child of clone3() for a sandbox that is made before anybody needs it. It gets everything ready that
@@ -119,22 +131,24 @@ pub fn become_command(p: Plan, w: Wires, mut a: Area) needs { Kernel, std.Unsafe
 /// its orders: a Plan, and after it the word to begin. It serves one container, or none, and has never run
 /// anything else. Never returns.
 pub fn become_spare(network: i32, w: Wires, privileged: bool, guess: Guess, mut a: Area) needs { Kernel, std.Unsafe } {
-    only_keep([w.go, w.ready, w.input, w.output, w.errors, network, -1])
-    settle_down(mut a)
+    only_keep([w.go, w.ready, w.input, w.output, w.errors, network, w.me])
+    settle_down(w.ready, mut a)
+    let _ = tell(mut a, "/proc/self/comm", "boxcrane-spare")
     try {
         let around = surround(network, privileged, mut a)?
         if !guess.lower.is_empty() { enter(guess, around, mut a)? }
-        let order = receive_with(mut a, w.go, true)
-        if order.over { Kernel.exit(0) }
-        // One that is too long for a message is in a file that comes with it. It has no name, because this
-        // process cannot see the workspace any more.
-        let text = if order.fds.is_empty() { std.text.from_utf8_lossy(order.data) } else { read_whole(order.fds[0]) }
-        let p = std.json.decode<Plan>(text) catch { std.json.Bad { .. } => fail Trouble { what: "the order for the container cannot be read" } }
+        let (p, _) = take_orders(w, mut a)?
         let mine = w
         if !p.has_input { mine.input = -1 }
         if guess.lower.is_empty() { enter(Guess { lower: p.lower.clone(), throwaway: p.throwaway, dir: p.dir.clone(), binds: p.binds.clone() }, around, mut a)? }
         furnish(p, around, mut a)?
-        go_on(p, mine, mut a)?
+        if p.tty {
+            mine = open_terminal(p, mine, mut a)?
+            let _ = ask(IOCTL, arg(mine.input), 0x540E, 0) // TIOCSCTTY
+        }
+        let who = find_user(p, mut a)?
+        limit(p, who, mine, mut a)?
+        wait_and_start(p, who, mine, mut a)?
     } catch { Trouble { what, code } => give_up(w, what, code) }
 }
 
@@ -143,15 +157,13 @@ priv fn give_up(w: Wires, what: str, code: i32) needs { Kernel } {
     Kernel.exit(code)
 }
 
-/// The rest is the same for a container and for a command in one.
-priv fn go_on(p: Plan, w: Wires, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
-    let stdio = w
-    if p.tty { stdio = open_terminal(p, w, mut a)? }
-    let who = find_user(p, mut a)?
-    limit(p, who, stdio, mut a)?
+/// Waits for the word to begin: g, or d if nobody wants to see what the program prints.
+priv fn wait_and_start(p: Plan, who: User, w: Wires, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
     let word: [u8; 1] = [0]
-    // The engine has changed its mind.
+    // The engine has changed its mind, or is gone.
     if (Kernel.read(w.go, mut word, 1) ?? 0) != 1 { Kernel.exit(0) }
+    let stdio = w
+    if word[0] == 'd' { stdio.output = -1; stdio.errors = -1 }
     start(p, who, stdio, mut a)?
 }
 
@@ -167,13 +179,6 @@ priv fn only_keep(fds: [i32; 7]) needs { Kernel } {
         from = next + 1
     }
     let _ = ask(CLOSE_RANGE, from, 0xFFFF_FFFF, 0)
-}
-
-/// A command goes where the container's first process is. It is among its processes already.
-priv fn join(p: Plan, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
-    // New mounts, network, names, IPC, cgroup
-    let _ = must(ask(SETNS, arg(p.inside), 0x2_0000 | 0x4000_0000 | 0x400_0000 | 0x800_0000 | 0x200_0000), "cannot enter the container")?
-    let _ = ask(CHDIR, text(mut a, "/"))
 }
 
 /// The root that a sandbox shall have.
@@ -349,24 +354,23 @@ priv fn hide(proc: str, sys: str, mut a: Area) needs { Kernel, std.Unsafe } {
     }
 }
 
-/// A terminal of the container. The engine gets the other end.
+/// A terminal of the container. The other end goes to the engine at once: if a program of the container had that,
+/// even for a moment, it could make the engine wait for it.
 priv fn open_terminal(p: Plan, w: Wires, mut a: Area) -> Wires needs { Kernel, std.Unsafe } fails { Trouble } {
     let boss = open_file(mut a, "/dev/pts/ptmx", 2 | 0x100) // O_RDWR | O_NOCTTY
     let _ = must(boss.to_i64(), "cannot open a terminal")?
     let number = words(mut a, [0])
     let _ = must(ask(IOCTL, arg(boss), 0x4004_5431, number), "cannot unlock the terminal")?
     let _ = must(ask(IOCTL, arg(boss), 0x8004_5430, number), "cannot number the terminal")?
-    let name = "/dev/pts/${word(number) & 0xFFFF_FFFF}"
-    let tty = open_file(mut a, name, 2 | 0x100)
-    let _ = must(tty.to_i64(), "cannot open the terminal")?
-    let _ = ask(IOCTL, arg(tty), 0x540E, 0) // TIOCSCTTY
-    if p.inside < 0 {
+    // TIOCGPTPEER: not by a name, which the container could have changed.
+    let tty = must(ask(IOCTL, arg(boss), 0x5441, 2 | 0x100 | CLOEXEC), "cannot open the terminal")?.to_i32()
+    if !p.command {
         let fd = open_file(mut a, "/dev/console", 0x40, 0o600)
         close(mut fd)
-        let _ = mount(mut a, name, "/dev/console", "", BIND_MOUNT)
+        let _ = mount(mut a, "/dev/pts/${word(number) & 0xFFFF_FFFF}", "/dev/console", "", BIND_MOUNT)
     }
     if !send_with(mut a, w.ready, b"T", [boss]) { fail Trouble { what: "cannot hand over the terminal" } }
-    close(mut boss)
+    let _ = Kernel.close(boss)
     Wires { input: tty, output: tty, errors: tty, ..w }
 }
 
@@ -460,10 +464,14 @@ priv fn start(p: Plan, who: User, w: Wires, mut a: Area) needs { Kernel, std.Uns
     if !p.cwd.is_empty() { let _ = must(ask(CHDIR, text(mut a, p.cwd)), "chdir to cwd (\"${p.cwd}\") set in config.json failed")? }
     let env = p.env.clone()
     if !env.any({ e => e.starts_with("HOME=") }) { env.push("HOME=${who.home}") }
-    if p.init && p.inside < 0 {
+    if p.init && !p.command {
         // The first process only looks after the others.
         let child = must(ask(220, 17), "cannot start the program")?
-        if child > 0 { look_after(child, w.ready, mut a) }
+        if child > 0 {
+            // As a new program, or everything that this process has seen until now would stay in its memory.
+            let _ = run_self(mut a, w.me, ["init", INIT_WORD, "$child"])
+            Kernel.exit(126)
+        }
     }
     let name = p.args[0].clone()
     let argv = list(mut a, p.args)
@@ -482,21 +490,28 @@ priv fn start(p: Plan, who: User, w: Wires, mut a: Area) needs { Kernel, std.Uns
     fail Trouble { what: "exec: \"$name\": ${error_name(-error)}", code: if error == -2 { 127 } else { 126 } }
 }
 
+/// How this program is started as the first process of a container with --init: with this word, and the number of
+/// the child that it looks after.
+pub const INIT_WORD: str = "look-after"
+
 /// docker run --init: passes signals on, buries whoever has no parent left, and ends as the program does.
-priv fn look_after(child: i64, ready: i32, mut a: Area) needs { Kernel, std.Unsafe } {
-    let _ = Kernel.close(ready)
+pub fn look_after(child: i64) needs { Kernel, std.Unsafe } {
+    let a = new_area()
     let all = words(mut a, [std.u64.MAX])
     let _ = ask(SIGPROCMASK, 2, all, 0, 8)
     let status = words(mut a, [0])
+    // The program can have ended before this process was ready to hear of it.
+    let signal: i64 = 17
     loop {
-        // rt_sigtimedwait() without a limit
-        let signal = ask(137, all, 0, 0, 8)
-        if signal > 0 && signal != 17 { let _ = ask(129, child.to_u64(), signal.to_u64()); continue }
-        loop {
-            let gone = ask(WAIT, std.u64.MAX, status, 1, 0)
-            if gone <= 0 { break }
-            if gone == child { Kernel.exit(exit_code(word(status) & 0xFFFF_FFFF).to_i32()); return }
+        if signal > 0 && signal != 17 { let _ = ask(129, child.to_u64(), signal.to_u64()) } else {
+            loop {
+                let gone = ask(WAIT, std.u64.MAX, status, 1, 0)
+                if gone <= 0 { break }
+                if gone == child { Kernel.exit(exit_code(word(status) & 0xFFFF_FFFF).to_i32()); return }
+            }
         }
+        // rt_sigtimedwait() without a limit
+        signal = ask(137, all, 0, 0, 8)
     }
 }
 

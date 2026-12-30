@@ -1,0 +1,108 @@
+/// The porter starts commands in containers. It is a process beside the engine that knows nothing: it is this
+/// program anew, not a copy of the engine, and gets only what one command needs.
+///
+/// A command is visible in its container as soon as it exists, and a container that may trace (CAP_SYS_PTRACE) can
+/// then read its memory, take its descriptors and make it do things. So it must have no more rights than the
+/// container at that moment, and nothing of the engine. That takes two processes:
+///
+///     porter   makes a courier in the container's cgroup, outside its processes
+///     courier  closes all but the ends of this command, enters the container, gives up its rights, and only then
+///              makes the command. Nobody in the container can see the courier.
+///     command  is born with the rights of the container and waits for the word to begin
+///
+/// The courier sends the command's descriptor to the engine and ends. A command that somebody in the container has
+/// taken over can say things to the engine, too, so that believes only what cannot harm it, see hear_task().
+namespace container
+
+/// How this program is started as the porter: with this word, and the descriptor from which it gets its work.
+pub const PORTER_WORD: str = "carry"
+
+/// What the engine hands over for one command: where its orders come from, where it says what is wrong, input,
+/// output and errors, each + or - for one that is missing, and the cgroup. Then the number of the container's
+/// first process.
+pub fn porter(mut a: Area, at: Place, alive: i32) -> i32 needs { Kernel, std.Unsafe } {
+    let me = at.me
+    helper(mut a, "boxcrane-porter", [-1, alive, me]) { from, mut a =>
+        // F_SETFD: these two stay open.
+        for fd in [from, alive] { let _ = ask(FCNTL, arg(fd), 2, 0) }
+        let _ = run_self(mut a, me, ["boxcrane-porter", PORTER_WORD, "$from"])
+    }
+}
+
+/// Starts this program anew in this process. Only comes back if that fails.
+priv fn run_self(mut a: Area, me: i32, args: Vec<str>) -> i64 needs { Kernel, std.Unsafe } {
+    // execveat(), AT_EMPTY_PATH
+    ask(281, arg(me), text(mut a, ""), list(mut a, args), list(mut a, []), 0x1000)
+}
+
+pub fn carry(from: i32) needs { Kernel, std.Unsafe } {
+    let a = new_area()
+    // PR_SET_DUMPABLE, which a new program has got back.
+    let _ = ask(PRCTL, 4, 0)
+    let _ = tell(mut a, "/proc/self/comm", "boxcrane-porter")
+    loop {
+        a.used = 0
+        let note = receive_with(mut a, from, true)
+        if note.over { return }
+        let all: [i32; 6] = [-1; 6]
+        let k: u64 = 0
+        for i in 0..6 { if i < note.data.len() && note.data[i] == '+' && k < note.fds.len() { all[i] = note.fds[k]; k += 1 } }
+        if note.data.len() > 6 && all[0] >= 0 && all[1] >= 0 && all[5] >= 0 {
+            let r = send_courier(mut a, all, std.text.from_utf8_lossy(note.data.view_of()[6..note.data.len()]))
+            if r < 0 { let why = "cannot make a process: ${error_name(-r)}"; let _ = Kernel.write(all[1], why, why.len()) ?? 0 }
+        }
+        for fd in note.fds { let _ = Kernel.close(fd) }
+    }
+}
+
+priv fn send_courier(mut a: Area, all: [i32; 6], first: str) -> i64 needs { Kernel, std.Unsafe } {
+    let folder = all[5]
+    for turn in 0..2 {
+        // CLONE_INTO_CGROUP, and nobody waits for it
+        let how = words(mut a, [0x2_0000_0000, 0, 0, 0, 17, 0, 0, 0, 0, 0, arg(folder)])
+        let pid = ask(CLONE3, how, 88)
+        if pid == 0 {
+            become_courier(Wires { go: all[0], ready: all[1], input: all[2], output: all[3], errors: all[4] }, mut a)
+            Kernel.exit(127)
+        }
+        if pid != -16 || turn == 1 { if folder != all[5] { let _ = Kernel.close(folder) }; return pid }
+        // The container has divided its cgroup, as systemd does, and Linux allows no process above the parts. So
+        // the command goes where the container's first process is.
+        folder = open_file(mut a, part_of_group(get_file(mut a, "/proc/$first/cgroup")), 0x20_0000)
+        if folder < 0 { return folder.to_i64() }
+    }
+    -16
+}
+
+/// The folder of a cgroup in /proc/N/cgroup, "0::/docker/ID/PART". The container has chosen the names of the parts,
+/// so only the beginning of the line is no name.
+pub fn part_of_group(line: str) -> str { let l = line.trim(); if l.starts_with("0::/docker/") { "/sys/fs/cgroup${l[3..l.len()]}" } else { "/" } }
+
+/// Never returns.
+priv fn become_courier(w: Wires, mut a: Area) needs { Kernel, std.Unsafe } {
+    only_keep([w.go, w.ready, w.input, w.output, w.errors, -1, -1])
+    settle_down(w.ready, mut a)
+    try {
+        let (p, more) = take_orders(w, mut a)?
+        if more.is_empty() { fail Trouble { what: "the order for the command has no container" } }
+        // Mounts, network, names, IPC, cgroup, and processes. The last only counts for the next child.
+        let _ = must(ask(SETNS, arg(more[0]), 0x2_0000 | 0x4000_0000 | 0x400_0000 | 0x800_0000 | 0x200_0000 | 0x2000_0000), "cannot enter the container")?
+        let _ = Kernel.close(more[0])
+        let _ = ask(CHDIR, text(mut a, "/"))
+        let stdio = if p.tty { open_terminal(p, w, mut a)? } else { w }
+        let who = find_user(p, mut a)?
+        limit(p, who, stdio, mut a)?
+        // From here on this process has only the rights of the container, and so has its child.
+        let process = words(mut a, [0])
+        // CLONE_PARENT, CLONE_PIDFD, whose place is the third argument. clone3() is not allowed any more.
+        let child = must(ask(220, 0x8000 | 0x1000 | 17, 0, process), "cannot make a process")?
+        if child == 0 {
+            let _ = ask(SETSID)
+            if p.tty { let _ = ask(IOCTL, arg(stdio.input), 0x540E, 0) } // TIOCSCTTY
+            wait_and_start(p, who, stdio, mut a)?
+        }
+        let fd = (word(process) & 0xFFFF_FFFF).to_i32()
+        if !send_with(mut a, w.ready, b"P", [fd]) { let _ = ask(SIGNAL_OPEN, arg(fd), 9, 0, 0) }
+        Kernel.exit(0)
+    } catch { Trouble { what, code } => give_up(w, what, code) }
+}

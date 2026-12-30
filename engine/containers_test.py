@@ -35,6 +35,7 @@ ESCAPE = r"""
 #include <time.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
@@ -45,6 +46,7 @@ static char stack[65536];
 static int child(void *x) { return 0; }
 int main(void) {
     char b[4096] = {0}; unsigned long args[11] = {0x10000000, 0, 0, 0, 17};
+    printf("user %d\nno_new_privs %d\n", geteuid(), prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0));
     TRY("mount", mount("tmpfs", "/mnt", "tmpfs", 0, 0)); TRY("umount", umount2("/etc/hosts", 2)); TRY("pivot_root", syscall(SYS_pivot_root, ".", "."));
     TRY("open_tree", syscall(SYS_open_tree, AT_FDCWD, "/", 1)); TRY("fsopen", syscall(SYS_fsopen, "tmpfs", 0));
     TRY("unshare_user", unshare(CLONE_NEWUSER)); TRY("unshare_mnt", unshare(CLONE_NEWNS)); TRY("setns", setns(0, 0));
@@ -54,11 +56,85 @@ int main(void) {
     TRY("init_module", syscall(SYS_init_module, b, 1, "")); TRY("kexec", syscall(SYS_kexec_load, 0, 0, 0, 0)); TRY("reboot", syscall(SYS_reboot, 0, 0, 0, 0));
     TRY("open_by_handle", syscall(SYS_open_by_handle_at, 3, b, 0)); TRY("syslog", syscall(SYS_syslog, 3, b, 100)); TRY("settime", syscall(SYS_clock_settime, 0, b)); TRY("sethostname", sethostname("x", 1));
     TRY("vsock", socket(40, SOCK_STREAM, 0)); TRY("vsock_high_bits", syscall(SYS_socket, 0x100000028UL, SOCK_STREAM, 0)); TRY("inet", socket(AF_INET, SOCK_STREAM, 0));
-    TRY("mknod_disk", mknod("/tmp/disk", S_IFBLK | 0600, makedev(MAJOR, MINOR))); TRY("read_disk", open("/tmp/disk", O_RDONLY));
+    unlink("/tmp/disk"); unlink("/tmp/mem"); TRY("mknod_disk", mknod("/tmp/disk", S_IFBLK | 0600, makedev(MAJOR, MINOR))); TRY("read_disk", open("/tmp/disk", O_RDONLY));
     TRY("mknod_mem", mknod("/tmp/mem", S_IFCHR | 0600, makedev(1, 1))); TRY("read_mem", open("/tmp/mem", O_RDONLY));
     TRY("null", open("/dev/null", O_RDWR)); TRY("write_sysctl", open("/proc/sys/kernel/core_pattern", O_WRONLY)); TRY("sysrq", open("/proc/sysrq-trigger", O_WRONLY));
     TRY("write_cgroup", open("/sys/fs/cgroup/cgroup.procs", O_WRONLY)); TRY("write_sysfs", open("/sys/kernel/mm/transparent_hugepage/enabled", O_WRONLY));
-    TRY("init_exe", open("/proc/1/exe", O_WRONLY)); return 0;
+    TRY("init_exe", open("/proc/1/exe", O_WRONLY)); unlink("/tmp/disk"); unlink("/tmp/mem"); return 0;
+}
+"""
+
+# What a container with CAP_SYS_PTRACE can do to a command that is just being started in it. It stops every new
+# process and says what it has: its rights, its open files, where its program is, and which of the given words are in
+# its memory. With "forge" it also takes the sockets of the process and says things to the engine through them.
+SPY = r"""
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ptrace.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+static char b[1 << 20];
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static char *slurp(int pid, const char *what) {
+    char path[64]; sprintf(path, "/proc/%d/%s", pid, what); int fd = open(path, O_RDONLY); long n = 0, r;
+    if (fd >= 0) { while ((r = read(fd, b + n, sizeof b - 1 - n)) > 0) n += r; close(fd); }
+    b[n] = 0; return b;
+}
+static void say(int to, const void *data, size_t n, int *fds, int count) {
+    char room[CMSG_SPACE(64)] = {0}; struct iovec v = {(void *)data, n}; struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1};
+    if (count) { m.msg_control = room; m.msg_controllen = CMSG_SPACE(4 * count); struct cmsghdr *c = CMSG_FIRSTHDR(&m); c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(4 * count); memcpy(CMSG_DATA(c), fds, 4 * count); }
+    sendmsg(to, &m, MSG_DONTWAIT | MSG_NOSIGNAL);
+}
+static void forge(int pid) {
+    int whom = syscall(SYS_pidfd_open, pid, 0), me = syscall(SYS_pidfd_open, getpid(), 0), ends[2], zero = open("/dev/zero", O_RDONLY), sockets = 0;
+    pipe(ends);
+    for (int i = 3; i < 16; i++) {
+        int fd = syscall(SYS_pidfd_getfd, whom, i, 0), kind = 0; socklen_t size = 4;
+        if (fd < 0) continue;
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &kind, &size) == 0 && kind == SOCK_SEQPACKET) {
+            int all[8] = {ends[0], zero, ends[0], zero, ends[0], zero, ends[0], zero}; sockets++;
+            say(fd, "T", 1, &ends[0], 1); say(fd, "T", 1, &zero, 1); say(fd, "P1", 2, &zero, 1); say(fd, "P1", 2, &me, 1); say(fd, "T", 1, &ends[0], 1);
+            for (int k = 0; k < 20; k++) { say(fd, "P1", 2, all, 8); say(fd, b, 60000, 0, 0); say(fd, b, 60000, all, 3); }
+        }
+        close(fd);
+    }
+    printf(" sockets=%d", sockets); close(whom); close(me); close(ends[0]); close(ends[1]); close(zero);
+}
+int main(int argc, char **argv) {
+    int last = getpid(); double end = now() + atof(argv[2]); puts("ready"); fflush(stdout);
+    while (now() < end) {
+        int pid = 0;
+        for (int i = 1; i < 6; i++) if (kill(last + i, 0) == 0 || errno == EPERM) { pid = last + i; break; }
+        if (!pid) continue;
+        last = pid;
+        if (ptrace(PTRACE_SEIZE, pid, 0, 0) < 0) { printf("pid=%d lost=%s\n", pid, strerrorname_np(errno)); continue; }
+        ptrace(PTRACE_INTERRUPT, pid, 0, 0); int status; waitpid(pid, &status, __WALL);
+        printf("pid=%d", pid);
+        for (char *l = strtok(slurp(pid, "status"), "\n"); l; l = strtok(0, "\n"))
+            if (!strncmp(l, "Name", 4) || !strncmp(l, "Cap", 3) || !strncmp(l, "Seccomp:", 8) || !strncmp(l, "Sig", 3) || !strncmp(l, "NoNew", 5)) { char *v = strchr(l, ':'); *v = 0; printf(" %s=%s", l, v + 2); }
+        for (int i = 0; i < 1024; i++) { char path[64], to[256]; sprintf(path, "/proc/%d/fd/%d", pid, i); long n = readlink(path, to, 255); if (n > 0) { to[n] = 0; printf(" fd%d=%s", i, to); } }
+        char *maps = strdup(slurp(pid, "maps")), *stack = strstr(maps, "[stack]"); while (stack && stack > maps && stack[-1] != '\n') stack--; printf(" stack=%.12s", stack ? stack : "");
+        char path[64]; sprintf(path, "/proc/%d/mem", pid); int mem = open(path, O_RDONLY), found[8] = {0};
+        for (char *l = strtok(maps, "\n"); l; l = strtok(0, "\n")) {
+            unsigned long from, to; if (sscanf(l, "%lx-%lx rw", &from, &to) != 2 || !strstr(l, " rw")) continue;
+            // In steps that overlap, so that no word is cut.
+            for (unsigned long at = from; at < to; at += sizeof b - 256) { long n = pread(mem, b, to - at < sizeof b ? to - at : sizeof b, at); for (int k = 3; k < argc && n > 0; k++) if (memmem(b, n, argv[k], strlen(argv[k]))) found[k - 3]++; }
+        }
+        for (int k = 3; k < argc; k++) printf(" word%d=%d", k - 3, found[k - 3]);
+        close(mem); free(maps);
+        if (!strcmp(argv[1], "forge")) forge(pid);
+        puts(""); fflush(stdout); ptrace(PTRACE_DETACH, pid, 0, 0);
+    }
+    return 0;
 }
 """
 
@@ -148,36 +224,144 @@ class Containers(unittest.TestCase):
         out = self.docker("run", "--rm", ALPINE, "sh", "-c", status)
         self.assertEqual(re.findall(r"Cap(?:Prm|Eff|Bnd):\s+(\w+)", out), ["00000000a80425fb"] * 3)
         self.assertEqual(re.findall(r"Cap(?:Inh|Amb):\s+(\w+)", out), ["0" * 16] * 2)
-        self.assertRegex(out, r"NoNewPrivs:\s+1\nSeccomp:\s+2")
+        self.assertRegex(out, r"NoNewPrivs:\s+0\nSeccomp:\s+2")
         out = self.docker("run", "--rm", "--cap-drop", "ALL", "--cap-add", "CHOWN", ALPINE, "sh", "-c", status)
         self.assertIn("CapEff:\t0000000000000001", out)
         out = self.docker("run", "--rm", "--user", "1000:1000", ALPINE, "sh", "-c", status + "; id")
         self.assertRegex(out, r"CapEff:\s+0{16}(.|\n)*CapBnd:\s+00000000a80425fb(.|\n)*uid=1000 gid=1000")
         c = self.container()
-        self.assertRegex(self.docker("exec", c, "sh", "-c", status), r"CapEff:\s+00000000a80425fb(.|\n)*NoNewPrivs:\s+1\nSeccomp:\s+2")
+        self.assertRegex(self.docker("exec", c, "sh", "-c", status), r"CapEff:\s+00000000a80425fb(.|\n)*NoNewPrivs:\s+0\nSeccomp:\s+2")
+        # Nothing of how the engine deals with signals, and with a lack of memory.
+        look = ("cat", "/proc/self/status", "/proc/self/oom_score_adj")
+        for out in (self.docker("exec", c, *look), self.docker("run", "--rm", ALPINE, *look)):
+            self.assertEqual(re.findall(r"Sig(?:Ign|Blk):\s+(\w+)", out), ["0" * 16] * 2)
+            self.assertEqual(out.split()[-1], "0")
         out = self.docker("run", "--rm", "--privileged", ALPINE, "sh", "-c", status)
         self.assertRegex(out, r"CapEff:\s+000001ffffffffff(.|\n)*Seccomp:\s+0")
 
+    @classmethod
+    def compile(cls, name, text, *options):
+        cls.guest(f"cat > /root/{name}.c && gcc -static -w {' '.join(options)} -o /root/{name} /root/{name}.c", data=text.encode())
+        return f"/root/{name}:/{name}:ro"
+
     def test_escape(self):
+        """Nothing leads out, whether a program can get root by a file with the setuid bit, as with Docker, or not."""
         major, minor = self.guest("stat -Lc '%t %T' /dev/vda").split()
-        self.guest(f"cat > /root/escape.c && gcc -static -w -DMAJOR={int(major, 16)} -DMINOR={int(minor, 16)} -o /root/escape /root/escape.c", data=ESCAPE.encode())
-        for how in ("run", "exec"):
-            if how == "run":
-                out = self.docker("run", "--rm", "-v", "/root/escape:/escape:ro", ALPINE, "/escape")
-            else:
-                c = self.container("-v", "/root/escape:/escape:ro")
-                out = self.docker("exec", c, "/escape")
-            got = dict(line.split() for line in out.splitlines())
-            for name in ("clone_plain", "inet", "null", "mknod_disk", "mknod_mem"):
-                self.assertEqual(got.pop(name), "OK", (how, name))
-            self.assertEqual({got.pop("vsock"), got.pop("vsock_high_bits")}, {"EAFNOSUPPORT"}, how)
-            self.assertEqual(got.pop("clone3"), "ENOSYS", how)
-            # Our kernel has no sysrq.
-            self.assertIn(got.pop("sysrq"), ("EROFS", "ENOENT"), how)
-            for name in ("write_sysctl", "write_cgroup", "write_sysfs"):
-                self.assertEqual(got.pop(name), "EROFS", (how, name))
-            self.assertIn(got.pop("init_exe"), ("ETXTBSY", "EACCES"), how)
-            self.assertEqual(set(got.values()), {"EPERM"}, (how, got))
+        program = self.compile("escape", ESCAPE, f"-DMAJOR={int(major, 16)}", f"-DMINOR={int(minor, 16)}")
+        # As user 1000, by a copy that belongs to root and says so.
+        raised = "cp /escape /tmp/e && chmod 4755 /tmp/e && exec setpriv --reuid 1000 --regid 1000 --clear-groups /tmp/e"
+        for options, fixed in ((), 0), (("--security-opt", "no-new-privileges"), 1):
+            c = self.container(*options, "-v", program, image=UBUNTU)
+            for how, out in (("run", self.docker("run", "--rm", *options, "-v", program, UBUNTU, "/escape")), ("exec", self.docker("exec", c, "/escape")),
+                             ("run setuid", self.docker("run", "--rm", *options, "-v", program, UBUNTU, "sh", "-c", raised)), ("exec setuid", self.docker("exec", c, "sh", "-c", raised))):
+                how = (how, *options)
+                got = dict(line.split() for line in out.splitlines())
+                user = 1000 if fixed and "setuid" in how[0] else 0
+                self.assertEqual((int(got.pop("no_new_privs")), int(got.pop("user"))), (fixed, user), how)
+                for name in ("clone_plain", "inet", "null"):
+                    self.assertEqual(got.pop(name), "OK", (how, name))
+                for name in ("mknod_disk", "mknod_mem"):
+                    self.assertEqual(got.pop(name), "EPERM" if user else "OK", (how, name))
+                self.assertEqual({got.pop("vsock"), got.pop("vsock_high_bits")}, {"EAFNOSUPPORT"}, how)
+                self.assertEqual(got.pop("clone3"), "ENOSYS", how)
+                # Our kernel has no sysrq.
+                self.assertIn(got.pop("sysrq"), ("EROFS", "ENOENT"), how)
+                for name in ("write_sysctl", "write_cgroup", "write_sysfs"):
+                    self.assertIn(got.pop(name), ("EROFS", "EACCES") if user else ("EROFS",), (how, name))
+                self.assertIn(got.pop("init_exe"), ("ETXTBSY", "EACCES"), how)
+                if user:
+                    self.assertEqual({got.pop("read_disk"), got.pop("read_mem")}, {"ENOENT"}, how)
+                self.assertEqual(set(got.values()), {"EPERM"}, (how, got))
+
+    def test_setuid(self):
+        look = "cp /usr/bin/id /tmp/id && chmod 4755 /tmp/id && setpriv --reuid 1000 --regid 1000 --clear-groups /tmp/id && grep NoNew /proc/self/status"
+        self.assertRegex(self.docker("run", "--rm", UBUNTU, "sh", "-c", look), r"uid=1000\b.*euid=0\(root\)(.|\n)*NoNewPrivs:\s+0")
+        for option in ("no-new-privileges", "no-new-privileges=true", "no-new-privileges:true"):
+            out = self.docker("run", "--rm", "--security-opt", option, UBUNTU, "sh", "-c", look)
+            self.assertNotIn("euid", out)
+            self.assertRegex(out, r"uid=1000\b(.|\n)*NoNewPrivs:\s+1")
+        # For a command in it, too, also for one that is otherwise free.
+        c = self.container("--security-opt", "no-new-privileges", image=UBUNTU)
+        self.assertNotIn("euid", self.docker("exec", c, "sh", "-c", look))
+
+    def test_the_engine_as_a_file(self):
+        """The first process with --init is the engine's own program. The container must not be able to change that."""
+        before = self.guest("stat -Lc '%a %u %s %Z' /proc/1/exe")
+        for options in ((), ("--cap-add", "ALL"), ("--privileged",)):
+            out = self.docker("run", "--rm", "--init", *options, ALPINE, "sh", "-c", """
+readlink /proc/1/exe | grep -c boxcrane; tr '\\0' ' ' </proc/1/cmdline; echo
+chmod 4777 /proc/1/exe && echo CHANGED; chown 1000 /proc/1/exe && echo CHANGED; touch /proc/1/exe && echo CHANGED
+echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CHANGED; mount -o remount,bind,rw /proc/1/exe && echo CHANGED; true""")
+            self.assertIn("init look-after", out)
+            self.assertNotIn("CHANGED", out, options)
+        self.assertEqual(self.guest("stat -Lc '%a %u %s %Z' /proc/1/exe"), before)
+
+    def processes(self):
+        """The engine's processes by their names."""
+        found = {}
+        for line in self.guest("cd /proc; for p in [0-9]*; do read -r n <$p/comm && [[ $n == boxcrane-* && $(<$p/stat) != *') Z '* ]] && echo $n $p; done 2>/dev/null; true").splitlines():
+            found[line.split()[0].removeprefix("boxcrane-")] = int(line.split()[1])
+        return {k: found.get(k, 0) for k in ("keeper", "docker", "maker", "digger", "porter")}
+
+    def test_a_spy_at_the_start_of_a_command(self):
+        """A container that may trace sees a command before that begins. It must have the rights of the container and
+        know nothing else by then, and what is said in its name can only harm that container."""
+        program = self.compile("spy", SPY)
+        other = self.container("--name", "with-a-secret", "-e", "PASSWORD=another-secret-7391")
+        self.docker("exec", "-e", "TOKEN=another-secret-7391", other, "true")
+        spied = self.container("--cap-add", "SYS_PTRACE", "-v", program, image=UBUNTU)
+        before = self.processes()
+        files = self.left()["files"]
+        caught = 0
+        for mode in ("look", "forge"):
+            spy = subprocess.Popen([DOCKER, "exec", spied, "/spy", mode, "6", "another-secret-7391", "with-a-secret", other[:20], "my-own-word"], env=self.cli, stdout=subprocess.PIPE, text=True)
+            self.assertEqual(spy.stdout.readline(), "ready\n")
+            end = time.time() + 4.5
+            k = 0
+            while time.time() < end:
+                k += 1
+                options = ("-t",) if k % 3 == 0 else ("-d",) if k % 3 == 1 else ()
+                p = subprocess.Popen([DOCKER, "exec", *options, "-e", "MINE=my-own-word", spied, "true"], env=self.cli, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                try:
+                    code = p.wait(3)
+                    if mode == "look":
+                        self.assertIn(code, (0, 1) if "-t" in options else (0,))
+                except subprocess.TimeoutExpired:
+                    # A forged process that never ends. Only this client waits for it.
+                    self.assertEqual(mode, "forge")
+                    p.kill()
+                    p.wait()
+            out = spy.stdout.read()
+            spy.stdout.close()
+            self.assertEqual(spy.wait(20), 0)
+            # Where things are in the engine's memory would help whoever wants to attack that.
+            engine = [x[:12] for x in self.guest(f"grep -h stack /proc/{before['docker']}/maps /proc/{before['keeper']}/maps").split("\n")]
+            for line in out.splitlines():
+                seen = dict(x.split("=", 1) for x in line.split(" ") if "=" in x)
+                if "boxcrane" not in seen.get("Name", ""):
+                    continue
+                caught += 1
+                for caps in ("CapPrm", "CapEff", "CapBnd"):
+                    self.assertEqual(int(seen[caps], 16) & ~(0xA80425FB | 1 << 19), 0, line)
+                self.assertEqual(int(seen["CapInh"], 16) | int(seen["CapAmb"], 16), 0, line)
+                self.assertEqual(seen["Seccomp"], "2", line)
+                open_files = {k: v for k, v in seen.items() if re.fullmatch(r"fd\d+", k)}
+                self.assertLessEqual(len(open_files), 8, line)
+                for v in open_files.values():
+                    self.assertRegex(v, r"^(socket:\[\d+\]|pipe:\[\d+\]|/dev/pts/\d+)$", line)
+                self.assertEqual((seen["word0"], seen["word1"], seen["word2"]), ("0", "0", "0"), line)
+                self.assertNotIn(seen["stack"], engine, line)
+            self.assertIn("word3=1", out.replace("word3=2", "word3=1").replace("word3=3", "word3=1"), "it reads no memory")
+            self.assertGreater(caught, 5, out)
+        self.assertRegex(out, "sockets=[12]")
+        self.assertEqual(self.processes(), before)
+        self.docker("exec", other, "true")
+        self.docker("rm", "-f", spied)
+        for _ in range(50):
+            time.sleep(.1)
+            if self.left()["files"] <= files + 4:
+                return
+        self.fail(f"open files: {files} before, {self.left()['files']} after")
 
     def test_nothing_of_the_workspace_shows(self):
         out = self.docker("run", "--rm", ALPINE, "sh", "-c", "ls /proc/self/fd | wc -l; ls -d /proc/[0-9]* | wc -l; cat /proc/self/cgroup; cat /proc/kcore | wc -c; cat /proc/keys | wc -c; ls /sys/firmware | wc -l; mount | grep -c '/dev/vda'; ls /run/boxcrane 2>&1 | wc -l")
@@ -443,9 +627,9 @@ class Containers(unittest.TestCase):
         """What a container could leave: cgroups, folders, cables, processes and open files of the engine."""
         return json.loads(self.guest("""python3 -c '
 import glob, json, os
-e = open("/run/boxcrane/engine.pid").read()
-print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders": len(os.listdir("/var/lib/boxcrane/docker/containers")),
- "cables": len(glob.glob("/sys/class/net/veth*")), "files": len(os.listdir(f"/proc/{e}/fd")), "mounts": open("/proc/self/mountinfo").read().count(chr(10))}))'"""))
+own = [p[:-5] for p in glob.glob("/proc/[0-9]*/comm") if open(p).read().strip() in ["boxcrane-" + n for n in ("keeper", "docker", "maker", "digger", "porter")] and ") Z " not in open(p[:-4] + "stat").read()]
+print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders": len(os.listdir("/var/lib/boxcrane/docker/containers")), "notes": len(os.listdir("/run/boxcrane/containers")),
+ "cables": len(glob.glob("/sys/class/net/veth*")), "files": sum(len(os.listdir(p + "/fd")) for p in own), "processes": len(own), "mounts": open("/proc/self/mountinfo").read().count(chr(10))}))'"""))
 
     def test_nothing_is_left(self):
         self.docker("run", "--rm", ALPINE, "true")
@@ -458,7 +642,7 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
         for _ in range(100):
             time.sleep(.1)
             after = self.left()
-            if all(after[k] <= before[k] + 1 for k in before):
+            if all(after[k] <= before[k] + (12 if k == "files" else 1) for k in before):
                 return
         self.fail(f"before {before}, after {after}")
 
@@ -484,7 +668,7 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
         else:
             self.fail(self.docker("ps", "-a"))
         time.sleep(1)
-        self.assertLessEqual(self.left()["files"], before["files"] + 12)
+        self.assertLessEqual(self.left()["files"], before["files"] + 24)
 
     def test_a_slow_reader_holds_up_nobody(self):
         p = subprocess.Popen([DOCKER, "run", "--rm", "--name", "loud", ALPINE, "sh", "-c", "yes | head -c 60000000; echo done"], env=self.cli, stdout=subprocess.PIPE)
@@ -496,6 +680,179 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
         self.assertEqual(len(p.stdout.read()), 60_000_005)
         self.assertEqual(p.wait(20), 0)
         p.stdout.close()
+
+    def test_output_without_end_holds_up_nobody(self):
+        for k in range(3):
+            self.docker("run", "-d", "--rm", "--name", f"endless{k}", ALPINE, "timeout", "4", "yes")
+        time.sleep(.5)
+        longest = 0
+        for _ in range(20):
+            t = time.time()
+            self.docker("ps")
+            longest = max(longest, time.time() - t)
+        self.assertLess(longest, .5)
+        time.sleep(4)
+        for _ in range(100):
+            if "endless" not in self.docker("ps", "-a"):
+                break
+            time.sleep(.1)
+
+    # ---- When a part of the engine ends
+
+    def end(self, name, also=""):
+        """Kills one of the engine's processes, and waits until there is an engine again."""
+        old = self.processes()
+        self.guest(f"kill -KILL {old[name]}{also}")
+        for _ in range(200):
+            now = self.processes()
+            if all(now.values()) and now["docker"] != old["docker"] and self.run_docker("version").returncode == 0:
+                self.assertEqual(now["keeper"] == old["keeper"], name != "keeper")
+                return now
+            time.sleep(.05)
+        self.fail(f"{old}, {self.processes()}, {self.guest('tail -n 5 /var/log/boxcrane-docker.log')}")
+
+    def test_containers_survive_the_engine(self):
+        count = "i=0; while :; do echo line $i; i=$((i+1)); sleep .02; done"
+        self.container("--name", "counts", command=("sh", "-c", count))
+        self.container("--name", "echoes", "-i", command=("cat",))
+        self.container("--name", "terminal", "-t", command=("sh", "-c", "trap 'echo bye; exit 5' TERM; while :; do sleep .05; done"))
+        self.container("--name", "goes", "--rm", command=("sleep", "9999"))
+        self.docker("create", "--name", "waits", ALPINE, "echo", "at last")
+        self.addCleanup(self.run_docker, "rm", "-f", "waits")
+        look = ("inspect", "-f", "{{.Id}} {{.State.Pid}} {{.State.StartedAt}} {{.NetworkSettings.Networks.bridge.IPAddress}}", "counts", "echoes", "terminal", "goes")
+        before = self.docker(*look)
+        for name in ("docker", "maker", "digger", "porter", "docker"):
+            self.end(name)
+            # The same processes, not new ones.
+            self.assertEqual(self.docker(*look), before, name)
+            self.assertEqual(sorted(self.docker("ps", "--format", "{{.Names}}").split()), ["counts", "echoes", "goes", "terminal"])
+            self.assertEqual(self.docker("exec", "counts", "echo", "still here"), "still here\n")
+            self.assertEqual(self.docker("run", "--rm", ALPINE, "echo", "new"), "new\n")
+        # What it has printed is all there, in order, and goes on.
+        self.assertEqual(self.run_docker("exec", "counts", "ping", "-c1", "-W2", "172.17.0.1").returncode, 0)
+        lines = [int(x.split()[1]) for x in self.docker("logs", "counts").splitlines()]
+        self.assertEqual(lines, list(range(len(lines))))
+        time.sleep(.3)
+        self.assertGreater(len(self.docker("logs", "counts").splitlines()), len(lines) + 5)
+        # Its input is still open, and so is the terminal.
+        p = subprocess.Popen([DOCKER, "attach", "--sig-proxy=false", "echoes"], env=self.cli, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        p.stdin.write(b"hello\n")
+        p.stdin.flush()
+        self.assertEqual(p.stdout.readline(), b"hello\n")
+        p.kill()
+        p.wait()
+        p.stdin.close()
+        p.stdout.close()
+        self.docker("stop", "terminal")
+        self.assertEqual(self.docker("inspect", "-f", "{{.State.ExitCode}}", "terminal"), "5\n")
+        self.assertIn("bye", self.docker("logs", "terminal"))
+        self.assertEqual(self.docker("start", "-a", "waits"), "at last\n")
+        t = time.time()
+        self.docker("stop", "goes", "counts")
+        self.assertLess(time.time() - t, 3)
+        self.assertNotIn("goes", self.docker("ps", "-a"))
+        self.assertEqual(self.docker("inspect", "-f", "{{.State.ExitCode}}", "counts"), "137\n")
+        self.docker("start", "counts")
+        self.assertEqual(self.docker("exec", "counts", "echo", "again"), "again\n")
+
+    def test_sandboxes_that_end(self):
+        """Linux ends some process when memory runs out, and that can be one that waits for a container."""
+        for _ in range(3):
+            self.docker("run", "--rm", ALPINE, "true")
+            time.sleep(.4)
+            self.assertGreater(int(self.guest("pkill -c -KILL -x boxcrane-spare")), 0)
+            for k in range(6):
+                self.assertEqual(self.docker("run", "--rm", ALPINE, "echo", "here"), "here\n")
+
+    def test_what_ends_while_there_is_no_engine(self):
+        self.container("--name", "seven", command=("sh", "-c", "echo last words; sleep 1; echo really; exit 7"))
+        self.container("--name", "shot", command=("sleep", "9999"))
+        self.container("--name", "thrown-away", "--rm", command=("sleep", "1"))
+        now = self.processes()
+        pid = self.docker("inspect", "-f", "{{.State.Pid}}", "shot").strip()
+        # The keeper cannot start another engine before it goes on.
+        self.guest(f"kill -STOP {now['keeper']}; kill -KILL {now['docker']}; sleep .5; kill -KILL {pid}; sleep 1; kill -CONT {now['keeper']}")
+        self.assertEqual(self.docker("wait", "seven", "shot"), "7\n137\n")
+        self.assertEqual(self.docker("logs", "seven"), "last words\nreally\n")
+        self.assertNotIn("thrown-away", self.docker("ps", "-a"))
+
+    def test_an_engine_that_ends_again_and_again(self):
+        """Also in the middle of its work. Nothing stays behind, and no container is lost."""
+        self.docker("run", "--rm", ALPINE, "true")
+        self.container("--name", "steady")
+        pid = self.docker("inspect", "-f", "{{.State.Pid}}", "steady")
+        time.sleep(1.5)
+        before = self.left()
+        stop = time.time() + 12
+        done = []
+
+        def work(k):
+            while time.time() < stop:
+                p = self.run_docker("run", "--rm", "--network", ("none", "bridge")[k % 2], ALPINE, "sh", "-c", "exit 3")
+                # Whoever asks at the wrong moment hears of an error, but never of a wrong result.
+                self.assertIn(p.returncode, (3, 125, 126, 1), p)
+                done.append(p.returncode == 3)
+
+        with concurrent.futures.ThreadPoolExecutor(5) as pool:
+            jobs = [pool.submit(work, k) for k in range(4)]
+            kills = 0
+            while time.time() < stop - 1:
+                time.sleep(.35 + kills % 7 * .06)
+                self.guest("pkill -KILL -x " + ("boxcrane-docker", "boxcrane-docker", "boxcrane-digger", "boxcrane-maker", "boxcrane-porter")[kills % 5] + " || true")
+                kills += 1
+            for j in jobs:
+                j.result()
+        self.assertGreater(sum(done), 20)
+        self.assertGreater(kills, 5)
+        # After many in a row, the next one waits for up to 5 s.
+        for _ in range(100):
+            if self.run_docker("version").returncode == 0:
+                break
+            time.sleep(.1)
+        self.assertEqual(self.docker("exec", "steady", "echo", "here", timeout=30), "here\n")
+        self.assertEqual(self.docker("inspect", "-f", "{{.State.Pid}}", "steady"), pid)
+        # A client that was cut off has left a container that it never started, as with Docker.
+        for c in self.docker("ps", "-aq", "--filter", "status=created", "--filter", "status=exited").split():
+            self.docker("rm", "-f", c)
+        self.docker("run", "--rm", ALPINE, "true")
+        for _ in range(100):
+            time.sleep(.1)
+            after = self.left()
+            if all(after[k] <= before[k] + (12 if k == "files" else 1) for k in before):
+                return
+        self.fail(f"before {before}, after {after}")
+
+    def test_the_end_of_the_keeper(self):
+        """Nobody has the ends of the containers then. So they end, and all begins anew."""
+        self.container("--name", "orphan")
+        self.end("keeper")
+        self.assertRegex(self.docker("ps", "-a", "--filter", "name=orphan", "--format", "{{.Status}}"), r"Exited \(137\)")
+        self.assertEqual(self.docker("run", "--rm", ALPINE, "echo", "new"), "new\n")
+        self.docker("start", "orphan")
+        self.assertEqual(self.docker("exec", "orphan", "echo", "again"), "again\n")
+
+    def test_stop_after_the_engine_has_ended(self):
+        """`bx stop` ends all containers, whatever has happened to the engine, and the disk is whole."""
+        for how in ("engine", "engine that hangs", "all"):
+            self.docker("run", "-d", "--name", "writes", ALPINE, "sh", "-c", "trap 'echo end >/end; exit 0' TERM; while :; do echo x >>/file; sleep .01; done")
+            now = self.processes()
+            if how == "engine":
+                self.end("docker")
+            elif how == "all":
+                self.guest(f"kill -KILL {now['keeper']} {now['docker']}")
+            else:
+                self.guest(f"kill -STOP {now['docker']}")
+            t = time.time()
+            self.machine("stop")
+            took = time.time() - t
+            self.assertLess(took, 14 if how == "engine that hangs" else 5, how)
+            self.start()
+            self.assertRegex(self.docker("ps", "-a", "--filter", "name=writes", "--format", "{{.Status}}"), "Exited", how)
+            self.docker("start", "writes")
+            self.assertEqual(self.docker("exec", "writes", "sh", "-c", "test -s /file; echo $?"), "0\n")
+            if how == "engine":
+                self.assertEqual(self.docker("exec", "writes", "cat", "/end"), "end\n")
+            self.docker("rm", "-f", "writes")
 
     def test_workspace_restart(self):
         self.docker("run", "--name", "kept", ALPINE, "sh", "-c", "echo data > /file")
