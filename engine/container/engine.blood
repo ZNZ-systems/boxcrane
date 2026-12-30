@@ -15,6 +15,7 @@ pub const SOCKET_FILE: str = "/run/docker.sock"
 
 /// A process that is ready waits for so long.
 const PATIENCE: u64 = 2_000_000_000
+const SLOWEST: u64 = 60_000_000_000
 /// A client that does not read holds the program back once so much waits for it.
 const HELD: u64 = 1_048_576
 
@@ -128,7 +129,8 @@ pub struct Task {
     window: u64 = 0
 }
 
-/// At this time a process that nobody has started is taken back, or one that shall stop is killed.
+/// At this time a process that nobody has started is taken back, or one that shall stop is killed. A command that
+/// shall run and is not there after SLOWEST never comes.
 @derive(Copy)
 priv struct Wait { at: u64, task: u64, turn: u64, kill: bool }
 
@@ -914,6 +916,8 @@ priv fn hear_command(mut e: Engine, t: u64) needs { Kernel, std.Unsafe, std.sys.
 priv fn meet_command(mut e: Engine, t: u64, number: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if e.tasks[t].fd >= 0 || e.tasks[t].courier < 0 { return }
     let fd = ask(438, arg(e.tasks[t].courier), number, 0).to_i32()
+    // ESRCH: Linux has ended the courier, probably because the container has no memory left.
+    if fd == -3 { e.tasks[t].trouble = "the container has no room for another process"; close(mut e.tasks[t].spoke) }
     if fd < 0 { return }
     let .Some(pid) = number_of(mut e.area, fd) else { let _ = Kernel.close(fd); return }
     e.tasks[t].fd = fd
@@ -1267,7 +1271,7 @@ pub fn stop_container(mut e: Engine, c: u64, seconds: i64, signal: u64) needs { 
 }
 
 /// What has to happen by itself. Answers for how many milliseconds nothing will, or -1.
-priv fn look_at_clock(mut e: Engine) -> i64 needs { Kernel, std.Unsafe, std.sys.Fs } {
+priv fn look_at_clock(mut e: Engine) -> i64 needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let now = std.perf.now_ns()
     let next = NONE
     keep_ends(mut e, now)
@@ -1276,10 +1280,16 @@ priv fn look_at_clock(mut e: Engine) -> i64 needs { Kernel, std.Unsafe, std.sys.
     while k < e.waits.len() {
         let w = e.waits[k]
         // The task has something else to do by now, or nothing.
-        let old = e.tasks[w.task].turn != w.turn || !w.kill && e.tasks[w.task].begun
+        let late = !w.kill && e.tasks[w.task].begun && e.tasks[w.task].command && e.tasks[w.task].fd < 0
+        let old = e.tasks[w.task].turn != w.turn || !w.kill && e.tasks[w.task].begun && !late
         if !old && now < w.at { next = std.num.min(next, w.at); k += 1; continue }
         let _ = e.waits.swap_remove(k) catch { std.NotFound => break }
-        if !old { if w.kill { end_process(e.tasks[w.task].fd) } else { undo(mut e, w.task) } }
+        if old { continue }
+        let end = e.tasks[w.task].since + SLOWEST
+        if w.kill { end_process(e.tasks[w.task].fd) } else if !late { undo(mut e, w.task) } else if now < end { e.waits.push(Wait { at: end, ..w }) } else {
+            e.tasks[w.task].trouble = "the command did not begin"
+            not_started(mut e, w.task)
+        }
     }
     if e.sweep_at > 0 {
         if now >= e.sweep_at { sweep(mut e, now) }
