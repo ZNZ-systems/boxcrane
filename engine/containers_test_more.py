@@ -717,11 +717,14 @@ print({c.recv(12) for c in clients})
         # One that never ends: logs without -f do, and with all that there was when they were asked for.
         c = self.container(command=["sh", "-c", "k=0; while :; do k=$((k + 1)); echo $k; done"])
         last = 0
+        # Each takes longer than the one before, because more has come meanwhile. So not for ever.
         for _ in range(20):
             out = self.docker("logs", c, timeout=20).split()
             self.assertEqual(out, [str(k) for k in range(1, len(out) + 1)])
             self.assertGreater(len(out), last)
             last = len(out)
+            if last > 1_000_000:
+                break
 
     def test_what_was_just_printed(self):
         """It is in the log as soon as anybody can ask."""

@@ -1784,7 +1784,10 @@ open("/srv/owner.ready", "w").close(); import time; time.sleep(60)
         down, up = (int(self.docker("port", "big", p).split(":")[1]) for p in ("80", "81"))
         want = self.docker("exec", "big", "sha256sum", "/f").split()[0]
 
-        def fetch(_):
+        # nc lets only one client wait. When several come at the same moment, Linux can lose one of them there, and on this side
+        # nobody hears of that. So they come one after the other.
+        def fetch(i):
+            time.sleep(i * .05)
             h = hashlib.sha256()
             with socket.create_connection(("127.0.0.1", down), 20) as s:
                 while data := s.recv(1 << 20):
@@ -1793,6 +1796,7 @@ open("/srv/owner.ready", "w").close(); import time; time.sleep(60)
 
         def send(i):
             data = os.urandom(1 << 20) * (size >> 20) + b"x" * i
+            time.sleep(i * .05)
             with socket.create_connection(("127.0.0.1", up), 20) as s:
                 s.sendall(data)
                 s.shutdown(socket.SHUT_WR)

@@ -115,6 +115,8 @@ priv struct Builder {
     asking: Vec<(u64, u64)> = []
     /// Since when nothing happens.
     idle: u64 = 0
+    /// There are layers that nobody needs.
+    unneeded: bool = false
     /// Layers are being cleared away. Nothing begins until that is done.
     clearing: bool = false
     /// Builds of the old way that wait for that.
@@ -166,9 +168,13 @@ pub fn serve_builds(from: i32) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.C
             let full = if peer_at(b, t.peer) is .Some(i) { hears_nothing(b.peers[i]) || unsaid(b.peers[i].link, t.stream) > HELD } else { true }
             watched.push((t.fd, (if full { 0 } else { READABLE }) | (if t.out.is_empty() { 0 } else { WRITABLE }), 4 << 32 | k))
         }
-        let busy = b.works.any({ w => w.used }) || !b.solves.is_empty() || b.clearing
-        if busy && !(b.tidy && b.solves.is_empty()) { b.idle = now }
-        let end = if parked || b.solves.any({ s => s.waiting is .Some(_) }) { now + 500_000_000 } else { b.idle + IDLE_TIME }
+        // Between two builds of one client nobody is at work either, but it has the result of the first one in its hand, and
+        // the second one begins with that. Its solves stay open for so long.
+        if b.unneeded && b.solves.is_empty() { clear_now(mut b) }
+        let builds = b.works.any({ w => w.used }) || !b.solves.is_empty()
+        let busy = builds || b.clearing
+        if builds && !(b.tidy && b.solves.is_empty()) { b.idle = now }
+        let end = if parked || b.unneeded || b.solves.any({ s => s.waiting is .Some(_) }) { now + 500_000_000 } else { b.idle + IDLE_TIME }
         if !busy && now >= b.idle + IDLE_TIME {
             if b.tidy { let _ = send_with(mut b.area, b.engine, "Z${b.taken}", []); b.idle = now } else {
                 b.tidy = true
@@ -240,6 +246,8 @@ priv fn hear_engine(mut b: Builder) -> bool needs { Kernel, std.Unsafe, std.sys.
                 let h = std.json.decode<Handed>(text) catch { std.json.Bad { .. } => { let _ = Kernel.close(note.fds[0]); continue } }
                 take_client(mut b, note.fds[0], h, early)
             },
+            // The engine would like to clear layers away. That can be done once no build is at work.
+            'G' => b.unneeded = true,
             'K' => {
                 let (i, call) = b.asking.remove(0) ?? (NONE, 0)
                 if i == NONE { b.clearing = false } else if i != GONE && b.works[i].used { queue_for(mut b.works[i], 'K', call, rest) }
@@ -839,7 +847,7 @@ priv fn work_done(mut b: Builder, w: u64, data: Vec<u8>) needs { Kernel, std.Uns
     b.works[w].answered = true
     let (name, stream) = (b.works[w].solve.clone(), b.works[w].stream)
     // What the cache has let go of is still on the disk.
-    if b.works[w].prunes && number_at(data, 5) != 0 { clear_now(mut b) }
+    if b.works[w].prunes && number_at(data, 5) != 0 { b.unneeded = true }
     let .Some(i) = peer_at(b, b.works[w].peer) else { return }
     let code = number_at(data, 2)
     if b.works[w].prunes {
@@ -918,12 +926,13 @@ priv fn results_in(data: [u8]) -> Vec<(str, str)> {
     out
 }
 
-/// Has the engine delete layers that neither an image nor the cache needs. Only while nobody builds, because a build may
-/// count on a layer that it has just seen.
+/// Has the engine delete layers that neither an image nor the cache needs. Only while no child is at work, because a build
+/// may count on a layer that it has just seen, and what is left of one that was killed is still being noted down.
 priv fn clear_now(mut b: Builder) needs { Kernel, std.Unsafe } {
     if b.clearing || b.works.any({ w => w.used && !w.prunes }) { return }
     if !send_to_engine(mut b, 'G', []) { return }
     b.clearing = true
+    b.unneeded = false
     b.asking.push((NONE, 0))
 }
 
@@ -948,12 +957,7 @@ priv fn work_ended(mut b: Builder, w: u64, mut piece: Vec<u8>) needs { Kernel, s
     for k in 0..b.asking.len() { if b.asking[k].0 == w { b.asking[k].0 = GONE } }
     b.works[w] = Work {}
     // It was killed. Its sandboxes are in groups of their own, and what it has built until then is worth keeping.
-    if !boxes.is_empty() && ask(220, 17) == 0 {
-        only_keep([-1; 7])
-        for id in boxes { bury_box(mut b.area, id, -1) }
-        settle_cache(mut b.area)
-        Kernel.exit(0)
-    }
+    if !boxes.is_empty() { let _ = begin_work(mut b, Work {}, -1) { mut l, mut a => for id in boxes { bury_box(mut a, id, -1) }; settle_cache(mut a) } }
     if !b.tidy { b.idle = std.perf.now_ns() }
 }
 

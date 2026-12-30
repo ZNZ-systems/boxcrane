@@ -1051,12 +1051,64 @@ volumes: {data: {}}
                 self.docker("rmi", "-f", f"beside{k}:1")
             return one
         clear = lambda n: (self.docker("builder", "prune", "-af"), self.docker("image", "prune", "-f"), time.sleep(.3))
-        with ThreadPoolExecutor(8) as pool:
-            for x in pool.map(again, [build(0), build(1), build(2), load(0), load(1), load(2), clear]): pass
+        # To a VM of Apple's there can only be 24 connections.
+        jobs = [build(0), load(0), clear] if base.APPLE else [build(0), build(1), build(2), load(0), load(1), load(2), clear]
+        with ThreadPoolExecutor(len(jobs)) as pool:
+            for x in pool.map(again, jobs): pass
         self.assertEqual(wrong, [])
         self.docker("image", "prune", "-f")
         self.docker("builder", "prune", "-af")
         self.wait_for(lambda: len(set(needed())) == 1)
+
+    def test_an_image_that_goes_while_there_is_a_builder(self):
+        """What only that needed is gone soon, and not only when the builder has ended, a minute after the last build. While a
+        build is at work it waits."""
+        layers = lambda: set(self.guest(f"ls {self.STORE}/layers").split())
+        archive = archive_of(["goes:1"], [tar_of(("busybox", self.busybox()), ("x", os.urandom(100_000)))])
+        self.addCleanup(self.run_docker, "rmi", "-f", "goes:1")
+        self.build({"Dockerfile": ALPINE + "RUN true\n"})
+        builder = self.guest("pgrep -f '^boxcrane-build'")
+        before = layers()
+        self.docker("load", data=archive)
+        mine = layers() - before
+        self.assertEqual(len(mine), 1)
+        self.docker("rmi", "goes:1")
+        self.wait_for(lambda: not mine & layers(), 5)
+        self.docker("load", data=archive)
+        mine = layers() - before
+        with ThreadPoolExecutor(1) as pool:
+            job = pool.submit(self.build, {"Dockerfile": ALPINE + f"RUN echo {time.time_ns()}; sleep 3\n"})
+            self.wait_for(lambda: "build" in self.left())
+            self.docker("rmi", "goes:1")
+            time.sleep(1)
+            self.assertFalse(job.done())
+            self.assertTrue(mine & layers())
+            job.result()
+            self.wait_for(lambda: not mine & layers(), 5)
+        # Of the first of these two builds there is no image, only a result, with which the second one begins.
+        self.docker("load", data=archive)
+        d = self.folder({"one/Dockerfile": f"FROM goes:1\nRUN [\"/busybox\", \"sleep\", \"2.{time.time_ns()}\"]\n", "two/Dockerfile": "FROM one\nRUN [\"/busybox\", \"true\"]\n",
+            "docker-bake.json": json.dumps({"target": {"one": {"context": "one"}, "two": {"context": "two", "tags": ["built"], "contexts": {"one": "target:one"}}}})})
+        with ThreadPoolExecutor(1) as pool:
+            job = pool.submit(subprocess.run, [base.DOCKER, "buildx", "bake", "--progress", "plain", "two"], cwd=d, env=self.cli, capture_output=True, text=True, timeout=60)
+            self.wait_for(lambda: "build" in self.left())
+            self.docker("rmi", "goes:1")
+            self.assertEqual(job.result().returncode, 0, job.result().stderr[-2000:])
+        self.assertTrue(mine & layers())
+        self.docker("rmi", "built")
+        self.wait_for(lambda: not mine & layers(), 5)
+        self.assertEqual(self.guest("pgrep -f '^boxcrane-build'"), builder)
+        # What a build has done before somebody ends it is kept, also if there is something to clear away just then.
+        for n in range(3):
+            d = self.folder({"f": f"{time.time_ns()}", "Dockerfile": ALPINE + "COPY f /f\nRUN echo started; sleep 99\n"})
+            self.docker("load", data=archive)
+            p = self.begin(d)
+            self.docker("rmi", "goes:1")
+            p.send_signal(signal.SIGINT)
+            p.wait()
+            self.wait_for(lambda: not mine & layers(), 5)
+            (d / "Dockerfile").write_text(ALPINE + "COPY f /f\n")
+            self.assertRegex(self.build(d), r"COPY f /f\n#\d+ CACHED")
 
     def test_nothing_is_there_without_builds(self):
         """A minute after the last build the builder is gone, with its cgroup and all memory that it had. A client that is
