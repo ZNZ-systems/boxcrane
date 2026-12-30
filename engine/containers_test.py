@@ -1047,7 +1047,8 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
 
     def test_output_without_end_holds_up_nobody(self):
         for k in range(3):
-            self.docker("run", "-d", "--rm", "--name", f"endless{k}", ALPINE, "timeout", "4", "yes")
+            # Not as the first process of the container: that one gets no signal from inside, and would go on for ever.
+            self.docker("run", "-d", "--rm", "--name", f"endless{k}", ALPINE, "sh", "-c", "timeout 4 yes; true")
         time.sleep(.5)
         longest = 0
         for _ in range(20):
@@ -1060,6 +1061,7 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
             if "endless" not in self.docker("ps", "-a"):
                 break
             time.sleep(.1)
+        self.assertNotIn("endless", self.docker("ps", "-a"))
 
     # ---- When a part of the engine ends
 
