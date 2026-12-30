@@ -154,6 +154,8 @@ pub struct Container {
     mounts: i32 = -1
     log: i32 = -1
     waiters: Vec<Waiter> = []
+    /// Somebody wants it to stop as soon as it runs: after how many seconds for good, and the signal.
+    stop_soon: Option<(i64, u64)> = .None
     /// The undertaker is at work. A start has to wait for that.
     burying: bool = false
     start_after: Vec<u64> = []
@@ -223,6 +225,8 @@ pub struct Engine {
     done: std.VecDeque<(u64, u64, u64)> = std.VecDeque.new()
     /// The list of images is damaged, see run_engine().
     keeps_layers: bool = false
+    /// It could not be written, for example because the disk is full. When to try again, or 0.
+    save_at: u64 = 0
     /// Tasks with their turn that do not start in time, or do not end, see look_at_clock().
     waits: Vec<Wait> = []
     /// Containers that run only since then, as tasks with their turn, see keep_ends().
@@ -654,6 +658,8 @@ priv fn adopt(mut e: Engine, t: u64, s: Spare, word: i32 = -1) needs { Kernel, s
     e.tasks[t].held = false
     e.tasks[t].ordered = false
     e.tasks[t].word = word
+    // Somebody in the container can open the other end of this pipe and fill it.
+    if word >= 0 { let _ = ask(FCNTL, arg(word), 4, NONBLOCK | 1) }
     e.tasks[t].said.clear()
     e.tasks[t].heard = 0
     if e.tasks[t].command { watch(mut e.area, e.epoll, ends.go, READABLE | ONCE, tag(COURIER, turn, t)) }
@@ -819,18 +825,24 @@ priv fn begin_task(mut e: Engine, t: u64, conns: Vec<u64>) needs { Kernel, std.U
     e.tasks[t].started = true
     if prepare(mut e, t) is .Some(why) { e.tasks[t].trouble = why; not_started(mut e, t); return }
     e.tasks[t].begun = true
-    if e.tasks[t].command {
-        // Without somebody who looks, a command prints into nothing. So it does not depend on this engine.
-        let unseen = e.tasks[t].detached && !e.tasks[t].setup.plan.tty
-        let _ = Kernel.write(e.tasks[t].word, if unseen { "d" } else { "g" }, 1) ?? 0
-        if unseen { close(mut e.tasks[t].output); close(mut e.tasks[t].errors) }
-        // The courier ends with that.
-        if e.tasks[t].fd >= 0 { close(mut e.tasks[t].word) }
-    } else {
+    if !e.tasks[t].command {
         let _ = Kernel.write(e.tasks[t].go, "g", 1) ?? 0
         close(mut e.tasks[t].go)
-    }
+    } else if e.tasks[t].fd >= 0 { send_word(mut e, t); return }
     // It may have failed before.
+    if !e.tasks[t].trouble.is_empty() || e.tasks[t].spoke < 0 { hear_task(mut e, t) }
+}
+
+/// Tells a command to begin. Not before the engine has its descriptor, see meet_command(), or nobody would know how it
+/// ends. The courier ends with this, too.
+priv fn send_word(mut e: Engine, t: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    // Without somebody who looks, a command prints into nothing. So it does not depend on this engine.
+    let unseen = e.tasks[t].detached && !e.tasks[t].setup.plan.tty
+    let sent = (Kernel.write(e.tasks[t].word, if unseen { "d" } else { "g" }, 1) ?? 0) == 1
+    close(mut e.tasks[t].word)
+    if unseen { close(mut e.tasks[t].output); close(mut e.tasks[t].errors) }
+    // Nobody is there any more. Or somebody in the container has filled the pipe, so that this cannot be read.
+    if !sent && e.tasks[t].trouble.is_empty() { e.tasks[t].trouble = "the command has ended before it began"; close(mut e.tasks[t].spoke) }
     if !e.tasks[t].trouble.is_empty() || e.tasks[t].spoke < 0 { hear_task(mut e, t) }
 }
 
@@ -841,7 +853,9 @@ priv fn hear_task(mut e: Engine, t: u64) needs { Kernel, std.Unsafe, std.sys.Fs,
         let note = receive_with(mut e.area, e.tasks[t].spoke)
         if note.over { close(mut e.tasks[t].spoke); break }
         if note.data.is_empty() { return }
-        if note.fds.is_empty() { e.tasks[t].trouble.push(std.text.from_utf8_lossy(note.data).trim()) } else { take_terminal(mut e, t, note.fds[0]) }
+        if note.fds.is_empty() { if e.tasks[t].trouble.len() < FEW_WORDS { e.tasks[t].trouble.push(std.text.from_utf8_lossy(note.data).trim()) } }
+        else if e.tasks[t].setup.plan.tty && e.tasks[t].output < 0 { take_terminal(mut e, t, note.fds[0]) }
+        else { for x in note.fds { let _ = Kernel.close(x) } }
     }
     has_begun(mut e, t)
 }
@@ -897,7 +911,7 @@ priv fn hear_command(mut e: Engine, t: u64) needs { Kernel, std.Unsafe, std.sys.
 
 /// Takes the descriptor of the command out of the courier (pidfd_getfd). That has only this one, and nobody in the
 /// container can change what it has. So whoever says this at a wrong moment, or a wrong number, gets nothing done.
-priv fn meet_command(mut e: Engine, t: u64, number: u64) needs { Kernel, std.Unsafe } {
+priv fn meet_command(mut e: Engine, t: u64, number: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if e.tasks[t].fd >= 0 || e.tasks[t].courier < 0 { return }
     let fd = ask(438, arg(e.tasks[t].courier), number, 0).to_i32()
     if fd < 0 { return }
@@ -906,7 +920,7 @@ priv fn meet_command(mut e: Engine, t: u64, number: u64) needs { Kernel, std.Uns
     e.tasks[t].pid = pid
     watch(mut e.area, e.epoll, fd, READABLE | ONCE, tag(ENDED, e.tasks[t].turn, t))
     close(mut e.tasks[t].courier)
-    if e.tasks[t].begun { close(mut e.tasks[t].word) }
+    if e.tasks[t].begun { send_word(mut e, t) }
 }
 
 /// Nobody can say anything more. If the program was to begin, it runs now, or something was wrong.
@@ -928,6 +942,7 @@ priv fn has_begun(mut e: Engine, t: u64) needs { Kernel, std.Unsafe, std.sys.Fs,
         if place(e, s) is .Some(i) && (!e.tasks[t].command || e.tasks[t].detached) { respond(mut e, i, if e.tasks[t].command { 200 } else { 204 }, "") }
     }
     if !e.tasks[t].typed.is_empty() { type_in(mut e, t) }
+    if !e.tasks[t].command && e.boxes[c].stop_soon is .Some(w) { e.boxes[c].stop_soon = .None; stop_container(mut e, c, w.0, w.1) }
     // The next command in there probably comes soon.
     if e.tasks[t].command { send_ahead(mut e, c) } else if !e.tasks[t].setup.remove { remember(mut e, c) }
 }
@@ -1049,11 +1064,13 @@ priv fn task_ended(mut e: Engine, t: u64) needs { Kernel, std.Unsafe, std.sys.Fs
     e.tasks[t].pid = 0
     // Both can arrive in one go, in any order: that it runs, and that it is over.
     hear_task(mut e, t)
+    // It has ended, so it has begun, also if its courier has not closed its end of the pipe yet.
+    if e.tasks[t].fd >= 0 && e.tasks[t].begun && !e.tasks[t].running { close(mut e.tasks[t].spoke); has_begun(mut e, t) }
     // It has failed and is cleared away, or nobody had asked for it yet.
     if e.tasks[t].fd < 0 { return }
     if !e.tasks[t].begun {
         release_task(mut e, t)
-        if !e.tasks[t].command { give_to_undertaker(mut e, e.tasks[t].owner, false) }
+        if e.tasks[t].command { note_end(mut e, t) } else { give_to_undertaker(mut e, e.tasks[t].owner, false) }
         return
     }
     e.tasks[t].code = code
@@ -1092,6 +1109,7 @@ priv fn container_ended(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.s
     if e.courier.id == e.boxes[c].id { call_back(mut e) }
     if ran { e.boxes[c].state = .Exited }
     e.boxes[c].finished = stamp()
+    e.boxes[c].stop_soon = .None
     // Commands in it have ended with it.
     for t in 0..e.tasks.len() { if e.tasks[t].used && e.tasks[t].command && e.tasks[t].owner == c && e.tasks[t].fd >= 0 { task_ended(mut e, t) } }
     let gone = e.tasks[e.boxes[c].task].setup.remove && !e.boxes[c].again
@@ -1268,6 +1286,10 @@ priv fn look_at_clock(mut e: Engine) -> i64 needs { Kernel, std.Unsafe, std.sys.
         if e.sweep_at > 0 { next = std.num.min(next, e.sweep_at) }
     }
     if e.courier.go >= 0 { if now >= e.courier.until { call_back(mut e) } else { next = std.num.min(next, e.courier.until) } }
+    if e.save_at > 0 {
+        if now >= e.save_at { e.save_at = if save_images(e.images) { 0 } else { now + 1_000_000_000 } }
+        if e.save_at > 0 { next = std.num.min(next, e.save_at) }
+    }
     if e.rest_until > now { next = std.num.min(next, e.rest_until) }
     if e.spares.len() > 1 { next = std.num.min(next, std.num.max(e.used_at + RARE, now + 1_000_000)) }
     if next == NONE { -1 } else { ((next - now) / 1_000_000 + 1).to_i64() }

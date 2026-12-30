@@ -27,13 +27,15 @@ pub fn serve_docker(vm: Vm, dir: str) needs { std.Unsafe, Mac, hv.Own, objc.Bloc
 
 /// Clients at once in a VM of Apple's, see WORKERS in ../wire/relay.blood.
 const DOCKER_CLIENTS: u64 = 24
-/// One more waits for so long, in milliseconds, and is then sent away. Each `docker run` needs two places while its
+/// While all are taken, others wait for so long after the last one was taken, in milliseconds, and are then sent away. Each `docker run` needs two places while its
 /// container runs, and a third one to start it. So if twelve began at once and nobody had to go, all would wait for ever.
-const PLACE_WAIT: i32 = 2000
+const PLACE_WAIT: u64 = 2000
+/// A `docker run` starts its container within so many milliseconds, or not at all.
+const JUST_BEGUN: u64 = 15_000
 
-/// Who has a place: a second descriptor of the same socket, or -1, and the process at the other end.
+/// Who has a place: a second descriptor of the same socket, the process at the other end, and since when.
 @derive(Copy)
-priv struct Guest { fd: i32 = -1, process: i32 = 0 }
+priv struct Guest { taken: bool = false, fd: i32 = -1, process: i32 = 0, since: u64 = 0 }
 
 /// A VM of Apple's framework only answers calls one by one, and gives a descriptor for each. So each client
 /// takes a thread here, which passes its data on. This one only gives them their places.
@@ -43,20 +45,25 @@ priv fn answer_docker(vm: Vm, listener: i32, qos: Obj) needs { std.Unsafe, Mac, 
     // Each thread writes the number of its place there when it is done.
     let (done, back) = (ends[0], ends[1])
     let guests: [Guest; 24] = [Guest {}; 24]
+    let last: u64 = 0
     loop {
         let client = Mac.accept(listener, .None, .None) catch { std.os.Errno { code } => { if code == std.os.EINTR || passing(code) { continue }; return } }
         while readable(done, 0) { forget_guest(done, mut guests) }
-        if free_seat(guests) is .None && readable(done, PLACE_WAIT) { forget_guest(done, mut guests) }
+        let waited = std.sys.Clock.now() / 1_000_000 - last
+        if free_seat(guests) is .None && waited < PLACE_WAIT && readable(done, (PLACE_WAIT - waited).to_i32()) { forget_guest(done, mut guests) }
         let process = process_at(client)
+        let now = std.sys.Clock.now() / 1_000_000
         let .Some(i) = free_seat(guests) else {
             // A `docker run` that cannot start its container would go on to wait for the end of that, with the two
-            // places that it has. A program with more connections than that knows what to do with one that fails.
+            // places that it has just got. Not so one whose container runs: that only wants to say how large its window
+            // is, for example. And a program with more connections knows what to do with one that fails.
             let same: Vec<Guest> = [g for g in guests if g.fd >= 0 && g.process == process]
             send_away(client)
-            if same.len() <= 2 { for g in same { let _ = Mac.shutdown(g.fd, 2) } }
+            if same.len() <= 2 && same.all({ g => now - g.since < JUST_BEGUN }) { for g in same { let _ = Mac.shutdown(g.fd, 2) } }
             continue
         }
-        guests[i] = Guest { fd: Mac.dup(client), process }
+        last = now
+        guests[i] = Guest { taken: true, fd: Mac.dup(client), process, since: now }
         let queue = Mac.queue(c"boxcrane.docker", .Some(qos))
         let work = Mac.once() { carry_docker(vm, client); let _ = Mac.write(back, [i.to_u8()], 1) }
         Mac.submit(queue, work)
@@ -65,13 +72,13 @@ priv fn answer_docker(vm: Vm, listener: i32, qos: Obj) needs { std.Unsafe, Mac, 
     }
 }
 
-priv fn free_seat(guests: [Guest; 24]) -> Option<u64> { for i in 0..guests.len() { if guests[i].fd < 0 { return .Some(i) } }; .None }
+priv fn free_seat(guests: [Guest; 24]) -> Option<u64> { for i in 0..guests.len() { if !guests[i].taken { return .Some(i) } }; .None }
 
 priv fn forget_guest(done: i32, mut guests: [Guest; 24]) needs { Mac } {
     let number: [u8; 1] = [0]
     if Mac.read(done, mut number, 1) != 1 { return }
     let i = number[0].to_u64()
-    let _ = Mac.close(guests[i].fd)
+    if guests[i].fd >= 0 { let _ = Mac.close(guests[i].fd) }
     guests[i] = Guest {}
 }
 

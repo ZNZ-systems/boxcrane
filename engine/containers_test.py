@@ -134,7 +134,7 @@ static char *slurp(int pid, const char *what) {
     b[n] = 0; return b;
 }
 static void forge(int pid) {
-    int whom = syscall(SYS_pidfd_open, pid, 0), sockets = 0, pipes = 0; static char junk[60000];
+    int whom = syscall(SYS_pidfd_open, pid, 0), sockets = 0, pipes = 0, filled = 0; static char junk[60000];
     memset(junk, 'x', sizeof junk);
     for (int i = 0; i < 32; i++) {
         int fd = syscall(SYS_pidfd_getfd, whom, i, 0), kind = 0; socklen_t size = 4;
@@ -146,10 +146,14 @@ static void forge(int pid) {
             if (pid % 3 == 0) for (int k = 0; k < 64; k++) write(fd, line, sprintf(line, "P%d\n", k));
             if (pid % 3 == 1) write(fd, "nonsense P1 \0 P-1\nP99999999999999999999\n", 41);
             if (pid % 3 == 2) for (int k = 0; k < 20; k++) write(fd, junk, sizeof junk);
+        } else {
+            // Its other end, so that whoever wants to say something there finds it full. Stays open.
+            char path[64]; sprintf(path, "/proc/%d/fd/%d", pid, i); int end = open(path, O_WRONLY | O_NONBLOCK);
+            if (end >= 0) { filled++; for (int k = 0; k < 20; k++) write(end, junk, sizeof junk); }
         }
         close(fd);
     }
-    printf(" sockets=%d pipes=%d", sockets, pipes); close(whom);
+    printf(" sockets=%d pipes=%d filled=%d", sockets, pipes, filled); close(whom);
 }
 int main(int argc, char **argv) {
     int last = getpid(); double end = now() + atof(argv[2]); signal(SIGPIPE, SIG_IGN); puts("ready"); fflush(stdout);
@@ -342,6 +346,14 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
             self.assertNotIn("CHANGED", out, options)
         self.assertEqual(self.guest("stat -Lc '%a %u %s %Z' /proc/1/exe"), before)
 
+    def test_the_first_moment_with_init(self):
+        """The program begins while the first process of its container is still about to become what looks after it."""
+        look = "for i in 0 1 2 3 4 5; do ls -l /proc/1/fd 2>/dev/null; done; cat /proc/1/cmdline"
+        for _ in range(15):
+            out = self.docker("run", "--rm", "--init", "--cap-add", "SYS_PTRACE", "--cpus", "0.1", ALPINE, "sh", "-c", look)
+            self.assertIn("look-after", out)
+            self.assertNotIn("socket", out)
+
     def processes(self):
         """The engine's processes by their names."""
         found = {}
@@ -400,7 +412,7 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
                 self.assertNotIn(seen["stack"], engine, line)
             self.assertIn("word3=1", out.replace("word3=2", "word3=1").replace("word3=3", "word3=1"), "it reads no memory")
             self.assertGreater(caught, 5, out)
-        self.assertRegex(out, "sockets=0 pipes=[1-9]")
+        self.assertRegex(out, "sockets=0 pipes=[1-9] filled=[1-9]")
         self.assertNotRegex(out, "sockets=[1-9]")
         self.assertEqual(self.processes(), before)
         self.docker("exec", other, "true")
@@ -768,6 +780,22 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
             time.sleep(.3)
             self.assertEqual(self.run_docker("inspect", "-f", "{{.State.Status}}", "busy").stdout.decode().strip(), status, what)
             self.run_docker("rm", "-f", "busy")
+        # Right at the start. Whatever comes first, it does not run in the end.
+        self.docker("create", "--name", "busy", ALPINE, "sleep", "99")
+        for k in range(60):
+            codes = {}
+            both = [threading.Thread(target=lambda: codes.update(start=self.api("POST", "/containers/busy/start")[0])),
+                    threading.Thread(target=lambda: (time.sleep(k % 12 * .0001), codes.update(stop=self.api("POST", "/containers/busy/stop?t=5")[0])))]
+            for t in both:
+                t.start()
+            for t in both:
+                t.join()
+            self.assertIn(codes["stop"], (204, 304))
+            status = self.api("GET", "/containers/busy/json")[1]["State"]["Status"]
+            # 304: it did not run yet. Then the start came after that.
+            self.assertIn(status, ("exited",) if codes["stop"] == 204 else ("running", "created", "exited"), codes)
+            self.api("POST", "/containers/busy/stop?t=0")
+        self.docker("rm", "-f", "busy")
         # While what the last run has left is cleared away
         self.docker("run", "-d", "--name", "busy", ALPINE, "sleep", "99")
         for _ in range(15):

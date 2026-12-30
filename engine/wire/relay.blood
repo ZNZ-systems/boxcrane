@@ -98,6 +98,7 @@ pub struct Stream {
     down_eof_recv: bool
     down_eof_acked: bool
     asks: bool
+    left: u64
 }
 
 // A worker reuses its VM socket across TCP connections. Each stream starts
@@ -423,7 +424,7 @@ pub fn open(tcp: i32, peer: i32, size: u8, stop: i32 = -1, leaving: i32 = -1, ma
     .Some(Stream {
         tcp, peer, stop, leaving, told: leaving < 0, peer_flags, slot: Slot { may: size & RINGS != 0, mac },
         window, chunk, down: DownBuf {}, peer_out: peer_out_new(chunk), rx, send_credit: window,
-        hdr: [0, 0, 0, 0], hdr_got: 0, frame_rem: 0, down_credits: 0, up_eof_sent: false, up_eof_acked: false, down_eof_recv: false, down_eof_acked: false, asks: false,
+        hdr: [0, 0, 0, 0], hdr_got: 0, frame_rem: 0, down_credits: 0, up_eof_sent: false, up_eof_acked: false, down_eof_recv: false, down_eof_acked: false, asks: false, left: 0,
     })
 }
 
@@ -451,7 +452,7 @@ priv fn buffers_empty(st: Stream) -> bool { st.down.len == 0 && peer_out_len(st.
 pub struct Numbers {
     tcp: i32, peer: i32, stop: i32, leaving: i32, told: bool, peer_flags: i32, slot: Slot, window: u64, chunk: u64,
     hdr: [u8; 4], hdr_got: u64, frame_rem: u64, send_credit: u64, down_credits: u64,
-    up_eof_sent: bool, up_eof_acked: bool, down_eof_recv: bool, down_eof_acked: bool, asks: bool,
+    up_eof_sent: bool, up_eof_acked: bool, down_eof_recv: bool, down_eof_acked: bool, asks: bool, left: u64,
 }
 
 /// None while its buffers hold something. That may be a BELL whose flag is already gone, so nobody would ring
@@ -461,7 +462,7 @@ pub fn numbers_of(st: Stream) -> Option<Numbers> {
     .Some(Numbers {
         tcp: st.tcp, peer: st.peer, stop: st.stop, leaving: st.leaving, told: st.told, peer_flags: st.peer_flags, slot: st.slot, window: st.window, chunk: st.chunk,
         hdr: st.hdr, hdr_got: st.hdr_got, frame_rem: st.frame_rem, send_credit: st.send_credit, down_credits: st.down_credits,
-        up_eof_sent: st.up_eof_sent, up_eof_acked: st.up_eof_acked, down_eof_recv: st.down_eof_recv, down_eof_acked: st.down_eof_acked, asks: st.asks,
+        up_eof_sent: st.up_eof_sent, up_eof_acked: st.up_eof_acked, down_eof_recv: st.down_eof_recv, down_eof_acked: st.down_eof_acked, asks: st.asks, left: st.left,
     })
 }
 
@@ -472,7 +473,7 @@ pub fn stream_of(n: Numbers) -> Stream {
         tcp: n.tcp, peer: n.peer, stop: n.stop, leaving: n.leaving, told: n.told, peer_flags: n.peer_flags, slot: n.slot, window: n.window, chunk: n.chunk,
         down: DownBuf {}, peer_out: peer_out_new(n.chunk), rx,
         hdr: n.hdr, hdr_got: n.hdr_got, frame_rem: n.frame_rem, send_credit: n.send_credit, down_credits: n.down_credits,
-        up_eof_sent: n.up_eof_sent, up_eof_acked: n.up_eof_acked, down_eof_recv: n.down_eof_recv, down_eof_acked: n.down_eof_acked, asks: n.asks,
+        up_eof_sent: n.up_eof_sent, up_eof_acked: n.up_eof_acked, down_eof_recv: n.down_eof_recv, down_eof_acked: n.down_eof_acked, asks: n.asks, left: n.left,
     }
 }
 
@@ -491,7 +492,12 @@ pub fn go_on(mut st: Stream) -> Step needs { std.Unsafe, Sockets, std.sys.Clock 
         let rings = st.slot.rx.on || st.slot.tx.on
         // Also if the program in the VM reads nothing, so that nobody would notice the end of what comes from tcp.
         let asks = st.asks && (st.up_eof_sent || st.send_credit == 0) && peer_out_len(st.peer_out) == 0
-        if asks && is_gone(st.tcp) { return .Ended { drained: false } }
+        if asks && is_gone(st.tcp) {
+            // It may have left something here that the other side has no room for at the moment.
+            let now = std.sys.Clock.now()
+            if st.left == 0 { st.left = now }
+            if st.up_eof_sent || now - st.left > LAST_ROOM { return .Ended { drained: false } }
+        } else { st.left = 0 }
         let wait: i32 = if asks { ASK_AGAIN } else { -1 }
         if rings {
             match turn(mut st) {
@@ -529,6 +535,8 @@ pub fn go_on(mut st: Stream) -> Step needs { std.Unsafe, Sockets, std.sys.Clock 
 
 /// How often to ask, in milliseconds.
 const ASK_AGAIN: i32 = 250
+/// What a client has sent before it left waits for so long, in nanoseconds, that somebody takes it.
+const LAST_ROOM: u64 = 5_000_000_000
 
 /// Whoever only sends no more looks the same as whoever has closed the socket, but to the latter nothing can be sent.
 priv fn is_gone(fd: i32) -> bool needs { Sockets } {
