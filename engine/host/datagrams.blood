@@ -26,7 +26,7 @@ priv struct Office { tell: i32, done: i32 }
 priv fn open_office(vm: Vm, qos: Obj) -> Office needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
     let orders: [i32; 2] = [-1, -1]
     let done: [i32; 2] = [-1, -1]
-    if Mac.pipe(mut orders) != 0 || Mac.pipe(mut done) != 0 { return Office { tell: -1, done: -1 } }
+    if Mac.pipe(mut orders) != 0 || Mac.pipe(mut done) != 0 || !set_nonblock(orders[1]) { return Office { tell: -1, done: -1 } }
     let (heard, say) = (orders[0], done[1])
     let work = Mac.once() { pass_datagrams(vm, heard, say) }
     Mac.submit(Mac.queue(c"boxcrane.datagrams", .Some(qos)), work)
@@ -34,7 +34,7 @@ priv fn open_office(vm: Vm, qos: Obj) -> Office needs { std.Unsafe, Mac, objc.Bl
     Office { tell: orders[1], done: done[0] }
 }
 
-/// Has the thread do this, and waits until it has. Not for ever: it may be calling a guest that does not answer.
+/// Has the thread do this, and waits until it has. That thread never waits for anybody, so this takes microseconds.
 priv fn order_office(o: Office, what: u64, id: u64, ends: [i32; 2], ip: u32, port: u16) needs { Mac, std.sys.Clock } {
     if Mac.write_words(o.tell, [what, id, ends[0].to_u32().to_u64() | ends[1].to_u32().to_u64() << 32, ip.to_u64(), port.to_u64()], 40) != 40 { return }
     // An answer that came too late for an earlier order is still in there, and is none to this one.
@@ -58,20 +58,28 @@ priv struct Mail {
     to: std.bytes.Bytes = std.bytes.Bytes.new()
     /// The guest is not called again before this.
     again: u64 = 0
+    /// Another thread is calling it. It writes the descriptor, or -1, into this pipe.
+    calling: bool = false
+    phone: [i32; 2] = [-1, -1]
 }
 
 priv fn pass_datagrams(vm: Vm, orders: i32, say: i32) needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
     let m = Mail {}
+    if Mac.pipe(mut m.phone) != 0 { return }
+    let qos = Mac.queue_attr_qos(.None, 0x21, 0)
     let piece = Vec.filled<u8>(262_144, 0)
     while std.sys.Clock.now() > 0 {
-        let fds: Vec<u64> = [watch(orders), if m.peer < 0 { 0xFFFF_FFFF } else { watch(m.peer, if m.to.is_empty() { 1 } else { 5 }) }]
+        let fds: Vec<u64> = [watch(orders), if m.peer < 0 { 0xFFFF_FFFF } else { watch(m.peer, if m.to.is_empty() { 1 } else { 5 }) }, watch(m.phone[0])]
         for p in m.posts { for fd in p.ends { fds.push(if fd < 0 { 0xFFFF_FFFF } else { watch(fd) }) } }
         let count = fds.len()
         if Mac.poll(mut fds.items.slice_mut(0, count), count.to_u32(), 60_000) < 0 { continue }
         let now = std.sys.Clock.now()
-        for k in 2..count {
-            if fds[k] >> 48 == 0 { continue }
-            let (post, six) = ((k - 2) / 2, k % 2 == 1)
+        // First, because somebody waits for it. The places of the ports can be others after that.
+        if fds[0] >> 48 != 0 { obey_order(mut m, orders, say); continue }
+        if fds[2] >> 48 != 0 { take_call(mut m, now) }
+        for k in 0..count - 3 {
+            if fds[k + 3] >> 48 == 0 { continue }
+            let (post, six) = (k / 2, k % 2 == 1)
             let fd = m.posts[post].ends[k % 2]
             for _ in 0..64 {
                 let address: [u8; 28] = [0; 28]
@@ -82,29 +90,51 @@ priv fn pass_datagrams(vm: Vm, orders: i32, say: i32) needs { Mac, objc.BlockRun
                     break
                 } }
                 let (id, ip, port) = (m.posts[post].id, m.posts[post].ip, m.posts[post].port)
-                if ip == 0 || m.peer < 0 && !call_guest(vm, mut m, now) { continue }
+                if ip == 0 || m.peer < 0 && !call_guest(vm, mut m, qos, now) { continue }
                 let number = m.number_for(id, six, address, now)
                 let _ = wire.add_datagram(mut m.to, number, ip, port, piece.view_of()[0..got.to_u64()])
             }
         }
-        if m.peer >= 0 && fds[1] >> 48 & 0x19 != 0 { hear_guest(mut m, mut piece, now) }
+        if m.peer >= 0 && (fds[1] & 0xFFFF_FFFF).to_u32().to_i32() == m.peer && fds[1] >> 48 & 0x19 != 0 { hear_guest(mut m, mut piece, now) }
         while m.peer >= 0 && !m.to.is_empty() {
             let sent = Mac.write_try(m.peer, m.to.view_of(), m.to.len()) catch { std.os.Errno { code } => { if code != std.os.EAGAIN && code != std.os.EINTR { hang_up_guest(mut m) }; break } }
             m.to.consume(sent.to_u64())
         }
-        if fds[0] >> 48 != 0 { obey_order(mut m, orders, say) }
         m.senders.retain { s => now - s.heard <= SILENT }
     }
 }
 
 priv fn hang_up_guest(mut m: Mail) needs { Mac } { if m.peer >= 0 { let _ = Mac.close(m.peer) }; m.peer = -1; m.to.clear(); m.from.clear() }
 
-/// Only once somebody has something to say.
-priv fn call_guest(vm: Vm, mut m: Mail, now: u64) -> bool needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+/// How long the guest has for its answer, in milliseconds.
+const CALL_LIMIT: i32 = 10_000
+
+/// Has the guest called, once somebody has something to say. A guest can take its time with that or never answer, so
+/// another thread waits for it. Meanwhile what comes is kept. False if there is nobody to call just now.
+priv fn call_guest(vm: Vm, mut m: Mail, qos: Obj, now: u64) -> bool needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+    if m.calling { return true }
     if now < m.again { return false }
-    m.peer = open_peer(vm)
-    if greet(m.peer, wire.DATAGRAMS) != wire.DATAGRAMS || !set_nonblock(m.peer) { hang_up_guest(mut m); m.again = now + 500_000_000; return false }
+    m.calling = true
+    let tell = m.phone[1]
+    let work = Mac.once() {
+        let peer = open_peer(vm)
+        let fds: [u64; 1] = [watch(peer)]
+        let fine = peer >= 0 && wire.start(peer, wire.DATAGRAMS) && Mac.poll(mut fds, 1, CALL_LIMIT) > 0 && wire.started(peer) == wire.DATAGRAMS && set_nonblock(peer)
+        if !fine && peer >= 0 { let _ = Mac.close(peer) }
+        let _ = Mac.write_words(tell, [if fine { peer.to_u64() } else { std.u64.MAX }], 8)
+    }
+    let own = Mac.queue(c"boxcrane.call", .Some(qos))
+    Mac.submit(own, work)
+    objc.once_block_release(move work)
+    Mac.release(own)
     true
+}
+
+priv fn take_call(mut m: Mail, now: u64) needs { Mac } {
+    let word: [u64; 1] = [std.u64.MAX]
+    let _ = Mac.read_words(m.phone[0], mut word, 8)
+    m.calling = false
+    if word[0] == std.u64.MAX { hang_up_guest(mut m); m.again = now + 500_000_000 } else { m.peer = word[0].to_i32() }
 }
 
 priv fn hear_guest(mut m: Mail, mut piece: Vec<u8>, now: u64) needs { Mac } {

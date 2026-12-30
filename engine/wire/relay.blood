@@ -104,6 +104,9 @@ pub struct Stream {
     down_eof_acked: bool
     asks: bool
     left: u64
+    /// For ports of containers, see patient().
+    patient: bool
+    finished: bool
 }
 
 // A worker reuses its VM socket across TCP connections. Each stream starts
@@ -369,6 +372,10 @@ priv fn read_tcp(mut st: Stream) -> bool needs { Sockets, std.sys.Clock } {
             .Err(e) => {
                 if e.code == std.os.EINTR { continue }
                 if e.code == std.os.EAGAIN { break }
+                if is_late_end(st, e.code) {
+                    st.up_eof_sent = true
+                    return peer_out_push_hdr(mut st.peer_out, 0) && flush_peer(mut st.peer_out, st.peer)
+                }
                 return false
             },
         }
@@ -429,7 +436,7 @@ pub fn open(tcp: i32, peer: i32, size: u8, stop: i32 = -1, leaving: i32 = -1, ma
     .Some(Stream {
         tcp, peer, stop, leaving, told: leaving < 0, peer_flags, slot: Slot { may: size & RINGS != 0, mac },
         window, chunk, down: DownBuf {}, peer_out: peer_out_new(chunk), rx, send_credit: window,
-        hdr: [0, 0, 0, 0], hdr_got: 0, frame_rem: 0, down_credits: 0, up_eof_sent: false, up_eof_acked: false, down_eof_recv: false, down_eof_acked: false, asks: false, left: 0,
+        hdr: [0, 0, 0, 0], hdr_got: 0, frame_rem: 0, down_credits: 0, up_eof_sent: false, up_eof_acked: false, down_eof_recv: false, down_eof_acked: false, asks: false, left: 0, patient: false, finished: false,
     })
 }
 
@@ -457,7 +464,7 @@ priv fn buffers_empty(st: Stream) -> bool { st.down.len == 0 && peer_out_len(st.
 pub struct Numbers {
     tcp: i32, peer: i32, stop: i32, leaving: i32, told: bool, peer_flags: i32, slot: Slot, window: u64, chunk: u64,
     hdr: [u8; 4], hdr_got: u64, frame_rem: u64, send_credit: u64, down_credits: u64,
-    up_eof_sent: bool, up_eof_acked: bool, down_eof_recv: bool, down_eof_acked: bool, asks: bool, left: u64,
+    up_eof_sent: bool, up_eof_acked: bool, down_eof_recv: bool, down_eof_acked: bool, asks: bool, left: u64, patient: bool, finished: bool,
 }
 
 /// None while its buffers hold something. That may be a BELL whose flag is already gone, so nobody would ring
@@ -467,7 +474,7 @@ pub fn numbers_of(st: Stream) -> Option<Numbers> {
     .Some(Numbers {
         tcp: st.tcp, peer: st.peer, stop: st.stop, leaving: st.leaving, told: st.told, peer_flags: st.peer_flags, slot: st.slot, window: st.window, chunk: st.chunk,
         hdr: st.hdr, hdr_got: st.hdr_got, frame_rem: st.frame_rem, send_credit: st.send_credit, down_credits: st.down_credits,
-        up_eof_sent: st.up_eof_sent, up_eof_acked: st.up_eof_acked, down_eof_recv: st.down_eof_recv, down_eof_acked: st.down_eof_acked, asks: st.asks, left: st.left,
+        up_eof_sent: st.up_eof_sent, up_eof_acked: st.up_eof_acked, down_eof_recv: st.down_eof_recv, down_eof_acked: st.down_eof_acked, asks: st.asks, left: st.left, patient: st.patient, finished: st.finished,
     })
 }
 
@@ -478,7 +485,7 @@ pub fn stream_of(n: Numbers) -> Stream {
         tcp: n.tcp, peer: n.peer, stop: n.stop, leaving: n.leaving, told: n.told, peer_flags: n.peer_flags, slot: n.slot, window: n.window, chunk: n.chunk,
         down: DownBuf {}, peer_out: peer_out_new(n.chunk), rx,
         hdr: n.hdr, hdr_got: n.hdr_got, frame_rem: n.frame_rem, send_credit: n.send_credit, down_credits: n.down_credits,
-        up_eof_sent: n.up_eof_sent, up_eof_acked: n.up_eof_acked, down_eof_recv: n.down_eof_recv, down_eof_acked: n.down_eof_acked, asks: n.asks, left: n.left,
+        up_eof_sent: n.up_eof_sent, up_eof_acked: n.up_eof_acked, down_eof_recv: n.down_eof_recv, down_eof_acked: n.down_eof_acked, asks: n.asks, left: n.left, patient: n.patient, finished: n.finished,
     }
 }
 
@@ -496,6 +503,8 @@ pub fn go_on(mut st: Stream) -> Step needs { std.Unsafe, Sockets, std.sys.Clock 
 
         let rings = st.slot.rx.on || st.slot.tx.on
         // Also if the program in the VM reads nothing, so that nobody would notice the end of what comes from tcp.
+        let want_tcp_r = !st.up_eof_sent && if st.slot.tx.on { has_room(st.slot.tx, st.slot.tx.seen) } else { st.send_credit > 0 && peer_out_len(st.peer_out) <= 128 }
+        if st.patient && !want_tcp_r && is_over(mut st) { return .Ended { drained: false } }
         let asks = st.asks && (st.up_eof_sent || st.send_credit == 0) && peer_out_len(st.peer_out) == 0
         if asks && is_gone(st.tcp) {
             // It may have left something that nobody in the VM has taken yet, here or on the way.
@@ -503,7 +512,7 @@ pub fn go_on(mut st: Stream) -> Step needs { std.Unsafe, Sockets, std.sys.Clock 
             if st.left == 0 { st.left = now }
             if st.up_eof_acked || now - st.left > LAST_ROOM { return .Ended { drained: false } }
         } else { st.left = 0 }
-        let wait: i32 = if asks { ASK_AGAIN } else { -1 }
+        let wait: i32 = if asks || st.patient && !want_tcp_r { ASK_AGAIN } else { -1 }
         if rings {
             match turn(mut st) {
                 .Broken => return .Ended { drained: false },
@@ -513,7 +522,8 @@ pub fn go_on(mut st: Stream) -> Step needs { std.Unsafe, Sockets, std.sys.Clock 
                 .Sleep => if !may_sleep(mut st) { awake(st); wait = 0 },
             }
         }
-        let want_tcp_r = !st.up_eof_sent && if st.slot.tx.on { has_room(st.slot.tx, st.slot.tx.seen) } else { st.send_credit > 0 && peer_out_len(st.peer_out) <= 128 }
+        // The other side can have made room since.
+        want_tcp_r = !st.up_eof_sent && if st.slot.tx.on { has_room(st.slot.tx, st.slot.tx.seen) } else { st.send_credit > 0 && peer_out_len(st.peer_out) <= 128 }
         let want_tcp_w = st.down.len > 0 || (st.slot.rx.on && st.slot.rx.seen != st.slot.rx.done)
         let want_peer_r = expects_more(st)
         let want_peer_w = peer_out_len(st.peer_out) > 0
@@ -547,6 +557,41 @@ const LAST_ROOM: u64 = 5_000_000_000
 priv fn is_gone(fd: i32) -> bool needs { Sockets } {
     match try Sockets.send(fd, [], 0, std.os.MSG_NOSIGNAL) { .Ok(_) => false, .Err(e) => e.code == std.os.EPIPE || e.code == std.os.ENOTCONN }
 }
+
+/// For a client whose server may take its time, or never close its side. Without this nobody would notice while nothing
+/// is read from the client that it has reset the connection, or is gone.
+///
+/// What a client has sent before it closed is the server's, however long that takes to read it. Only once all of it is
+/// there, and the client is gone, is the stream over. If the client has not finished, it was cut off in the middle.
+pub fn be_patient(mut st: Stream) { st.patient = true }
+
+priv fn is_over(mut st: Stream) -> bool needs { Sockets, std.sys.Clock } {
+    // This is asked all the time while a ring is full.
+    let now = std.sys.Clock.now()
+    if now - st.left < ASK_AGAIN.to_u64() * 1_000_000 { return false }
+    st.left = now
+    if !st.up_eof_sent && !st.finished { st.finished = has_finished(st.tcp) }
+    (st.up_eof_acked || !st.up_eof_sent && !st.finished) && is_gone(st.tcp)
+}
+
+/// Whether the end of what the client sends has arrived here, although it is not read yet: TCP_CONNECTION_INFO, whose
+/// first byte is the state. CLOSE_WAIT is 5, and after our own end CLOSING 7, LAST_ACK 8 and TIME_WAIT 10. macOS forgets
+/// it a minute later, when it gives up a client that is gone. What was read until then ends with an error.
+priv fn has_finished(fd: i32) -> bool needs { Sockets } {
+    if std.os.target() is .Linux { return false }
+    let info: [i32; 64] = [0; 64]
+    let size: [u32; 1] = [256]
+    if Sockets.option_of(fd, std.os.IPPROTO_TCP, 0x106, mut info, mut size) != 0 { return false }
+    let state = info[0] & 0xFF
+    state == 5 || state == 7 || state == 8 || state == 10
+}
+
+/// Whether the error of a read only says that a client is gone that had finished before.
+priv fn is_late_end(st: Stream, code: i32) -> bool { st.finished && code == std.os.ECONNRESET }
+
+/// Whether what came from the other side is not all with the one at tcp. Then that has to hear of it: an end as usual
+/// would make half a file look like a whole one.
+pub fn is_cut(st: Stream) -> bool { !st.down_eof_acked }
 
 priv fn serve_events(mut st: Stream, x: u64, y: u64, want_peer_r: bool) -> bool needs { std.Unsafe, Sockets, std.sys.Clock } {
     if x & 17 != 0 { st.slot.dry = false }

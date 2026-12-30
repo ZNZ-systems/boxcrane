@@ -1762,7 +1762,9 @@ while True:
         """Runs a Python program of the workspace in the network of a container, because the images have none."""
         pid = self.docker("inspect", "-f", "{{.State.Pid}}", name).strip()
         self.guest(f"cat > /srv/{name}.py", data=script.encode())
-        self.guest(f"(setsid nsenter -t {pid} -n python3 /srv/{name}.py {' '.join(args)} >/dev/null 2>&1 </dev/null &); sleep .4")
+        self.guest(f"(setsid nsenter -t {pid} -n python3 /srv/{name}.py {' '.join(args)} >/dev/null 2>&1 </dev/null &)")
+        # Until it listens. On a busy Mac that can take a while.
+        self.guest(f"for i in $(seq 100); do [ -n \"$(nsenter -t {pid} -n ss -Hlnut)\" ] && exit; sleep .05; done; exit 1")
 
     def test_ports_follow_their_container(self):
         """Never to somebody else, who may have its address by now."""
@@ -1874,6 +1876,105 @@ while True:
             s.settimeout(5)
             with contextlib.suppress(ConnectionResetError):
                 self.assertEqual(s.recv(10), b"")
+
+    def test_a_server_that_hangs_keeps_nobody_from_others(self):
+        """More clients than may wait at all come to a port whose server never takes them."""
+        self.server("web", "-p", "127.0.0.1:18180:80")
+        self.container("--name", "hangs", "-p", "127.0.0.1:18181:80", "-p", "127.0.0.1:18182:81")
+        self.in_network_of("hangs", "import socket, time\nall = [socket.create_server(('', p), backlog=0) for p in (80, 81)]\ntime.sleep(9999)\n")
+        held = []
+        self.addCleanup(lambda: [s.close() for s in held])
+        for k in range(700):
+            for port in (18181, 18182):
+                s = socket.socket()
+                s.setblocking(False)
+                s.connect_ex(("127.0.0.1", port))
+                held.append(s)
+        for _ in range(20):
+            t = time.time()
+            self.assertEqual(self.ask(18180), b"this is web\n")
+            self.assertLess(time.time() - t, 1)
+        # Those who reset while they wait or upload do not stay.
+        for s in held:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
+            s.close()
+        for _ in range(100):
+            if self.vm_files()[0] < 300:
+                break
+            time.sleep(.1)
+        self.assertLess(self.vm_files()[0], 300)
+
+    def test_a_client_that_is_cut_off_or_leaves_early(self):
+        """What a client has sent before it closed all arrives, and half an upload does not look like a whole one."""
+        self.container("--name", "late", "-p", "127.0.0.1:18183:80")
+        self.in_network_of("late", """
+import socket, threading, time
+s = socket.create_server(("", 80), backlog=64); said = {}
+def serve(c):
+    name = c.recv(1); n = 1; time.sleep(1.5)
+    try:
+        while d := c.recv(1 << 16): n += len(d)
+        said[name] = f"{n} end"
+    except ConnectionResetError: said[name] = "reset"
+    c.close()
+while True:
+    c, _ = s.accept()
+    if c.recv(1, socket.MSG_PEEK) == b"?": c.recv(1); c.sendall(repr(said).encode()); c.close()
+    else: threading.Thread(target=serve, args=(c,)).start()
+""")
+        for name, size, reset in ((b"a", 1_500_000, False), (b"b", 1_500_000, True), (b"c", 30_000_000, True)):
+            s = socket.create_connection(("127.0.0.1", 18183), 5)
+            s.settimeout(.5)
+            with contextlib.suppress(socket.timeout):
+                s.sendall(name * size)
+            if reset:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
+            s.close()
+        for _ in range(60):
+            said = eval(self.ask(18183, data=b"?"))
+            if len(said) == 3:
+                break
+            time.sleep(.1)
+        self.assertEqual(said, {b"a": "1500000 end", b"b": "reset", b"c": "reset"})
+
+    def test_names_over_connections_hold_up_nobody(self):
+        self.network("busy")
+        self.container("--name", "asks", "--network", "busy")
+        self.in_network_of("asks", """
+import socket, struct, threading, time
+q = b"\\x12\\x34\\1\\0\\0\\1\\0\\0\\0\\0\\0\\0\\4asks\\0\\0\\1\\0\\1"; q = (struct.pack(">H", len(q)) + q) * 4000
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind(("", 9999))
+def drain(s):
+    while s.recv(1 << 16): pass
+def ask():
+    while True:
+        try:
+            s = socket.create_connection(("127.0.0.11", 53)); threading.Thread(target=drain, args=(s,), daemon=True).start()
+            while True: s.sendall(q)
+        except OSError: time.sleep(.01)
+for _ in range(8): threading.Thread(target=ask).start()
+""")
+        times = []
+        for _ in range(50):
+            t = time.time()
+            self.assertEqual(self.api("GET", "/_ping")[0], 200)
+            times.append(time.time() - t)
+        self.assertLess(sorted(times)[25], .02)
+        self.assertLess(max(times), .3)
+
+    def test_a_network_that_was_half_connected(self):
+        """The engine ends while it connects a container. The next one takes the cable away, and it can be done again."""
+        self.network("half")
+        self.server("wire", "--network", "half")
+        for turn in range(6):
+            t = threading.Thread(target=lambda: self.run_docker("network", "connect", "bridge", "wire"))
+            t.start()
+            time.sleep(.004 + .003 * turn)
+            self.end("docker")
+            t.join()
+            self.run_docker("network", "disconnect", "bridge", "wire")
+            self.assertEqual(self.says("wire", "ls /sys/class/net | tr '\\n' ' '"), "eth0 lo ")
+        self.docker("network", "connect", "bridge", "wire")
 
     def test_only_the_mac_opens_ports(self):
         """The line on which ports are opened belongs to the Mac, and not to a program in the workspace."""
