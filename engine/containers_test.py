@@ -912,6 +912,17 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
                 return
         self.fail(f"before {before}, after {after}")
 
+    def test_container_removal_is_quick(self):
+        """As the test of that name in machine_test.py: the end of a network must not hold anybody up."""
+        def run(network):
+            t = time.monotonic()
+            self.docker("run", "--rm", "--network", network, ALPINE, "true")
+            return time.monotonic() - t
+
+        without, bridge = (min(t) for t in zip(*[(run("none"), run("bridge")) for _ in range(12)]))
+        self.assertLess(bridge, 2.5 * without)
+        self.assertLess(bridge, .1)
+
     def test_a_client_that_leaves(self):
         # Then the engine keeps as many sandboxes ready as afterwards.
         self.docker("run", "--rm", ALPINE, "true")

@@ -144,7 +144,7 @@ def look():
     sizes = []
     for vm in subprocess.run(["pgrep", "-f", f"boxcrane-vm --serve start {NAME}( |$)"], capture_output=True, text=True).stdout.split():
         said = subprocess.run(["footprint", "-p", vm], capture_output=True, text=True).stdout
-        if found := re.search(r"Footprint: ([\d.]+) (\w+)", said):
+        if found := re.search(r"phys_footprint: ([\d.]+) (\w+)", said):
             sizes.append(float(found[1]) * {"KB": 1 / 1024, "MB": 1, "GB": 1024}[found[2]])
     now["footprint on the Mac, MB"] = round(max(sizes, default=0))
     return now
