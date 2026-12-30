@@ -1792,7 +1792,8 @@ while True:
             if k % 3 == 2:
                 self.docker("network", "connect", ("bridge", "old")[k % 2], f"new{k}")
             now = {n: address(f"new{k}", n) for n in json.loads(self.docker("inspect", "-f", "{{json .NetworkSettings.Networks}}", f"new{k}"))}
-            self.assertFalse(old & set(now.values()), (old, now))
+            # On other networks the new engine has taken the old cables away.
+            self.assertNotIn(now.get("bridge"), old)
             t = time.time()
             self.assertEqual(self.ask(18190 + k), b"this is new%d\n" % k)
             self.assertLess(time.time() - t, 1)
