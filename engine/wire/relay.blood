@@ -70,6 +70,8 @@ priv struct DownBuf {
     buf: std.bytes.Bytes = std.bytes.Bytes.new()
     head: u64 = 0
     len: u64 = 0
+    /// The error with which tcp has refused it. Linux tells that only once, see ended_first().
+    trouble: i32 = 0
 }
 
 priv struct PeerOut {
@@ -234,6 +236,7 @@ priv fn down_flush(mut d: DownBuf, tcp: i32, mut credits: u64) -> bool needs { S
             .Err(e) => {
                 if e.code == std.os.EINTR { continue }
                 if e.code == std.os.EAGAIN { break }
+                d.trouble = e.code
                 return false
             },
         }
@@ -259,6 +262,7 @@ priv fn deliver_down(mut d: DownBuf, tcp: i32, data: [u8], window: u64, mut cred
                 .Err(e) => {
                     if e.code == std.os.EINTR { continue }
                     if e.code == std.os.EAGAIN { break }
+                    d.trouble = e.code
                     return false
                 },
             }
@@ -306,12 +310,19 @@ priv fn read_peer(mut st: Stream) -> bool needs { std.Unsafe, Sockets, std.sys.C
                 if raw <= 0 { return false }
                 let got = raw.to_u64()
                 let pos: u64 = 0
+                let refused = false
                 while pos < got {
                     if st.frame_rem > 0 {
                         let avail = got - pos
                         let take = if avail < st.frame_rem { avail } else { st.frame_rem }
                         let before = st.down_credits
-                        if st.deaf { st.down_credits += take } else if !deliver_down(mut st.down, st.tcp, st.rx.view_range(pos, pos + take), st.window, mut st.down_credits) { return false }
+                        if st.deaf { st.down_credits += take } else if !deliver_down(mut st.down, st.tcp, st.rx.view_range(pos, pos + take), st.window, mut st.down_credits) {
+                            // The server is gone. pass_rest() reads on from here, so it has to know where the next frame begins.
+                            if !(std.os.target() is .Linux) || st.patience == 0 || st.down.trouble == 0 { return false }
+                            st.deaf = true
+                            st.down_credits = before + take
+                            refused = true
+                        }
                         count(mut st, st.down_credits - before, true)
                         pos += take
                         st.frame_rem -= take
@@ -359,7 +370,7 @@ priv fn read_peer(mut st: Stream) -> bool needs { std.Unsafe, Sockets, std.sys.C
                         st.up_eof_acked = true
                     } else if !heard(mut st, val) { return false }
                 }
-                if !maybe_credit(mut st) { return false }
+                if !maybe_credit(mut st) || refused { return false }
                 rounds += 1
                 if !st.down_eof_recv && got < 4096 { break }
             },
@@ -382,7 +393,7 @@ priv fn read_tcp(mut st: Stream, rest: bool = false) -> bool needs { Sockets, st
         let base = st.peer_out.end
         match try Sockets.read(st.tcp, mut st.peer_out.buf.slice_mut(base + 4, base + 4 + want), want) {
             .Ok(raw) => {
-                if raw < 0 || raw == 0 && rest { return false }
+                if raw < 0 || raw == 0 && rest && !st.finished { return false }
                 if raw == 0 {
                     st.up_eof_sent = true
                     st.peer_out.buf.put_u32_le(base, 0)
@@ -532,18 +543,21 @@ const REST_IN_ALL: u64 = 60_000_000_000
 
 /// A stream has broken off, see be_patient(). What is there already goes on its way all the same, above all what a server
 /// has said before it closed the connection, because it did not want to have all of an upload: that is a reset for Linux.
-/// None of this looks like an end.
+/// None of this looks like an end, unless the server had finished before the reset.
 priv fn pass_rest(mut st: Stream) needs { std.Unsafe, Sockets, std.sys.Clock } {
     let begin = std.sys.Clock.now()
     let since = begin
     if std.os.target() is .Linux {
         // The server hears nothing any more. The client may go on all the same, so that there is room for the answer.
         st.deaf = true
+        if ended_first(if st.down.trouble != 0 { st.down.trouble } else { trouble_of(st.tcp) }) { st.finished = true }
         st.down_credits += st.down.len
         st.down = DownBuf {}
+        // Not anew in each round: it only changes at the end of one.
+        let credited = st.credited
         loop {
-            if st.up_eof_sent { return }
-            let (credited, done, out) = (st.credited, st.slot.tx.done, peer_out_len(st.peer_out))
+            if st.up_eof_sent { return hand_off(mut st) }
+            let (done, out) = (st.slot.tx.done, peer_out_len(st.peer_out))
             if out > 0 && !flush_peer(mut st.peer_out, st.peer) { return }
             if peer_out_len(st.peer_out) <= 128 {
                 let moved = false
@@ -551,7 +565,7 @@ priv fn pass_rest(mut st: Stream) needs { std.Unsafe, Sockets, std.sys.Clock } {
                 if !(if st.slot.tx.on { fill_ring(mut st, mut moved, true) } else { read_tcp(mut st, true) }) { return hand_off(mut st) }
             }
             let now = std.sys.Clock.now()
-            if st.credited != credited || st.slot.tx.done != done || peer_out_len(st.peer_out) < out { since = now }
+            if st.credited != credited || st.slot.tx.done != done || peer_out_len(st.peer_out) < out { since = now; credited = st.credited }
             if now - since > REST_LEFT || now - begin > REST_IN_ALL { return }
             // Room comes from the Mac: as a word, or by itself in a ring.
             let fds: [u64; 1] = [watch(st.peer, true, peer_out_len(st.peer_out) > 0)]
@@ -572,7 +586,7 @@ priv fn pass_rest(mut st: Stream) needs { std.Unsafe, Sockets, std.sys.Clock } {
         // Only this ring, and not turn(): after a reset, the next read from the client would look like its end.
         let moved = false
         st.slot.full = false
-        if st.down.len > 0 { let _ = down_flush(mut st.down, st.tcp, mut st.down_credits) } else if st.slot.rx.on && !st.down_eof_acked { let _ = empty_ring(mut st, mut moved) }
+        if st.down.len > 0 { let _ = down_flush(mut st.down, st.tcp, mut st.down_credits) } else if st.slot.rx.on && !st.down_eof_acked && !empty_ring(mut st, mut moved) && !moved { return }
         // If the server had finished, the client hears that after the last byte.
         let _ = maybe_credit(mut st)
         // The ring itself, and not what was seen of it: nobody looks there as long as older data waits.
@@ -696,7 +710,7 @@ priv fn is_over(mut st: Stream) -> bool needs { std.Unsafe, Sockets, std.sys.Clo
     // Not is_gone(): after our own end nothing can be sent either, and the client may still be in the middle of an upload.
     let state = state_of(st.tcp)
     // Both ends can have come within the same moment. Then it is over as well, but without an error.
-    if !st.up_eof_sent && !st.finished { st.finished = is_end(state) || state == 0 && !has_failed(st.tcp) }
+    if !st.up_eof_sent && !st.finished { st.finished = is_end(state); if !st.finished && state == 0 { let trouble = trouble_of(st.tcp); st.finished = trouble == 0 || ended_first(trouble) } }
     if state != 0 { st.stood = 0; return false }
     if st.up_eof_acked || !st.up_eof_sent && !st.finished { return true }
     let taken = st.credited + if st.slot.tx.on { word(st.slot.tx.theirs) } else { 0 }
@@ -709,13 +723,17 @@ priv fn is_over(mut st: Stream) -> bool needs { std.Unsafe, Sockets, std.sys.Clo
 /// gone. What was read until then ends with an error.
 priv fn is_end(state: i32) -> bool { state == 5 || state == 7 || state == 8 || state == 10 }
 
-/// SO_ERROR. It is gone once somebody has asked, so only whoever ends the stream then may do that.
-priv fn has_failed(fd: i32) -> bool needs { Sockets } {
+/// SO_ERROR, or -1 if there is no answer. It is gone once somebody has asked, so only whoever ends the stream then may do that.
+priv fn trouble_of(fd: i32) -> i32 needs { Sockets } {
     let trouble: [i32; 1] = [0]
     let size: [u32; 1] = [4]
     let linux = std.os.target() is .Linux
-    Sockets.option_of(fd, if linux { 1 } else { std.os.SOL_SOCKET }, if linux { 4 } else { 0x1007 }, mut trouble, mut size) != 0 || trouble[0] != 0
+    if Sockets.option_of(fd, if linux { 1 } else { std.os.SOL_SOCKET }, if linux { 4 } else { 0x1007 }, mut trouble, mut size) == 0 { trouble[0] } else { -1 }
 }
+
+/// Whether the other side had finished before it reset the connection, so that what is there is all of it: many servers
+/// close with something unread. Linux says EPIPE then, and ECONNRESET if it was cut off in the middle.
+priv fn ended_first(trouble: i32) -> bool { std.os.target() is .Linux && trouble == std.os.EPIPE }
 
 /// The state of a TCP connection with macOS's numbers: the first byte of TCP_CONNECTION_INFO, or of TCP_INFO in Linux. 0
 /// once it is over for good, by a reset or by both ends. ESTABLISHED is 4, and 9 after our own end alone.

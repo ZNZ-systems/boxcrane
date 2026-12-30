@@ -14,7 +14,7 @@ namespace container
 
 /// What an answer that waits is about, for the case that it cannot be written.
 @derive(Copy)
-pub enum About { Nothing, NewBox { box: u64, turn: u64 }, Change { box: u64, turn: u64 }, List, ListInPieces, File { of: u64 }, Removal { id: u64, of: u64 } }
+pub enum About { Nothing, NewBox { box: u64, turn: u64 }, Change { box: u64, turn: u64 }, List, ListInPieces, File { of: u64 }, Removal { id: u64, of: u64 }, Prune }
 
 pub struct Papers {
     /// Containers, with their turn, whose file is out of date. Removed ones, with the last hold on their mounts: their
@@ -65,7 +65,7 @@ priv fn file_again(mut e: Engine) {
     for f in std.mem.take(mut e.papers.failed_files) { if e.papers.named.insert(f.1.clone()) { e.papers.files.push(f.clone()) } }
 }
 
-/// A number for a file, by which a client waits for that one and no other, see About. 0 stands for all in a batch.
+/// A number for a file, by which a client waits for that one and no other, see About.
 priv fn mark_of(path: str) -> u64 {
     let h: u64 = 0xCBF2_9CE4_8422_2325
     for b in std.bytes.of_str(path) { h = (h ^ b.to_u64()).wrapping_mul(0x100_0000_01B3) }
@@ -89,7 +89,7 @@ priv fn save_list(mut e: Engine) { e.papers.list = true }
 /// Holds back what this client gets from here on until all that has changed by now is on the disk.
 priv fn once_saved(mut e: Engine, i: u64, about: About) {
     // What could not be written before may be just what this client counts on, for example a volume that is there already.
-    if about is .File(of) { if of == 0 || e.papers.failed_files.any({ f => mark_of(f.1) == of }) { file_again(mut e) } }
+    if about is .File(of) { if e.papers.failed_files.any({ f => mark_of(f.1) == of }) { file_again(mut e) } }
     if e.conns[i].fd < 0 || !is_unsaved(e) { return }
     let p: view Papers = e.papers
     let last = if has_changes(e) { p.next } else { p.next - 1 }
@@ -210,8 +210,22 @@ priv fn take_receipt(mut e: Engine, said: str) needs { Kernel, std.Unsafe, std.s
             .Change { box, turn } => if failed.contains((box, turn)) { take_back(mut e, i, "This is done, but the disk of the workspace is full, so it is not saved yet. If the workspace stops before there is room again, container ${e.boxes[box].name} is as it was before", false) },
             .List => if !listed { take_back(mut e, i, NO_LIST, false) },
             .ListInPieces => if !listed { take_back(mut e, i, NO_LIST, true) },
-            .File { of } => if of == 0 && !unfiled.is_empty() || unfiled.contains(of) { take_back(mut e, i, UNFILED, false) },
+            // It can also have failed in the batch before, while this client was already waiting for this one.
+            .File { of } => if unfiled.contains(of) || e.papers.failed_files.any({ f => mark_of(f.1) == of }) { take_back(mut e, i, UNFILED, false) },
             .Removal { id, of } => if barred.find_index({ b => b.0 == id }) is .Some(b) { take_back(mut e, i, "remove ${barred[b].1}: the workspace uses its folder in another way, perhaps something is mounted there", false) } else if unfiled.contains(of) { take_back(mut e, i, UNFILED, false) },
+            .Prune => {
+                let gone = std.mem.take(mut e.conns[i].pruned)
+                if gone.any({ x => let of = mark_of("$VOLUMES/${x.name}"); unfiled.contains(of) || e.papers.failed_files.any({ f => mark_of(f.1) == of }) }) { take_back(mut e, i, UNFILED, false) }
+                else if gone.any({ x => barred.any({ b => b.0 == x.id }) }) {
+                    // Docker leaves out what it could not remove as well.
+                    let from = std.num.min(e.conns[i].mark, e.conns[i].to.len())
+                    e.conns[i].to.truncate(from)
+                    e.conns[i].after = 0
+                    e.conns[i].last = true
+                    let text = pruned_text([x.clone() for x in gone if !barred.any({ b => b.0 == x.id })])
+                    respond(mut e, i, 200, text)
+                }
+            },
             .Nothing => {},
         }
         e.conns[i].about = .Nothing

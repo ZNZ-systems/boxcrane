@@ -17,6 +17,7 @@ import select
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -1490,6 +1491,14 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
         self.assertEqual(self.docker("exec", "moved", "nc", "-w", "3", "twin1", "80"), "this is twin1\n")
         # Answers that nobody has asked for, for another name, or with another number do not count.
         self.assertIn("7.7.7.7", self.docker("run", "--rm", "--network", "names", "--dns", answer, ALPINE, "nslookup", "-type=a", "lies.test"))
+        # Whoever asks a server directly gets its answer, also after a move and with a new engine.
+        self.docker("network", "disconnect", "names", "asker")
+        self.docker("network", "connect", "names", "asker")
+        self.end("docker")
+        ask = f"import socket; s = socket.socket(2, 2); s.settimeout(5); s.sendto(b'\\x12\\x34\\1\\0\\0\\1\\0\\0\\0\\0\\0\\0\\5twin1\\0\\0\\1\\0\\1', ('{answer}', 53)); print(s.recv(500)[-4:])"
+        pid = self.docker("inspect", "-f", "{{.State.Pid}}", "asker").strip()
+        self.assertEqual(self.guest(f"nsenter -t {pid} -n python3 -c \"{ask}\""), "b'\\x07\\x07\\x07\\x07'\n")
+        self.assertEqual(self.docker("exec", "moved", "nc", "-w", "3", "twin1", "80"), "this is twin1\n")
 
     def test_nonsense_for_the_names(self):
         """Whatever a container sends to the server of its names, that goes on."""
@@ -1846,6 +1855,19 @@ while True:
                 break
             time.sleep(.1)
         self.assertLessEqual(now, before)
+
+    def test_an_address_rests_no_longer_than_it_has_to(self):
+        """One of two ports for the same server is taken on the Mac. The other one has been open for a moment."""
+        self.network("rests", "--subnet", "10.94.0.0/24")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(("127.0.0.1", 18215))
+            for _ in range(3):
+                p = self.run_docker("run", "-d", "--name", "both", "--network", "rests", "--ip", "10.94.0.9", "-p", "127.0.0.1:18214:53/udp", "-p", "127.0.0.1:18215:53/udp", ALPINE, "sleep", "999")
+                self.assertNotEqual(p.returncode, 0)
+                begin = time.time()
+                self.docker("rm", "both")
+                self.docker("run", "--rm", "--network", "rests", "--ip", "10.94.0.9", ALPINE, "true")
+                self.assertLess(time.time() - begin, 3)
 
     def test_ports_follow_their_container(self):
         """Never to somebody else, who may have its address by now."""
@@ -2348,7 +2370,7 @@ listen(80, give)
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
             s.close()
         next_ones(18200, 3)
-        # These still have what macOS has taken for them, so they may keep their places for ten seconds, but no longer.
+        # These still have what macOS has taken for them, so they may keep their places for about 15 seconds, but no longer.
         all = [called(18201, b"r") for _ in range(many)]
         time.sleep(1.5)
         next_ones(18201, 18)
@@ -2392,7 +2414,70 @@ listen(80, give)
                 return got
 
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
-            self.assertGreater(max(pool.map(patient, range(8))), 1_000_000)
+            self.assertGreaterEqual(sum(n == 1_200_000 for n in pool.map(patient, range(8))), 4)
+
+    def test_the_last_of_an_answer_arrives(self):
+        """Servers close with something unread, which is a reset for Linux. What Linux had confirmed to them reaches the client
+        all the same, and if the server had finished before, the client hears an end as usual."""
+        self.container("--name", "last", *(x for k in range(3) for x in ("-p", f"127.0.0.1:{18210 + k}:{80 + k}")))
+        self.in_network_of("last", """
+import fcntl, socket, struct, threading, time
+def left(c): return struct.unpack("i", fcntl.ioctl(c, 0x5411, bytes(4)))[0]
+def serve(c, kind):
+    n = struct.unpack(">Q", c.recv(8, socket.MSG_WAITALL))[0]
+    if kind == 2: c.recv(1, socket.MSG_PEEK); c.sendall(b"E" * n); c.shutdown(1); c.close(); return
+    sent, end = 0, time.time() + 40; c.setblocking(False)
+    while sent < n and time.time() < end:
+        try: sent += c.send(b"E" * min(65536, n - sent))
+        except BlockingIOError: time.sleep(.001)
+    if kind == 1: c.shutdown(1)
+    # Until Linux has confirmed all of it, also the end.
+    while left(c) and time.time() < end: time.sleep(.0005)
+    c.close()
+def listen(port, kind):
+    s = socket.create_server(("", port), backlog=256)
+    while True: c, _ = s.accept(); threading.Thread(target=serve, args=(c, kind), daemon=True).start()
+for kind in (1, 2): threading.Thread(target=listen, args=(80 + kind, kind)).start()
+listen(80, 0)
+""")
+
+        def ask(kind, n, rate=0, small=0, upload=0):
+            """How many bytes came, and whether they had an end as usual."""
+            with socket.socket() as s:
+                if small:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, small)
+                s.settimeout(60)
+                s.connect(("127.0.0.1", 18210 + kind))
+                s.sendall(struct.pack(">Q", n) + bytes(1000))
+                if upload:
+                    def send():
+                        with contextlib.suppress(OSError):
+                            s.sendall(bytes(upload))
+                    threading.Thread(target=send, daemon=True).start()
+                    time.sleep(1)
+                got, begin = 0, time.time()
+                try:
+                    while d := s.recv(8192 if rate else 1 << 18):
+                        got += len(d)
+                        if rate:
+                            time.sleep(max(0, begin + got / rate - time.time()))
+                except ConnectionResetError:
+                    return got, False
+                return got, True
+
+        with concurrent.futures.ThreadPoolExecutor(24) as pool:
+            # These never pause, and take longer than nothing may move.
+            slow = [(n, pool.submit(ask, 0, n, rate, small)) for n, rate, small in ((3_000_000, 200_000, 65536), (5_000_000, 400_000, 0), (5_000_000, 350_000, 0))]
+            # 2 MB is where a stream moves to the shared memory.
+            for n, times in ((2_800_000, 100), (3_000_000, 60), (900_000, 20), (6_000_000, 20)):
+                self.assertEqual({ask(0, n) for _ in range(times)}, {(n, False)})
+            self.assertEqual({ask(2, 13) for _ in range(40)}, {(13, True)})
+            self.assertEqual({ask(1, 3_000_000) for _ in range(20)}, {(3_000_000, True)})
+            # It reads late, and what it sends meanwhile meets a server that is gone.
+            for n in (900_000, 2_000_000):
+                self.assertEqual({got for got, _ in pool.map(lambda _: ask(1, n, upload=30_000_000), range(16))}, {n})
+            for n, f in slow:
+                self.assertEqual(f.result(), (n, False))
 
     def test_every_question_of_a_connection_is_answered(self):
         """Thousands are asked in one go, and the answers are read late, in small pieces and with pauses."""
@@ -2528,6 +2613,12 @@ except PermissionError: pass
         self.assertIn(b"another way", self.run_docker("volume", "rm", "busy").stderr)
         self.assertIn("busy", self.docker("volume", "ls", "-q").split())
         self.assertEqual(self.docker("run", "--rm", "-v", "busy:/b", ALPINE, "ls", "/b"), "before\n")
+        # A prune leaves it out as well.
+        self.docker("volume", "create", "free")
+        said = self.docker("volume", "prune", "-af")
+        self.assertIn("free", said.split())
+        self.assertNotIn("busy", said.split())
+        self.assertIn("busy", self.docker("volume", "ls", "-q").split())
         self.guest(f"umount {at}")
         self.docker("volume", "rm", "busy")
         self.docker("volume", "create", "busy")
@@ -2543,9 +2634,13 @@ except PermissionError: pass
         finally:
             self.guest("umount /var/lib/boxcrane/docker/volumes")
         self.addCleanup(self.run_docker, "volume", "rm", "late")
+        nameless = self.docker("volume", "create").strip()
         self.fill()
-        for _ in range(3):
-            self.assertIn(b"disk of the workspace is full", self.run_docker("volume", "create", "late", timeout=10).stderr)
+        with concurrent.futures.ThreadPoolExecutor(6) as pool:
+            for p in pool.map(lambda _: self.run_docker("volume", "create", "late", timeout=10), range(18)):
+                self.assertIn(b"disk of the workspace is full", p.stderr)
+        # That is nothing to those whose own volumes can go.
+        self.assertIn(nameless, self.docker("volume", "prune", "-f"))
         self.guest("rm -f /fill")
         self.docker("volume", "create", "late")
         self.pull_the_plug()

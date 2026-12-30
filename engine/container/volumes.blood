@@ -336,40 +336,54 @@ priv fn prune_volumes(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Uns
         if used.contains(name) || !v.anonymous && !every || !has_labels(v.labels, wanted) || not.any({ x => has_labels(v.labels, [x.clone()]) }) { continue }
         old.push("$name|${v.created}")
     }
-    if old.is_empty() { answer_prune(mut e, i, [], 0); return }
+    if old.is_empty() { answer_prune(mut e, i, []); return }
     // As in prune_containers().
     let _ = send_out(mut e, i, r, Errand {}, -1) { mut t, mut a =>
-        let size: u64 = 0
-        for x in old { let fd = open_file(mut a, volume_folder(x.split("|")[0]), FOLDER_ONLY); if fd >= 0 { size += size_in(mut a, fd, 0); let _ = Kernel.close(fd) } }
-        write_line(t.out, "%$size ${std.text.join(old, " ")}")
+        let all: Vec<str> = []
+        for x in old {
+            let size: u64 = 0
+            let fd = open_file(mut a, volume_folder(x.split("|")[0]), FOLDER_ONLY)
+            if fd >= 0 { size = size_in(mut a, fd, 0); let _ = Kernel.close(fd) }
+            all.push("$x|$size")
+        }
+        write_line(t.out, "%${std.text.join(all, " ")}")
     }
 }
 
 /// Removes those that still nobody has, and that nobody has made anew meanwhile, and answers.
 priv fn finish_volume_prune(mut e: Engine, conn: Option<u64>, line: str) needs { Kernel, std.Unsafe } {
-    let parts = line.split(" ")
-    let gone: Vec<str> = []
+    let gone: Vec<Pruned> = []
     let used = Set.new<str>()
     for b in e.boxes { if b.used { for k in b.extra.kept { used.insert(k.name.clone()) } } }
-    for k in 1..parts.len() {
-        let x = parts[k].split("|")
-        if x.len() != 2 || used.contains(x[0]) { continue }
+    for part in line.split(" ") {
+        let x = part.split("|")
+        if x.len() != 3 || used.contains(x[0]) { continue }
         if e.volumes.get_view(x[0]) is .Some(v) { if v.created != x[1] { continue } } else { continue }
-        let _ = drop_volume(mut e, x[0], true)
-        gone.push(x[0].clone())
+        gone.push(Pruned { id: drop_volume(mut e, x[0], true), name: x[0].clone(), size: std.num.parse_u64(x[2]) ?? 0 })
     }
-    if conn is .Some(i) { answer_prune(mut e, i, gone, std.num.parse_u64(parts[0]) ?? 0) }
+    if conn is .Some(i) { answer_prune(mut e, i, gone) }
 }
 
-priv fn answer_prune(mut e: Engine, i: u64, gone: Vec<str>, size: u64) needs { Kernel, std.Unsafe } {
-    happened(mut e, "volume", "prune", "", [("reclaimed", "$size")])
-    once_saved(mut e, i, .File { of: 0 })
+/// One that a prune has removed, with the number of its removal.
+pub struct Pruned { id: u64, name: str, size: u64 }
+
+priv fn answer_prune(mut e: Engine, i: u64, gone: Vec<Pruned>) needs { Kernel, std.Unsafe } {
+    happened(mut e, "volume", "prune", "", [("reclaimed", "${sum_of(gone)}")])
+    e.conns[i].pruned = gone.clone()
+    once_saved(mut e, i, .Prune)
+    let text = pruned_text(gone)
+    respond(mut e, i, 200, text)
+}
+
+priv fn sum_of(gone: Vec<Pruned>) -> u64 { let size: u64 = 0; for x in gone { size += x.size }; size }
+
+priv fn pruned_text(gone: Vec<Pruned>) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
-    w.field("VolumesDeleted", gone)
-    w.field_u64("SpaceReclaimed", size)
+    w.field("VolumesDeleted", [x.name.clone() for x in gone])
+    w.field_u64("SpaceReclaimed", sum_of(gone))
     w.end_object()
-    respond(mut e, i, 200, w.finish())
+    w.finish()
 }
 
 /// The part Mounts of inspect.
