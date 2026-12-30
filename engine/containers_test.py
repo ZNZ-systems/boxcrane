@@ -856,9 +856,10 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
         c = self.container("--memory", "8m")
         time.sleep(1)
         before = self.left()["files"]
-        for _ in range(4):
-            made = [self.api("POST", f"/containers/{c}/exec", {"Cmd": ["true"], "AttachStdout": True})[1]["Id"] for _ in range(100)]
-        for e in made[::10]:
+        all = [self.api("POST", f"/containers/{c}/exec", {"Cmd": ["true"], "AttachStdout": True}) for _ in range(400)]
+        # Linux can also end the first process of the container.
+        self.assertLessEqual({status for status, _ in all}, {201, 409})
+        for e in [found["Id"] for status, found in all if status == 201][::40]:
             # One that Linux has ended says why, and the others work.
             self.assertIn(self.api("POST", f"/exec/{e}/start", {"Detach": False})[0], (200, 400, 409))
         time.sleep(3)
@@ -972,6 +973,8 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
 
     def test_whoever_no_longer_waits(self):
         c = self.container()
+        self.docker("run", "--rm", ALPINE, "true")
+        time.sleep(1)
         before = self.left()["files"]
         all = [subprocess.Popen([DOCKER, "wait", c], env=self.cli, stdout=subprocess.DEVNULL) for _ in range(20)]
         time.sleep(1)
