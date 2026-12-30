@@ -1,0 +1,79 @@
+/// Whether a container has heard that it shall stop.
+///
+/// Linux drops a signal for the first process of a container if nothing in there handles it. Docker then waits ten seconds
+/// for nothing. is_deaf() sees that before the signal is sent. But many programs, Node for example, handle it only to clear
+/// up: they put the usual action back and send the same signal to themselves, and that second one is dropped.
+///
+/// So a process of its own attaches to the program before it sends the signal, which does not hold the program up, and then
+/// sees each signal that arrives there. One that comes while its action is the usual one is lost, and then nothing will
+/// follow. A program that handles the signal, or waits for it, has all of its time. So has one that is not alone: a script
+/// can send the signal to all of its group and wait until the others have cleared up.
+namespace container
+
+const PTRACE: i64 = 117
+const ATTACH: u64 = 0x4206
+const GO_ON: u64 = 7
+const STAY_STOPPED: u64 = 0x4208
+
+/// Whether a process does with a signal what Linux does by itself.
+pub fn has_usual_action(status: str, signal: u64) -> bool {
+    for line in status.split("\n") { if (line.starts_with("SigCgt:") || line.starts_with("SigIgn:")) && set_of(line) >> (signal - 1) & 1 != 0 { return false } }
+    true
+}
+
+/// The signals in a line of /proc/N/status.
+pub fn set_of(line: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str("${line[7..line.len()]}".trim()) { n = n << 4 | hex_value(b) & 15 }
+    n
+}
+
+/// Sends the signal, and ends the container once that is lost. If there is no process for this, it only sends it.
+priv fn ask_to_stop(mut e: Engine, t: u64, signal: u64) needs { Kernel, std.Unsafe } {
+    let (process, pid, group) = (e.tasks[t].fd, e.tasks[t].pid, group_of(e.boxes[e.tasks[t].owner].id))
+    let child = ask(220, 17)
+    if child != 0 { if child < 0 { let _ = ask(SIGNAL_OPEN, arg(process), signal, 0, 0) }; return }
+    let a = e.area
+    only_keep([process, -1, -1, -1, -1, -1, -1])
+    call_it(mut a, "boxcrane-listen")
+    let _ = tell(mut a, "/proc/self/oom_score_adj", "0")
+    usual_signals(mut a)
+    let attached = ask(PTRACE, ATTACH, pid.to_u64(), 0, 0) == 0
+    // Its number could be that of another one by now. Whoever attaches lets go with its end.
+    if number_of(mut a, process) is .Some(n) && n != pid { Kernel.exit(0) }
+    let _ = ask(SIGNAL_OPEN, arg(process), signal, 0, 0)
+    if attached { listen(mut a, process, pid, signal, group) }
+    Kernel.exit(0)
+}
+
+/// Whether a program is the only one in its container. Its threads count for Linux, and so do others that have ended until
+/// it has asked how. One that the engine had in there may need a moment to go.
+priv fn is_alone(mut a: Area, pid: i64, group: str) -> bool needs { Kernel, std.Unsafe } {
+    for _ in 0..20 { if counts_alone(mut a, pid, group) { return true }; nap(mut a, 1_000_000) }
+    false
+}
+
+priv fn counts_alone(mut a: Area, pid: i64, group: str) -> bool needs { Kernel, std.Unsafe } {
+    let own: u64 = 0
+    for line in get_file(mut a, "/proc/$pid/status").split("\n") { if line.starts_with("Threads:") { own = std.num.parse_u64("${line[8..line.len()]}".trim()) ?? 0 } }
+    (std.num.parse_u64(get_file(mut a, "$group/pids.current").trim()) ?? std.u64.MAX) <= own
+}
+
+priv fn listen(mut a: Area, process: i32, pid: i64, signal: u64, group: str) needs { Kernel, std.Unsafe } {
+    let at = words(mut a, [0])
+    // __WALL
+    while ask(WAIT, pid.to_u64(), at, 0x4000_0000, 0) == pid {
+        let status = word(at) & 0xFFFF_FFFF
+        // It has ended.
+        if status & 0xFF != 0x7F { return }
+        let number = status >> 8 & 0xFF
+        if status >> 16 != 0 {
+            // No signal, but that it was stopped as in a terminal, or goes on (5).
+            let _ = ask(PTRACE, if number == 5 { GO_ON } else { STAY_STOPPED }, pid.to_u64(), 0, 0)
+            continue
+        }
+        let lost = number == signal && has_usual_action(get_file(mut a, "/proc/$pid/status"), signal) && is_alone(mut a, pid, group)
+        let _ = ask(PTRACE, GO_ON, pid.to_u64(), 0, number)
+        if lost { end_process(process); return }
+    }
+}

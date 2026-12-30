@@ -1,0 +1,101 @@
+namespace container
+
+priv fn raw(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+priv fn shown(name: str) -> str { if clean_name(raw(name)) is .Some(n) { readable_name(n) } else { "refused" } }
+
+test "names that stay in the archive, and names that do not" {
+    for (name, clean) in [("a/b", "a/b"), ("./a//b/", "a/b"), ("/etc/passwd", "etc/passwd"), (".", ""), ("/", ""), ("", ""), ("a/../b", "b"), ("a/./b/..", "a"), ("...", "..."), ("a/..b", "a/..b"), ("..a", "..a")] { assert shown(name) == clean }
+    for name in ["..", "../a", "a/../../b", "/../etc", "a/b/../../../c", "./..", "a\0b", "x".repeat(5000)] { assert shown(name) == "refused" }
+}
+
+priv fn written(e: Entry) -> Vec<u8> { let b = std.bytes.Bytes.new(); push_head(mut b, e); b.into_vec() }
+
+/// What next_entry() does with these blocks, without a file.
+priv fn read_back(b: [u8]) -> Option<Entry> {
+    let at: u64 = 0
+    let extras: Vec<u8> = []
+    while at + BLOCK <= b.len() {
+        let .Some(h) = read_block(b[at..at + BLOCK]) else { return .None }
+        at += BLOCK
+        if h.flag == 'x' { extras = owned(b[at..at + h.entry.size]); at += h.entry.size + padding(h.entry.size); continue }
+        let e = h.entry.clone()
+        if read_extras(extras, mut e) is .Some(_) { return .None }
+        return .Some(e)
+    }
+    .None
+}
+
+test "what is written is read again as it was" {
+    let long = "folder/".repeat(20)
+    for e in [
+        Entry { name: raw("a"), size: 5, mode: 0o4755, user: 1000, group: 50, time: 1_700_000_000 },
+        Entry { name: raw("${long}file"), size: 0o77777777777, time: 1 },
+        Entry { name: raw("x".repeat(300)), size: 0o100000000000, user: 3_000_000_000, group: 0o10000000, time: -5 },
+        Entry { kind: .Symlink, name: raw("l"), target: raw("../".repeat(60)) },
+        Entry { kind: .Hardlink, name: raw("h"), target: raw("${long}file") },
+        Entry { kind: .Folder, name: raw("d/"), mode: 0o1777 },
+        Entry { name: raw("caps"), traits: [(raw("security.capability"), [1, 0, 0, 2, 0, 10])] },
+    ] {
+        let b = written(e)
+        assert b.len() % BLOCK == 0 && read_back(b) is .Some(r)
+        let .Some(r) = read_back(b) else { return }
+        assert r.name == e.name && r.target == e.target && r.kind == e.kind && r.mode == e.mode && r.user == e.user && r.group == e.group && r.size == e.size && r.time == e.time && r.traits.len() == e.traits.len()
+    }
+    let e = Entry { name: raw("caps"), traits: [(raw("security.capability"), [1, 0, 0, 2, 0, 10])] }
+    assert read_back(written(e)) is .Some(r) && r.traits[0].1 == [1, 0, 0, 2, 0, 10]
+}
+
+test "a name whose hundredth letter is a slash is no folder" {
+    let long = "${"d".repeat(99)}/file"
+    // As GNU tar has it: the beginning of the name in the block, and all of it before that.
+    let b = written(Entry { name: raw("${"d".repeat(99)}"), size: 5 })
+    b[99] = '/'
+    let sum: u64 = 0
+    for i in 0..BLOCK { sum += if i >= 148 && i < 156 { 32 } else { b[i].to_u64() } }
+    let digits = std.bytes.Bytes.from_vec(b.clone())
+    put_octal(mut digits, 148, 6, sum)
+    digits.set(154, 0)
+    let .Some(h) = read_block(digits.view_range(0, BLOCK)) else { assert false; return }
+    assert h.entry.kind == .File && h.entry.name.len() == 100
+    for (size, name, folder) in [(5u64, long.clone(), false), (0, long, false), (0, "d/", true), (5, "d/", false), (0, "", false)] { assert is_old_folder('0', Entry { name: raw(name), size }) == folder }
+    assert !is_old_folder('5', Entry { name: raw("d/") }) && is_old_folder(0, Entry { name: raw("d/") })
+}
+
+test "extra lines count their own length" {
+    for n in [1u64, 88, 89, 90, 91, 985, 990, 995] {
+        let b = std.bytes.Bytes.new()
+        push_extra(mut b, b"path", raw("p".repeat(n)))
+        let e = Entry {}
+        assert read_extras(b.view_of(), mut e) is .None && e.name.len() == n
+    }
+    let e = Entry {}
+    assert read_extras(b"18 mtime=12.5\n", mut e) is .Some(_) && read_extras(b"14 mtime=12.5\n", mut e) is .None && e.time == 12 && e.nanos == 500_000_000
+    for bad in ["", "x", "5", "999999999 path=a\n", "0 path=a\n", "10 path=ab", "10 path=abc\n", "8 =abcd\n", "9 pathab\n", "14 size=-1234\n", "33 size=99999999999999999999999\n", "22 GNU.sparse.major=1\n", "15 uid=99999999\n"] {
+        let x = Entry {}
+        assert bad.is_empty() || read_extras(raw(bad), mut x) is .Some(_)
+    }
+}
+
+test "large numbers, and numbers that are none" {
+    assert number_in(b"0000644\0") == .Some(0o644) && number_in(b"   644 \0") == .Some(0o644) && number_in(b"\0\0\0\0") == .Some(0) && number_in(b"8") is .None && number_in(b"12x") is .None
+    assert number_in([0x80, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]) == .Some(4_294_967_296) && number_in([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFB]) == .Some(-5)
+    assert number_in([0x80, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) is .None
+}
+
+test "damaged heads end nothing" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let whole = written(Entry { name: raw("some/file"), size: 1234, mode: 0o755, time: 1_700_000_000, traits: [(raw("user.a"), raw("b"))] })
+    for _ in 0..3000 {
+        let b = whole.clone()
+        for _ in 0..r.below(6) + 1 { let at = r.below(b.len()); b[at] = r.below(256).to_u8() }
+        for k in 0..b.len() / BLOCK { if read_block(b.view_of()[k * BLOCK..(k + 1) * BLOCK]) is .Some(h) { assert h.entry.size < 1 << 63; let _ = clean_name(h.entry.name) } }
+        let e = Entry {}
+        let _ = read_extras(b.view_of()[BLOCK..BLOCK + r.below(64)], mut e)
+    }
+}
+
+test "which attributes come along" {
+    assert may_bring(b"security.capability") && may_bring(b"user.mime_type")
+    for bad in ["trusted.overlay.opaque", "trusted.overlay.redirect", "user.overlay.opaque", "system.posix_acl_access", "security.selinux", ""] { assert !may_bring(raw(bad)) }
+}

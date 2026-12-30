@@ -116,14 +116,19 @@ docker run --rm alpine echo hello   # on the Mac
 - **No daemon on the Mac.** `docker.sock` is there as long as the workspace runs. The VM socket device answers it, so nothing lies between the `docker` command and the engine. In a VM of Apple's framework a relay does that. At most 24 clients fit in there at once, and one `docker run` is up to three of them. Whoever finds no place within two seconds is told so.
 - **Containers do not depend on the engine.** If it crashes, `keeper.blood` starts the next one, which goes on with all containers that have run for more than 2 ms: their output, input, exit codes and logs. Commands of `docker exec` go on too, but nobody hears what they print from then on. What the engine writes about itself is in `/var/log/boxcrane-docker.log` in the workspace.
 - **Rights are those of Docker:** 14 capabilities, no devices of the workspace, and a filter for system calls. Programs with the setuid bit, such as `sudo`, work. `--security-opt no-new-privileges` prevents that.
-- **Works:** `run`, `create`, `start`, `stop`, `restart`, `kill`, `rm`, `exec`, `attach`, `logs`, `ps`, `inspect`, `wait`, `rename`, `pull` of public images, `images`, `rmi`. Networks `bridge`, `none` and `host`, folders of the workspace with `-v`, limits for memory, CPUs and processes, `--init`, `--privileged`.
-- **Not yet:** `-p`, volumes, networks of your own, `--restart`, `build`, `compose`, `login`. The engine refuses what it does not know and says so.
+- **Works:** `run`, `create`, `start`, `stop`, `restart`, `kill`, `pause`, `rm`, `exec`, `attach`, `logs`, `ps`, `inspect`, `wait`, `rename`, `update`, `stats`, `top`, `cp`, `events`, `login`, `pull`, `push`, `images`, `tag`, `history`, `rmi`, `save`, `load`, `import`, `commit`, and `prune` for containers and images. Networks `bridge`, `none` and `host`, folders of the workspace with `-v`, limits for memory, CPUs and processes, `--restart`, `--init`, `--privileged`, and logs with `max-size` and `max-file`.
+- **Not yet:** `-p`, volumes, networks of your own, `build`, `compose`, `diff`, `export`. The engine refuses what it does not know and says so.
 - **It has a store of its own** below `/var/lib/boxcrane/docker`. It does not see the images and containers of Docker's engine, and does not touch them.
+- **An image or a container is there as a whole or not at all,** also if the Mac loses its power in the middle. What a client was told is on the disk by then. Only containers with `--rm` are not kept, and what a container writes, or `docker cp` puts into it, gets there when Linux writes it, as with any program. If the disk of the workspace is full, whoever changes a container or an image hears that it is not saved yet.
+- **Layers are shared by what is in them,** however they were packed and wherever they came from. `save` and `push` put the archive of a layer together again, byte for byte.
+- **`bx start` waits for containers that start with the workspace** (`--restart always` and `unless-stopped`). They get the DNS servers of now, but the first packets may still have to wait for macOS.
+- **A container that cannot hear its stop signal is ended at once,** where Docker waits ten seconds. That is so if its first program does not handle the signal, or, with nothing else running, hands it on to itself, as Node does.
+- **`docker cp` and archives from others:** whoever unpacks one has made the target its root before, and has only the rights to change files there. Devices in an archive are never made.
 - A workspace does not remember the choice. `BOXCRANE_DOCKER=moby` is Docker's engine, as without the variable.
 
 Three programs test it from the Mac. All need `DOCKER=/path/to/docker` and Docker Hub:
 
-- `containers_test.py`: what a container is, what Docker's users expect, and what happens when a part of the engine ends.
+- `containers_test.py`, with more in `containers_test_more.py`: what a container is, what Docker's users expect, what archives of people who mean harm can do, and what happens when a part of the engine ends, or the whole VM (`KILLS=20` does that twenty times).
 - `containers_fuzz.py [SECONDS] [SEED]`: clients that send nonsense, never finish, or are too many.
 - `containers_stress.py [CONTAINERS]`: ten thousand containers, and whether anything is left of them.
 

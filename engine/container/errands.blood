@@ -1,0 +1,269 @@
+/// Errands: what takes long, or reads what somebody has sent, and is not the engine's own work. Each is a process of its
+/// own, a fork of the engine, so it knows all that the engine knows at that moment, and nobody waits for it but the client
+/// that has asked. If that leaves, the errand ends.
+///
+/// A client's connection can be lent to it. Then it reads the body of the request itself, or writes the answer, and an
+/// archive of any size goes past the engine. All it ever says to the engine are lines, see hear_errand().
+///
+/// It is in a cgroup of its own in which no program can open a disk, and whoever unpacks or packs files locks itself into
+/// the folder for that first, see shut_in().
+namespace container
+
+/// What an errand brings.
+@derive(Copy, Eq)
+pub enum Purpose { Other, Pull, Import, Load, Commit }
+
+pub struct Errand {
+    pub fd: i32 = -1
+    pub turn: u64 = 0
+    pub conn: u64 = NONE
+    pub process: i32 = -1
+    pub purpose: Purpose = .Other
+    /// The answer has begun, and goes on with each line.
+    pub streams: bool = false
+    /// It has the client's connection.
+    pub lent: bool = false
+    /// It uses layers, so none may be deleted now.
+    pub layers: bool = false
+    /// It works in the files of this container, which can only start or be cleared away after that. `freezes`: and has it
+    /// stand still for so long.
+    pub box: u64 = NONE
+    pub box_turn: u64 = 0
+    pub freezes: bool = false
+    /// It has said how it went.
+    pub said: bool = false
+    /// The container has ended just before the errand could get into it. Then the request begins anew, with what the client
+    /// had sent of its body by then.
+    pub again: bool = false
+    /// It only goes on with an answer that has begun, so an error cannot be told any more. And where the engine goes on after
+    /// it, see logs.blood.
+    pub begun: bool = false
+    /// It needs no folder and starts nobody, so one process will do.
+    pub light: bool = false
+    pub goes_on: str = ""
+    pub request: Option<Request> = .None
+    pub have: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub rest: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// What an errand has with it: where it says how it goes, the client, a folder that is deleted after it, and the body.
+pub struct Trip { pub out: i32, pub client: i32 = -1, pub work: str, pub body: Body, pub more: i32 = -1 }
+
+@derive(std.Json)
+pub struct Detail { current: u64 = 0, total: u64 = 0 }
+
+@derive(std.Json)
+pub struct Progress { status: str, @std.Json(omit_empty) id: str = "", @std.Json(rename: "progressDetail", omit_empty) detail: Option<Detail> = .None }
+
+@derive(std.Json)
+priv struct Problem { message: str }
+@derive(std.Json)
+priv struct Failed { @std.Json(rename: "errorDetail") detail: Problem, error: str }
+
+priv fn failed(why: str) -> str { std.json.encode(Failed { detail: Problem { message: why.clone() }, error: why.clone() }) }
+
+priv fn write_line(fd: i32, line: str) needs { Kernel } { let _ = write_all(fd, "$line\n") }
+
+const ERRANDS: str = "/sys/fs/cgroup/boxcrane-engine/errands"
+
+priv fn turn_down(mut e: Engine, i: u64, what: Errand, code: u64, why: str) needs { Kernel, std.Unsafe } { if what.begun { drop_conn(mut e, i) } else { refuse(mut e, i, code, why) } }
+
+/// Lets a process of its own do `work` for the client `i`. `more`: a descriptor that it needs. False if there is none, and
+/// then the client knows, or waits until layers can be used.
+priv fn send_out(mut e: Engine, i: u64, r: Request, what: Errand, more: i32, work: (mut Trip, mut Area) -> ()) -> bool needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if e.leaving { turn_down(mut e, i, what, 503, "the workspace is stopping"); return false }
+    if what.layers && e.papers.sent_clear { come_later(mut e, i, r); return false }
+    let a = e.area
+    if !e.fenced {
+        let _ = make_dir(mut a, ERRANDS)
+        let done = attach_rules(mut a, ERRANDS, device_rules(), 0)
+        if done < 0 { turn_down(mut e, i, what, 500, "cannot limit the devices of a process: ${error_name(-done)}"); return false }
+        e.fenced = true
+    }
+    let line = new_pipe(mut a)
+    if line.from < 0 { turn_down(mut e, i, what, 500, "too many open files"); return false }
+    let folder = "$STORE/pull-${new_id(mut a)}"
+    let client = if what.lent { e.conns[i].fd } else { -1 }
+    let body = if r.open { Body { fd: client, have: e.conns[i].from.clone(), left: if r.chunked { std.u64.MAX } else { r.length }, chunked: r.chunked } } else { Body { over: true } }
+    let process = words(mut a, [0])
+    let group = open_file(mut a, ERRANDS, PATH_ONLY)
+    // CLONE_INTO_CGROUP, CLONE_PIDFD
+    let child = ask(CLONE3, words(mut a, [0x2_0000_1000, process, 0, 0, 17, 0, 0, 0, 0, 0, arg(group)]), 88)
+    if child == 0 {
+        // Its group ends together, by a signal from the engine. This process holds that signal back and clears up after
+        // the others, however they end.
+        let alone = ask(154, 0, 0) == 0 // setpgid
+        // Others may not hang on what the engine has open.
+        only_keep([line.to, client, more, -1, -1, -1, -1])
+        call_it(mut a, "boxcrane-errand")
+        let _ = tell(mut a, "/proc/self/oom_score_adj", "0")
+        usual_signals(mut a)
+        let _ = ask(SIGPROCMASK, 2, words(mut a, [1 << 14]), 0, 8)
+        // Whoever loses its parent among them comes here.
+        let _ = ask(PRCTL, 36, 1)
+        let worker = if what.light { 0 } else { ask(220, 17) }
+        if worker == 0 {
+            usual_signals(mut a)
+            if r.hesitates && client >= 0 { let _ = send_all(client, b"HTTP/1.1 100 Continue\r\n\r\n") }
+            let t = Trip { out: line.to, client, work: folder.clone(), body, more }
+            work(mut t, mut a)
+            Kernel.exit(0)
+        }
+        // Not `line`: only once all is cleared away may others use what this has used.
+        for fd in [client, more] { if fd >= 0 { let _ = Kernel.close(fd) } }
+        let _ = ask(WAIT, worker.to_u64(), 0, 0, 0)
+        // If it has failed, others may still be at work: layers, and downloads.
+        if alone { let _ = ask(129, 0, 15) }
+        while ask(WAIT, std.u64.MAX, 0, 0, 0) > 0 {}
+        a.used = 0
+        let _ = remove_all(mut a, folder)
+        Kernel.exit(0)
+    }
+    for fd in [line.to, group] { if fd >= 0 { let _ = Kernel.close(fd) } }
+    if child < 0 { let _ = Kernel.close(line.from); turn_down(mut e, i, what, 500, "cannot start a process: ${error_name(-child)}"); return false }
+    // Here too, so that it is done before anybody can send a signal.
+    let _ = ask(154, child.to_u64(), 0)
+    let p = e.errands.find_index({ x => x.fd < 0 }) ?? e.errands.len()
+    if p == e.errands.len() { e.errands.push(Errand {}) }
+    let turn = e.errands[p].turn + 1
+    let new = what.clone()
+    new.fd = line.from
+    new.turn = turn
+    new.conn = ticket(e, i)
+    new.process = (word(process) & 0xFFFF_FFFF).to_i32()
+    if what.box != NONE && what.lent { new.request = .Some(Request { hesitates: false, ..r.clone() }); new.have = e.conns[i].from.clone() }
+    e.errands[p] = new
+    if what.lent { e.conns[i].lent = true; e.conns[i].last = true; e.conns[i].from.clear() }
+    let _ = ask(FCNTL, arg(line.from), 4, NONBLOCK)
+    watch(mut a, e.epoll, line.from, READABLE, tag(PULLED, turn, p))
+    // After that the client is told, which can end all of it again.
+    if what.streams { promise(mut e, i) }
+    true
+}
+
+/// Ends an errand that nobody needs any more. SIGTERM for its whole group (PIDFD_SIGNAL_PROCESS_GROUP), which is not that
+/// of the engine.
+priv fn stop_errand(e: Engine, p: u64) needs { Kernel } { let _ = ask(SIGNAL_OPEN, arg(e.errands[p].process), 15, 0, 4) }
+
+/// The client that has asked for this has left.
+priv fn stop_errands_of(e: Engine, conn: u64) needs { Kernel } { for p in 0..e.errands.len() { if e.errands[p].fd >= 0 && e.errands[p].conn == conn { stop_errand(e, p) } } }
+
+/// Whether somebody is at work in the files of a container.
+priv fn is_lent(e: Engine, c: u64) -> bool { let turn = e.boxes[c].turn; e.errands.any({ x => x.fd >= 0 && x.box == c && x.box_turn == turn }) }
+
+/// The head of an answer that an errand gives itself. `more`: further lines.
+pub fn open_answer(t: Trip, kind: str, more: str = "") -> Sink needs { Kernel, std.Unsafe } {
+    write_line(t.out, ">")
+    let head = "HTTP/1.1 200 OK\r\n${COMMON}Content-Type: $kind\r\n${more}Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    Sink { fd: t.client, chunked: true, broken: !send_all(t.client, std.bytes.of_str(head)) }
+}
+
+/// Says that it has failed. If the client still sends something, it has to get that off first.
+priv fn own_up(mut t: Trip, why: str, code: u64) needs { Kernel, std.Unsafe } {
+    if t.client >= 0 && !t.body.over { drain(mut t.body) }
+    write_line(t.out, "!$code ${why.replace("\n", " ")}")
+}
+
+/// What an errand says, line by line:
+///
+///     =IMAGE          an image that is complete now
+///     @ID NAME        by this name, with a checksum in it, a registry knows the image
+///     !CODE WHY       that it has failed
+///     $CODE JSON      the whole answer
+///     #SIZE ID ID     these containers can go, and have so much, see prune_containers()
+///     ~               that the request has to begin anew
+///     &PLACE          that the engine shall go on with a log from there
+///     .               that all went well, if nothing else says so
+///     >               that it answers the client itself from here on
+///     anything else   goes to the client as it is
+priv fn hear_errand(mut e: Engine, p: u64, turn: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if p >= e.errands.len() || e.errands[p].turn & 0xFF_FFFF != turn || e.errands[p].fd < 0 { return }
+    let piece: [u8; 16384] = [0; 16384]
+    let n = Kernel.read(e.errands[p].fd, mut piece, 16384) catch { std.os.Errno { code } => { if code == 11 || code == 4 { return }; 0 } }
+    if n <= 0 { end_errand(mut e, p); return }
+    e.errands[p].rest.push_bytes(piece[0..n.to_u64()])
+    // No line is that long, see LARGEST in registry.blood.
+    if e.errands[p].rest.len() > 4 * LARGEST { stop_errand(e, p); e.errands[p].rest.clear() }
+    // Longer ones come in many pieces, and to look through all of them each time would take long.
+    if std.bytes.count_byte(piece[0..n.to_u64()], '\n') == 0 { return }
+    let all = std.mem.replace(mut e.errands[p].rest, std.bytes.Bytes.new())
+    let from: u64 = 0
+    while e.errands[p].fd >= 0 {
+        let end = std.bytes.find_byte(all.view_of(), from, all.len(), '\n')
+        if end == all.len() { e.errands[p].rest.push_bytes(all.view_range(from, end)); break }
+        let line = std.text.from_utf8_lossy(all.view_range(from, end))
+        from = end + 1
+        obey_errand(mut e, p, line)
+    }
+}
+
+priv fn obey_errand(mut e: Engine, p: u64, said: str) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let line = said.clone()
+    let conn = place(e, e.errands[p].conn)
+    let streams = e.errands[p].streams
+    let start: view str = line[0..line.floor_char_boundary(1)]
+    if start == ">" { e.errands[p].said = true; if conn is .Some(i) { e.conns[i].ending = true }; return }
+    if start == "@" {
+        let parts = line.split(" ")
+        let id = "${line[1..parts[0].len()]}"
+        if parts.len() == 2 && e.images.find_index({ m => m.id == id }) is .Some(m) && !e.images[m].digests.contains(parts[1]) { e.images[m].digests.push(parts[1].clone()); save_list(mut e) }
+        return
+    }
+    if start == "." { e.errands[p].said = true; return }
+    if start == "~" { e.errands[p].again = true; return }
+    if start == "&" { e.errands[p].goes_on = "${line[1..line.len()]}"; return }
+    if start == "#" { e.errands[p].said = true; finish_prune(mut e, conn, "${line[1..line.len()]}"); return }
+    if start == "!" || start == "$$" {
+        e.errands[p].said = true
+        let at = line.find(" ") catch { NotFound => line.len() }
+        let code = std.num.parse_u64(line[1..at]) ?? 500
+        let text = if at < line.len() { "${line[at + 1..line.len()]}" } else { "" }
+        let .Some(i) = conn else { return }
+        if start == "$$" { respond(mut e, i, code, text); return }
+        if !streams { refuse(mut e, i, code, text); return }
+        line = failed(text)
+    } else if start == "=" {
+        // An archive can have more than one, and is only loaded once all of them are there.
+        e.errands[p].said = e.errands[p].purpose != .Load
+        let image = std.json.decode<Image>("${line[1..line.len()]}") catch { std.json.Bad { .. } => { if conn is .Some(i) { if streams { add_piece(mut e, i, "${failed("the image cannot be read")}\r\n") } else { refuse(mut e, i, 500, "the image cannot be read") } }; return } }
+        line = welcome_image(mut e, p, image)
+        if line.is_empty() { return }
+    } else if line.starts_with("{\"errorDetail\"") { e.errands[p].said = true }
+    if conn is .Some(i) && streams { add_piece(mut e, i, "$line\r\n"); flush(mut e, i) }
+}
+
+priv fn end_errand(mut e: Engine, p: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let x = e.errands[p].clone()
+    close(mut e.errands[p].fd)
+    close(mut e.errands[p].process)
+    e.errands[p].rest.clear()
+    e.errands[p].have.clear()
+    e.errands[p].request = .None
+    if place(e, x.conn) is .Some(i) {
+        e.conns[i].lent = false
+        let silent = "it has ended before it was done, perhaps because the workspace has no memory left"
+        // It has not said how it went, so it was ended.
+        if !x.goes_on.is_empty() { go_on_reading(mut e, i, x.goes_on) }
+        else if x.again && x.request is .Some(r) {
+            // Only if it has really ended. Then the engine hears that, too, and the next try is another one.
+            let ended = x.box == NONE || e.boxes[x.box].turn != x.box_turn || e.boxes[x.box].state != State.Running || end_of(mut e.area, e.tasks[e.boxes[x.box].task].fd) is .Some(_)
+            if ended { e.conns[i].from = x.have.clone(); come_later(mut e, i, r) } else { refuse(mut e, i, 500, "cannot enter the container") }
+        }
+        else if x.streams { if !x.said { add_piece(mut e, i, "${failed(silent)}\r\n") }; end_pieces(mut e, i) }
+        // Its answer is out, or broke off: then the client sees that no end came.
+        else if e.conns[i].ending { drop_conn(mut e, i) }
+        else if e.conns[i].busy { refuse(mut e, i, 500, silent) }
+    }
+    if x.box != NONE && e.boxes[x.box].used && e.boxes[x.box].turn == x.box_turn { give_box_back(mut e, x.box, x.freezes) }
+    // Also what it had fetched for an image that does not come.
+    if x.layers { clear_layers(mut e) }
+}
+
+/// Whoever had to wait until the files of a container were free goes on.
+priv fn give_box_back(mut e: Engine, c: u64, frozen: bool) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    // Unless another commit is still at work.
+    if frozen && !e.boxes[c].paused && !is_held_still(e, c) { let _ = freeze(mut e.area, e.boxes[c].id, false) }
+    if is_lent(e, c) || e.boxes[c].burying { return }
+    let all = std.mem.take(mut e.boxes[c].start_after)
+    if !all.is_empty() { start_container(mut e, c, all) }
+}

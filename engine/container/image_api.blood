@@ -1,0 +1,740 @@
+/// The part of Docker's API that is about images. What only changes the list is done here at once. All that reads or
+/// makes layers is an errand.
+namespace container
+
+priv fn about_images(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let n = r.path.len()
+    let last = r.path[n - 1].clone()
+    let (get, post) = (r.method == "GET", r.method == "POST")
+    if n == 2 {
+        if get && last == "json" { list_images(mut e, i, r); return }
+        if get && last == "get" { save(mut e, i, r); return }
+        if post && last == "create" { if r.ask("fromSrc").is_empty() { start_pull(mut e, i, r) } else { start_import(mut e, i, r) }; return }
+        if post && last == "load" { start_load(mut e, i, r); return }
+        if post && last == "prune" { prune_images(mut e, i, r); return }
+    }
+    let end = if r.method == "DELETE" { n } else { n - 1 }
+    let known = r.method == "DELETE" || get && one_of(last, ["json", "history", "get"]) || post && one_of(last, ["tag", "push"])
+    if !known || end <= 1 { refuse(mut e, i, 501, "${r.method} /${std.text.join(r.path, "/")}: $OWN"); return }
+    let name = std.text.join(r.path.slice(1, end), "/")
+    if get && last == "get" { save(mut e, i, Request { query: [("names", name)] }); return }
+    if last == "push" && post { start_push(mut e, i, r, name); return }
+    let .Some(m) = find_image(e.images, name) else { refuse(mut e, i, 404, "No such image: $name"); return }
+    if r.method == "DELETE" { remove_image(mut e, i, m, name, r); return }
+    match last {
+        "json" => respond(mut e, i, 200, inspect_image(e.images[m], config_of(e.images[m]))),
+        "history" => respond(mut e, i, 200, history_of(e.images[m], config_of(e.images[m]))),
+        _ => tag_image(mut e, i, m, r),
+    }
+}
+
+priv fn created_at(image: Image) -> str { if image.created.is_empty() { NEVER } else { image.created.clone() } }
+
+priv fn seconds_of(when: str) -> i64 { (std.time.parse_rfc3339(when) catch { _ => std.time.Timestamp { ns: 0 } }).ns / 1_000_000_000 }
+
+/// The labels of an image.
+pub fn image_labels(m: Image) -> Vec<(str, str)> { [(m.labels[2 * k].clone(), m.labels[2 * k + 1].clone()) for k in 0..m.labels.len() / 2] }
+
+/// key or key=value, as filters have it.
+pub fn has_label(labels: Vec<(str, str)>, wanted: str) -> bool {
+    let at = wanted.find("=") catch { NotFound => wanted.len() }
+    labels.any({ l => l.0 == wanted[0..at] && (at == wanted.len() || l.1 == wanted[at + 1..wanted.len()]) })
+}
+
+/// * is anything but a slash, ? one letter.
+pub fn fits(pattern: [u8], name: [u8]) -> bool {
+    let (p, n): (u64, u64) = (0, 0)
+    let (star, from): (u64, u64) = (NONE, 0)
+    while n < name.len() {
+        if p < pattern.len() && pattern[p] == '*' { star = p; from = n; p += 1; continue }
+        if p < pattern.len() && (pattern[p] == name[n] || pattern[p] == '?' && name[n] != '/') { p += 1; n += 1; continue }
+        if star == NONE || name[from] == '/' { return false }
+        from += 1
+        n = from
+        p = star + 1
+    }
+    while p < pattern.len() && pattern[p] == '*' { p += 1 }
+    p == pattern.len()
+}
+
+priv fn fits_reference(name: str, wanted: str) -> bool {
+    let shown = short(name)
+    let bare = if name_of(name) is .Some(n) { short(n.repository()) } else { shown.clone() }
+    fits(wanted, shown) || fits(wanted, bare) || fits(wanted, name)
+}
+
+/// What a client asks for, as {"key":{"value":true}} or {"key":["value"]}. None if it is something that nobody here knows, and then the client
+/// was told.
+priv fn filters_of(mut e: Engine, i: u64, r: Request, known: Vec<str>) -> Option<std.json.Value> needs { Kernel, std.Unsafe } {
+    let v = std.json.Value.parse(if r.ask("filters").is_empty() { "{}" } else { r.ask("filters") }) catch { std.json.Bad { .. } => { refuse(mut e, i, 400, "invalid filters"); return .None } }
+    if v is std.json.Value.Object { keys, .. } {
+        if keys.len() > 1000 { refuse(mut e, i, 400, "too many filters"); return .None }
+        for k in 0..keys.len() { if !one_of(keys.get(k), known) { refuse(mut e, i, 501, "the filter ${keys.get(k)}: $OWN"); return .None } }
+    }
+    let total: u64 = 0
+    for k in known { total += filter_words(v, k).len() }
+    // One archive can bring thousands of names and labels.
+    let things = e.boxes.len() + 1
+    for m in e.images { things += 1 + m.names.len() + m.digests.len() + m.labels.len() }
+    for b in e.boxes { if b.used { things += e.tasks[b.task].setup.labels.len() } }
+    if total > 1 && total * things > 20_000_000 { refuse(mut e, i, 400, "too many filters"); return .None }
+    .Some(v)
+}
+
+/// A moment: seconds since 1970, with a fraction or not, or as text. In nanoseconds. 0 if it is none.
+pub fn moment_of(s: str) -> i64 {
+    if s.is_empty() { return 0 }
+    let parts = s.split(".")
+    let whole = std.num.parse_i64(parts[0]) ?? -1
+    if whole >= 0 && whole < 9_000_000_000 && parts.len() <= 2 {
+        let digits = if parts.len() == 2 { parts[1].clone() } else { "" }
+        if digits.is_empty() || is_number(digits) {
+            while digits.len() < 9 { digits.push("0") }
+            return whole * 1_000_000_000 + (std.num.parse_i64(digits[0..9]) ?? 0)
+        }
+    }
+    (std.time.parse_rfc3339(s) catch { _ => std.time.Timestamp { ns: 0 } }).ns
+}
+
+priv fn repo_digests(m: Image) -> Vec<str> { [short(d) for d in m.digests] }
+
+priv fn list_images(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe } {
+    let .Some(f) = filters_of(mut e, i, r, ["reference", "dangling", "label", "before", "since", "until"]) else { return }
+    let (names, labels, until) = (filter_words(f, "reference"), filter_words(f, "label"), filter_words(f, "until"))
+    let loose = filter_words(f, "dangling")
+    let edge: [i64; 2] = [0, std.i64.MAX]
+    for (k, key) in [(0u64, "since"), (1, "before")] {
+        for x in filter_words(f, key) { let .Some(m) = find_image(e.images, x) else { refuse(mut e, i, 404, "No such image: $x"); return }; edge[k] = seconds_of(created_at(e.images[m])) }
+    }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for m in e.images {
+        let created = seconds_of(created_at(m))
+        if !names.is_empty() && !m.names.any({ n => names.any({ x => fits_reference(n, x) }) }) { continue }
+        if !loose.is_empty() && (loose[0] == "true" || loose[0] == "1") != m.names.is_empty() { continue }
+        if edge[0] != 0 && created <= edge[0] || created >= edge[1] || until.any({ x => created >= moment_of(x) / 1_000_000_000 }) { continue }
+        let own = image_labels(m)
+        if !labels.all({ x => has_label(own, x) }) { continue }
+        let id = m.id.clone()
+        // Only the names that were asked for, although it is the same image.
+        let shown = [short(n) for n in m.names if names.is_empty() || names.any({ x => fits_reference(n, x) })]
+        w.object() { mut w =>
+            w.field_str("Id", m.id)
+            w.field_str("ParentId", "")
+            w.field("RepoTags", shown)
+            // A checksum belongs to its repository. Without that among the names it would count as one more image.
+            w.field("RepoDigests", [short(d) for d in m.digests if names.is_empty() || names.any({ x => fits_reference(d, x) })])
+            w.field_i64("Created", created)
+            w.field_u64("Size", m.size)
+            w.field_i64("SharedSize", -1)
+            w.field_u64("Containers", e.boxes.count({ b => b.used && b.image_id == id }))
+            w.field_object("Labels") { mut w => for (k, v) in own { w.field_str(k, v) } }
+        }
+    }
+    w.end_array()
+    respond(mut e, i, 200, w.finish())
+}
+
+priv fn inspect_image(m: Image, config: str) -> str {
+    let v = std.json.Value.parse(config) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("Id", m.id)
+    w.field("RepoTags", [short(n) for n in m.names])
+    w.field("RepoDigests", repo_digests(m))
+    w.field_str("Parent", "")
+    let comment = ""
+    if v.get_view("history") is .Some(h) { if h.len() > 0 { if h.at_view(h.len() - 1) is .Some(x) { comment = txt(x, "comment") } } }
+    w.field_str("Comment", comment)
+    w.field_str("Created", created_at(m))
+    w.field_str("Author", txt(v, "author"))
+    w.field_str("Architecture", if txt(v, "architecture").is_empty() { "arm64" } else { txt(v, "architecture") })
+    if !txt(v, "variant").is_empty() { w.field_str("Variant", txt(v, "variant")) }
+    w.field_str("Os", if txt(v, "os").is_empty() { "linux" } else { txt(v, "os") })
+    w.field_u64("Size", m.size)
+    w.field_object("GraphDriver") { mut w => w.field_str("Name", "overlay2"); w.field_object("Data") { mut w => w.field_str("LowerDir", lower_of(m)) } }
+    if v.get_view("config") is .Some(c) { w.field("Config", c) } else { w.field_object("Config") { mut w => {} } }
+    if v.get_view("rootfs") is .Some(f) { w.field_object("RootFS") { mut w => w.field_str("Type", "layers"); w.field("Layers", texts(f, "diff_ids")) } }
+    w.end_object()
+    w.finish()
+}
+
+/// The newest step first. Only steps that have changed files have a layer.
+priv fn history_of(m: Image, config: str) -> str needs { std.sys.Fs } {
+    let v = std.json.Value.parse(config) ?? std.json.Value.Null
+    let steps: Vec<(str, str, str, u64)> = []
+    let used: u64 = 0
+    if v.get_view("history") is .Some(h) {
+        for k in 0..h.len() {
+            let .Some(x) = h.at_view(k) else { continue }
+            let size: u64 = 0
+            if !flag(x, "empty_layer") { if used < m.layers.len() { if note_by_name(m.layers[used]) is .Some(n) { size = n.size } }; used += 1 }
+            steps.push((txt(x, "created"), txt(x, "created_by"), txt(x, "comment"), size))
+        }
+    }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for k in 0..steps.len() {
+        let s: view (str, str, str, u64) = steps[steps.len() - 1 - k]
+        w.object() { mut w =>
+            w.field_str("Id", if k == 0 { m.id } else { "<missing>" })
+            w.field_i64("Created", seconds_of(s.0))
+            w.field_str("CreatedBy", s.1)
+            w.field("Tags", if k == 0 { [short(n) for n in m.names] } else { [] })
+            w.field_u64("Size", s.3)
+            w.field_str("Comment", s.2)
+        }
+    }
+    w.end_array()
+    w.finish()
+}
+
+priv fn note_image(mut e: Engine, action: str, id: str, name: str) needs { Kernel, std.Unsafe } { happened(mut e, "image", action, id, [("name", name.clone())]) }
+
+/// The name that a client gives to a new image: repo and tag. None if it is wrong, and then the client knows. No name at
+/// all is fine.
+priv fn wanted_name(mut e: Engine, i: u64, repo: str, label: str) -> Option<Option<Name>> needs { Kernel, std.Unsafe } {
+    if repo.is_empty() { return .Some(.None) }
+    let n = name_of(if label.is_empty() { repo } else { "$repo:$label" })
+    if n is .Some(x) && x.digest.is_empty() { return .Some(.Some(x.clone())) }
+    refuse(mut e, i, 400, "invalid reference format")
+    .None
+}
+
+priv fn tag_image(mut e: Engine, i: u64, m: u64, r: Request) needs { Kernel, std.Unsafe } {
+    let .Some(wanted) = wanted_name(mut e, i, r.ask("repo"), r.ask("tag")) else { return }
+    let .Some(n) = wanted else { refuse(mut e, i, 400, "invalid reference format"); return }
+    let (id, full) = (e.images[m].id.clone(), n.full())
+    for x in mut e.images { x.names.retain { y => y != full } }
+    e.images[m].names.push(full.clone())
+    save_list(mut e)
+    note_image(mut e, "tag", id, short(full))
+    once_saved(mut e, i, .List)
+    respond(mut e, i, 201, "")
+}
+
+/// Takes an image off the list. Its layers go once nobody needs them.
+priv fn drop_image(mut e: Engine, m: u64) -> Vec<str> needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let id = e.images[m].id.clone()
+    let done: Vec<str> = []
+    for n in e.images[m].names { done.push("{\"Untagged\":\"${short(n)}\"}") }
+    for d in repo_digests(e.images[m]) { done.push("{\"Untagged\":\"$d\"}") }
+    done.push("{\"Deleted\":\"$id\"}")
+    // Spares have it mounted.
+    if e.last.lower == lower_of(e.images[m]) { e.last = Guess {}; for s in std.mem.take(mut e.spares) { discard(mut e, s) } }
+    let names = e.images[m].names.clone()
+    let _ = e.images.remove(m) catch { std.NotFound => return [] }
+    for n in names { note_image(mut e, "untag", id, short(n)) }
+    note_image(mut e, "delete", id, id)
+    done
+}
+
+/// As with Docker: a name goes first, and the image with its last one. If a container needs it, that takes force, and if
+/// one runs, only the name goes.
+priv fn remove_image(mut e: Engine, i: u64, m: u64, name: str, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let id = e.images[m].id.clone()
+    let full = if name_of(name) is .Some(n) { n.full() } else { "" }
+    let force = r.wants("force")
+    let by_name = e.images[m].names.contains(full)
+    let user = e.boxes.find_index({ b => b.used && b.image_id == id })
+    let runs = e.boxes.find_index({ b => b.used && b.image_id == id && (b.state == State.Running || b.return_at > 0) })
+    let last = e.images[m].names.len() < 2
+    if user is .Some(c) && last && !force { refuse(mut e, i, 409, "conflict: unable to delete $name (must be forced) - container ${e.boxes[c].id[0..12]} is using its image"); return }
+    if !by_name && !last && !force { refuse(mut e, i, 409, "conflict: unable to delete $name (must be forced) - image is referenced in multiple repositories"); return }
+    if !by_name && runs is .Some(c) { refuse(mut e, i, 409, "conflict: unable to delete $name (cannot be forced) - container ${e.boxes[c].id[0..12]} is using its image"); return }
+    let done: Vec<str> = []
+    if by_name && (!last || runs is .Some(_)) {
+        e.images[m].names.retain { n => n != full }
+        done.push("{\"Untagged\":\"${short(full)}\"}")
+        note_image(mut e, "untag", id, short(full))
+    } else { done = drop_image(mut e, m) }
+    save_list(mut e)
+    clear_layers(mut e)
+    once_saved(mut e, i, .List)
+    respond(mut e, i, 200, "[${std.text.join(done, ",")}]")
+}
+
+/// So much is in layers that no image needs.
+priv fn unneeded_size(e: Engine, before: Vec<Image>) -> u64 needs { std.sys.Fs } {
+    let needed = Set.new<str>()
+    for m in e.images { for l in m.layers { needed.insert(l.clone()) } }
+    let size: u64 = 0
+    for m in before { for l in m.layers { if needed.insert(l.clone()) { if note_by_name(l) is .Some(n) { size = size.saturating_add(n.size) } } } }
+    size
+}
+
+priv fn prune_images(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let .Some(f) = filters_of(mut e, i, r, ["dangling", "until", "label", "label!"]) else { return }
+    let every = filter_words(f, "dangling").any({ x => x == "false" || x == "0" })
+    let (until, labels, without) = (filter_words(f, "until"), filter_words(f, "label"), filter_words(f, "label!"))
+    let before = e.images.clone()
+    let done: Vec<str> = []
+    let k: u64 = 0
+    while k < e.images.len() {
+        let id = e.images[k].id.clone()
+        let own = image_labels(e.images[k])
+        let created = seconds_of(created_at(e.images[k]))
+        let goes = (every || e.images[k].names.is_empty()) && !e.boxes.any({ b => b.used && b.image_id == id })
+            && until.all({ x => created < moment_of(x) / 1_000_000_000 }) && labels.all({ x => has_label(own, x) }) && !without.any({ x => has_label(own, x) })
+        if goes { done.append_move(drop_image(mut e, k)) } else { k += 1 }
+    }
+    let size = if done.is_empty() { 0 } else { unneeded_size(e, before) }
+    if !done.is_empty() { save_list(mut e); clear_layers(mut e) }
+    happened(mut e, "image", "prune", "", [("reclaimed", "$size")])
+    once_saved(mut e, i, .List)
+    respond(mut e, i, 200, "{\"ImagesDeleted\":[${std.text.join(done, ",")}],\"SpaceReclaimed\":$size}")
+}
+
+/// Deletes what no image needs, and no container. Not while an errand uses layers, because that may count on one that it
+/// has seen, and not before the list on the disk does without them. The scribe does it, see send_papers().
+priv fn clear_layers(mut e: Engine) { e.papers.clear = true }
+
+priv fn may_clear(e: Engine) -> bool { e.papers.clear && !e.leaving && e.save_at == 0 && !e.keeps_layers && !e.errands.any({ p => p.fd >= 0 && p.layers }) }
+
+/// The names of all layers and configurations that somebody needs, each with a line end.
+priv fn needed_files(e: Engine) -> str {
+    let seen = Set.new<str>()
+    let out = std.bytes.Bytes.new()
+    for m in e.images { for l in m.layers { need(mut out, mut seen, l) }; need(mut out, mut seen, m.id[7..m.id.len()]); need(mut out, mut seen, "$OLDER${m.id[7..m.id.len()]}") }
+    for b in e.boxes {
+        if !b.used { continue }
+        for l in b.lower.split(":") { if l.starts_with("$LAYERS/") { need(mut out, mut seen, l[LAYERS.len() + 1..l.len()]) } }
+        if is_checksum(b.image_id) { need(mut out, mut seen, b.image_id[7..71]); need(mut out, mut seen, "$OLDER${b.image_id[7..71]}") }
+    }
+    out.into_str_lossy()
+}
+
+priv fn need(mut out: std.bytes.Bytes, mut seen: Set<str>, name: str) { if seen.insert("$name") { out.push_str(name); out.push_byte('\n') } }
+
+/// Has the undertaker delete a folder of the store. That can take long, and what it does not get done, the next engine
+/// finds.
+priv fn throw_away(mut e: Engine, name: str) needs { Kernel, std.Unsafe } { e.to_dig.push_back(("-$name", -1)); send_digger(mut e) }
+
+// ---- Errands
+
+/// An image is complete. Puts it on the list and says to whoever has asked what it is. What comes back is a line for a
+/// client that hears line by line.
+priv fn welcome_image(mut e: Engine, p: u64, move image: Image) -> str needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let purpose = e.errands[p].purpose
+    let conn = place(e, e.errands[p].conn)
+    let id = image.id.clone()
+    let names = image.names.clone()
+    let shown = if !names.is_empty() { short(names[0]) } else if !image.digests.is_empty() && purpose == .Pull { short(image.digests[0]) } else { id.clone() }
+    let digests = image.digests.clone()
+    let same = false
+    if e.images.find_index({ m => m.id == id }) is .Some(m) { let known = Set.new<str>(); for n in e.images[m].names { known.insert(n.clone()) }; same = names.all({ n => known.contains(n) }) }
+    add_image(mut e.images, move image)
+    // An image that is not in the list on the disk would be gone with the next start.
+    save_list(mut e)
+    if conn is .Some(i) { once_saved(mut e, i, if purpose == .Commit { .List } else { .ListInPieces }) }
+    match purpose {
+        .Pull => {
+            note_image(mut e, "pull", shown, shown)
+            if conn is .Some(i) { for d in digests { add_piece(mut e, i, "${std.json.encode(Progress { status: "Digest: ${d.split("@")[1]}" })}\r\n") } }
+            std.json.encode(Progress { status: if same { "Status: Image is up to date for $shown" } else { "Status: Downloaded newer image for $shown" } })
+        },
+        .Import => { note_image(mut e, "import", id, id); std.json.encode(Progress { status: id }) },
+        .Load => {
+            note_image(mut e, "load", id, shown)
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("stream", if names.is_empty() { "Loaded image ID: $id\n" } else { std.text.join([("Loaded image: ${short(n)}\n") for n in names], "") })
+            w.end_object()
+            w.finish()
+        },
+        .Commit => {
+            let c = e.errands[p].box
+            if c != NONE && e.boxes[c].turn == e.errands[p].box_turn { note_box(mut e, c, "commit", [("comment", ""), ("imageID", id.clone()), ("imageRef", if names.is_empty() { "" } else { shown })]) }
+            if conn is .Some(i) { respond(mut e, i, 201, "{\"Id\":\"$id\"}") }
+            ""
+        },
+        .Other => "",
+    }
+}
+
+priv fn start_pull(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let (label, wanted) = (r.ask("tag"), r.ask("fromImage"))
+    let .Some(name) = name_of(if label.is_empty() { wanted } else if label.starts_with("sha256:") { "$wanted@$label" } else { "$wanted:$label" }) else { refuse(mut e, i, 400, "invalid reference format"); return }
+    // linux/arm64, or as JSON. Nothing here runs programs for other CPUs.
+    let platform = std.text.lower(r.ask("platform"))
+    if !platform.is_empty() && !platform.contains("arm64") && !platform.contains("aarch64") && platform != "linux" { refuse(mut e, i, 400, "this workspace runs images for linux/arm64, not for ${r.ask("platform")}"); return }
+    let login = login_of(r.auth)
+    let _ = send_out(mut e, i, r, Errand { purpose: .Pull, streams: true, layers: true }, -1) { mut t, mut a =>
+        std.sys.Fs.make_dir_all(t.work) ?? ()
+        try { let image = pull(name, login, t.work, mut a) { p => write_line(t.out, std.json.encode(p)) }?; write_line(t.out, "=${std.json.encode(image)}") } catch { Refused { why, code } => own_up(mut t, why, code) }
+    }
+}
+
+/// The tar archive of the client, or behind an address, becomes an image with one layer.
+priv fn start_import(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let .Some(name) = wanted_name(mut e, i, r.ask("repo"), r.ask("tag")) else { return }
+    let shape = Shape {}
+    let changes: Vec<str> = [v.clone() for (k, v) in r.query if k == "changes"]
+    if apply_changes(mut shape, changes) is .Some(why) { refuse(mut e, i, 400, why); return }
+    let from = r.ask("fromSrc")
+    let message = if r.ask("message").is_empty() { "Imported from $from" } else { r.ask("message") }
+    let created = stamp()
+    let _ = send_out(mut e, i, r, Errand { purpose: .Import, streams: true, layers: true, lent: from == "-" }, -1) { mut t, mut a =>
+        std.sys.Fs.make_dir_all(t.work) ?? ()
+        try {
+            // Whoever unpacks it also reads the rest if that fails.
+            let origin = if from == "-" { let body = t.body.clone(); t.body.over = true; Origin.Client { body } } else { address_of(from, t.work)? }
+            let notes = absorb_all(mut a, [Want { origin, label: "import" }], t.work, { _ => false }) { _ => {} }?
+            settle(mut a, t.work, notes)?
+            let config = new_config(shape, created, "", Origins {}, notes[0].sum, new_step(created, "", message, "", false))
+            hand_over(mut a, t, config, notes, name)?
+        } catch { Refused { why, code } => own_up(mut t, why, code) }
+    }
+}
+
+priv fn address_of(from: str, work: str) -> Origin needs { std.sys.Fs } fails { Refused } {
+    let url = if from.starts_with("http://") || from.starts_with("https://") { from.clone() } else { "http://$from" }
+    let request = "$work/request"
+    let line = line_for_curl("url", url)?
+    std.sys.write_text(request, line) catch { std.sys.IoError { .. } => fail Refused { why: "cannot write to $STORE" } }
+    Origin.Address { request }
+}
+
+/// Keeps the configuration of a new image, and tells the engine that all of it is there.
+priv fn hand_over(mut a: Area, t: Trip, config: str, notes: Vec<LayerNote>, name: Option<Name>) needs { Kernel, std.Unsafe, std.sys.Fs } fails { Refused } {
+    keep_config(mut a, std.bytes.of_str(config), t.work)?
+    let image = image_of(std.bytes.of_str(config), notes)
+    if name is .Some(n) { image.names.push(n.full()) }
+    write_line(t.out, "=${std.json.encode(image)}")
+}
+
+/// What a container has changed becomes a new layer on top of its image.
+pub fn start_commit(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let .Some(c) = find_container(e, r.ask("container")) else { refuse(mut e, i, 404, "No such container: ${r.ask("container")}"); return }
+    let .Some(name) = wanted_name(mut e, i, r.ask("repo"), r.ask("tag")) else { return }
+    let image_id = e.boxes[c].image_id.clone()
+    let .Some(m) = e.images.find_index({ x => x.id == image_id }) else { refuse(mut e, i, 404, "No such image: $image_id"); return }
+    let whole = config_of(e.images[m])
+    let base = std.json.Value.parse(whole) ?? std.json.Value.Null
+    let old = if base.get_view("config") is .Some(x) { shape_of(x) } else { Shape {} }
+    let shape = over(shape_of(std.json.Value.parse(e.boxes[c].request) ?? std.json.Value.Null), old)
+    let own = body_of(r)
+    if own.is_object() { shape = over(shape_of(own), shape) }
+    let changes: Vec<str> = [v.clone() for (k, v) in r.query if k == "changes"]
+    if apply_changes(mut shape, changes) is .Some(why) { refuse(mut e, i, 400, why); return }
+    if e.boxes[c].burying || is_made(e.tasks[e.boxes[c].task]) && e.boxes[c].state != State.Running { come_later(mut e, i, r); return }
+    let before = origins_of(whole)
+    let (comment, author, created, by) = (r.ask("comment"), r.ask("author"), stamp(), std.text.join(e.tasks[e.boxes[c].task].setup.plan.args, " "))
+    let box = e.boxes[c].id.clone()
+    let upper = "${folder_of(box)}/upper"
+    let running = e.boxes[c].state == State.Running
+    // So that no file is half written in there. Docker does this unless told not to.
+    let freezes = running && !e.boxes[c].paused && !(r.ask("pause") == "0" || r.ask("pause") == "false")
+    if freezes { let _ = freeze(mut e.area, e.boxes[c].id, true) }
+    let turn = e.boxes[c].turn
+    let sent = send_out(mut e, i, r, Errand { purpose: .Commit, layers: true, box: c, box_turn: turn, freezes }, -1) { mut t, mut a =>
+        std.sys.Fs.make_dir_all(t.work) ?? ()
+        try {
+            let line = new_pipe(mut a)
+            let _ = ask(FCNTL, arg(line.to), 1031, 1_048_576)
+            let packer = ask(220, 17)
+            if packer == 0 {
+                let _ = Kernel.close(line.from)
+                let begin = std.perf.now_ns()
+                while freezes && !is_frozen(mut a, box) && std.perf.now_ns() < begin + SLOW_TO_FREEZE { nap(mut a, 200_000) }
+                let s = Sink { fd: line.to }
+                let fine = try { shut_in(mut a, upper, true)?; pack_changes(mut a, mut s)?; !s.broken } catch { Refused { why, .. } => { log_quietly(why); false } }
+                Kernel.exit(if fine { 0 } else { 1 })
+            }
+            let _ = Kernel.close(line.to)
+            let notes = absorb_all(mut a, [Want { origin: Origin.Open { fd: line.from }, label: "commit" }], t.work, { _ => false }) { _ => {} }?
+            let status = words(mut a, [0])
+            let _ = ask(WAIT, packer.to_u64(), status, 0, 0)
+            if packer < 0 || word(status) & 0xFFFF_FFFF != 0 { fail Refused { why: "cannot read what the container has changed" } }
+            // Two empty blocks: nothing has changed.
+            let empty = notes[0].tar == 2 * BLOCK
+            let all: Vec<LayerNote> = []
+            for s in before.sums { let .Some(n) = note_of(s) else { fail Refused { why: "a layer of the image is missing" } }; all.push(n) }
+            if !empty { settle(mut a, t.work, notes)?; all.push(notes[0].clone()) }
+            if all.len() > MOST_LAYERS { fail Refused { why: "max depth exceeded" } }
+            hand_over(mut a, t, new_config(shape, created, author, before, if empty { "" } else { notes[0].sum }, new_step(created, by, comment, author, empty)), all, name)?
+        } catch { Refused { why, code } => own_up(mut t, why, code) }
+    }
+    if !sent && freezes { let _ = freeze(mut e.area, e.boxes[c].id, false) }
+}
+
+/// Packs the root of this process, which is what a container has changed.
+priv fn pack_changes(mut a: Area, mut s: Sink) needs { Kernel, std.Unsafe } fails { Refused } {
+    let root = open_file(mut a, "/", FOLDER_ONLY)
+    let p = Packer { a, layer: true }
+    pack(mut p, mut s, root, b".", b"")?
+    let end = std.bytes.Bytes.new()
+    push_end(mut end)
+    put(mut s, end.view_of())
+    pour(mut s)
+}
+
+// ---- Archives of whole images
+
+priv fn start_load(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let _ = send_out(mut e, i, r, Errand { purpose: .Load, streams: true, layers: true, lent: true }, -1) { mut t, mut a =>
+        std.sys.Fs.make_dir_all(t.work) ?? ()
+        try {
+            let body = t.body.clone()
+            t.body.over = true
+            let files = "${t.work}/archive"
+            let _ = make_dir(mut a, files, 0o700)
+            open_archive(mut a, body, files)?
+            let all = read_archive(mut a, files, t.work) { p => write_line(t.out, std.json.encode(p)) }?
+            for image in all { write_line(t.out, "=${std.json.encode(image)}") }
+            write_line(t.out, ".")
+        } catch { Refused { why, code } => own_up(mut t, why, code) }
+    }
+}
+
+/// Unpacks an archive with images into a folder, in a process that is locked into it.
+priv fn open_archive(mut a: Area, body: Body, files: str) needs { Kernel, std.Unsafe } fails { Refused } {
+    let line = new_pipe(mut a)
+    let child = ask(220, 17)
+    if child == 0 {
+        let _ = Kernel.close(line.from)
+        let f = flow_from(body.clone())
+        let last = try {
+            shut_in(mut a, files, false)?
+            let u = Unpacker { a, root: open_file(mut a, "/", PATH_ONLY | FOLDER_ONLY), plain: true, owner: .Some((0, 0)) }
+            unpack_all(mut f, mut u)?
+            "="
+        } catch { Refused { why, code } => { drain(mut f.from); "!$code $why" } }
+        write_line(line.to, last)
+        Kernel.exit(0)
+    }
+    let _ = Kernel.close(line.to)
+    let said = read_whole(line.from).trim()
+    if said.starts_with("!") { let at = said.find(" ") ?? 0; fail Refused { why: "${said[at + 1..said.len()]}", code: std.num.parse_u64(said[1..at]) ?? 500 } }
+    if said != "=" { fail Refused { why: "the archive was not unpacked, probably because the workspace has no memory left" } }
+}
+
+/// A file of such an archive, however its names and links go: nothing outside of it can be reached. -1 if it is no file.
+priv fn part_of(mut a: Area, root: i32, name: str) -> i32 needs { Kernel, std.Unsafe } {
+    let .Some(clean) = clean_name(std.bytes.of_str(name)) else { return -1 }
+    let fd = open_within(mut a, root, clean, NONBLOCK).to_i32()
+    if fd < 0 { return -1 }
+    if look_at(mut a, fd, b"") is .Some(l) && is_file(l) { return fd }
+    let _ = Kernel.close(fd)
+    -1
+}
+
+priv fn text_of(mut a: Area, root: i32, name: str) -> str needs { Kernel, std.Unsafe } { let fd = part_of(mut a, root, name); if fd < 0 { "" } else { read_whole(fd) } }
+
+/// The images of an archive, as `docker save` writes it, or in the format of the OCI, which has no list of its own kind.
+const MOST_IMAGES: u64 = 1000
+const MOST_NAMES: u64 = 10_000
+const MOST_CONFIG: u64 = 16_777_216
+
+/// Everything that the engine has to keep of them is bounded: a small archive can say very much.
+priv fn is_within_reason(count: u64, names: u64) fails { Refused } {
+    if count > MOST_IMAGES { fail Refused { why: "the archive has more than $MOST_IMAGES images", code: 400 } }
+    if names > MOST_NAMES { fail Refused { why: "the images in the archive have more than $MOST_NAMES names", code: 400 } }
+}
+
+priv fn read_archive(mut a: Area, files: str, work: str, tell: Progress -> ()) -> Vec<Image> needs { Kernel, std.Unsafe, std.sys.Fs } fails { Refused } {
+    let root = open_file(mut a, files, PATH_ONLY | FOLDER_ONLY)
+    let out: Vec<Image> = []
+    let list = text_of(mut a, root, "manifest.json")
+    if !list.is_empty() {
+        let v = std.json.Value.parse(list) catch { std.json.Bad { .. } => fail Refused { why: "the archive has a list of images that cannot be read", code: 400 } }
+        if !v.is_array() || v.len() == 0 { fail Refused { why: "the archive has no images", code: 400 } }
+        let names: u64 = 0
+        for i in 0..v.len() { if v.at_view(i) is .Some(m) { if m.get_view("RepoTags") is .Some(t) { names += t.len() } } }
+        is_within_reason(v.len(), names)?
+        let left = MOST_CONFIG
+        for i in 0..v.len() {
+            let .Some(m) = v.at_view(i) else { continue }
+            out.push(image_in(mut a, root, "$work/$i", txt(m, "Config"), texts(m, "Layers"), texts(m, "RepoTags"), mut left, tell)?)
+        }
+        return out
+    }
+    let index = std.json.Value.parse(text_of(mut a, root, "index.json")) catch { std.json.Bad { .. } => fail Refused { why: "this is no archive of images: it has neither manifest.json nor index.json", code: 400 } }
+    let .Some(all) = index.get_view("manifests") else { fail Refused { why: "the archive has no images", code: 400 } }
+    is_within_reason(all.len(), all.len())?
+    let left = MOST_CONFIG
+    for i in 0..all.len() {
+        let .Some(d) = all.at_view(i) else { continue }
+        let names: Vec<str> = []
+        if d.get_view("annotations") is .Some(n) { for key in ["io.containerd.image.name", "org.opencontainers.image.ref.name"] { let x = txt(n, key); if names.is_empty() && (x.contains(":") || x.contains("/")) { names.push(x) } } }
+        let digest = txt(d, "digest")
+        let m = blob_in(mut a, root, digest)?
+        if m.get_view("manifests") is .Some(_) { digest = for_arm(m); m = blob_in(mut a, root, digest)? }
+        let config = if m.get_view("config") is .Some(c) { txt(c, "digest") } else { "" }
+        let layers: Vec<str> = []
+        if m.get_view("layers") is .Some(l) { for k in 0..l.len() { if l.at_view(k) is .Some(x) { layers.push(blob_name(txt(x, "digest"))?) } } }
+        out.push(image_in(mut a, root, "$work/$i", blob_name(config)?, layers, names, mut left, tell)?)
+    }
+    if out.is_empty() { fail Refused { why: "the archive has no images", code: 400 } }
+    out
+}
+
+priv fn blob_name(digest: str) -> str fails { Refused } { if !is_checksum(digest) { fail Refused { why: "the archive has no image for linux/arm64", code: 400 } }; "blobs/sha256/${digest[7..71]}" }
+
+priv fn blob_in(mut a: Area, root: i32, digest: str) -> std.json.Value needs { Kernel, std.Unsafe } fails { Refused } {
+    let text = text_of(mut a, root, blob_name(digest)?)
+    if "sha256:${hex_of(std.crypto.sha256(text))}" != digest { fail Refused { why: "a part of the archive has another checksum than its name says", code: 400 } }
+    std.json.Value.parse(text) catch { std.json.Bad { .. } => fail Refused { why: "the archive cannot be read", code: 400 } }
+}
+
+/// One image of an archive. What it is follows from what is in there, never from what it is called.
+priv fn image_in(mut a: Area, root: i32, work: str, config: str, layers: Vec<str>, tags: Vec<str>, mut left: u64, tell: Progress -> ()) -> Image needs { Kernel, std.Unsafe, std.sys.Fs } fails { Refused } {
+    let text = text_of(mut a, root, config)
+    if text.len() > left { fail Refused { why: "the configurations of the images in the archive are too long", code: 400 } }
+    left -= text.len()
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => fail Refused { why: "the configuration of an image in the archive cannot be read", code: 400 } }
+    if !v.is_object() || text.len() > LARGEST { fail Refused { why: "the configuration of an image in the archive cannot be read", code: 400 } }
+    let kind = txt(v, "architecture")
+    if !one_of(kind, ["", "arm64", "aarch64"]) { fail Refused { why: "the image is for $kind, and this workspace runs images for linux/arm64", code: 400 } }
+    let names: Vec<str> = []
+    for t in tags { let .Some(n) = name_of(t) else { fail Refused { why: "invalid reference format: $t", code: 400 } }; if n.digest.is_empty() { names.push(n.full()) } }
+    let sums = sums_of(text)
+    let wants: Vec<Want> = []
+    for i in 0..layers.len() {
+        let have = i < sums.len() && note_of(sums[i]) is .Some(_)
+        let fd = if have { -1 } else { part_of(mut a, root, layers[i]) }
+        if fd < 0 && !have { fail Refused { why: "the archive lacks layer ${layers[i]}", code: 400 } }
+        wants.push(Want { origin: Origin.Open { fd }, label: if i < sums.len() && is_checksum(sums[i]) { "${sums[i][7..19]}" } else { "" } })
+    }
+    let _ = make_dir(mut a, work, 0o700)
+    let notes = gather(mut a, sums, wants, work, { _ => false }, tell)?
+    for w in wants { if w.origin is Origin.Open { fd } && fd >= 0 { let _ = Kernel.close(fd) } }
+    keep_config(mut a, std.bytes.of_str(text), work)?
+    let image = image_of(std.bytes.of_str(text), notes)
+    image.names = names
+    image
+}
+
+/// The images that `docker save` names, each with the names that go along with it.
+priv fn chosen(e: Engine, wanted: Vec<str>) -> Result<Vec<(u64, Vec<str>)>, str> {
+    let out: Vec<(u64, Vec<str>)> = []
+    for w in wanted {
+        let .Some(m) = find_image(e.images, w) else { return .Err(w.clone()) }
+        let names: Vec<str> = []
+        if name_of(w) is .Some(n) { if e.images[m].names.contains(n.full()) { names.push(n.full()) } }
+        if out.find_index({ x => x.0 == m }) is .Some(k) { for n in names { if !out[k].1.contains(n) { out[k].1.push(n.clone()) } } } else { out.push((m, names)) }
+    }
+    .Ok(out)
+}
+
+priv fn save(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let wanted: Vec<str> = []
+    for (k, v) in r.query { if k == "names" { for n in v.split(",") { if !n.is_empty() { wanted.push(n.clone()) } } } }
+    if wanted.is_empty() || wanted.len() > 1000 { refuse(mut e, i, 400, "name at least one image"); return }
+    let all = match chosen(e, wanted) { .Ok(x) => x.clone(), .Err(name) => { refuse(mut e, i, 404, "No such image: $name"); return } }
+    let images = e.images.clone()
+    let sent = send_out(mut e, i, r, Errand { layers: true, lent: true }, -1) { mut t, mut a => try { write_archive(mut a, t, images, all)? } catch { Refused { why, code } => own_up(mut t, why, code) } }
+    if !sent { return }
+    for (m, names) in all { let (id, n) = (e.images[m].id.clone(), if names.is_empty() { e.images[m].id.clone() } else { short(names[0]) }); note_image(mut e, "save", id, n) }
+}
+
+priv fn put_file_in(mut s: Sink, name: str, data: [u8]) needs { Kernel, std.Unsafe } {
+    push_entry(mut s, Entry { name: std.bytes.of_str(name), size: data.len() })
+    put(mut s, data)
+    put_zeros(mut s, padding(data.len()))
+}
+
+/// Writes images as `docker save` does: each part once, named by its checksum, with a list for Docker and one for all
+/// others that read the format of the OCI.
+priv fn write_archive(mut a: Area, t: Trip, images: Vec<Image>, all: Vec<(u64, Vec<str>)>) needs { Kernel, std.Unsafe, std.sys.Fs } fails { Refused } {
+    // All that can be missing is looked up before the answer begins.
+    let configs: Vec<Vec<u8>> = []
+    let sizes: Map<str, u64> = Map.new()
+    for (m, _) in all {
+        configs.push(std.sys.Fs.read("$CONFIGS/${images[m].id[7..71]}") catch { std.sys.IoError { .. } => fail Refused { why: "image ${images[m].id[7..19]} was fetched by an older version of Boxcrane. Pull it once more" } })
+        for x in sums_of(std.text.from_utf8_lossy(configs[configs.len() - 1])) {
+            let .Some(n) = note_of(x) else { fail Refused { why: "layer ${x[7..19]} is missing" } }
+            if n.lossy || !(std.sys.Fs.exists("$FRAMES/${layer_name(x)}") ?? false) { fail Refused { why: "layer ${x[7..19]} cannot be put together again: its archive has files twice, or an older version of Boxcrane has fetched it" } }
+            sizes.insert(x.clone(), n.tar)
+        }
+    }
+    let s = open_answer(t, "application/x-tar")
+    for dir in ["blobs", "blobs/sha256"] { push_entry(mut s, Entry { kind: .Folder, name: std.bytes.of_str(dir), mode: 0o755 }) }
+    let done = Set.new<str>()
+    let list = std.json.Writer.new()
+    let index = std.json.Writer.new()
+    list.begin_array()
+    index.begin_object()
+    index.field_i64("schemaVersion", 2)
+    index.field_str("mediaType", "application/vnd.oci.image.index.v1+json")
+    index.key("manifests")
+    index.begin_array()
+    for k in 0..all.len() {
+        let (m, names) = all[k].clone()
+        let id = images[m].id.clone()
+        let sums = sums_of(std.text.from_utf8_lossy(configs[k]))
+        for x in sums {
+            if !done.insert(x.clone()) { continue }
+            let size = sizes.lookup(x) ?? 0
+            push_entry(mut s, Entry { name: std.bytes.of_str("blobs/sha256/${x[7..71]}"), size })
+            // If this fails the answer breaks off, and the client notices.
+            rebuild(mut a, x, mut s)?
+            put_zeros(mut s, padding(size))
+            if s.broken { return }
+        }
+        if done.insert(id.clone()) { put_file_in(mut s, "blobs/sha256/${id[7..71]}", configs[k]) }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_i64("schemaVersion", 2)
+        w.field_str("mediaType", "application/vnd.oci.image.manifest.v1+json")
+        w.field_object("config") { mut w => w.field_str("mediaType", "application/vnd.oci.image.config.v1+json"); w.field_str("digest", id); w.field_u64("size", configs[k].len()) }
+        w.field_array("layers") { mut w => for x in sums { w.object() { mut w => w.field_str("mediaType", "application/vnd.oci.image.layer.v1.tar"); w.field_str("digest", x); w.field_u64("size", sizes.lookup(x) ?? 0) } } }
+        w.end_object()
+        let text = w.finish()
+        let digest = "sha256:${hex_of(std.crypto.sha256(text))}"
+        if done.insert(digest.clone()) { put_file_in(mut s, "blobs/sha256/${digest[7..71]}", std.bytes.of_str(text)) }
+        list.object() { mut w =>
+            w.field_str("Config", "blobs/sha256/${id[7..71]}")
+            if names.is_empty() { w.field_null("RepoTags") } else { w.field("RepoTags", [short(n) for n in names]) }
+            w.field("Layers", [("blobs/sha256/${x[7..71]}") for x in sums])
+        }
+        for n in if names.is_empty() { one("") } else { names } {
+            index.object() { mut w =>
+                w.field_str("mediaType", "application/vnd.oci.image.manifest.v1+json")
+                w.field_str("digest", digest)
+                w.field_u64("size", text.len())
+                if !n.is_empty() { w.field_object("annotations") { mut w => w.field_str("io.containerd.image.name", n); w.field_str("org.opencontainers.image.ref.name", n.split(":")[n.split(":").len() - 1]) } }
+                w.field_object("platform") { mut w => w.field_str("architecture", "arm64"); w.field_str("os", "linux") }
+            }
+        }
+    }
+    list.end_array()
+    index.end_array()
+    index.end_object()
+    put_file_in(mut s, "index.json", std.bytes.of_str(index.finish()))
+    put_file_in(mut s, "manifest.json", std.bytes.of_str(list.finish()))
+    put_file_in(mut s, "oci-layout", b"{\"imageLayoutVersion\":\"1.0.0\"}")
+    let end = std.bytes.Bytes.new()
+    push_end(mut end)
+    put(mut s, end.view_of())
+    finish(mut s)
+}
+
+priv fn start_push(mut e: Engine, i: u64, r: Request, wanted: str) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let label = r.ask("tag")
+    let .Some(name) = name_of(if label.is_empty() { wanted } else { "$wanted:$label" }) else { refuse(mut e, i, 400, "invalid reference format"); return }
+    let full = name.full()
+    let .Some(m) = e.images.find_index({ x => x.names.contains(full) }) else { refuse(mut e, i, 404, "An image does not exist locally with the tag: ${short(name.repository())}"); return }
+    let (image, login) = (e.images[m].clone(), login_of(r.auth))
+    let sent = send_out(mut e, i, r, Errand { streams: true, layers: true }, -1) { mut t, mut a =>
+        std.sys.Fs.make_dir_all(t.work) ?? ()
+        try {
+            write_line(t.out, std.json.encode(Progress { status: "The push refers to repository [${name.repository()}]" }))
+            let (digest, size) = push(image, name, login, t.work, mut a) { p => write_line(t.out, std.json.encode(p)) }?
+            write_line(t.out, "@${image.id} ${name.repository()}@$digest")
+            write_line(t.out, std.json.encode(Progress { status: "${name.tag}: digest: $digest size: $size" }))
+            write_line(t.out, "{\"progressDetail\":{},\"aux\":{\"Tag\":\"${name.tag}\",\"Digest\":\"$digest\",\"Size\":$size}}")
+            write_line(t.out, ".")
+        } catch { Refused { why, code } => own_up(mut t, why, code) }
+    }
+    if sent { note_image(mut e, "push", image.id, short(full)) }
+}
+
+/// `docker login`: whether a registry takes these words. They are kept nowhere here.
+priv fn start_login(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let login = std.json.decode<Login>(std.text.from_utf8_lossy(r.body)) catch { std.json.Bad { .. } => { refuse(mut e, i, 400, "invalid JSON"); return } }
+    let _ = send_out(mut e, i, r, Errand {}, -1) { mut t, mut a =>
+        std.sys.Fs.make_dir_all(t.work) ?? ()
+        try { try_login(login, t.work)?; write_line(t.out, "$$200 {\"Status\":\"Login Succeeded\",\"IdentityToken\":\"\"}") } catch { Refused { why, code } => own_up(mut t, why, code) }
+    }
+}

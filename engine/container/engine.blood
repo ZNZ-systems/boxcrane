@@ -38,6 +38,8 @@ const PULLED: u64 = 12
 const PORTER: u64 = 13
 const KEEPER: u64 = 14
 const COURIER: u64 = 15
+const WRITTEN: u64 = 16
+const LOGGED: u64 = 17
 
 priv fn tag(kind: u64, turn: u64, at: u64) -> u64 { kind << 56 | (turn & 0xFF_FFFF) << 32 | at }
 
@@ -71,13 +73,22 @@ pub struct Conn {
     /// The container among whose waiters it is, with its turn.
     waits: u64 = NONE
     waits_turn: u64 = 0
-    /// It reads a log: the file, where it is in there, which streams it wants, and the task to follow at the end.
+    /// It reads a log: the open file, and what it wants of it, see logs.blood.
     log: i32 = -1
-    log_at: u64 = 0
-    log_wants: [bool; 2] = [true, true]
-    log_tty: bool = false
-    follows: u64 = NONE
-    follows_turn: u64 = 0
+    look: LogView = LogView {}
+    /// What has to be in the log before it can, see logs().
+    goal: u64 = 0
+    /// An errand reads from it and writes to it, so the engine does not, see errands.blood.
+    lent: bool = false
+    /// It hears of events, or gets numbers each second.
+    listens: bool = false
+    /// Its answer is out before all of its request had come. The rest is read and thrown away, for a while.
+    waste: bool = false
+    limited: bool = false
+    /// What is in `to` from `mark` on leaves once this batch is on the disk, see scribe.blood.
+    after: u64 = 0
+    mark: u64 = 0
+    about: About = .Nothing
 }
 
 @derive(Copy, Eq)
@@ -154,7 +165,6 @@ pub struct Container {
     host: u32 = 0
     /// Holds its mounts, so that they do not end with its first process, see spare.blood.
     mounts: i32 = -1
-    log: i32 = -1
     waiters: Vec<Waiter> = []
     /// Somebody wants it to stop as soon as it runs: after how many seconds for good, and the signal.
     stop_soon: Option<(i64, u64)> = .None
@@ -165,13 +175,29 @@ pub struct Container {
     gone: bool = false
     again: bool = false
     start_time: u64 = 0
+    /// Its processes stand still.
+    paused: bool = false
+    /// Somebody has asked for its end, so it does not start again by itself, see restart.blood. How often it has, how long
+    /// it waited for that last, and when it will, or 0.
+    by_hand: bool = false
+    restarts: u64 = 0
+    waited: u64 = 0
+    return_at: u64 = 0
+    /// Somebody has asked for its end or a restart in the way that Docker calls so, for docker events.
+    stopping: bool = false
+    restarting: bool = false
+    /// It ran when the last engine or the VM ended, and nobody has seen how it has ended.
+    was_lost: bool = false
+    /// The number of the last piece that it has printed, and how much of that waits in here, see logger.blood.
+    printed: u64 = 0
+    behind: u64 = 0
     /// It ran when somebody last noted down anything about it.
     lost: bool = false
-    /// It has a file on the disk that says what it is.
+    /// It is no throwaway one, so its state belongs on the disk. That is there once `filed`, and out of date if `dirty`.
+    kept: bool = false
     filed: bool = false
+    dirty: bool = false
 }
-
-pub struct Pull { fd: i32 = -1, turn: u64 = 0, conn: u64 = NONE, process: i32 = -1, said: bool = false, rest: std.bytes.Bytes = std.bytes.Bytes.new() }
 
 pub struct Engine {
     area: Area
@@ -181,7 +207,27 @@ pub struct Engine {
     free: Vec<u64> = []
     tasks: Vec<Task> = []
     boxes: Vec<Container> = []
-    pulls: Vec<Pull> = []
+    scribe: i32 = -1
+    logger: i32 = -1
+    prints: Prints = Prints {}
+    papers: Papers = Papers {}
+    errands: Vec<Errand> = []
+    /// Their cgroup has its rules for devices.
+    fenced: bool = false
+    /// Requests that wait until the files of a container are free, see archive.blood.
+    later: Vec<Later> = []
+    /// The last events with all their memory, who listens to the next ones, and who gets numbers each second.
+    events: std.VecDeque<Event> = std.VecDeque.new()
+    events_size: u64 = 0
+    listeners: Vec<Listener> = []
+    watchers: Vec<Watcher> = []
+    /// Connections that end at a time.
+    ends: Vec<(u64, u64)> = []
+    /// Containers with their turn that start again by themselves, see restart.blood. `booting`: with the workspace, and
+    /// until `net_limit` they wait for its address.
+    returning: Vec<(u64, u64)> = []
+    booting: bool = false
+    net_limit: u64 = 0
     /// Connections that may hold another request, see come_back().
     next: Vec<u64> = []
     /// Connections that can take more of a log.
@@ -192,17 +238,27 @@ pub struct Engine {
     /// When to look for clients that never finish their request, or 0.
     sweep_at: u64 = 0
     images: Vec<Image> = []
+    /// Configurations of images that were used last, with their checksums.
+    configs: Vec<(str, str)> = []
     at: Place
     /// Which engine of this keeper it is, for the names of cables.
     turn: u32 = 0
     maker: i32 = -1
     digger: i32 = -1
+    /// What it does not know of yet, with the last hold on mounts.
+    to_dig: std.VecDeque<(str, i32)> = std.VecDeque.new()
     porter: i32 = -1
     /// Why this engine cannot go on. The keeper then starts the next one.
     broken: str = ""
     spares: Vec<Spare> = []
     /// Sandboxes that are being made, with a network and without.
     asked: [u64; 2] = [0, 0]
+    /// When the maker has last given an answer, or was asked after a rest.
+    maker_heard: u64 = 0
+    /// Folders for containers that need a sandbox of their own, how many more are being made, and whether that has failed.
+    folders: Vec<str> = []
+    asked_folders: u64 = 0
+    no_folder: bool = false
     /// The image of the last container, and whether that was a throwaway one. Spares are made for the same.
     last: Guess = Guess {}
     /// When the last container was made.
@@ -229,6 +285,8 @@ pub struct Engine {
     keeps_layers: bool = false
     /// It could not be written, for example because the disk is full. When to try again, or 0.
     save_at: u64 = 0
+    /// Clients that wait until a container stands still: who, which one with its turn, and until when at most.
+    pauses: Vec<(u64, u64, u64, u64)> = []
     /// Tasks with their turn that do not start in time, or do not end, see look_at_clock().
     waits: Vec<Wait> = []
     /// Containers that run only since then, as tasks with their turn, see keep_ends().
@@ -270,7 +328,7 @@ priv fn free_place(mut e: Engine) -> Option<u64> needs { Kernel, std.Unsafe } {
     if e.free.is_empty() && e.conns.len() >= CALLERS {
         // Many at once, because each time all have to be looked at.
         let idle: Vec<(u64, u64)> = []
-        for i in 0..e.conns.len() { let c: view Conn = e.conns[i]; if !c.busy && c.task == NONE && c.log < 0 { idle.push((c.heard, i)) } }
+        for i in 0..e.conns.len() { let c: view Conn = e.conns[i]; if !c.busy && !c.lent && c.task == NONE && c.log < 0 { idle.push((c.heard, i)) } }
         idle.sort_by({ x, y => x.0.cmp(y.0) })
         for k in 0..std.num.min(idle.len(), CALLERS / 8) { drop_conn(mut e, idle[k].1) }
     }
@@ -325,11 +383,10 @@ priv fn drop_conn(mut e: Engine, i: u64) needs { Kernel, std.Unsafe } {
     let _ = ask(210, arg(e.conns[i].fd), 2)
     close(mut e.conns[i].fd)
     close(mut e.conns[i].log)
+    if e.conns[i].listens { e.listeners.retain { l => l.conn != me }; e.watchers.retain { w => w.conn != me } }
     e.conns[i] = Conn { turn: e.conns[i].turn }
     e.free.push(i)
-    // Nobody waits for its download any more. SIGTERM for its whole group (PIDFD_SIGNAL_PROCESS_GROUP), which is not
-    // that of the engine, see start_pull().
-    for p in e.pulls { if p.fd >= 0 && p.conn == me { let _ = ask(SIGNAL_OPEN, arg(p.process), 15, 0, 4) } }
+    stop_errands_of(e, me)
     if t == NONE { return }
     e.tasks[t].viewers.retain { v => v != me }
     if e.tasks[t].typist == me { e.tasks[t].typist = NONE; e.tasks[t].typed_all = true; type_in(mut e, t) }
@@ -338,6 +395,7 @@ priv fn drop_conn(mut e: Engine, i: u64) needs { Kernel, std.Unsafe } {
 
 /// Sends what the client takes now.
 priv fn flush(mut e: Engine, i: u64) needs { Kernel, std.Unsafe } {
+    if e.conns[i].after > e.papers.done { return }
     while e.conns[i].fd >= 0 && e.conns[i].sent < e.conns[i].to.len() {
         let n = Kernel.write(e.conns[i].fd, e.conns[i].to.view_range(e.conns[i].sent, e.conns[i].to.len()), e.conns[i].to.len() - e.conns[i].sent) catch {
             std.os.Errno { code } => { if code == 11 { return }; if code == 4 { continue }; drop_conn(mut e, i); return }
@@ -353,8 +411,17 @@ priv fn flush(mut e: Engine, i: u64) needs { Kernel, std.Unsafe } {
     // More of its log, but not all in one go: others wait as well.
     if e.conns[i].log >= 0 { e.next_logs.push(ticket(e, i)); return }
     let t = e.conns[i].task
-    if e.conns[i].ending { drop_conn(mut e, i); return }
+    if e.conns[i].ending { if !e.conns[i].lent && !(e.conns[i].waste && wait_out(mut e, i)) { drop_conn(mut e, i) }; return }
     if t != NONE { if e.tasks[t].held { read_task(mut e, t) } } else if !e.conns[i].busy { come_back(mut e, i) }
+}
+
+/// Whoever still sends something would hear of an error and not get to read the answer. So it is only told that this was
+/// all, and has some time to end by itself. False if it has, or if it does not hear that.
+priv fn wait_out(mut e: Engine, i: u64) -> bool needs { Kernel, std.Unsafe } {
+    if e.conns[i].mute || ask(210, arg(e.conns[i].fd), 1) != 0 { return false }
+    e.conns[i].from.clear()
+    if !e.conns[i].limited { e.conns[i].limited = true; let me = ticket(e, i); e.ends.push((std.perf.now_ns() + 30_000_000_000, me)) }
+    true
 }
 
 priv fn stay_awake(mut e: Engine) needs { Kernel, std.Unsafe } {
@@ -378,6 +445,7 @@ priv fn hear(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.
     let piece: [u8; 32768] = [0; 32768]
     e.conns[i].heard = std.perf.now_ns()
     let turns: u64 = 0
+    if e.conns[i].lent { return }
     while e.conns[i].fd >= 0 && !e.conns[i].mute {
         if turns == FAIR { e.next_words.push(ticket(e, i)); break }
         turns += 1
@@ -390,11 +458,13 @@ priv fn hear(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.
             std.os.Errno { code } => { if code == 11 { break }; if code == 4 { continue }; drop_conn(mut e, i); return }
         }
         if n == 0 { e.conns[i].mute = true; break }
+        if e.conns[i].waste && e.conns[i].ending { continue }
         if t == NONE { e.conns[i].from.push_bytes(piece[0..n.to_u64()]) } else if e.tasks[t].typist == ticket(e, i) {
             e.tasks[t].typed.push_bytes(piece[0..n.to_u64()])
             type_in(mut e, t)
         }
     }
+    if e.conns[i].waste && e.conns[i].ending { if e.conns[i].mute { drop_conn(mut e, i) }; return }
     obey(mut e, i)
     read_on(mut e, i)
     if e.conns[i].since == 0 && !e.conns[i].from.is_empty() {
@@ -402,6 +472,8 @@ priv fn hear(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.
         if is_unfinished(e.conns[i]) && e.sweep_at == 0 { e.sweep_at = e.conns[i].since + SLOW }
     }
     if e.conns[i].fd < 0 || !e.conns[i].mute { return }
+    // What it hears has no end of its own, so that is how it says that it has heard enough.
+    if e.conns[i].listens { drop_conn(mut e, i); return }
     let t = e.conns[i].task
     if t != NONE { if e.tasks[t].typist == ticket(e, i) { e.tasks[t].typed_all = true; type_in(mut e, t) } } else { end_if_done(mut e, i) }
 }
@@ -454,7 +526,9 @@ priv fn obey(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.
                 e.conns[i].since = 0
                 e.conns[i].busy = true
                 e.conns[i].head = request.method == "HEAD"
-                e.conns[i].last = request.last
+                // What follows is no other request.
+                e.conns[i].last = request.last || request.open
+                e.conns[i].waste = request.open
                 stay_awake(mut e)
                 answer(mut e, i, request)
             },
@@ -552,18 +626,24 @@ priv fn end_process(fd: i32) needs { Kernel } { if fd >= 0 { let _ = ask(SIGNAL_
 priv fn discard(mut e: Engine, s: Spare) needs { Kernel, std.Unsafe, std.sys.Fs } {
     end_process(s.fd)
     for fd in [s.fd, s.go, s.spoke, s.input, s.output, s.errors] { if fd >= 0 { let _ = Kernel.close(fd) } }
-    let _ = dig(mut e, s.id, s.mounts, true)
+    dig(mut e, s.id, s.mounts, true)
 }
 
-/// Gives what is left of a container to the undertaker. True if that is still at work: then nobody may use the name.
-priv fn dig(mut e: Engine, id: str, mounts: i32, files: bool) -> bool needs { Kernel, std.Unsafe, std.sys.Fs } {
-    let last: Vec<i32> = if mounts < 0 { [] } else { [mounts] }
-    if e.digger >= 0 && send_with(mut e.area, e.digger, "${if files { "1" } else { "0" }}$id", last) {
-        for fd in last { let _ = Kernel.close(fd) }
-        return true
+/// Gives what is left of a container to the undertaker. Until that has answered, nobody may use the name.
+priv fn dig(mut e: Engine, id: str, mounts: i32, files: bool) needs { Kernel, std.Unsafe } {
+    e.to_dig.push_back(("${if files { "1" } else { "0" }}$id", mounts))
+    send_digger(mut e)
+}
+
+/// It can be busy with the disk for long, and then its socket is full. The rest waits here.
+priv fn send_digger(mut e: Engine) needs { Kernel, std.Unsafe } {
+    while !e.to_dig.is_empty() {
+        let none: (str, i32) = ("", -1)
+        let (note, mounts) = e.to_dig.pop_front() ?? none
+        let last: Vec<i32> = if mounts < 0 { [] } else { [mounts] }
+        if !send_with(mut e.area, e.digger, note, last) { e.to_dig.push_front((note, mounts)); return }
+        if mounts >= 0 { let _ = Kernel.close(mounts) }
     }
-    bury(mut e.area, e.at.store, id, mounts, files)
-    false
 }
 
 /// With so many less than there should be, it cannot wait any longer to make more.
@@ -606,10 +686,41 @@ priv fn ask_for_spares(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs } {
             let order = two(host, e.cables)
             order.push_str(if e.last.throwaway { "1" } else { "0" })
             order.push_str(e.last.lower)
+            if !is_making(e) { e.maker_heard = now }
             if !send_with(mut e.area, e.maker, order.view_of(), []) { return }
             e.asked[kind] += 1
         }
     }
+}
+
+priv fn is_making(e: Engine) -> bool { e.asked[0] + e.asked[1] + e.asked_folders > 0 }
+
+/// The maker waits for the disk, or for Linux, which now and then clears many networks away and lets nobody make one
+/// meanwhile. The engine would have to wait just as long if it did the work itself, and everybody with it. So a request
+/// that needs a new sandbox comes again when the maker goes on.
+priv fn is_maker_stuck(e: Engine) -> bool needs { Kernel } { is_making(e) && std.perf.now_ns() > e.maker_heard + 20_000_000 }
+
+/// To make a folder on the disk can take a second while containers write a lot, and the engine never waits for that.
+priv fn ask_for_folders(mut e: Engine) needs { Kernel, std.Unsafe } {
+    let have = e.folders.len() + e.asked_folders
+    if e.leaving || e.no_folder || have + FEW > READY_FOLDERS && std.perf.now_ns() < e.calm_at { return }
+    for _ in have..READY_FOLDERS {
+        let order = two(ONLY_FOLDERS, 0)
+        order.push_str("0")
+        if !is_making(e) { e.maker_heard = std.perf.now_ns() }
+        if !send_with(mut e.area, e.maker, order.view_of(), []) { return }
+        e.asked_folders += 1
+    }
+}
+
+/// The name of a new container whose folders exist. None if it has to wait for one, and "" if there cannot be one.
+priv fn take_folder(mut e: Engine) -> Option<str> needs { Kernel, std.Unsafe } {
+    if !e.folders.is_empty() { return .Some(e.folders.remove(0) ?? "") }
+    if !e.no_folder { return .None }
+    // That may have been long ago, so see how it is now.
+    e.no_folder = false
+    let id = new_id(mut e.area)
+    .Some(if make_folders(mut e.area, id) { id } else { "" })
 }
 
 priv fn hear_maker(mut e: Engine) needs { Kernel, std.Unsafe } {
@@ -617,6 +728,12 @@ priv fn hear_maker(mut e: Engine) needs { Kernel, std.Unsafe } {
         let note = receive_with(mut e.area, e.maker)
         if note.over { e.broken = "the maker of sandboxes has ended"; return }
         if note.data.len() < 8 { return }
+        e.maker_heard = std.perf.now_ns()
+        if word_of(note.data, 0) == ONLY_FOLDERS {
+            e.asked_folders -= std.num.min(e.asked_folders, 1)
+            if word_of(note.data, 4) == 0 && note.data.len() == 72 { e.folders.push(std.text.from_utf8_lossy(note.data.view_of()[8..72])) } else { e.no_folder = true }
+            continue
+        }
         let kind: u64 = if word_of(note.data, 0) == 0 { 1 } else { 0 }
         e.asked[kind] -= std.num.min(e.asked[kind], 1)
         // If there was no memory or no disk for it, there will not be any at once.
@@ -753,7 +870,8 @@ priv fn send_ahead(mut e: Engine, c: u64) needs { Kernel, std.Unsafe } {
     let until = std.perf.now_ns() + RARE
     if e.courier.go >= 0 && e.courier.id == e.boxes[c].id { e.courier.until = until; return }
     call_back(mut e)
-    if e.leaving || e.boxes[c].state != State.Running || e.tasks[e.boxes[c].task].setup.limits.any({ l => l.0 == "pids.max" }) || !is_usual(e.tasks[e.boxes[c].task].setup.plan) { return }
+    // One that stops shall not wait for this.
+    if e.leaving || e.boxes[c].stopping || e.boxes[c].state != State.Running || e.tasks[e.boxes[c].task].setup.limits.any({ l => l.0 == "pids.max" }) || !is_usual(e.tasks[e.boxes[c].task].setup.plan) { return }
     e.courier = send_courier_to(mut e, c, true)
     e.courier.until = until
 }
@@ -937,18 +1055,24 @@ priv fn has_begun(mut e: Engine, t: u64) needs { Kernel, std.Unsafe, std.sys.Fs,
         e.boxes[c].state = .Running
         e.boxes[c].started = stamp()
         e.boxes[c].start_time = std.perf.now_ns()
-        e.young.push((t, e.tasks[t].turn, e.boxes[c].start_time))
+        // Somebody can have asked for its end already.
+        e.boxes[c].by_hand = e.boxes[c].stop_soon is .Some(_)
         // Before anybody hears of it: from here on the next engine, should there be one, goes on with it.
-        jot(mut e, c)
+        remember(mut e, c)
+        if e.tasks[t].setup.remove { e.young.push((t, e.tasks[t].turn, e.boxes[c].start_time)) } else { hold_ends_of(mut e, t) }
     }
     for s in std.mem.take(mut e.tasks[t].starters) {
         // Whoever watches a command has its answer already.
-        if place(e, s) is .Some(i) && (!e.tasks[t].command || e.tasks[t].detached) { respond(mut e, i, if e.tasks[t].command { 200 } else { 204 }, "") }
+        if place(e, s) is .Some(i) && (!e.tasks[t].command || e.tasks[t].detached) { if !e.tasks[t].command && e.boxes[c].kept { once_changed(mut e, i, c) }; respond(mut e, i, if e.tasks[t].command { 200 } else { 204 }, "") }
+    }
+    if e.tasks[t].command { note_command(mut e, t, "exec_start", []) } else {
+        note_box(mut e, c, "start", [])
+        if e.boxes[c].restarting { e.boxes[c].restarting = false; note_box(mut e, c, "restart", []) }
     }
     if !e.tasks[t].typed.is_empty() { type_in(mut e, t) }
     if !e.tasks[t].command && e.boxes[c].stop_soon is .Some(w) { e.boxes[c].stop_soon = .None; stop_container(mut e, c, w.0, w.1) }
     // The next command in there probably comes soon.
-    if e.tasks[t].command { send_ahead(mut e, c) } else if !e.tasks[t].setup.remove { remember(mut e, c) }
+    if e.tasks[t].command { send_ahead(mut e, c) }
 }
 
 /// The exit code that a shell would have for this, which clients look for in the text.
@@ -984,16 +1108,20 @@ priv fn show(mut e: Engine, t: u64, stream: u8, data: [u8]) needs { Kernel, std.
     let tty = e.tasks[t].setup.plan.tty
     let n = data.len().to_u32()
     let c = e.tasks[t].owner
-    if !e.tasks[t].command && e.boxes[c].log >= 0 {
-        let line = std.bytes.Bytes.with_capacity(data.len() + 8)
-        line.push_bytes([stream, 0, 0, 0])
-        line.push_u32_be(n)
-        line.push_bytes(data)
-        add_whole(e.boxes[c].log, line.view_of())
-    }
+    let now = wall(mut e.area)
+    if !e.tasks[t].command { write_log(mut e, c, stream, data, now) }
     let viewers = e.tasks[t].viewers.clone()
     for v in viewers {
         let .Some(i) = place(e, v) else { continue }
+        // It has read the log up to here, and goes on in the same way.
+        if e.conns[i].look.box != NONE {
+            let look = e.conns[i].look.clone()
+            show_piece(mut look, mut e.conns[i].to, stream, data, now)
+            e.conns[i].look = look
+            flush(mut e, i)
+            if e.conns[i].fd >= 0 && is_behind(e.conns[i]) { leave_live(mut e, t, i) }
+            continue
+        }
         // Without a terminal, each piece says which stream it is from and how long it is.
         if !tty { e.conns[i].to.push_bytes([stream, 0, 0, 0]); e.conns[i].to.push_u32_be(n) }
         e.conns[i].to.push_bytes(data)
@@ -1016,6 +1144,7 @@ priv fn read_task(mut e: Engine, t: u64) needs { Kernel, std.Unsafe } {
             let fd = if stream == 1 { e.tasks[t].output } else { e.tasks[t].errors }
             if fd < 0 { break }
             if is_slow(e, t) { e.tasks[t].held = true; return }
+            if must_wait(e, t) { e.tasks[t].held = true; let me = (t, e.tasks[t].turn); if !e.prints.held.contains(me) { e.prints.held.push(me) }; return }
             let n = Kernel.read(fd, mut piece, 65536) catch { std.os.Errno { code } => { if code == 11 { break }; if code == 4 { continue }; 0 } }
             if n <= 0 {
                 if stream == 1 { close(mut e.tasks[t].output) } else { close(mut e.tasks[t].errors) }
@@ -1085,7 +1214,7 @@ priv fn task_ended(mut e: Engine, t: u64) needs { Kernel, std.Unsafe, std.sys.Fs
     e.tasks[t].running = false
     e.tasks[t].begun = false
     let_viewers_go(mut e, t)
-    if e.tasks[t].command { note_end(mut e, t); return }
+    if e.tasks[t].command { note_command(mut e, t, "exec_die", [("exitCode", "$code")]); note_end(mut e, t); return }
     let c = e.tasks[t].owner
     e.boxes[c].code = code
     e.boxes[c].error = ""
@@ -1110,6 +1239,7 @@ priv fn read_last(mut e: Engine, t: u64) needs { Kernel, std.Unsafe } {
 
 priv fn container_ended(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let ran = e.boxes[c].state == State.Running
+    e.boxes[c].paused = false
     if e.courier.id == e.boxes[c].id { call_back(mut e) }
     if ran { e.boxes[c].state = .Exited }
     e.boxes[c].finished = stamp()
@@ -1117,12 +1247,17 @@ priv fn container_ended(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.s
     // Commands in it have ended with it.
     for t in 0..e.tasks.len() { if e.tasks[t].used && e.tasks[t].command && e.tasks[t].owner == c && e.tasks[t].fd >= 0 { task_ended(mut e, t) } }
     let gone = e.tasks[e.boxes[c].task].setup.remove && !e.boxes[c].again
+    if ran {
+        plan_return(mut e, c)
+        let (code, since) = (e.boxes[c].code, e.boxes[c].start_time)
+        note_box(mut e, c, "die", [("execDuration", "${(std.perf.now_ns() - since) / 1_000_000_000}"), ("exitCode", "$code")])
+        if e.boxes[c].stopping { note_box(mut e, c, "stop", []) }
+        e.boxes[c].stopping = false
+    }
+    // Before anybody hears how it has ended. And once it is cleared away, only its notes say that.
+    if !gone { remember(mut e, c) }
     tell_waiters(mut e, c, false)
-    // Its notes first: once it is cleared away, only they say how it has ended.
     if gone { remove_container(mut e, c) } else {
-        remember(mut e, c)
-        let id = e.boxes[c].id.clone()
-        jot_end(mut e, id)
         give_to_undertaker(mut e, c, false)
     }
     if e.boxes[c].used && e.boxes[c].again {
@@ -1151,19 +1286,24 @@ priv fn note_new_ones(mut e: Engine) needs { Kernel } {
 /// A container is no longer young after so long.
 const YOUNG: u64 = 2_000_000
 
-/// Has the keeper hold what leads into containers, so that they can go on without this engine. Not at once: most
-/// containers have ended by then, and to hold their pipes for any longer than they live would slow down those that
-/// come after them by 5%. If the engine ends before this, the next one ends the container.
+/// Has the keeper hold what leads into a container, so that it can go on without this engine.
+priv fn hold_ends_of(mut e: Engine, t: u64) needs { Kernel, std.Unsafe } {
+    let k: view Task = e.tasks[t]
+    // With `docker run -di` the input stays open without a client, so also without this engine. Any other
+    // program would never see the end of its input if somebody else had that, too.
+    let input = if k.setup.open_input && !k.setup.input_once { k.input } else { -1 }
+    let (id, ends) = (e.boxes[k.owner].id.clone(), [input, k.output, k.errors])
+    hold_ends(mut e.area, e.at.store, id, ends)
+}
+
+/// The same for throwaway containers. Not at once: most of them have ended by then, and to hold their pipes for any
+/// longer than they live would slow down those that come after them by 5%. If the engine ends before this, the next one
+/// ends the container.
 priv fn keep_ends(mut e: Engine, now: u64) needs { Kernel, std.Unsafe } {
     while !e.young.is_empty() && now >= e.young[0].2 + YOUNG {
         let (t, turn, _) = e.young.remove(0) ?? (0, 0, 0)
         let k: view Task = e.tasks[t]
-        if k.turn != turn || !k.running { continue }
-        // With `docker run -di` the input stays open without a client, so also without this engine. Any other
-        // program would never see the end of its input if somebody else had that, too.
-        let input = if k.setup.open_input && !k.setup.input_once { k.input } else { -1 }
-        let (id, ends) = (e.boxes[k.owner].id.clone(), [input, k.output, k.errors])
-        hold_ends(mut e.area, e.at.store, id, ends)
+        if k.turn == turn && k.running { hold_ends_of(mut e, t) }
     }
 }
 
@@ -1173,6 +1313,7 @@ priv fn tell_waiters(mut e: Engine, c: u64, removed: bool) needs { Kernel, std.U
     for w in all {
         if w.removed && !removed { later.push(w); continue }
         let .Some(i) = place(e, w.conn) else { continue }
+        if e.boxes[c].kept { if w.stop { once_changed(mut e, i, c) } else { once_saved(mut e, i, .Nothing) } }
         if w.stop { respond(mut e, i, 204, ""); continue }
         add_piece(mut e, i, "{\"StatusCode\":${e.boxes[c].code}}")
         end_pieces(mut e, i)
@@ -1185,7 +1326,8 @@ priv fn give_to_undertaker(mut e: Engine, c: u64, files: bool) needs { Kernel, s
     let (id, mounts) = (e.boxes[c].id.clone(), e.boxes[c].mounts)
     e.boxes[c].host = 0
     e.boxes[c].mounts = -1
-    e.boxes[c].burying = dig(mut e, id, mounts, files) && !files
+    dig(mut e, id, mounts, files)
+    e.boxes[c].burying = !files
 }
 
 priv fn hear_digger(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
@@ -1196,6 +1338,7 @@ priv fn hear_digger(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs, std.s
         let id = std.text.from_utf8_lossy(note.data)
         let .Some(c) = e.boxes.find_index({ b => b.used && b.id == id }) else { continue }
         e.boxes[c].burying = false
+        if is_lent(e, c) { continue }
         let all = std.mem.take(mut e.boxes[c].start_after)
         if !all.is_empty() { start_container(mut e, c, all) }
     }
@@ -1206,10 +1349,15 @@ priv fn remove_container(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.
     cancel_start(mut e, c, "was removed")
     undo(mut e, main)
     end_process(e.tasks[main].fd)
-    close(mut e.boxes[c].log)
-    // Before anybody hears that it is gone. Its folder takes longer, and without this the next engine would take what
-    // is left of it for a container.
-    if e.boxes[c].filed { let _ = ask(UNLINKAT, HERE, text(mut e.area, "${folder_of(e.boxes[c].id)}/state.json"), 0) }
+    end_log(mut e, c)
+    // Nobody shall work in files that go.
+    let turn = e.boxes[c].turn
+    for p in 0..e.errands.len() { if e.errands[p].fd >= 0 && e.errands[p].box == c && e.errands[p].box_turn == turn { stop_errand(e, p) } }
+    note_box(mut e, c, "destroy", [])
+    // Its file first, before anybody hears that it is gone. Its folder takes longer, and without this the next engine
+    // would take what is left of it for a container.
+    let kept = e.boxes[c].kept
+    if kept { let (id, mounts) = (e.boxes[c].id.clone(), e.boxes[c].mounts); e.boxes[c].mounts = -1; e.papers.graves.push((id, mounts)) }
     for t in 0..e.tasks.len() {
         if !e.tasks[t].used || e.tasks[t].owner != c { continue }
         let_viewers_go(mut e, t)
@@ -1225,15 +1373,19 @@ priv fn remove_container(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.
     let id = e.boxes[c].id.clone()
     if e.courier.id == id { call_back(mut e) }
     jot_end(mut e, id)
-    give_to_undertaker(mut e, c, true)
+    if !kept { give_to_undertaker(mut e, c, true) }
+    let image = e.boxes[c].image_id.clone()
     e.boxes[c] = Container { turn: e.boxes[c].turn + 1 }
+    // It may have been the last one that needs the layers of an image that is gone.
+    if !e.images.any({ m => m.id == image }) { clear_layers(mut e) }
 }
 
 /// Starts it, if need be once its last run is cleared away.
 pub fn start_container(mut e: Engine, c: u64, conns: Vec<u64>) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     e.boxes[c].start_after.append_copy(conns)
     if e.leaving { cancel_start(mut e, c, "cannot start: the workspace is stopping"); return }
-    if e.boxes[c].burying { return }
+    let _ = stay_away(mut e, c)
+    if e.boxes[c].burying || is_lent(e, c) { return }
     let all = std.mem.take(mut e.boxes[c].start_after)
     let t = e.boxes[c].task
     e.boxes[c].error = ""
@@ -1241,20 +1393,19 @@ pub fn start_container(mut e: Engine, c: u64, conns: Vec<u64>) needs { Kernel, s
 }
 
 /// Whether Linux would drop this signal for the first process of a container, because nothing in there
-/// handles it, blocks it for later or ignores it on purpose. Docker waits ten seconds in that case. Nothing can
-/// come of that: the signal is gone, and no second one follows.
+/// handles it, blocks it for later, waits for it or ignores it on purpose. Docker waits ten seconds in that case. Nothing
+/// can come of that: the signal is gone, and no second one follows. Only the main thread counts, whatever others do.
 priv fn is_deaf(mut a: Area, pid: i64, signal: u64) -> bool needs { Kernel, std.Unsafe } {
     let text = get_file(mut a, "/proc/$pid/status")
-    if text.is_empty() { return false }
+    // While it waits in rt_sigtimedwait(), as tini and our own --init do, Linux does not list the signal as blocked.
+    let call = get_file(mut a, "/proc/$pid/syscall")
+    if text.is_empty() || call.is_empty() || call.starts_with("137 ") { return false }
     let bit = 1u64 << (signal - 1)
     for line in text.split("\n") {
         if !line.starts_with("SigCgt:") && !line.starts_with("SigIgn:") && !line.starts_with("SigBlk:") && !line.starts_with("ShdPnd:") { continue }
-        let n: u64 = 0
-        for b in std.bytes.of_str("${line[7..line.len()]}".trim()) { n = n << 4 | hex_value(b) & 15 }
-        if n & bit != 0 { return false }
+        if set_of(line) & bit != 0 { return false }
     }
-    // Another thread can wait for signals while the first one does not.
-    text.contains("Threads:\t1\n")
+    true
 }
 
 /// In seconds.
@@ -1263,8 +1414,13 @@ const YEAR: i64 = 31_536_000
 /// Asks a container to stop, and ends it after `seconds`, or at once if it cannot hear.
 pub fn stop_container(mut e: Engine, c: u64, seconds: i64, signal: u64) needs { Kernel, std.Unsafe } {
     let t = e.boxes[c].task
+    e.boxes[c].stopping = true
+    note_box(mut e, c, "kill", [("signal", "$signal")])
+    thaw(mut e, c)
+    // It waits in there for the next command, and would look like somebody who needs time.
+    if e.courier.id == e.boxes[c].id { call_back(mut e) }
     let deaf = signal != 9 && is_deaf(mut e.area, e.tasks[t].pid, signal)
-    let _ = ask(SIGNAL_OPEN, arg(e.tasks[t].fd), if deaf { 9 } else { signal }, 0, 0)
+    if deaf || signal == 9 { end_process(e.tasks[t].fd) } else { ask_to_stop(mut e, t, signal) }
     // The last one who asks counts. At most a year, so that no client can bring this number to its end.
     e.waits.retain { w => w.task != t || !w.kill }
     if seconds >= 0 { e.waits.push(Wait { at: std.perf.now_ns() + std.num.min(seconds, YEAR).to_u64() * 1_000_000_000, task: t, turn: e.tasks[t].turn, kill: true }) }
@@ -1296,13 +1452,19 @@ priv fn look_at_clock(mut e: Engine) -> i64 needs { Kernel, std.Unsafe, std.sys.
         if e.sweep_at > 0 { next = std.num.min(next, e.sweep_at) }
     }
     if e.courier.go >= 0 { if now >= e.courier.until { call_back(mut e) } else { next = std.num.min(next, e.courier.until) } }
+    if !e.returning.is_empty() || e.booting { next = std.num.min(next, bring_back(mut e, now)) }
+    if !e.watchers.is_empty() { next = std.num.min(next, tell_watchers(mut e, now)) }
+    if !e.listeners.is_empty() { next = std.num.min(next, end_listening(mut e, now)) }
+    if !e.ends.is_empty() { next = std.num.min(next, end_in_time(mut e, now)) }
+    if e.papers.again_at > 0 { if now >= e.papers.again_at { save_again(mut e) } else { next = std.num.min(next, e.papers.again_at) } }
+    if !e.pauses.is_empty() { next = std.num.min(next, end_pauses(mut e, now)) }
     if e.save_at > 0 {
-        if now >= e.save_at { e.save_at = if save_images(e.images) { 0 } else { now + 1_000_000_000 } }
+        if now >= e.save_at { e.save_at = 0; save_list(mut e) }
         if e.save_at > 0 { next = std.num.min(next, e.save_at) }
     }
     if e.rest_until > now { next = std.num.min(next, e.rest_until) }
     if e.spares.len() > 1 { next = std.num.min(next, std.num.max(e.used_at + RARE, now + 1_000_000)) }
-    if next == NONE { -1 } else { ((next - now) / 1_000_000 + 1).to_i64() }
+    if next == NONE { -1 } else if next <= now { 0 } else { ((next - now) / 1_000_000 + 1).to_i64() }
 }
 
 // ---- The beginning and the end
@@ -1330,11 +1492,12 @@ priv fn run_engine(doors: [i32; 2], me: i32, store: i32, alive: i32, turn: u32, 
     let a = new_area()
     let signals = words(mut a, [1 << 14 | 1 << 1])
     let told = ask(SIGNALFD, std.u64.MAX, signals, 8, CLOEXEC | NONBLOCK).to_i32()
-    for dir in ["/run/boxcrane", ROOT, "/var/lib/boxcrane", STORE, "$STORE/containers"] { let _ = make_dir(mut a, dir, if dir.starts_with("/var/lib/boxcrane/") { 0o700 } else { 0o755 }) }
+    for dir in ["/run/boxcrane", ROOT, "/var/lib/boxcrane", STORE, "$STORE/containers", LAYERS, SUMS, FRAMES, CONFIGS, NOTHING] { let _ = make_dir(mut a, dir, if dir.starts_with("/var/lib/boxcrane/") { 0o700 } else { 0o755 }) }
     // Limits only count below a group that hands them down.
     let _ = tell(mut a, "/sys/fs/cgroup/cgroup.subtree_control", "+cpu +memory +pids +io +cpuset")
     let _ = make_dir(mut a, "/sys/fs/cgroup/docker")
     let _ = tell(mut a, "/sys/fs/cgroup/docker/cgroup.subtree_control", "+cpu +memory +pids +io +cpuset")
+    let _ = tell(mut a, "/sys/fs/cgroup/docker/cgroup.max.depth", "$DEEPEST")
     // Below it another rule may count instead (BPF_F_ALLOW_OVERRIDE), for privileged containers.
     let r = attach_rules(mut a, "/sys/fs/cgroup/docker", device_rules(), 1)
     if r < 0 { return "cannot limit the devices of containers: ${error_name(-r)}" }
@@ -1344,15 +1507,21 @@ priv fn run_engine(doors: [i32; 2], me: i32, store: i32, alive: i32, turn: u32, 
     e.porter = porter(mut e.area, e.at, alive)
     e.digger = undertaker(mut e.area, store, alive)
     e.maker = outfitter(mut e.area, e.at, turn, alive)
-    if e.porter < 0 || e.digger < 0 || e.maker < 0 { return "cannot start the helpers of the engine" }
+    e.scribe = scribe(mut e.area, alive)
+    e.logger = logger(mut e.area, alive)
+    if e.porter < 0 || e.digger < 0 || e.maker < 0 || e.scribe < 0 || e.logger < 0 { return "cannot start the helpers of the engine" }
     if load_images() is .Some(all) { e.images = all } else {
         // Whoever can repair it finds it there. Until then no layer is deleted, because some image may need it.
         log_line("the list of images cannot be read, see $INDEX.damaged")
         std.sys.Fs.rename(INDEX, "$INDEX.damaged") ?? ()
     }
     e.keeps_layers = std.sys.Fs.exists("$INDEX.damaged") ?? true
+    if keep_older_configs(mut e.area, mut e.images) { save_list(mut e) }
+    // In memory, so only an engine of this very start of the workspace has left some.
+    let fresh = !(std.sys.Fs.exists(NOTES) ?? true)
     load_containers(mut e)
     take_over(mut e, all)
+    plan_first_starts(mut e, fresh)
     e.area.used = 0
     let (mac, here) = (doors[0], doors[1])
     watch(mut e.area, epoll, told, READABLE, tag(SIGNAL, 0, 0))
@@ -1361,6 +1530,8 @@ priv fn run_engine(doors: [i32; 2], me: i32, store: i32, alive: i32, turn: u32, 
     watch(mut e.area, epoll, e.maker, READABLE | ONCE, tag(NETWORK, 0, 0))
     watch(mut e.area, epoll, e.digger, READABLE | ONCE, tag(BURIED, 0, 0))
     watch(mut e.area, epoll, e.porter, READABLE | ONCE, tag(PORTER, 0, 0))
+    watch(mut e.area, epoll, e.scribe, READABLE | ONCE, tag(WRITTEN, 0, 0))
+    watch(mut e.area, epoll, e.logger, READABLE | ONCE, tag(LOGGED, 0, 0))
     watch(mut e.area, epoll, store, READABLE | ONCE, tag(KEEPER, 0, 0))
     let _ = put_file(mut e.area, READY_FILE, "")
     // Not in the area, which is emptied in each round.
@@ -1369,22 +1540,29 @@ priv fn run_engine(doors: [i32; 2], me: i32, store: i32, alive: i32, turn: u32, 
     loop {
         e.area.used = 0
         go_back(mut e)
+        if !e.later.is_empty() { try_again(mut e) }
         for t in std.mem.take(mut e.next_logs) { if place(e, t) is .Some(i) { send_log(mut e, i) } }
+        if !e.prints.waiting.is_empty() || !e.prints.held.is_empty() { send_prints(mut e) }
         for t in std.mem.take(mut e.next_words) { if place(e, t) is .Some(i) { hear(mut e, i) } }
         for (t, turn) in std.mem.take(mut e.next_prints) { if e.tasks[t].turn == turn && !e.tasks[t].held { read_task(mut e, t) } }
         e.area.used = 0
         ask_for_spares(mut e)
+        ask_for_folders(mut e)
         let wait = look_at_clock(mut e)
         if !e.unnoted.is_empty() { note_new_ones(mut e) }
+        send_papers(mut e)
         if e.notes_size > e.notes_limit { begin_notes(mut e) }
+        if !e.prints.waiting.is_empty() { wait = if wait < 0 { 1 } else { std.num.min(wait, 1) } }
+        send_digger(mut e)
+        if !e.to_dig.is_empty() { wait = if wait < 0 { 10 } else { std.num.min(wait, 10) } }
         // Come back for what had to wait.
         let now = std.perf.now_ns()
         if now < e.calm_at { let rest = ((e.calm_at - now) / 1_000_000 + 1).to_i64(); wait = if wait < 0 { rest } else { std.num.min(wait, rest) } }
         if !e.broken.is_empty() { return e.broken.clone() }
-        if e.leaving && !e.boxes.any({ b => b.used && (b.state == State.Running || b.burying || e.tasks[b.task].begun) }) { send_surely(mut e.area, store, "X", []); return "" }
+        if e.leaving && !e.boxes.any({ b => b.used && (b.state == State.Running || b.burying || e.tasks[b.task].begun) }) && !e.errands.any({ x => x.fd >= 0 }) && !is_unsaved(e) && e.prints.waiting.is_empty() { send_surely(mut e.area, store, "X", []); return "" }
         if now < e.look_until || !e.next.is_empty() || !e.next_logs.is_empty() || !e.next_words.is_empty() || !e.next_prints.is_empty() { wait = 0 }
         let n = ask(EPOLL_WAIT, arg(epoll), at, 64, wait.to_u64(), 0, 8)
-        if n > 0 && (n > 1 || word(at + 8) >> 56 != NETWORK && word(at + 8) >> 56 != BURIED) { e.calm_at = std.perf.now_ns() + CALM }
+        if n > 0 && (n > 1 || word(at + 8) >> 56 != NETWORK && word(at + 8) >> 56 != BURIED && word(at + 8) >> 56 != WRITTEN) { e.calm_at = std.perf.now_ns() + CALM }
         for k in 0..std.num.max(n, 0).to_u64() {
             let what = word(at + 16 * k + 8)
             let how = word(at + 16 * k) & 0xFFFF_FFFF
@@ -1399,12 +1577,14 @@ priv fn run_engine(doors: [i32; 2], me: i32, store: i32, alive: i32, turn: u32, 
                     if how & (FAILED | HUNG_UP | HALF_CLOSED) != 0 && e.conns[i].fd >= 0 && e.conns[i].turn & 0xFF_FFFF == turn && has_left(e.conns[i].fd) { drop_conn(mut e, i) }
                 },
                 PORTER => e.broken = "the porter has ended",
+                WRITTEN => hear_scribe(mut e),
+                LOGGED => hear_logger(mut e),
                 KEEPER => e.broken = KEEPER_GONE,
                 NETWORK => hear_maker(mut e),
                 BURIED => hear_digger(mut e),
                 COURIER => if i < e.tasks.len() && e.tasks[i].turn & 0xFF_FFFF == turn { hear_courier(mut e, i) },
                 SIGNAL => leave(mut e, told),
-                PULLED => hear_pull(mut e, i, turn),
+                PULLED => hear_errand(mut e, i, turn),
                 kind => if i < e.tasks.len() && e.tasks[i].turn & 0xFF_FFFF == turn && is_made(e.tasks[i]) {
                     match kind {
                         ENDED => task_ended(mut e, i),
@@ -1423,13 +1603,19 @@ priv fn leave(mut e: Engine, told: i32) needs { Kernel, std.Unsafe, std.sys.Fs }
     let _ = Kernel.read(told, mut note, 128) ?? 0
     if e.leaving { return }
     e.leaving = true
+    // The last chance for what could not be written.
+    save_again(mut e)
+    if e.save_at > 0 { e.save_at = 0; save_list(mut e) }
     call_back(mut e)
+    // They may be in the files of containers, and the disk has to be free.
+    for p in 0..e.errands.len() { if e.errands[p].fd >= 0 { stop_errand(e, p) } }
     for t in 0..e.tasks.len() { undo(mut e, t) }
     for s in std.mem.take(mut e.spares) { discard(mut e, s) }
     // How long the containers may take, together with what comes after them.
     let longest: i64 = 0
     for c in 0..e.boxes.len() {
         if !e.boxes[c].used { continue }
+        if stay_away(mut e, c) { remember(mut e, c) }
         cancel_start(mut e, c, "cannot start: the workspace is stopping")
         // One that was just about to start has not done anything yet.
         if e.boxes[c].state != State.Running { let t = e.boxes[c].task; if e.tasks[t].begun { end_process(e.tasks[t].fd) }; continue }

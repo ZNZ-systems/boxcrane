@@ -1,0 +1,232 @@
+/// The configuration of an image, and how `docker commit` and `docker import` change it. Changes are written as in a
+/// Dockerfile.
+namespace container
+
+/// What an image says about its containers. All that is not known here stays as it is.
+pub struct Shape {
+    pub env: Vec<str> = []
+    pub cmd: Vec<str> = []
+    pub entry: Vec<str> = []
+    pub labels: Vec<(str, str)> = []
+    pub ports: Vec<str> = []
+    pub volumes: Vec<str> = []
+    pub user: str = ""
+    pub dir: str = ""
+    pub stop: str = ""
+    pub others: Vec<(str, str)> = []
+}
+
+priv fn keys_of(v: std.json.Value, key: str) -> Vec<str> {
+    let .Some(x) = v.get_view(key) else { return [] }
+    let std.json.Value.Object { keys, .. } = x else { return [] }
+    [keys.get(i).clone() for i in 0..keys.len()]
+}
+
+pub fn labels_of(v: std.json.Value) -> Vec<(str, str)> {
+    let .Some(x) = v.get_view("Labels") else { return [] }
+    let std.json.Value.Object { keys, values } = x else { return [] }
+    [(keys.get(i).clone(), values.get(i).as_str() ?? "") for i in 0..keys.len()]
+}
+
+/// The later value of a label counts, at the place of the first. Sorted for that, as merge() does with variables: whoever
+/// writes an image can give it a hundred thousand.
+pub fn merge_labels(mut all: Vec<(str, str)>, more: Vec<(str, str)>) {
+    for m in more { all.push(m.clone()) }
+    let order: Vec<u64> = [i for i in 0..all.len()]
+    order.sort_by({ x, y => match all[x].0.cmp(all[y].0) { .Equal => x.cmp(y), other => other } })
+    let twice = Vec.filled<bool>(all.len(), false)
+    let first: u64 = 0
+    for k in 1..order.len() {
+        if all[order[k]].0 != all[order[first]].0 { first = k; continue }
+        all[order[first]].1 = all[order[k]].1.clone()
+        twice[order[k]] = true
+    }
+    let old = std.mem.take(mut all)
+    for i in 0..old.len() { if !twice[i] { all.push(old[i].clone()) } }
+}
+
+/// Without those that were there before.
+pub fn without_repeats(all: Vec<str>) -> Vec<str> {
+    let order: Vec<u64> = [i for i in 0..all.len()]
+    order.sort_by({ x, y => match all[x].cmp(all[y]) { .Equal => x.cmp(y), other => other } })
+    let twice = Vec.filled<bool>(all.len(), false)
+    for k in 1..order.len() { if all[order[k]] == all[order[k - 1]] { twice[order[k]] = true } }
+    [all[i].clone() for i in 0..all.len() if !twice[i]]
+}
+
+pub fn shape_of(v: std.json.Value) -> Shape {
+    let s = Shape {
+        env: texts(v, "Env"), cmd: texts(v, "Cmd"), entry: texts(v, "Entrypoint"), labels: labels_of(v), ports: keys_of(v, "ExposedPorts"), volumes: keys_of(v, "Volumes"),
+        user: txt(v, "User"), dir: txt(v, "WorkingDir"), stop: txt(v, "StopSignal"),
+    }
+    if v is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() { if one_of(keys.get(i), ["Healthcheck", "OnBuild", "Shell", "StopTimeout"]) && is_wish(values.get(i)) { s.others.push((keys.get(i).clone(), values.get(i).encode())) } }
+    }
+    s
+}
+
+priv fn push_set(mut w: std.json.Writer, name: str, keys: Vec<str>) { if !keys.is_empty() { w.field_object(name) { mut w => for k in keys { w.field_object(k) { mut w => {} } } } } }
+
+/// As the part "config" of an image.
+pub fn write_shape(mut w: std.json.Writer, name: str, s: Shape) {
+    w.field_object(name) { mut w =>
+        for (key, value) in [("User", s.user.clone()), ("WorkingDir", s.dir.clone()), ("StopSignal", s.stop.clone())] { if !value.is_empty() { w.field_str(key, value) } }
+        push_set(mut w, "ExposedPorts", s.ports)
+        if !s.env.is_empty() { w.field("Env", s.env) }
+        if !s.entry.is_empty() { w.field("Entrypoint", s.entry) }
+        if !s.cmd.is_empty() { w.field("Cmd", s.cmd) }
+        push_set(mut w, "Volumes", s.volumes)
+        if !s.labels.is_empty() { w.field_object("Labels") { mut w => for (k, v) in s.labels { w.field_str(k, v) } } }
+        for (key, value) in s.others { w.field_raw(key, value) ?? () }
+    }
+}
+
+/// What the newer one says, and for the rest what the older one does.
+pub fn over(new: Shape, old: Shape) -> Shape {
+    let s = new.clone()
+    let env = old.env.clone()
+    merge(mut env, new.env)
+    s.env = env
+    let labels = old.labels.clone()
+    merge_labels(mut labels, new.labels)
+    s.labels = labels
+    for p in old.ports { s.ports.push(p.clone()) }
+    for v in old.volumes { s.volumes.push(v.clone()) }
+    s.ports = without_repeats(s.ports)
+    s.volumes = without_repeats(s.volumes)
+    if s.entry.is_empty() { s.entry = old.entry.clone(); if s.cmd.is_empty() { s.cmd = old.cmd.clone() } }
+    if s.user.is_empty() { s.user = old.user.clone() }
+    if s.dir.is_empty() { s.dir = old.dir.clone() }
+    if s.stop.is_empty() { s.stop = old.stop.clone() }
+    for (k, v) in old.others { if !s.others.any({ x => x.0 == k }) { s.others.push((k.clone(), v.clone())) } }
+    s
+}
+
+/// Words as in a shell: "..." and '...' hold together, and a backslash takes the next letter as it is.
+pub fn words_of(line: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let now = std.bytes.Bytes.new()
+    let (inside, quote): (bool, u8) = (false, 0)
+    let data: [u8] = line
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data[i]
+        i += 1
+        if b == '\\' && quote != '\'' && i < data.len() { now.push_byte(data[i]); inside = true; i += 1; continue }
+        if quote != 0 { if b == quote { quote = 0 } else { now.push_byte(b) }; continue }
+        if b == '"' || b == '\'' { quote = b; inside = true; continue }
+        if b == ' ' || b == '\t' { if inside { out.push(std.text.from_utf8_lossy(now.view_of())); now.clear(); inside = false }; continue }
+        now.push_byte(b)
+        inside = true
+    }
+    if quote != 0 { return .None }
+    if inside { out.push(std.text.from_utf8_lossy(now.view_of())) }
+    .Some(out)
+}
+
+/// A program: a list in JSON, or a line for the shell.
+priv fn program_of(rest: str) -> Vec<str> {
+    if rest.starts_with("[") {
+        let v = std.json.Value.parse("{\"x\":$rest}") ?? std.json.Value.Null
+        if v.is_object() && has_other_than_text(v, ["x"]) is .None { return texts(v, "x") }
+    }
+    if rest.is_empty() { [] } else { ["/bin/sh", "-c", rest.clone()] }
+}
+
+/// NAME=VALUE NAME=VALUE, or NAME VALUE.
+priv fn pairs_of(rest: str) -> Option<Vec<(str, str)>> {
+    let .Some(all) = words_of(rest) else { return .None }
+    if all.is_empty() { return .None }
+    if !all[0].contains("=") {
+        let at = rest.find(" ") catch { NotFound => return .None }
+        return .Some([(all[0].clone(), "${rest[at + 1..rest.len()]}".trim())])
+    }
+    let out: Vec<(str, str)> = []
+    for w in all { let at = w.find("=") catch { NotFound => return .None }; if at == 0 { return .None }; out.push(("${w[0..at]}", "${w[at + 1..w.len()]}")) }
+    .Some(out)
+}
+
+/// One line of a Dockerfile. What is wrong with it, or None.
+pub fn apply_change(mut s: Shape, line: str) -> Option<str> {
+    let whole = line.trim()
+    if whole.is_empty() || whole.starts_with("#") { return .None }
+    let at = whole.find(" ") catch { NotFound => whole.len() }
+    let word = upper(whole[0..at])
+    let rest = if at < whole.len() { "${whole[at + 1..whole.len()]}".trim() } else { "" }
+    let bad: Option<str> = .Some("invalid change: $whole")
+    match word {
+        "CMD" => s.cmd = program_of(rest),
+        // A new program does not go with the old one's words.
+        "ENTRYPOINT" => { s.entry = program_of(rest); s.cmd = [] },
+        "USER" => { if rest.is_empty() { return bad }; s.user = rest },
+        "WORKDIR" => { if rest.is_empty() { return bad }; s.dir = if rest.starts_with("/") { rest } else { std.path.normalize("${if s.dir.is_empty() { "/" } else { s.dir }}/$rest") } },
+        "STOPSIGNAL" => { if signal_of(rest) is .None { return .Some("invalid stop signal: $rest") }; s.stop = rest },
+        "ENV" => { let .Some(all) = pairs_of(rest) else { return bad }; for p in all { s.env.push("${p.0}=${p.1}") } },
+        "LABEL" => { let .Some(all) = pairs_of(rest) else { return bad }; for p in all { s.labels.push(p.clone()) } },
+        "EXPOSE" => {
+            for p in rest.split(" ") {
+                if p.is_empty() { continue }
+                let parts = p.split("/")
+                let n = std.num.parse_u64(parts[0]) ?? 0
+                let kind = if parts.len() > 1 { std.text.lower(parts[1]) } else { "tcp" }
+                if parts.len() > 2 || n == 0 || n > 65535 || !one_of(kind, ["tcp", "udp", "sctp"]) { return .Some("invalid containerPort: $p") }
+                let port = "$n/$kind"
+                s.ports.push(port)
+            }
+        },
+        "VOLUME" => {
+            let all = if rest.starts_with("[") { program_of(rest) } else { words_of(rest) ?? [] }
+            if all.is_empty() || all[0] == "/bin/sh" { return bad }
+            for v in all { s.volumes.push(v.clone()) }
+        },
+        other => return .Some("$other is not a valid change command"),
+    }
+    .None
+}
+
+/// Several lines, each as one `--change` of the client, which can have more than one in it.
+pub fn apply_changes(mut s: Shape, all: Vec<str>) -> Option<str> {
+    for one in all { for line in one.split("\n") { if apply_change(mut s, line) is .Some(why) { return .Some(why) } } }
+    // Once for all of them.
+    merge(mut s.env, [])
+    merge_labels(mut s.labels, [])
+    s.ports = without_repeats(s.ports)
+    s.volumes = without_repeats(s.volumes)
+    .None
+}
+
+pub struct Origins { pub history: Vec<str> = [], pub sums: Vec<str> = [] }
+
+/// The configuration of a new image. `step` is what is new in its history, as JSON.
+pub fn new_config(s: Shape, created: str, author: str, before: Origins, sum: str, step: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("architecture", "arm64")
+    if !author.is_empty() { w.field_str("author", author) }
+    write_shape(mut w, "config", s)
+    w.field_str("created", created)
+    w.field_array("history") { mut w => for h in before.history { w.raw(h) ?? () }; w.raw(step) ?? () }
+    w.field_str("os", "linux")
+    w.field_object("rootfs") { mut w => w.field_str("type", "layers"); w.field_array("diff_ids") { mut w => for x in before.sums { w.str(x) }; if !sum.is_empty() { w.str(sum) } } }
+    w.end_object()
+    w.finish()
+}
+
+pub fn new_step(created: str, by: str, comment: str, author: str, empty: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("created", created)
+    if !author.is_empty() { w.field_str("author", author) }
+    if !by.is_empty() { w.field_str("created_by", by) }
+    if !comment.is_empty() { w.field_str("comment", comment) }
+    if empty { w.field_bool("empty_layer", true) }
+    w.end_object()
+    w.finish()
+}
+
+pub fn origins_of(config: str) -> Origins {
+    let v = std.json.Value.parse(config) ?? std.json.Value.Null
+    let out = Origins { sums: sums_of(config) }
+    if v.get_view("history") is .Some(h) { for i in 0..h.len() { if h.at_view(i) is .Some(x) { out.history.push(x.encode()) } } }
+    out
+}

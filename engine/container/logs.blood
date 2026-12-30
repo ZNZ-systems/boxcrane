@@ -1,0 +1,458 @@
+/// What containers have printed: a file for each, or several if it may not grow without end.
+///
+/// Each piece has a head: the stream, 1, two zeros, its length and the time (16 bytes). Without the 1 it is from an older
+/// version and has no time (8 bytes). So the end of a log can only be found from a place where a piece begins. The index
+/// has such a place for each MB, with the number of lines before it and the time. With that the last lines of 10 GB are
+/// found as fast as those of 1 MB.
+///
+/// A file that is full is never touched again: the next one has a higher number, and the oldest goes. So whoever reads
+/// just then goes on where it was. All writing is done by logger.blood, and here is what reads.
+namespace container
+
+const PIECE_HEAD: u64 = 16
+/// So often there is an entry in the index.
+const MARK: u64 = 1_048_576
+/// So much of a log is read at once. More than the longest piece in it, which has 64 KB. With times it is less, because
+/// each line gets longer.
+const LOG_PART: u64 = 1_048_576
+const LOG_PART_STAMPED: u64 = 131_072
+/// Many clients can read at once, each with a process of its own.
+const LOG_PART_SENT: u64 = 262_144
+const LONGEST_PIECE: u64 = 65536
+
+pub struct LogView {
+    wants: [bool; 2] = [true, true]
+    tty: bool = false
+    stamps: bool = false
+    since: i64 = 0
+    until: i64 = 0
+    /// Which file it reads, and where.
+    turn: u64 = 0
+    at: u64 = 0
+    /// So many lines are passed over first.
+    skip: u64 = 0
+    /// Whether a new line begins, for each stream.
+    fresh: [bool; 2] = [true, true]
+    /// The container with its turn, and whether to wait for more.
+    box: u64 = NONE
+    box_turn: u64 = 0
+    follow: bool = false
+    /// The engine has just looked for more in vain, and so often in a row an errand has not come any further.
+    tried: bool = false
+    lent: u64 = 0
+}
+
+// O_RDWR | O_CREAT | O_APPEND
+const NEW_LOG: u64 = 0x442
+
+priv fn log_file(id: str, turn: u64, name: str = "log") -> str { "${folder_of(id)}/$name${if turn == 0 { "" } else { ".$turn" }}" }
+
+/// A piece of a log: how long it is with its head, how long that is, and when it came. A length of 0: not all of it is there.
+pub fn piece_at(part: [u8], at: u64) -> (u64, u64, i64) {
+    if at + 8 > part.len() { return (0, 0, 0) }
+    let head = if part[at + 1] == 1 { PIECE_HEAD } else { 8 }
+    let n = std.bytes.load_i32_be(part, at + 4).to_u32().to_u64()
+    if n > LONGEST_PIECE || at + head + n > part.len() { return (0, 0, 0) }
+    (head + n, head, if head == PIECE_HEAD { std.bytes.load_i64_be(part, at + 8) } else { 0 })
+}
+
+/// The numbers of the files that a log has, the oldest first.
+priv fn turns_of(id: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = []
+    for item in std.sys.Fs.list(folder_of(id)) ?? [] {
+        if item.name == "log" { out.push(0) } else if item.name.starts_with("log.") { if is_number("${item.name[4..item.name.len()]}") { out.push(std.num.parse_u64(item.name[4..item.name.len()]) ?? 0) } }
+    }
+    out.sort()
+    out
+}
+
+/// One place in the index: where a piece begins, how many lines have ended before it, whether it is in the middle of one,
+/// and when the last piece before it came. A program can print without ever ending a line.
+@derive(Copy)
+pub struct Mark { at: u64 = 0, lines: u64 = 0, open: bool = false, when: i64 = 0 }
+
+const MIDDLE: u64 = 1 << 63
+
+/// Whether whoever wants to pass over so many lines can begin there.
+pub fn is_before(m: Mark, lines: u64) -> bool { m.lines + (if m.open { 1 } else { 0 }) <= lines }
+
+/// The last mark for which `fits`, and how many there are up to that. They only ever grow, so half of them can be left out
+/// at each step.
+priv fn find_mark(index: i32, size: u64, fits: Mark -> bool) -> (Mark, u64) needs { Kernel } {
+    let best = Mark {}
+    let data: [u8; 24] = [0; 24]
+    let low: u64 = 0
+    // lseek() to the end
+    let high = std.num.max(ask(62, arg(index), 0, 2), 0).to_u64() / 24
+    while low < high {
+        let middle = low + (high - low) / 2
+        if (Kernel.read_at(index, mut data, 24, (middle * 24).to_i64()) ?? 0) != 24 { break }
+        let lines = std.bytes.load_u64_le(data, 8)
+        let m = Mark { at: std.bytes.load_u64_le(data, 0), lines: lines & (MIDDLE - 1), open: lines & MIDDLE != 0, when: std.bytes.load_i64_le(data, 16) }
+        if m.at <= size && m.lines <= m.at && fits(m) { best = m; low = middle + 1 } else { high = middle }
+    }
+    (best, low)
+}
+
+/// What a log file has: its size up to the end of the last whole piece, its lines, the last mark, and whether its last
+/// line has no end yet.
+priv struct Extent { size: u64 = 0, lines: u64 = 0, marked: u64 = 0, marks: u64 = 0, open: bool = false }
+
+/// `most`: only so much of it counts.
+priv fn extent_of(mut a: Area, id: str, turn: u64, most: u64 = std.u64.MAX) -> Extent needs { Kernel, std.Unsafe } {
+    let log = open_file(mut a, log_file(id, turn), 0)
+    if log < 0 { return Extent {} }
+    let index = open_file(mut a, log_file(id, turn, "index"), 0)
+    let whole = std.num.min(size_of(log), most)
+    let (start, marks) = if index < 0 { (Mark {}, 0u64) } else { find_mark(index, whole) { _ => true } }
+    let x = Extent { size: start.at, lines: start.lines, marked: start.at, marks, open: start.open }
+    let buffer = Vec.filled<u8>(LOG_PART, 0)
+    loop {
+        let got = Kernel.read_at(log, mut buffer.items.slice_mut(0, LOG_PART), std.num.min(LOG_PART, most - x.size), x.size.to_i64()) ?? 0
+        let part: [u8] = buffer.view_of()[0..std.num.max(got, 0).to_u64()]
+        let at: u64 = 0
+        loop {
+            let (n, head, _) = piece_at(part, at)
+            if n == 0 { break }
+            if n > head { x.lines += std.bytes.count_byte(part[at + head..at + n], '\n'); x.open = part[at + n - 1] != '\n' }
+            at += n
+        }
+        if at == 0 { break }
+        x.size += at
+    }
+    for fd in [log, index] { if fd >= 0 { let _ = Kernel.close(fd) } }
+    x
+}
+
+/// Where the last `lines` lines begin: which file, where in it, and how many lines to pass over from there.
+priv fn find_tail(mut a: Area, id: str, lines: u64, turns: Vec<u64>, until: End) -> (u64, u64, u64) needs { Kernel, std.Unsafe } {
+    let left = lines
+    for k in 0..turns.len() {
+        let turn = turns[turns.len() - 1 - k]
+        if turn > until.turn { continue }
+        let x = extent_of(mut a, id, turn, if turn == until.turn { until.at } else { std.u64.MAX })
+        if left == 0 { return (turn, x.size, 0) }
+        // One without an end goes on in the next file, and counts there.
+        let has = x.lines + (if x.open && (k == 0 || turn == until.turn) { 1 } else { 0 })
+        if has < left && k + 1 < turns.len() { left -= has; continue }
+        let before = has - std.num.min(has, left)
+        let index = open_file(mut a, log_file(id, turn, "index"), 0)
+        let m = if index < 0 { Mark {} } else { find_mark(index, x.size) { m => is_before(m, before) }.0 }
+        if index >= 0 { let _ = Kernel.close(index) }
+        return (turn, m.at, before - m.lines)
+    }
+    (0, 0, 0)
+}
+
+/// Where to begin for what came at `since` or later.
+priv fn find_since(mut a: Area, id: str, since: i64, turns: Vec<u64>) -> (u64, u64, u64) needs { Kernel, std.Unsafe } {
+    for k in 0..turns.len() {
+        let turn = turns[turns.len() - 1 - k]
+        let index = open_file(mut a, log_file(id, turn, "index"), 0)
+        if index < 0 { continue }
+        let m = find_mark(index, std.u64.MAX) { m => m.when < since }.0
+        let _ = Kernel.close(index)
+        if m.at > 0 { return (turn, m.at, 0) }
+    }
+    (if turns.is_empty() { 0 } else { turns[0] }, 0, 0)
+}
+
+/// Up to where somebody reads who does not follow: where the log ended when that began.
+@derive(Copy)
+priv struct End { turn: u64 = std.u64.MAX, at: u64 = std.u64.MAX }
+
+/// Opens the file where `v` begins. -1 if there is none.
+priv fn open_start(mut a: Area, id: str, mut v: LogView, tail: Option<u64>, until: End) -> i32 needs { Kernel, std.Unsafe, std.sys.Fs } {
+    // The oldest file can go at any moment.
+    for _ in 0..5 {
+        let turns = turns_of(id)
+        let start = if tail is .Some(n) { find_tail(mut a, id, n, turns, until) } else if v.since > 0 { find_since(mut a, id, v.since, turns) } else { (if turns.is_empty() { 0 } else { turns[0] }, 0u64, 0u64) }
+        v.turn = start.0
+        v.at = start.1
+        v.skip = start.2
+        let log = open_file(mut a, log_file(id, v.turn), 0)
+        if log >= 0 { return log }
+    }
+    -1
+}
+
+/// Opens the file that comes after the one that `v` is in. -1 if there is none yet. `lost`: it has not seen all of that one.
+/// Files go when there are too many, so a client that reads slowly can miss some. The line that it was in ends there, or
+/// it would go on with the rest of another one.
+priv fn open_next(mut a: Area, id: str, mut v: LogView, mut out: std.bytes.Bytes, lost: bool = false) -> i32 needs { Kernel, std.Unsafe, std.sys.Fs } {
+    for _ in 0..5 {
+        let later: Vec<u64> = [t for t in turns_of(id) if t > v.turn]
+        if later.is_empty() { return -1 }
+        for t in later {
+            let log = open_file(mut a, log_file(id, t), 0)
+            if log < 0 { continue }
+            if lost || t > v.turn + 1 { for stream in [1u8, 2u8] { if !v.fresh[if stream == 2 { 1u64 } else { 0u64 }] { show_piece(mut v, mut out, stream, b"\n", 0) } } }
+            v.turn = t
+            v.at = 0
+            return log
+        }
+    }
+    -1
+}
+
+priv fn size_of(log: i32) -> u64 needs { Kernel } { std.num.max(ask(62, arg(log), 0, 2), 0).to_u64() }
+
+/// What the program has printed until now, and with `follow` also what comes. The disk can take long, and the log can be
+/// larger than all memory, so an errand reads it. If the client wants to follow, the engine goes on from the end.
+priv fn logs(mut e: Engine, i: u64, c: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let tty = e.tasks[e.boxes[c].task].setup.plan.tty
+    let v = LogView {
+        wants: [r.wants("stdout"), r.wants("stderr")], tty, stamps: r.wants("timestamps"), since: moment_of(r.ask("since")), until: moment_of(r.ask("until")),
+        // The container and not its task: by the time all of the log is read, somebody else may have that.
+        box: c, box_turn: e.boxes[c].turn, follow: r.wants("follow"),
+    }
+    if !v.wants[0] && !v.wants[1] { refuse(mut e, i, 400, "Bad parameters: you must choose at least one stream"); return }
+    // All that was printed by now belongs to it, and some may still be on its way.
+    if e.conns[i].goal == 0 { e.conns[i].goal = e.boxes[c].printed }
+    if e.prints.done < e.conns[i].goal { ask_logger(mut e); come_later(mut e, i, r); return }
+    e.conns[i].goal = 0
+    if v.follow && v.until > 0 { let (today, now) = (wall(mut e.area), std.perf.now_ns()); let me = ticket(e, i); e.ends.push((now + std.num.max(v.until - today, 0).to_u64(), me)) }
+    let tail = r.ask("tail")
+    read_elsewhere(mut e, i, r, v, if !tail.is_empty() && tail != "all" && is_number(tail) { .Some(std.num.parse_u64(tail) ?? std.u64.MAX) } else { .None }, true)
+}
+
+/// Has an errand read a log and send it to the client. `begins`: from where the client wants it. Otherwise it goes on.
+priv fn read_elsewhere(mut e: Engine, i: u64, r: Request, view: LogView, tail: Option<u64>, begins: bool) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let id = e.boxes[view.box].id.clone()
+    e.conns[i].look = view.clone()
+    let _ = send_out(mut e, i, r, Errand { lent: true, begun: !begins, light: true }, -1) { mut t, mut a =>
+        let v = view.clone()
+        // Without following, it ends where the log ended when the client asked, or a program that prints fast would keep it
+        // busy for ever.
+        let until = End {}
+        if !v.follow {
+            let all = turns_of(id)
+            until.turn = if all.is_empty() { 0 } else { all[all.len() - 1] }
+            let now = open_file(mut a, log_file(id, until.turn), 0)
+            until.at = if now < 0 { 0 } else { size_of(now) }
+            close(mut now)
+        }
+        let log = if begins { open_start(mut a, id, mut v, tail, until) } else { open_file(mut a, log_file(id, v.turn), 0) }
+        if log < 0 && begins { own_up(mut t, "cannot open the log of the container", 500); return }
+        // From here on the end of this process is the end of the answer, unless it says how to go on.
+        write_line(t.out, ">")
+        if begins && !send_all(t.client, "HTTP/1.1 200 OK\r\n${COMMON}Content-Type: application/vnd.docker.${if v.tty { "raw-stream" } else { "multiplexed-stream" }}\r\nConnection: close\r\n\r\n") { return }
+        let out = std.bytes.Bytes.new()
+        if log < 0 { log = open_next(mut a, id, mut v, mut out, true) }
+        let whole = if v.stamps { LOG_PART_STAMPED } else { LOG_PART_SENT }
+        let buffer = Vec.filled<u8>(whole, 0)
+        while log >= 0 {
+            a.used = 0
+            if v.turn > until.turn || v.turn == until.turn && v.at >= until.at { return }
+            let most = if v.turn == until.turn { std.num.min(whole, until.at - v.at) } else { whole }
+            let got = std.num.max(Kernel.read_at(log, mut buffer.items.slice_mut(0, most), most, v.at.to_i64()) ?? 0, 0).to_u64()
+            let (n, over) = show_part(mut v, buffer.view_of()[0..got], mut out)
+            v.at += n
+            if !out.is_empty() && !send_all(t.client, out.view_of()) { return }
+            out.clear()
+            if over { return }
+            if n > 0 { continue }
+            // That was all of this file, or the last piece was only half written when the workspace ended.
+            let next = v.clone()
+            let then = open_next(mut a, id, mut next, mut out)
+            // More can have come in here before the next one began. A part without a whole piece is damaged.
+            if then >= 0 && got < most && size_of(log) > v.at + got { let _ = Kernel.close(then); out.clear(); continue }
+            if then < 0 { break }
+            let _ = Kernel.close(log)
+            log = then
+            v = next
+        }
+        if v.follow { write_line(t.out, "&${v.turn} ${v.at} ${v.skip} ${v.fresh[0]} ${v.fresh[1]}") }
+    }
+}
+
+/// The errand has read all that there was. The engine goes on from there.
+priv fn go_on_reading(mut e: Engine, i: u64, said: str) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let v = e.conns[i].look.clone()
+    let parts = said.split(" ")
+    if parts.len() != 5 || e.boxes[v.box].turn != v.box_turn || !e.boxes[v.box].used || v.until > 0 && wall(mut e.area) >= v.until { drop_conn(mut e, i); return }
+    let (turn, at) = (std.num.parse_u64(parts[0]) ?? 0, std.num.parse_u64(parts[1]) ?? 0)
+    v.tried = false
+    if turn != v.turn || at != v.at { v.lent = 0 }
+    v.turn = turn
+    v.at = at
+    v.skip = std.num.parse_u64(parts[2]) ?? 0
+    v.fresh = [parts[3] == "true", parts[4] == "true"]
+    e.conns[i].look = v
+    open_log_for(mut e, i)
+}
+
+/// Goes on to read where `look` says. That file can be gone by now, and then it goes on with the oldest that is there.
+priv fn open_log_for(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let v = e.conns[i].look.clone()
+    if e.boxes[v.box].turn == v.box_turn && e.boxes[v.box].used {
+        let id = e.boxes[v.box].id.clone()
+        e.conns[i].log = open_file(mut e.area, log_file(id, v.turn), 0)
+        if e.conns[i].log < 0 { e.conns[i].log = open_next(mut e.area, id, mut v, mut e.conns[i].to, true); e.conns[i].look = v }
+    }
+    e.conns[i].ending = e.conns[i].log < 0
+    flush(mut e, i)
+}
+
+/// Adds a piece of a log to what a client gets, in the way that it wants it.
+pub fn show_piece(mut v: LogView, mut out: std.bytes.Bytes, stream: u8, data: [u8], when: i64) {
+    let k: u64 = if stream == 2 { 1 } else { 0 }
+    if data.len() == 0 || !v.tty && !v.wants[k] { return }
+    if !v.stamps {
+        // Without a terminal, each piece says which stream it is from and how long it is.
+        if !v.tty { out.push_bytes([stream, 0, 0, 0]); out.push_u32_be(data.len().to_u32()) }
+        out.push_bytes(data)
+        v.fresh[k] = data[data.len() - 1] == '\n'
+        return
+    }
+    let stamp = "${stamp_of(when)} "
+    let from: u64 = 0
+    while from < data.len() {
+        let end = std.num.min(std.bytes.find_byte(data, from, data.len(), '\n') + 1, data.len())
+        let n = end - from + (if v.fresh[k] { stamp.len() } else { 0 })
+        if !v.tty { out.push_bytes([stream, 0, 0, 0]); out.push_u32_be(n.to_u32()) }
+        if v.fresh[k] { out.push_str(stamp) }
+        out.push_bytes(data[from..end])
+        v.fresh[k] = data[end - 1] == '\n'
+        from = end
+    }
+}
+
+/// With all nine digits, so that all lines begin alike.
+pub fn stamp_of(when: i64) -> str {
+    let (s, rest) = (when / 1_000_000_000, when % 1_000_000_000)
+    if rest < 0 { stamp_at(s - 1, (rest + 1_000_000_000).to_u64()) } else { stamp_at(s, rest.to_u64()) }
+}
+
+/// The same for seconds since 1970, which can be of any year: a file can have any time. The years go from 1 to 9999.
+pub fn stamp_at(seconds: i64, nanos: u64) -> str {
+    let s = std.num.max(std.num.min(seconds, 253_402_300_799), -62_135_596_800)
+    let day = s / 86_400 - (if s % 86_400 < 0 { 1 } else { 0 })
+    let rest = (s - day * 86_400).to_u64()
+    let digits = "${1_000_000_000 + nanos % 1_000_000_000}"
+    "${std.time.format_date(std.time.civil_from_days(day))}T${two_digits(rest / 3600)}:${two_digits(rest / 60 % 60)}:${two_digits(rest % 60)}.${digits[1..10]}Z"
+}
+
+priv fn two_digits(n: u64) -> str { let s = "${100 + n}"; "${s[1..3]}" }
+
+/// Passes over `n` lines at the beginning of `data`. Answers where to go on, and how many are left.
+pub fn pass_lines(data: [u8], n: u64) -> (u64, u64) {
+    let (at, left): (u64, u64) = (0, n)
+    while left > 0 && at < data.len() {
+        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+        if end == data.len() { return (end, left) }
+        at = end + 1
+        left -= 1
+    }
+    (at, left)
+}
+
+/// Adds the whole pieces in a part of a log to what a client gets. Answers how much that was, and whether the rest is not
+/// wanted.
+priv fn show_part(mut v: LogView, part: [u8], mut out: std.bytes.Bytes) -> (u64, bool) {
+    let at: u64 = 0
+    loop {
+        let (n, head, when) = piece_at(part, at)
+        if n == 0 { return (at, false) }
+        if v.until > 0 && when > v.until { return (at, true) }
+        let data = part[at + head..at + n]
+        let stream = part[at]
+        at += n
+        let from: u64 = 0
+        if v.skip > 0 { let (to, left) = pass_lines(data, v.skip); from = to; v.skip = left }
+        if v.since > 0 && when < v.since { continue }
+        show_piece(mut v, mut out, stream, data[from..data.len()], when)
+    }
+}
+
+/// Reads from a file what is in memory. If that needs the disk, it is less than there is, or nothing.
+priv fn read_at_hand(mut a: Area, fd: i32, n: u64, at: u64) -> Vec<u8> needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let room = room(mut a, n)
+    // preadv2() with RWF_NOWAIT
+    let got = ask(286, arg(fd), words(mut a, [room, n]), 1, at, 0, 8)
+    a.used = before
+    copy_out(room, std.num.max(got, 0).to_u64())
+}
+
+/// The next part of a log for a client that follows, once it has taken the last one. Mostly that was written a moment ago
+/// and is still in memory. If not, an errand reads it.
+priv fn send_log(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let log = e.conns[i].log
+    if log < 0 { return }
+    let me = ticket(e, i)
+    let v = e.conns[i].look.clone()
+    let c = v.box
+    let same = e.boxes[c].turn == v.box_turn && e.boxes[c].used
+    // Whether all that was printed is in the files by now.
+    let whole = !same || e.prints.done >= e.boxes[c].printed
+    let most = LOG_PART_STAMPED
+    let part = read_at_hand(mut e.area, log, most, v.at)
+    let (n, over) = show_part(mut v, part.view_of(), mut e.conns[i].to)
+    if n == 0 && !over && size_of(log) > v.at + part.len() {
+        // It has come since.
+        if part.is_empty() && !v.tried { v.tried = true; e.conns[i].look = v; e.next_logs.push(me); return }
+        close(mut e.conns[i].log)
+        // It is not in memory, or it was and is gone from there again. And what cannot be read now never can.
+        if e.leaving || v.lent > 2 { drop_conn(mut e, i); return }
+        v.lent += 1
+        read_elsewhere(mut e, i, Request {}, v, .None, false)
+        return
+    }
+    v.at += n
+    if n > 0 { v.tried = false; v.lent = 0 }
+    e.conns[i].look = v.clone()
+    if over { close(mut e.conns[i].log); e.conns[i].ending = true; flush(mut e, i); return }
+    if n > 0 { flush(mut e, i); return }
+    if same {
+        let next = v.clone()
+        let mend = std.bytes.Bytes.new()
+        let then = open_next(mut e.area, e.boxes[c].id.clone(), mut next, mut mend)
+        if then >= 0 {
+            // More can have come in here before the next one began.
+            if size_of(log) > v.at + part.len() { let _ = Kernel.close(then); e.next_logs.push(me); return }
+            e.conns[i].to.push_bytes(mend.view_of())
+            close(mut e.conns[i].log)
+            e.conns[i].log = then
+            e.conns[i].look = next
+            e.next_logs.push(me)
+            return
+        }
+        if !whole {
+            // Nothing new comes from the container until this client has all, see must_wait().
+            if !e.prints.readers.contains(me) { e.prints.readers.push(me) }
+            ask_logger(mut e)
+            return
+        }
+    }
+    close(mut e.conns[i].log)
+    let t = if same && v.follow { e.boxes[c].task } else { NONE }
+    // Nothing can have come in between: all that this process has read of its output is in the log, and shown.
+    if t != NONE && e.tasks[t].used && e.tasks[t].running { e.conns[i].task = t; e.tasks[t].viewers.push(me) } else { e.conns[i].ending = true }
+    flush(mut e, i)
+}
+
+/// A client that follows does not take what the program prints. The program must not wait for that, as it does for one
+/// that is attached. So the client goes back to the log, once it has taken what it was sent. Where it goes on there only
+/// the logger knows.
+priv fn leave_live(mut e: Engine, t: u64, i: u64) needs { Kernel } {
+    let me = ticket(e, i)
+    let c = e.tasks[t].owner
+    e.tasks[t].viewers.retain { v => v != me }
+    e.conns[i].task = NONE
+    let order = new_order('W', c, e.boxes[c].turn, me, 0, e.boxes[c].id, 0)
+    send_order_to_logger(mut e, c, order)
+}
+
+/// Ends connections whose time is over: logs with an end, and others that wait. Answers when the next one's is.
+priv fn end_in_time(mut e: Engine, now: u64) -> u64 needs { Kernel, std.Unsafe } {
+    let next = NONE
+    let k: u64 = 0
+    while k < e.ends.len() {
+        let (at, who) = e.ends[k]
+        if now < at && place(e, who) is .Some(_) { next = std.num.min(next, at); k += 1; continue }
+        let _ = e.ends.swap_remove(k) catch { std.NotFound => break }
+        if place(e, who) is .Some(i) { e.conns[i].ending = true; e.conns[i].waste = false; flush(mut e, i) }
+    }
+    next
+}

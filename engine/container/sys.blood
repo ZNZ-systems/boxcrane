@@ -9,6 +9,7 @@ pub extern service Kernel {
     fn read_at(fd: i32, @ptr mut into: [u8], n: u64, from: i64) -> i64 fails { std.os.Errno } = "pread";
     fn close(fd: i32) -> i32 = "close";
     fn exit(code: i32) = "_exit";
+    fn wait_for(@ptr mut fds: [u64], n: u64, ms: i32) -> i32 = "poll";
     fn option_of(fd: i32, layer: i32, name: i32, @ptr mut value: [i32], @ptr mut n: [u32]) -> i32 = "getsockopt";
 }
 
@@ -95,6 +96,15 @@ priv fn new_area() -> Area needs { Kernel } {
     Area { at: at.to_u64(), size: AREA }
 }
 
+/// One that is given back, for a few names.
+priv fn new_small_area() -> Area needs { Kernel } {
+    let at = ask(MMAP, 0, 65536, 3, 0x22, std.u64.MAX, 0)
+    assert at > 0
+    Area { at: at.to_u64(), size: 65536 }
+}
+
+priv fn drop_area(a: Area) needs { Kernel } { let _ = ask(215, a.at, a.size) }
+
 /// `n` bytes, on a boundary of 8. What is in there from before stays.
 priv fn room(mut a: Area, n: u64) -> u64 {
     let at = a.used
@@ -180,10 +190,13 @@ priv fn put_file(mut a: Area, path: str, value: str, mode: u64 = 0o644) -> i64 n
 }
 
 /// Adds this to the end of a file, all of it or nothing: whoever reads it finds the next piece by the length of this.
-priv fn add_whole(fd: i32, data: [u8]) needs { Kernel } {
+/// False if it was nothing.
+priv fn add_whole(fd: i32, data: [u8]) -> bool needs { Kernel } {
     let n = Kernel.write(fd, data, data.len()) ?? 0
+    if n == data.len().to_i64() { return true }
     // lseek() to the end, and ftruncate().
-    if n > 0 && n < data.len().to_i64() { let _ = ask(46, arg(fd), (ask(62, arg(fd), 0, 2) - n).to_u64()) }
+    if n > 0 { let _ = ask(46, arg(fd), (ask(62, arg(fd), 0, 2) - n).to_u64()) }
+    false
 }
 
 /// A small file, or "" if it is not there. Never waits, and stops at 4 MB: it may be a pipe or a device
@@ -303,14 +316,14 @@ priv fn watch(mut a: Area, epoll: i32, fd: i32, events: u64, tag: u64) needs { K
 }
 
 /// A file in memory without a name, with this in it, to be read from its start. Below 0 if there is none.
-priv fn unnamed_file(mut a: Area, value: str) -> i32 needs { Kernel, std.Unsafe } {
+priv fn unnamed_file(mut a: Area, value: [u8]) -> i32 needs { Kernel, std.Unsafe } {
     let before = a.used
     let fd = ask(279, text(mut a, "plan"), 1).to_i32() // memfd_create, MFD_CLOEXEC
     a.used = before
     if fd < 0 { return fd }
     let done: u64 = 0
     while done < value.len() {
-        let n = Kernel.write(fd, std.bytes.of_str(value).view_of()[done..value.len()], value.len() - done) catch { std.os.Errno { .. } => 0 }
+        let n = Kernel.write(fd, value[done..value.len()], value.len() - done) catch { std.os.Errno { .. } => 0 }
         if n <= 0 { let _ = Kernel.close(fd); return -28 }
         done += n.to_u64()
     }

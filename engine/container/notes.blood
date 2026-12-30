@@ -25,6 +25,10 @@ priv fn state_of(b: Container) -> str {
     w.field_u64("host", b.host.to_u64())
     w.field_i64("code", b.code)
     w.field_str("error", b.error)
+    w.field_bool("by_hand", b.by_hand)
+    w.field_bool("paused", b.paused)
+    w.field_u64("restarts", b.restarts)
+    w.field_bool("returns", b.return_at > 0)
     w.field_str("request", b.request)
     w.end_object()
     w.finish()
@@ -57,15 +61,16 @@ priv fn jot_line(mut e: Engine, line: str) needs { Kernel } {
     e.notes_size += all.len()
 }
 
-/// Notes down a container's present state. Throwaway containers end with the VM, so for those it is only in memory.
-pub fn remember(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.sys.Fs } {
-    let throwaway = e.tasks[e.boxes[c].task].setup.remove
-    if !throwaway {
-        let path = "${folder_of(e.boxes[c].id)}/state.json"
-        // If the disk is full, the last state stays.
-        if put_file(mut e.area, "$path.new", state_of(e.boxes[c]), 0o600) == 0 { std.sys.Fs.rename("$path.new", path) ?? (); e.boxes[c].filed = true }
-    }
-    if throwaway || e.boxes[c].state == State.Running { jot(mut e, c) }
+/// Notes down a container's present state: in memory at once, and on the disk soon, see scribe.blood. Throwaway containers
+/// end with the VM, so for those it is only in memory.
+pub fn remember(mut e: Engine, c: u64) needs { Kernel } {
+    jot(mut e, c)
+    if !e.boxes[c].kept { return }
+    let turn = e.boxes[c].turn
+    // One that waits because it could not be written has a new chance now.
+    if e.boxes[c].dirty { if !e.papers.failed.contains((c, turn)) { return }; e.papers.failed.retain { x => x != (c, turn) } }
+    e.boxes[c].dirty = true
+    e.papers.boxes.push((c, turn))
 }
 
 /// A new file with only what still counts.
@@ -75,7 +80,9 @@ priv fn begin_notes(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs } {
     close(mut e.notes)
     e.notes = fd
     e.notes_size = 0
-    for c in 0..e.boxes.len() { if e.boxes[c].used && !e.boxes[c].gone && (e.boxes[c].state == State.Running || e.tasks[e.boxes[c].task].setup.remove) { jot(mut e, c) } }
+    // Those that are not on the disk yet, too.
+    let sent = e.papers.sent_boxes.clone()
+    for c in 0..e.boxes.len() { let turn = e.boxes[c].turn; if e.boxes[c].used && !e.boxes[c].gone && (e.boxes[c].state == State.Running || !e.boxes[c].kept || e.boxes[c].dirty || sent.contains((c, turn))) { jot(mut e, c) } }
     std.sys.Fs.rename("$NOTES.new", NOTES) ?? ()
     e.notes_limit = std.num.max(2 * e.notes_size, 8_388_608)
     e.area.used = before
@@ -90,31 +97,35 @@ priv fn load_containers(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs } 
     let notes = last_lines(std.sys.Fs.read_text(NOTES) ?? "")
     // Downloads that nobody has finished, and layers that nobody has deleted to the end.
     for item in std.sys.Fs.list(STORE) ?? [] { if item.name.starts_with("pull-") || item.name.starts_with("trash-") { throw_away(mut e, item.name) } }
-    clear_layers(mut e)
     for item in std.sys.Fs.list("$STORE/containers") ?? [] {
         // Not ours.
         if item.name.len() != 64 { continue }
         let dir = "$STORE/containers/${item.name}"
         let text = notes.get(item.name) ?? std.sys.Fs.read_text("$dir/state.json") ?? ""
         let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
-        let image = e.images.find_index({ m => m.id == txt(v, "image_id") })
-        let made: Result<Setup, str> = if image is .Some(m) { setup_of(std.json.Value.parse(txt(v, "request")) ?? std.json.Value.Null, e.images[m].config) } else { .Err("") }
+        // Also if the image is not in the list any more, or the list is damaged: nobody's containers end because of that.
+        let config = config_by_id(mut e, txt(v, "image_id"))
+        let made: Result<Setup, str> = if config.is_empty() { .Err("") } else { setup_of(std.json.Value.parse(txt(v, "request")) ?? std.json.Value.Null, config) }
         if txt(v, "id") != item.name || !(made is .Ok(_)) {
             // Its folder holds what a user may want back.
-            if !is_known(e, item.name) { let _ = dig(mut e, item.name, -1, true) }
+            if !is_known(e, item.name) { dig(mut e, item.name, -1, true) }
             continue
         }
         let c = e.boxes.len()
         let setup = match made { .Ok(s) => s.clone(), .Err(_) => Setup { plan: Plan {} } }
         if setup.plan.hostname.is_empty() { setup.plan.hostname = "${item.name[0..12]}" }
+        let kept = !setup.remove
         let t = new_task(mut e, move setup, c, item.name, false)
-        let log = open_file(mut e.area, "$dir/log", 0x442, 0o600) // O_RDWR, for mend_log()
         e.boxes.push(Container {
             used: true, id: item.name.clone(), name: txt(v, "name"), image: txt(v, "image"), image_id: txt(v, "image_id"), lower: txt(v, "lower"), request: txt(v, "request"),
             created: txt(v, "created"), started: txt(v, "started"), finished: txt(v, "finished"), state: if flag(v, "ran") { .Exited } else { .Created }, host: num(v, "host").to_u32(),
-            code: num(v, "code"), error: txt(v, "error"), task: t, log, lost: flag(v, "running"), filed: std.sys.Fs.exists("$dir/state.json") ?? false,
+            code: num(v, "code"), error: txt(v, "error"), task: t, lost: flag(v, "running"), by_hand: flag(v, "by_hand"), paused: flag(v, "running") && flag(v, "paused"), restarts: std.num.max(num(v, "restarts"), 0).to_u64(), return_at: if flag(v, "returns") { 1 } else { 0 }, filed: std.sys.Fs.exists("$dir/state.json") ?? false, kept,
         })
+        // The last engine may not have got around to write it down.
+        if kept && !notes.get_view(item.name).is_none() { remember(mut e, c) }
     }
+    // Containers can need layers that no image has any more.
+    clear_layers(mut e)
 }
 
 /// Goes on with the containers that run, and clears away what the last engine was working on when it ended.
@@ -127,15 +138,17 @@ priv fn take_over(mut e: Engine, all: Vec<Held>) needs { Kernel, std.Unsafe, std
         // A sandbox that nobody has used yet, or one that was just being started or cleared away.
         end_process(h.fds[0])
         for fd in h.fds { if fd >= 0 { let _ = Kernel.close(fd) } }
-        let at_work = dig(mut e, h.id, -1, !is_known(e, h.id))
-        if c is .Some(c) { e.boxes[c].burying = at_work }
+        let known = is_known(e, h.id)
+        dig(mut e, h.id, -1, !known)
+        if c is .Some(c) { e.boxes[c].burying = true }
     }
     // What the keeper does not know of. That should not happen, and nobody could tell how such a container ends.
     for item in std.sys.Fs.list(CONTAINERS) ?? [] {
         if item.kind != .Dir || item.name.len() != 64 || seen.contains(item.name) { continue }
         let c = e.boxes.find_index({ b => b.used && b.id == item.name })
-        let at_work = dig(mut e, item.name, -1, !is_known(e, item.name))
-        if c is .Some(c) { e.boxes[c].burying = at_work }
+        let known = is_known(e, item.name)
+        dig(mut e, item.name, -1, !known)
+        if c is .Some(c) { e.boxes[c].burying = true }
     }
     for c in 0..e.boxes.len() {
         if e.boxes[c].state == State.Running { continue }
@@ -143,6 +156,8 @@ priv fn take_over(mut e: Engine, all: Vec<Held>) needs { Kernel, std.Unsafe, std
         if !e.boxes[c].lost { continue }
         // It ran, and nobody has seen how it has ended, for example because the Mac was switched off.
         e.boxes[c].lost = false
+        e.boxes[c].was_lost = true
+        e.boxes[c].paused = false
         if e.tasks[e.boxes[c].task].setup.remove { remove_container(mut e, c); continue }
         e.boxes[c].code = 137
         e.boxes[c].finished = stamp()
@@ -155,7 +170,8 @@ priv fn go_on_with(mut e: Engine, c: u64, h: Held) needs { Kernel, std.Unsafe, s
     let t = e.boxes[c].task
     let tty = e.tasks[t].setup.plan.tty
     let turn = e.tasks[t].turn + 1
-    mend_log(mut e.area, e.boxes[c].log)
+    // The last engine may have ended while a commit had it stand still.
+    if !e.boxes[c].paused { let _ = freeze(mut e.area, h.id, false) }
     e.tasks[t].turn = turn
     e.tasks[t].pid = number_of(mut e.area, h.fds[0]) ?? 0
     e.tasks[t].fd = h.fds[0]
@@ -174,11 +190,4 @@ priv fn go_on_with(mut e: Engine, c: u64, h: Held) needs { Kernel, std.Unsafe, s
     for (end, kind) in [(e.tasks[t].output, OUTPUT), (e.tasks[t].errors, ERRORS), (e.tasks[t].input, INPUT), (h.fds[0], ENDED)] {
         if end >= 0 { watch(mut e.area, e.epoll, end, (if kind == INPUT { WRITABLE } else if kind == OUTPUT && tty { READABLE | WRITABLE } else { READABLE }) | ONCE, tag(kind, turn, t)) }
     }
-}
-
-/// An engine that was killed can have written half a piece. What comes after that could not be read any more.
-priv fn mend_log(mut a: Area, log: i32) needs { Kernel, std.Unsafe } {
-    if log < 0 { return }
-    let end = tail_of(log, 0)
-    let _ = ask(46, arg(log), end) // ftruncate
 }

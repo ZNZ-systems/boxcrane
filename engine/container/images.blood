@@ -1,18 +1,17 @@
-/// Images: their names, where their files are, and how they come from a registry.
+/// Images: their names, and the list of them.
 ///
-/// Each layer is one folder below LAYERS, named by the checksum of what was downloaded, with deleted files
-/// marked as overlayfs wants it. An image is a list of those. index.json has all images, and only the
-/// engine writes it. A download runs in a process of its own and hands over an Image when it is complete.
-///
-/// HTTPS is left to the workspace's curl: its TLS gets security updates, and Blood's own is not audited.
-/// What it brings is checked against its checksum here.
+/// An image is a list of layers, see layers.blood, and a configuration, whose checksum is what it is known by. index.json
+/// has all images, and only the engine writes it. Whoever makes one, for example a download, is a process of its own and
+/// hands over an Image once all that belongs to it is there, see errands.blood. So an image is in the list as a whole or
+/// not at all, whenever the VM ends.
 namespace container
 
 pub const STORE: str = "/var/lib/boxcrane/docker"
-const LAYERS: str = "/var/lib/boxcrane/docker/layers"
-const INDEX: str = "/var/lib/boxcrane/docker/index.json"
-/// For each layer a file with the checksum of what was in it, unpacked, as configurations have it.
-const SUMS: str = "/var/lib/boxcrane/docker/sums"
+pub const INDEX: str = "/var/lib/boxcrane/docker/index.json"
+/// The configuration of each image, byte for byte as its checksum has it.
+pub const CONFIGS: str = "/var/lib/boxcrane/docker/configs"
+/// An empty folder, for images without any layer.
+const NOTHING: str = "/var/lib/boxcrane/docker/nothing"
 
 @derive(std.Json)
 pub struct Image {
@@ -20,10 +19,19 @@ pub struct Image {
     pub id: str
     /// In full: docker.io/library/alpine:3.21
     pub names: Vec<str> = []
+    /// Only from older versions: one for all names.
     pub digest: str = ""
+    /// By which registries know it: docker.io/library/alpine@sha256:...
+    pub digests: Vec<str> = []
     /// Folders below LAYERS, the lowest first.
     pub layers: Vec<str> = []
     pub size: u64 = 0
+    /// What the list of images shows of its configuration. All of it is in CONFIGS and not here, because it is as long and
+    /// as nested as whoever has made it wants, and one image must not be able to spoil the list of all.
+    pub created: str = ""
+    /// Name, value, name, value.
+    pub labels: Vec<str> = []
+    /// Only from older versions.
     @std.Json(raw)
     pub config: str = "{}"
 }
@@ -56,6 +64,7 @@ pub fn name_of(s: str) -> Option<Name> {
     }
     if host == "docker.io" && !rest.contains("/") { rest = "library/$rest" }
     if tag.is_empty() && digest.is_empty() { tag = "latest" }
+    if is_like_an_id(s) || rest == "library/sha256" || rest == "sha256" { return .None }
     // These become parts of addresses and of a file for curl.
     let place = host.split(":")
     if place.len() > 2 || place.len() == 2 && !is_number(place[1]) { return .None }
@@ -66,17 +75,145 @@ pub fn name_of(s: str) -> Option<Name> {
 
 pub fn Name.full(n: Name) -> str { "${n.host}/${n.path}${if n.tag.is_empty() { "@${n.digest}" } else { ":${n.tag}" }}" }
 
+/// What a tag must not look like, because it would be taken for the checksum of an image.
+priv fn is_like_an_id(s: str) -> bool { s.len() == 64 && std.enc.is_lower_hex(s) }
+
+/// Without what comes after the name.
+pub fn Name.repository(n: Name) -> str { "${n.host}/${n.path}" }
+
+pub fn is_checksum(s: str) -> bool { s.len() == 71 && s.starts_with("sha256:") && std.enc.is_lower_hex(s[7..71]) }
+
+/// An image by its configuration.
+pub fn image_of(config: [u8], notes: Vec<LayerNote>) -> Image {
+    let size: u64 = 0
+    for n in notes { size = size.saturating_add(n.size) }
+    let v = std.json.Value.parse_bytes(config) ?? std.json.Value.Null
+    Image { id: "sha256:${hex_of(std.crypto.sha256(config))}", layers: [layer_name(n.sum) for n in notes], size, created: created_in(v), labels: flat_labels(v) }
+}
+
+/// Clients read all of a configuration and know what each part has to be. With another kind of value in one of them they
+/// could not show the image any more. So it does not come in, as with Docker.
+pub fn wrong_config(v: std.json.Value) -> Option<str> {
+    if !v.is_object() { return .Some("it is no object") }
+    if wrong_value(v, [("architecture", 's'), ("os", 's'), ("variant", 's'), ("author", 's'), ("created", 's'), ("history", 'a'), ("config", 'o'), ("rootfs", 'o')]) is .Some(why) { return .Some(why) }
+    for (key, x) in fields_of(v) {
+        if key == "history" { for i in 0..x.len() { if x.at_view(i) is .Some(h) { if !h.is_object() { return .Some("history must be a list of objects") }; if wrong_value(h, [("created", 's'), ("created_by", 's'), ("author", 's'), ("comment", 's'), ("empty_layer", 'b')]) is .Some(why) { return .Some("$why in history") } } } }
+        if key != "config" { continue }
+        let own: Vec<(str, u8)> = [("hostname", 's'), ("domainname", 's'), ("user", 's'), ("workingdir", 's'), ("stopsignal", 's'), ("image", 's'), ("macaddress", 's'), ("stoptimeout", 'n'),
+            ("env", 'l'), ("cmd", 'l'), ("entrypoint", 'l'), ("shell", 'l'), ("onbuild", 'l'), ("exposedports", 'm'), ("volumes", 'm'), ("labels", 't'), ("healthcheck", 'o'),
+            ("attachstdin", 'b'), ("attachstdout", 'b'), ("attachstderr", 'b'), ("tty", 'b'), ("openstdin", 'b'), ("stdinonce", 'b'), ("argsescaped", 'b'), ("networkdisabled", 'b')]
+        if wrong_value(x, own) is .Some(why) { return .Some(why) }
+        for (name, h) in fields_of(x) { if name == "healthcheck" { if wrong_value(h, [("test", 'l'), ("interval", 'n'), ("timeout", 'n'), ("startperiod", 'n'), ("startinterval", 'n'), ("retries", 'n')]) is .Some(why) { return .Some("$why in Healthcheck") } } }
+    }
+    .None
+}
+
+/// What is in an object, by names in small letters: programs in Go take them in any.
+priv fn fields_of(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if v is std.json.Value.Object { keys, values } { for i in 0..keys.len() { out.push((std.text.lower(keys.get(i)), values.get(i).clone())) } }
+    out
+}
+
+/// s: a string, n: a number, b: true or false, a: a list, l: a list of strings, o: an object, t: one of strings, m: one of
+/// objects. Nothing at all is right, too.
+priv fn wrong_value(v: std.json.Value, kinds: Vec<(str, u8)>) -> Option<str> {
+    for (key, x) in fields_of(v) {
+        let .Some(k) = kinds.find_index({ y => y.0 == key }) else { continue }
+        if x.is_null() { continue }
+        let (fine, what) = match kinds[k].1 {
+            's' => (x.is_str(), "a string"),
+            'n' => (x.is_number(), "a number"),
+            'b' => (x.is_bool(), "true or false"),
+            'a' => (x.is_array(), "a list"),
+            'l' => (x.is_array() && is_all(x, 's'), "a list of strings"),
+            't' => (x.is_object() && is_all(x, 's'), "an object of strings"),
+            'm' => (x.is_object() && is_all(x, 'o'), "an object of objects"),
+            _ => (x.is_object(), "an object"),
+        }
+        if !fine { return .Some("$key must be $what") }
+    }
+    .None
+}
+
+priv fn is_all(v: std.json.Value, kind: u8) -> bool {
+    if v.is_array() { for i in 0..v.len() { if v.at_view(i) is .Some(x) { if !(x.is_null() || x.is_str()) { return false } } }; return true }
+    for (_, x) in fields_of(v) { if !(x.is_null() || kind == 's' && x.is_str() || kind == 'o' && x.is_object()) { return false } }
+    true
+}
+
+priv fn created_in(v: std.json.Value) -> str { let s = txt(v, "created"); if s.len() > 64 { "" } else { s } }
+
+/// The labels in the configuration of an image, as Image.labels has them.
+priv fn flat_labels(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view("config") is .Some(c) { for (k, x) in labels_of(c) { out.push(k.clone()); out.push(x.clone()) } }
+    out
+}
+
+/// The configuration of an image, or "" if it is gone.
+pub fn config_of(m: Image) -> str needs { Kernel, std.Unsafe } { if m.config != "{}" { m.config.clone() } else { config_file(m.id) } }
+
+/// The first version had the configurations in the list, and not letter by letter as they came. So they get a file of their
+/// own, and a name that says that. Containers need them even if the list is damaged.
+const OLDER: str = "older-"
+
+priv fn keep_older_configs(mut a: Area, mut all: Vec<Image>) -> bool needs { Kernel, std.Unsafe } {
+    let any = false
+    for k in 0..all.len() {
+        if all[k].config == "{}" || !is_checksum(all[k].id) { continue }
+        let path = "$CONFIGS/$OLDER${all[k].id[7..71]}"
+        let fd = open_file(mut a, "$path.new", 0x241, 0o600)
+        // fsync(), renameat()
+        let fine = fd >= 0 && write_all(fd, all[k].config) && ask(82, arg(fd)) == 0 && ask(38, HERE, text(mut a, "$path.new"), HERE, text(mut a, path)) == 0
+        if fd >= 0 { let _ = Kernel.close(fd) }
+        if fine { all[k].config = "{}"; any = true }
+    }
+    any
+}
+
+priv fn config_file(id: str) -> str needs { Kernel, std.Unsafe } {
+    if !is_checksum(id) { return "" }
+    let a = new_small_area()
+    let fd = open_file(mut a, "$CONFIGS/${id[7..71]}", 0)
+    if fd < 0 { fd = open_file(mut a, "$CONFIGS/$OLDER${id[7..71]}", 0) }
+    let out = if fd < 0 { "" } else { std.text.from_utf8_lossy(read_all_of(fd)) }
+    drop_area(a)
+    out
+}
+
+/// So many configurations stay in memory: containers are mostly made of the same few images.
+const AT_HAND: u64 = 4
+const LONGEST_AT_HAND: u64 = 262_144
+
+/// The same by its checksum, also if the image is not in the list any more.
+priv fn config_by_id(mut e: Engine, id: str) -> str needs { Kernel, std.Unsafe } {
+    if e.configs.find_index({ c => c.0 == id }) is .Some(k) { return e.configs[k].1.clone() }
+    let text = if e.images.find_index({ m => m.id == id }) is .Some(m) { config_of(e.images[m]) } else { config_file(id) }
+    if !text.is_empty() && text.len() <= LONGEST_AT_HAND { if e.configs.len() >= AT_HAND { let _ = e.configs.remove(0) ?? ("", "") }; e.configs.push((id.clone(), text.clone())) }
+    text
+}
+
+/// The checksums of its layers, unpacked, the lowest first.
+pub fn sums_of(config: str) -> Vec<str> {
+    let v = std.json.Value.parse(config) ?? std.json.Value.Null
+    if v.get_view("rootfs") is .Some(f) { texts(f, "diff_ids") } else { [] }
+}
+
 /// As people write it.
 pub fn short(full: str) -> str {
     if full.starts_with("docker.io/library/") { "${full[18..full.len()]}" } else if full.starts_with("docker.io/") { "${full[10..full.len()]}" } else { full.clone() }
 }
 
-/// By name, or by the beginning of its checksum.
+/// By its whole checksum, by name, or by the beginning of its checksum, in this order: no name can stand in for an image
+/// that somebody means exactly.
 pub fn find_image(all: Vec<Image>, wanted: str) -> Option<u64> {
+    let whole = if is_like_an_id(wanted) { "sha256:$wanted" } else { wanted.clone() }
+    if is_checksum(whole) { return all.find_index({ m => m.id == whole }) }
     let hex: view str = if wanted.starts_with("sha256:") { wanted[7..wanted.len()] } else { wanted[0..wanted.len()] }
     let full = if name_of(wanted) is .Some(n) { n.full() } else { "" }
     for i in 0..all.len() { if all[i].names.contains(full) { return .Some(i) } }
-    if name_of(wanted) is .Some(n) { if !n.digest.is_empty() { for i in 0..all.len() { if all[i].digest == n.digest { return .Some(i) } } } }
+    if name_of(wanted) is .Some(n) { if !n.digest.is_empty() { let known = "${n.repository()}@${n.digest}"; for i in 0..all.len() { if all[i].digest == n.digest || all[i].digests.contains(known) { return .Some(i) } } } }
     if hex.len() >= 4 && std.enc.is_lower_hex(hex) { for i in 0..all.len() { if all[i].id.starts_with("sha256:$hex") { return .Some(i) } } }
     .None
 }
@@ -90,215 +227,48 @@ pub fn lower_of(image: Image) -> str {
         // nothing of the lower one would show.
         if !out.contains(folder) { out.push(folder) }
     }
-    std.text.join(out, ":")
+    if out.is_empty() { NOTHING.clone() } else { std.text.join(out, ":") }
 }
 
 /// Without images that lack a layer: that was about to be deleted, and the list could not be written. None if there is
-/// a list that cannot be read.
+/// a list that cannot be read. An empty one is of the very first image, which nobody was told of.
 pub fn load_images() -> Option<Vec<Image>> needs { std.sys.Fs } {
     if !(std.sys.Fs.exists(INDEX) ?? true) { return .Some([]) }
-    match try std.json.decode<Vec<Image>>(std.sys.Fs.read_text(INDEX) ?? "") {
-        .Ok(all) => { let whole: Vec<Image> = all.clone(); whole.retain { m => m.layers.all({ l => std.sys.Fs.exists("$LAYERS/$l") ?? true }) }; .Some(whole) },
+    let text = std.sys.Fs.read_text(INDEX) ?? "?"
+    if text.is_empty() { return .Some([]) }
+    match try std.json.decode<Vec<Image>>(text) {
+        .Ok(all) => {
+            let whole: Vec<Image> = all.clone()
+            whole.retain { m => m.layers.all({ l => std.sys.Fs.exists("$LAYERS/$l") ?? true }) }
+            for k in 0..whole.len() {
+                let m = whole[k].clone()
+                if m.created.is_empty() && m.config != "{}" { let v = std.json.Value.parse(m.config) ?? std.json.Value.Null; whole[k].created = created_in(v); whole[k].labels = flat_labels(v) }
+                if m.digest.is_empty() { continue }
+                for n in m.names { if name_of(n) is .Some(x) { whole[k].digests.push("${x.repository()}@${m.digest}") } }
+                whole[k].digest = ""
+            }
+            .Some(whole)
+        },
         .Err(_) => .None,
     }
 }
 
-/// False if that has failed.
-pub fn save_images(all: Vec<Image>) -> bool needs { std.sys.Fs } { (try std.sys.Fs.write_atomic(INDEX, std.bytes.of_str(std.json.encode(all)))) is .Ok(_) }
+priv fn write_all(fd: i32, value: str) -> bool needs { Kernel } {
+    let data: [u8] = value
+    let at: u64 = 0
+    while at < data.len() { let n = Kernel.write(fd, data[at..data.len()], data.len() - at) ?? 0; if n <= 0 { return false }; at += n.to_u64() }
+    true
+}
 
 /// A new image takes its name away from the one that had it.
 pub fn add_image(mut all: Vec<Image>, move image: Image) {
-    for other in mut all { other.names.retain { n => !image.names.contains(n) } }
+    let new = Set.new<str>()
+    for n in image.names { new.insert(n.clone()) }
+    if !new.is_empty() { for other in mut all { other.names.retain { n => !new.contains(n) } } }
     if all.find_index({ o => o.id == image.id }) is .Some(i) {
         for n in image.names { all[i].names.push(n.clone()) }
-        all[i].digest = image.digest.clone()
+        for d in image.digests { if !all[i].digests.contains(d) { all[i].digests.push(d.clone()) } }
+        // The same content, perhaps in folders of another version.
+        if !image.layers.is_empty() { all[i].layers = image.layers.clone(); all[i].size = image.size }
     } else { all.push(move image) }
-}
-
-// ---- Download, in a process of its own
-
-pub struct Refused { why: str }
-
-const KINDS: str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"
-
-priv struct Registry { base: str, path: str, token: str = "", work: str }
-
-priv struct Reply { code: u64, head: str, body: str }
-
-/// All that is not a layer has to fit into memory, also into that of the engine. Docker takes no larger ones, either.
-const LARGEST: u64 = 4_194_304
-/// As many as Docker allows.
-const MOST_LAYERS: u64 = 127
-
-/// One request. What curl shall send is in a file, because everybody in the workspace can read arguments. `any`: the
-/// answer may have any size.
-priv fn fetch(r: Registry, url: str, accept: str, into: str = "", any: bool = false) -> Reply needs { std.sys.Fs, std.sys.Process } fails { Refused } {
-    let body = if into.is_empty() { "${r.work}/body" } else { into.clone() }
-    let lines = "url = \"$url\"\noutput = \"$body\"\ndump-header = \"${r.work}/head\"\nheader = \"Accept: $accept\"\n"
-    if !any { lines.push("max-filesize = $LARGEST\n") }
-    if !r.token.is_empty() { lines.push("header = \"Authorization: Bearer ${r.token}\"\n") }
-    std.sys.write_text("${r.work}/request", lines) catch { std.sys.IoError { .. } => fail Refused { why: "cannot write to $STORE" } }
-    let cmd = std.sys.command("/usr/bin/curl")
-    cmd.args = ["-sSL", "--retry", "3", "--connect-timeout", "20", "--proto", "=https,http", "--proto-redir", "=https", "-w", "%{http_code}", "-K", "${r.work}/request"]
-    let done = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail Refused { why: "cannot start curl" } }
-    if !(done.status is .Code { code: 0 }) { fail Refused { why: done.stderr.trim().clone() } }
-    Reply { code: std.num.parse_u64(done.stdout.trim()) ?? 0, head: std.sys.Fs.read_text("${r.work}/head") ?? "", body: if into.is_empty() { std.sys.Fs.read_text(body) ?? "" } else { "" } }
-}
-
-/// NAME="value" in a header.
-priv fn quoted(line: str, name: str) -> str {
-    let start = line.find("$name=\"") catch { NotFound => return "" }
-    let from = start + name.len() + 2
-    let end = line.find_from("\"", from) catch { NotFound => return "" }
-    "${line[from..end]}"
-}
-
-/// Asks for the right to read, if the registry wants that.
-priv fn log_in(mut r: Registry, head: str) needs { std.sys.Fs, std.sys.Process } fails { Refused } {
-    for line in head.split("\n") {
-        let lower = std.text.lower(line)
-        if !lower.starts_with("www-authenticate:") || !lower.contains("bearer") { continue }
-        let realm = quoted(line, "realm")
-        if !realm.starts_with("https://") || realm.contains("\\") { break }
-        let answer = fetch(Registry { base: "", path: "", work: r.work.clone() }, "$realm?service=${quoted(line, "service").replace(" ", "%20")}&scope=repository:${r.path}:pull", "application/json")?
-        let v = std.json.Value.parse(answer.body) catch { std.json.Bad { .. } => break }
-        r.token = txt(v, "token")
-        if r.token.is_empty() { r.token = txt(v, "access_token") }
-        if !r.token.is_empty() && !r.token.contains("\"") && !r.token.contains("\n") && !r.token.contains("\\") { return }
-    }
-    fail Refused { why: "pull access denied for ${r.path}, repository does not exist or may require 'docker login'" }
-}
-
-priv fn checksum(path: str) -> str needs { std.sys.Fs } {
-    let .Ok(fd) = try std.sys.Fs.open(path, .Read) else { return "" }
-    let h = std.crypto.Sha256.new()
-    let piece = std.bytes.Bytes.with_capacity(1_048_576)
-    loop {
-        piece.clear()
-        let n = std.sys.Fs.read_some(fd, mut piece) ?? 0
-        if n == 0 { break }
-        h.update(piece.view_of())
-    }
-    std.sys.Fs.close_quiet(move fd)
-    let out = std.bytes.Bytes.new()
-    for b in h.finish() { out.push_hex(b.to_u64(), 2, .Lower) }
-    "sha256:${out.into_str_lossy()}"
-}
-
-priv fn manifest(mut r: Registry, what: str, digest: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { Refused } {
-    let url = "${r.base}/v2/${r.path}/manifests/$what"
-    let answer = fetch(r, url, KINDS)?
-    if answer.code == 401 && r.token.is_empty() { log_in(mut r, answer.head)?; answer = fetch(r, url, KINDS)? }
-    if answer.code == 404 { fail Refused { why: "manifest for ${r.path}:$what not found: manifest unknown" } }
-    if answer.code != 200 { fail Refused { why: "the registry says ${answer.code} for ${r.path}:$what" } }
-    if !digest.is_empty() && checksum("${r.work}/body") != digest { fail Refused { why: "the manifest has another checksum than $digest" } }
-    std.json.Value.parse(answer.body) catch { std.json.Bad { .. } => fail Refused { why: "the manifest cannot be read" } }
-}
-
-/// The part of a list of platforms that is for this kind of CPU.
-priv fn for_arm(list: std.json.Value) -> str {
-    let .Some(all) = list.get_view("manifests") else { return "" }
-    for i in 0..all.len() {
-        let .Some(m) = all.at_view(i) else { continue }
-        let .Some(p) = m.get_view("platform") else { continue }
-        if txt(p, "os") == "linux" && txt(p, "architecture") == "arm64" { return txt(m, "digest") }
-    }
-    ""
-}
-
-priv fn is_checksum(s: str) -> bool { s.len() == 71 && s.starts_with("sha256:") && std.enc.is_lower_hex(s[7..71]) }
-
-pub fn pull(name: Name, work: str, tell: (str, str) -> ()) -> Image needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Process } fails { Refused } {
-    std.sys.Fs.make_dir_all(work) ?? ()
-    std.sys.Fs.make_dir_all(LAYERS) ?? ()
-    let a = new_area()
-    let host = if name.host == "docker.io" { "registry-1.docker.io" } else { name.host.clone() }
-    let plain = host.starts_with("localhost") || host.starts_with("127.0.0.1")
-    let r = Registry { base: "${if plain { "http" } else { "https" }}://$host", path: name.path.clone(), work: work.clone() }
-    tell("Pulling from ${name.path}", if name.tag.is_empty() { name.digest } else { name.tag })
-    let m = manifest(mut r, if name.digest.is_empty() { name.tag } else { name.digest }, name.digest)?
-    let digest = checksum("$work/body")
-    if m.get_view("manifests") is .Some(_) {
-        let one = for_arm(m)
-        if !is_checksum(one) { fail Refused { why: "no matching manifest for linux/arm64 in the manifest list entries" } }
-        m = manifest(mut r, one, one)?
-    }
-    let id = if m.get_view("config") is .Some(c) { txt(c, "digest") } else { "" }
-    if !is_checksum(id) { fail Refused { why: "this is no image" } }
-    let file = "$work/config"
-    let got = fetch(r, "${r.base}/v2/${r.path}/blobs/$id", "*/*", file)?
-    if got.code != 200 || checksum(file) != id { fail Refused { why: "the configuration of the image is not what it should be" } }
-    // On one line, because that is how it gets to the engine.
-    let config = (std.json.Value.parse(std.sys.Fs.read_text(file) ?? "") catch { std.json.Bad { .. } => fail Refused { why: "the configuration of the image cannot be read" } }).encode()
-    let image = Image { id, names: [name.full()], digest, config }
-    let .Some(layers) = m.get_view("layers") else { fail Refused { why: "this image has no layers" } }
-    if layers.len() > MOST_LAYERS { fail Refused { why: "max depth exceeded: this image has ${layers.len()} layers" } }
-    // The checksum of the configuration is what an image is known by. It names the contents of all layers, and only
-    // if these are right is this the image that it says it is.
-    let known = std.json.Value.parse(image.config) ?? std.json.Value.Null
-    let contents = if known.get_view("rootfs") is .Some(f) { texts(f, "diff_ids") } else { [] }
-    if contents.len() != layers.len() { fail Refused { why: "layers from manifest don't match image configuration" } }
-    std.sys.Fs.make_dir_all(SUMS) ?? ()
-    for i in 0..layers.len() {
-        let .Some(l) = layers.at_view(i) else { continue }
-        let sum = txt(l, "digest")
-        if !is_checksum(sum) { fail Refused { why: "a layer has no checksum" } }
-        let folder = "${sum[7..31]}"
-        image.layers.push(folder.clone())
-        image.size = image.size.saturating_add(std.num.max(num(l, "size"), 0).to_u64())
-        let short = "${sum[7..19]}"
-        let seen = if std.sys.Fs.exists("$LAYERS/$folder") ?? false { std.sys.Fs.read_text("$SUMS/$folder") ?? "" } else { "" }
-        if !seen.is_empty() && seen != contents[i] { fail Refused { why: "layers from manifest don't match image configuration" } }
-        if !seen.is_empty() { tell("Already exists", short); continue }
-        tell("Downloading", short)
-        let blob = "$work/$folder"
-        let got = fetch(r, "${r.base}/v2/${r.path}/blobs/$sum", "*/*", blob, true)?
-        if got.code != 200 { fail Refused { why: "the registry says ${got.code} for layer $short" } }
-        if checksum(blob) != sum { fail Refused { why: "layer $short has another checksum than it should" } }
-        tell("Extracting", short)
-        let fresh = "$work/$folder.files"
-        std.sys.Fs.make_dir_all(fresh) ?? ()
-        if unpack(blob, fresh, short)? != contents[i] { fail Refused { why: "layers from manifest don't match image configuration" } }
-        mark_deleted(fresh, mut a)
-        // First, so that no layer is ever there without it.
-        std.sys.write_text("$SUMS/$folder", contents[i]) catch { std.sys.IoError { .. } => fail Refused { why: "cannot store layer $short" } }
-        std.sys.Fs.rename(fresh, "$LAYERS/$folder") catch {
-            // Somebody else has fetched the same one meanwhile.
-            std.sys.IoError { .. } => if !(std.sys.Fs.exists("$LAYERS/$folder") ?? false) { fail Refused { why: "cannot store layer $short" } }
-        }
-        std.sys.Fs.remove(blob) ?? ()
-        tell("Pull complete", short)
-    }
-    image
-}
-
-/// $1 is how to unpack the layer $2 into the folder $3. Prints the checksum of what was in it. GNU tar reads to the end,
-/// also what comes after the last file.
-const UNPACK: str = "set -o pipefail; { $$1 <\"$$2\" | tee /dev/fd/9 | tar -xpf - -C \"$$3\" --numeric-owner --xattrs --xattrs-include='*' >/dev/null; } 9>&1 | sha256sum"
-
-priv fn unpack(blob: str, into: str, short: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Refused } {
-    let start = std.bytes.Bytes.with_capacity(4)
-    if (try std.sys.Fs.open(blob, .Read)) is .Ok(fd) { let _ = std.sys.Fs.read_some(fd, mut start) ?? 0; std.sys.Fs.close_quiet(move fd) }
-    let first = start.view_of()
-    let how = if first.len() >= 2 && first[0] == 0x1F && first[1] == 0x8B { "gzip -dc" } else if first.len() >= 4 && first[0] == 0x28 && first[1] == 0xB5 && first[2] == 0x2F && first[3] == 0xFD { "zstd -dc" } else { "cat" }
-    if how.starts_with("zstd") && !(std.sys.Fs.exists("/usr/bin/zstd") ?? false) { fail Refused { why: "layer $short is packed with zstd, which this workspace does not have yet: sudo apt-get install zstd" } }
-    let cmd = std.sys.command("/bin/bash")
-    cmd.args = ["-c", UNPACK.clone(), "unpack", how, blob.clone(), into.clone()]
-    let done = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail Refused { why: "cannot start tar" } }
-    if !(done.status is .Code { code: 0 }) { fail Refused { why: "cannot unpack layer $short: ${done.stderr.trim()}" } }
-    "sha256:${done.stdout.split(" ")[0]}"
-}
-
-/// A layer says what it deletes with files named .wh.NAME. For overlayfs that is a device 0:0, and a folder
-/// that hides all below it has an attribute.
-priv fn mark_deleted(dir: str, mut a: Area) needs { Kernel, std.Unsafe, std.sys.Fs } {
-    for item in std.sys.Fs.list(dir) ?? [] {
-        let path = "$dir/${item.name}"
-        if item.kind == .Dir { mark_deleted(path, mut a); continue }
-        if !item.name.starts_with(".wh.") { continue }
-        a.used = 0
-        let _ = ask(UNLINKAT, HERE, text(mut a, path), 0)
-        if item.name == ".wh..wh..opq" { let _ = ask(5, text(mut a, dir), text(mut a, "trusted.overlay.opaque"), text(mut a, "y"), 1, 0) }
-        else if !item.name.starts_with(".wh..wh.") { let _ = ask(MKNODAT, HERE, text(mut a, "$dir/${item.name[4..item.name.len()]}"), 0o020000, 0) }
-    }
 }
