@@ -1395,7 +1395,12 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
 
     def test_nobody_gets_onto_a_network_without_walls(self):
         """Somebody else has the table of the rules. Then the engine cannot put up its own, and says so instead of going on without."""
+        self.server("gives", "-p", "18217:80")
         self.container("--name", "stays")
+        self.network("bare")
+        self.server("near", "--network", "bare")
+        self.container("--name", "asks", "--network", "bare")
+        self.network("empty")
         self.guest("cat > /srv/owner.py", data=b"""
 import os, socket, struct
 s = socket.socket(16, 3, 12); s.bind((0, 0))
@@ -1411,14 +1416,17 @@ open("/srv/owner.ready", "w").close(); import time; time.sleep(60)
         try:
             self.end("docker")
             self.assertIn("cannot separate", self.run_docker("run", "--rm", ALPINE, "true").stderr.decode())
-            self.network("bare")
-            self.assertIn("cannot separate", self.run_docker("run", "--rm", "--network", "bare", ALPINE, "true").stderr.decode())
+            for network in ("bare", "empty"):
+                self.assertIn("cannot separate", self.run_docker("run", "--rm", "--network", network, ALPINE, "true").stderr.decode())
             self.docker("run", "--rm", "--network", "none", ALPINE, "true")
             self.docker("exec", "stays", "true")
         finally:
             self.guest("pkill -f '^python3 /srv/owner[.]py'; sleep .1; true")
-            self.end("docker")
-        self.docker("run", "--rm", ALPINE, "true")
+        # The same engine puts them up with the next container on any network, for those that were there before as well.
+        self.docker("run", "--rm", "--network", "empty", ALPINE, "true")
+        self.assertEqual(self.says("asks", "nc -w 3 near 80"), "this is near\n")
+        self.assertEqual(self.says("stays", "nc -w 3 172.17.0.1 18217"), "this is gives\n")
+        self.assertEqual(self.docker("run", "--rm", ALPINE, "nc", "-w", "3", "172.17.0.1", "18217"), "this is gives\n")
         self.guest(": > /var/log/boxcrane-docker.log")
 
     def test_walls_between_networks(self):
