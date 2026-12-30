@@ -1,0 +1,95 @@
+/// Containers that start again by themselves: after their end, as `--restart` says, and with the workspace.
+namespace container
+
+/// How long it takes until a container starts again: twice as long each time, unless it had run well in between.
+const FIRST_WAIT: u64 = 100_000_000
+const LONGEST_WAIT: u64 = 60_000_000_000
+const RAN_WELL: u64 = 10_000_000_000
+
+/// There as soon as the workspace has its address, see ubuntu/start.
+const ONLINE: str = "/run/boxcrane/online"
+/// There as long as containers still have to start with the workspace. `bx start` waits for that.
+const STARTING: str = "/run/boxcrane/engine.starting"
+/// Without a network they start all the same, after so long.
+const NET_LIMIT: u64 = 8_000_000_000
+
+pub fn next_wait(last: u64, ran: u64) -> u64 { if last == 0 || ran >= RAN_WELL { FIRST_WAIT } else { std.num.min(2 * last, LONGEST_WAIT) } }
+
+/// `most`: how often at most, or 0. `stopped`: somebody has asked for its end.
+pub fn starts_again(policy: str, most: u64, count: u64, code: i64, stopped: bool) -> bool {
+    match policy {
+        "always" => !stopped,
+        "unless-stopped" => !stopped,
+        "on-failure" => !stopped && code != 0 && (most == 0 || count < most),
+        _ => false,
+    }
+}
+
+/// With the workspace also those start that were stopped, if they shall always run. That is what Docker does.
+pub fn starts_with_workspace(policy: str, most: u64, count: u64, code: i64, stopped: bool) -> bool { if policy == "always" { true } else if policy == "on-failure" { starts_again(policy, most, count, code, false) } else { starts_again(policy, most, count, code, stopped) } }
+
+/// The program of a container has ended. If that shall not be all, it is only waiting from here on.
+priv fn plan_return(mut e: Engine, c: u64) {
+    let s: view Setup = e.tasks[e.boxes[c].task].setup
+    let b: view Container = e.boxes[c]
+    if e.leaving || b.again || s.remove || !starts_again(s.restart, s.restart_most, b.restarts, b.code, b.by_hand) { return }
+    let now = std.perf.now_ns()
+    let wait = next_wait(b.waited, now - std.num.min(b.start_time, now))
+    e.boxes[c].waited = wait
+    e.boxes[c].return_at = now + wait
+    e.returning.push((c, e.boxes[c].turn))
+}
+
+/// It does not start again by itself. True if it was about to.
+priv fn stay_away(mut e: Engine, c: u64) -> bool { let was = e.boxes[c].return_at > 0; e.boxes[c].return_at = 0; was }
+
+/// Starts those whose time has come. Answers when the next one's does.
+priv fn bring_back(mut e: Engine, now: u64) -> u64 needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let next = NONE
+    let k: u64 = 0
+    while k < e.returning.len() {
+        let (c, turn) = e.returning[k]
+        let at = e.boxes[c].return_at
+        let gone = e.boxes[c].turn != turn || at == 0 || e.leaving
+        if !gone && now < at { next = std.num.min(next, at); k += 1; continue }
+        if !gone && (e.boxes[c].burying || is_lent(e, c)) { next = std.num.min(next, now + 1_000_000); k += 1; continue }
+        // What they are told about the network must be right.
+        if !gone && now < e.net_limit { if std.sys.Fs.exists(ONLINE) ?? true { e.net_limit = 0 } else { next = std.num.min(next, now + 2_000_000); k += 1; continue } }
+        let _ = e.returning.swap_remove(k) catch { std.NotFound => break }
+        if gone { continue }
+        e.boxes[c].return_at = 0
+        // The first one after the start of the workspace does not count.
+        if e.boxes[c].waited > 0 { e.boxes[c].restarts += 1 }
+        start_container(mut e, c, [])
+        // The next ones a little later, so that clients are not held up by many.
+        return now
+    }
+    if e.booting && e.returning.is_empty() && !e.boxes.any({ b => b.used && (e.tasks[b.task].begun && !e.tasks[b.task].running || !b.ports.waiting.is_empty()) }) {
+        e.booting = false
+        let _ = ask(UNLINKAT, HERE, text(mut e.area, STARTING), 0)
+    }
+    next
+}
+
+/// After the start of an engine: `fresh` if the workspace has just started too. Otherwise only those come back that were
+/// about to, or have ended while nobody looked.
+priv fn plan_first_starts(mut e: Engine, fresh: bool) needs { Kernel, std.Unsafe } {
+    let now = std.perf.now_ns()
+    for c in 0..e.boxes.len() {
+        let b: view Container = e.boxes[c]
+        let s: view Setup = e.tasks[b.task].setup
+        if !b.used || b.state != State.Exited || s.remove { continue }
+        let yes = if fresh { starts_with_workspace(s.restart, s.restart_most, b.restarts, b.code, b.by_hand) } else { (b.was_lost || b.return_at > 0) && starts_again(s.restart, s.restart_most, b.restarts, b.code, b.by_hand) }
+        e.boxes[c].return_at = 0
+        if !yes { continue }
+        if fresh { e.boxes[c].restarts = 0 }
+        e.boxes[c].waited = if fresh { 0 } else { FIRST_WAIT }
+        e.boxes[c].return_at = std.num.max(now, 1)
+        e.returning.push((c, e.boxes[c].turn))
+    }
+    if fresh && !e.returning.is_empty() {
+        e.booting = true
+        e.net_limit = now + NET_LIMIT
+        let _ = put_file(mut e.area, STARTING, "")
+    }
+}

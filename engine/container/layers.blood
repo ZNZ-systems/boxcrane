@@ -1,0 +1,258 @@
+/// Layers of images. Each is one folder below LAYERS, named by the checksum of what is in it, unpacked. So an image that
+/// comes from somewhere else, or was packed in another way, shares it.
+///
+/// A folder alone cannot become the same archive again: that also has an order of its files, and heads that can be written
+/// in many ways. So next to it lies the frame, which is the archive without the content of its files. With both, `save` and
+/// `push` make an archive that is the same byte for byte, and prove that by its checksum.
+///
+/// While a layer is unpacked it is in a folder of whoever fetches it. It gets its name in one step, and only once all of
+/// it is on the disk. So whenever the VM ends, a layer is whole or not there.
+namespace container
+
+pub const LAYERS: str = "/var/lib/boxcrane/docker/layers"
+/// For each layer a file that says what it is, see LayerNote. In older versions only its checksum.
+pub const SUMS: str = "/var/lib/boxcrane/docker/sums"
+/// For each layer its frame, packed.
+pub const FRAMES: str = "/var/lib/boxcrane/docker/frames"
+
+@derive(std.Json)
+pub struct LayerNote {
+    /// The checksum of the archive, unpacked. An image names its layers by these.
+    pub sum: str
+    /// How long the archive is, and how much its files have together.
+    pub tar: u64 = 0
+    pub size: u64 = 0
+    /// How it came: checksum and length of that, its kind, and from which repository. A registry may have it still.
+    pub blob: str = ""
+    pub packed: u64 = 0
+    pub kind: str = ""
+    pub from: str = ""
+    /// It has no frame.
+    pub lossy: bool = false
+}
+
+/// The name of the folder. Linux takes no more than a page of folders for one mount, so it is not the whole checksum.
+/// Whoever uses a layer compares all of it, see note_of().
+pub fn layer_name(sum: str) -> str { "${sum[7..31]}" }
+
+/// What is known about a layer that is there. None if there is none with this checksum.
+pub fn note_of(sum: str) -> Option<LayerNote> needs { std.sys.Fs } {
+    if !is_checksum(sum) { return .None }
+    let n = note_by_name(layer_name(sum))
+    if n is .Some(x) && x.sum == sum { n } else { .None }
+}
+
+pub fn note_by_name(name: str) -> Option<LayerNote> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists("$LAYERS/$name") ?? false) { return .None }
+    let text = std.sys.Fs.read_text("$SUMS/$name") ?? ""
+    if text.starts_with("sha256:") { return .Some(LayerNote { sum: text.trim(), lossy: true }) }
+    (try std.json.decode<LayerNote>(text)).ok()
+}
+
+/// Where a layer comes from: a request for curl, see registry.blood, a file or pipe that is open, or a client.
+pub enum Origin { Address { request: str }, Open { fd: i32 }, Client { body: Body } }
+
+pub struct Want {
+    pub origin: Origin
+    /// What it has to be: unpacked, and as it comes. Empty if nobody knows.
+    pub sum: str = ""
+    pub blob: str = ""
+    pub kind: str = ""
+    pub from: str = ""
+    /// How clients call it, and how large it will be.
+    pub label: str = ""
+    pub packed: u64 = 0
+}
+
+/// Layers that are unpacked at the same time, each by a process of its own.
+const AT_ONCE: u64 = 4
+/// So often a download may break off.
+const TRIES: u64 = 4
+
+priv struct Job { at: u64, tries: u64, said: i32, text: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// Fetches and unpacks all of these at once, into folders of `work`, where settle() finds them. `renew`: the registry does
+/// not know the client any more, because its right was for a few minutes. True if there is a new one in the request.
+pub fn absorb_all(mut a: Area, wants: Vec<Want>, work: str, renew: u64 -> bool, tell: Progress -> ()) -> Vec<LayerNote> needs { Kernel, std.Unsafe, std.sys.Fs } fails { Refused } {
+    let out: Vec<LayerNote> = [LayerNote { sum: "" } for _ in wants]
+    let waiting: Vec<(u64, u64)> = []
+    for i in 0..wants.len() { let k = wants.len() - 1 - i; waiting.push((k, 1)); tell(Progress { status: "Pulling fs layer", id: wants[k].label.clone() }) }
+    let jobs: Vec<Job> = []
+    loop {
+        while jobs.len() < AT_ONCE && !waiting.is_empty() {
+            let (k, tries) = waiting.pop() ?? (0, 0)
+            jobs.push(Job { at: k, tries, said: begin_layer(mut a, wants[k], "$work/$k")? })
+        }
+        if jobs.is_empty() { return out }
+        let ready = poll(mut a, [j.said for j in jobs], 60_000)
+        let i = jobs.len()
+        while i > 0 {
+            i -= 1
+            if !ready[i] { continue }
+            let piece: [u8; 4096] = [0; 4096]
+            let n = Kernel.read(jobs[i].said, mut piece, 4096) ?? 0
+            if n > 0 { jobs[i].text.push_bytes(piece[0..n.to_u64()]) }
+            let (k, label) = (jobs[i].at, wants[jobs[i].at].label.clone())
+            let last = ""
+            let from: u64 = 0
+            while from < jobs[i].text.len() {
+                let end = std.bytes.find_byte(jobs[i].text.view_of(), from, jobs[i].text.len(), '\n')
+                if end == jobs[i].text.len() { break }
+                last = std.text.from_utf8_lossy(jobs[i].text.view_range(from, end))
+                from = end + 1
+            }
+            jobs[i].text.consume(from)
+            if last.starts_with("d") { tell(Progress { status: "Downloading", id: label, detail: .Some(Detail { current: std.num.parse_u64(last[1..last.len()]) ?? 0, total: wants[k].packed }) }); continue }
+            if last.is_empty() && n > 0 { continue }
+            let _ = Kernel.close(jobs[i].said)
+            let tries = jobs[i].tries
+            let _ = jobs.swap_remove(i) catch { std.NotFound => return out }
+            if last.starts_with("=") {
+                let note = std.json.decode<LayerNote>(last[1..last.len()]) catch { std.json.Bad { .. } => fail Refused { why: "cannot read what the layer is" } }
+                let w: view Want = wants[k]
+                // What it says about itself, and what the configuration of the image says about it.
+                if !w.blob.is_empty() && note.blob != w.blob { fail Refused { why: "layer $label has another checksum than it should" } }
+                if !w.sum.is_empty() && note.sum != w.sum { fail Refused { why: "layers from manifest don't match image configuration" } }
+                note.kind = w.kind.clone()
+                note.from = w.from.clone()
+                out[k] = note
+                tell(Progress { status: "Pull complete", id: label })
+            } else if last.starts_with("?") && last.contains("error: 401") && tries < TRIES && renew(k) {
+                throw_out(mut a, "$work/$k")
+                waiting.push((k, tries + 1))
+            } else if last.starts_with("?") && !last.contains("error: 401") && tries < TRIES {
+                tell(Progress { status: "Retrying: ${last[1..last.len()]}", id: label })
+                nap(mut a, 200_000_000 << tries)
+                throw_out(mut a, "$work/$k")
+                waiting.push((k, tries + 1))
+            } else if last.is_empty() { fail Refused { why: "layer $label was not unpacked, probably because the workspace has no memory left" } }
+            else { let code = std.num.parse_u64(last[1..std.num.min(last.len(), 4)]) ?? 0; fail Refused { why: if code > 0 && last.len() > 4 { "${last[4..last.len()]}" } else { "${last[1..last.len()]}" }, code: if code > 0 { code } else { 500 } } }
+        }
+    }
+}
+
+priv fn throw_out(mut a: Area, at: str) needs { Kernel, std.Unsafe } { for x in ["files", "frame"] { let _ = remove_all(mut a, "$at.$x") } }
+
+/// Starts a process that unpacks one layer into `at`.files. It says how far it is, and then what it was ("="), or what is
+/// wrong: for good ("!" and a number), or perhaps only for now ("?").
+priv fn begin_layer(mut a: Area, w: Want, at: str) -> i32 needs { Kernel, std.Unsafe, std.sys.Fs } fails { Refused } {
+    let line = new_pipe(mut a)
+    if line.from < 0 { fail Refused { why: "too many open files" } }
+    // Not kept open by those that begin later, or the pipe of one would not end with it.
+    let child = ask(220, 17)
+    if child < 0 { fail Refused { why: "cannot start a process: ${error_name(-child)}" } }
+    if child == 0 {
+        let _ = Kernel.close(line.from)
+        work_on_layer(mut a, w, at, line.to)
+        Kernel.exit(0)
+    }
+    let _ = Kernel.close(line.to)
+    line.from
+}
+
+priv fn work_on_layer(mut a: Area, w: Want, at: str, out: i32) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    call_it(mut a, "boxcrane-layer")
+    let curl = Curl {}
+    let from = match w.origin { .Address { request } => { curl = start_curl(mut a, request, "$at.said"); Body { fd: curl.from } }, .Open { fd } => Body { fd }, .Client { body } => body.clone() }
+    let f = flow_from(move from)
+    f.says = if w.origin is .Address(_) { out } else { -1 }
+    let last = try {
+        if f.from.fd < 0 { fail Refused { why: "cannot start curl" } }
+        "=${std.json.encode(absorb(mut a, mut f, at)?)}"
+    } catch { Refused { why, code } => { if w.origin is .Client(_) { drain(mut f.from) }; "!$code ${why.replace("\n", " ")}" } }
+    if curl.pid > 0 {
+        // Its error comes first: an archive that is not whole is only what follows from that.
+        let _ = Kernel.close(curl.from)
+        if end_of_curl(mut a, curl) is .Some(why) { last = why }
+    }
+    write_line(out, last)
+}
+
+/// Unpacks a layer. From here on this process can reach nothing but the folder that it fills.
+pub fn absorb(mut a: Area, mut f: Flow, at: str) -> LayerNote needs { Kernel, std.Unsafe } fails { Refused } {
+    let frame = open_file(mut a, "$at.frame", 0x241, 0o600)
+    if frame < 0 || make_dir(mut a, "$at.files") < 0 { fail Refused { why: "cannot write to $STORE, is the disk full?", code: 507 } }
+    let _ = ask(UMASK, 0)
+    shut_in(mut a, "$at.files", true)?
+    f.collects = true
+    f.keep = frame
+    let u = Unpacker { a, root: open_file(mut a, "/", PATH_ONLY | FOLDER_ONLY), layer: true }
+    unpack_all(mut f, mut u)?
+    keep_frame(mut f)?
+    LayerNote { sum: "sha256:${hex_of(f.plain_sum.finish())}", tar: f.plain, size: u.size, blob: "sha256:${hex_of(f.packed_sum.finish())}", packed: f.packed, lossy: u.lossy }
+}
+
+/// Makes a folder the root of this process, for good, and gives up the rights with which it could leave again.
+pub fn shut_in(mut a: Area, dir: str, layer: bool) needs { Kernel, std.Unsafe } fails { Refused } {
+    // chroot()
+    if ask(51, text(mut a, dir)) != 0 || ask(CHDIR, text(mut a, "/")) != 0 { fail Refused { why: "cannot enter $dir" } }
+    only_files(mut a, layer)?
+}
+
+/// Gives layers that were unpacked in `work` their place. All that is there is on the disk by then. The engine deletes
+/// what no image needs, so a layer only stays if an image follows.
+pub fn settle(mut a: Area, work: str, notes: Vec<LayerNote>) needs { Kernel, std.Unsafe, std.sys.Fs } fails { Refused } {
+    let new: Vec<u64> = []
+    for i in 0..notes.len() {
+        if notes[i].sum.is_empty() || !(std.sys.Fs.exists("$work/$i.files") ?? false) { continue }
+        std.sys.write_text("$work/$i.note", std.json.encode(notes[i])) catch { std.sys.IoError { .. } => fail Refused { why: "cannot write to $STORE, is the disk full?", code: 507 } }
+        new.push(i)
+    }
+    if new.is_empty() { return }
+    // syncfs(), once for all of them. It fails if any of it could not be written.
+    let fd = open_file(mut a, work, FOLDER_ONLY)
+    let r = ask(267, arg(fd))
+    close(mut fd)
+    if r != 0 { fail Refused { why: "cannot write the layers to the disk: ${error_name(-r)}", code: 507 } }
+    for i in new {
+        let name = layer_name(notes[i].sum)
+        // One with the same name and another content can only be made on purpose.
+        if note_by_name(name) is .Some(old) && old.sum != notes[i].sum { fail Refused { why: "layer $name is there already and has another content" } }
+        // The folder last: once that is there, so is all else.
+        if notes[i].lossy { std.sys.Fs.remove("$FRAMES/$name") ?? () } else { std.sys.Fs.rename("$work/$i.frame", "$FRAMES/$name") ?? () }
+        std.sys.Fs.rename("$work/$i.note", "$SUMS/$name") ?? ()
+        std.sys.Fs.rename("$work/$i.files", "$LAYERS/$name") catch {
+            // Somebody else has fetched the same one meanwhile.
+            std.sys.IoError { .. } => if note_of(notes[i].sum) is .None { fail Refused { why: "cannot store a layer, is the disk full?", code: 507 } }
+        }
+    }
+}
+
+/// Puts the archive of a layer together again.
+pub fn rebuild(mut a: Area, sum: str, mut out: Sink) needs { Kernel, std.Unsafe, std.sys.Fs } fails { Refused } {
+    let name = layer_name(sum)
+    let frame = open_file(mut a, "$FRAMES/$name", 0)
+    let root = open_file(mut a, "$LAYERS/$name", PATH_ONLY | FOLDER_ONLY)
+    if frame < 0 || root < 0 {
+        for fd in [frame, root] { if fd >= 0 { let _ = Kernel.close(fd) } }
+        fail Refused { why: "layer ${sum[7..19]} was fetched by an older version of Boxcrane, or cannot be put together again. Pull the image once more" }
+    }
+    defer { let _ = Kernel.close(frame); let _ = Kernel.close(root) }
+    let f = flow_from(Body { fd: frame })
+    f.hollow = true
+    f.collects = true
+    let h = std.crypto.Sha256.new()
+    let piece = Vec.filled<u8>(PIECE, 0)
+    while next_entry(mut f)? is .Some(e) {
+        pass_on(mut f, mut h, mut out)
+        if !is_kept_apart(e) { loop { let (at, n) = next_piece(mut f, PIECE)?; if n == 0 { break }; let part = f.data.view_range(at, at + n); h.update(part); put(mut out, part) }; continue }
+        let fd = open_within(mut a, root, clean_name(e.name) ?? [], NO_FOLLOW | NONBLOCK)
+        let whole = fd >= 0 && (if look_at(mut a, fd.to_i32(), b"") is .Some(l) { is_file(l) && l.size == e.size } else { false })
+        let left = if whole { e.size } else { 0 }
+        while left > 0 {
+            let n = Kernel.read(fd.to_i32(), mut piece.items.slice_mut(0, PIECE), std.num.min(left, PIECE)) ?? 0
+            if n <= 0 { break }
+            let part = piece.view_of()[0..n.to_u64()]
+            h.update(part)
+            put(mut out, part)
+            left -= n.to_u64()
+        }
+        if fd >= 0 { let _ = Kernel.close(fd.to_i32()) }
+        if !whole || left > 0 { fail Refused { why: "a file of layer ${sum[7..19]} is missing" } }
+        if out.broken { fail Refused { why: "nobody takes the archive" } }
+    }
+    loop { pass_on(mut f, mut h, mut out); if !pass_rest(mut f)? { break } }
+    if "sha256:${hex_of(h.finish())}" != sum { fail Refused { why: "layer ${sum[7..19]} is damaged" } }
+}
+
+priv fn pass_on(mut f: Flow, mut h: std.crypto.Sha256, mut out: Sink) needs { Kernel, std.Unsafe } { h.update(f.frame.view_of()); put(mut out, f.frame.view_of()); f.frame.clear() }

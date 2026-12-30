@@ -1,0 +1,140 @@
+/// Archives as they come in, from memory: each kind of packing, all that can be missing, and what is damaged.
+namespace container
+
+priv fn flow_of(data: [u8]) -> Flow { flow_from(Body { have: std.bytes.Bytes.from_vec(owned(data)), left: data.len() }) }
+
+/// An archive with a few files, large and small ones, and what is between them.
+priv fn sample(mut r: std.rand.Rng) -> (std.bytes.Bytes, Vec<(str, Vec<u8>)>) {
+    let b = std.bytes.Bytes.new()
+    let files: Vec<(str, Vec<u8>)> = []
+    push_head(mut b, Entry { kind: .Folder, name: std.bytes.of_str("a"), mode: 0o755 })
+    // A file that deletes another one, with something in it that nobody needs. Its archive must stay as it is all the same.
+    push_head(mut b, Entry { name: std.bytes.of_str("a/.wh.gone"), size: 3 })
+    b.push_bytes(b"why")
+    b.resize(b.len() + padding(3), 0)
+    files.push(("a/.wh.gone", b"why"))
+    for k in 0..6 {
+        let size = [0u64, 1, 511, 512, 5000, 700_000][k]
+        let data = Vec.with_capacity<u8>(size)
+        let word = r.below(256)
+        for i in 0..size { data.push((if i % 7 == 0 { r.below(256) } else { word }).to_u8()) }
+        let name = if k == 3 { "a/${"long/".repeat(60)}file" } else { "a/$k" }
+        push_head(mut b, Entry { name: std.bytes.of_str(name), size, time: 5 })
+        b.push_bytes(data)
+        b.resize(b.len() + padding(size), 0)
+        files.push((name, data.clone()))
+    }
+    push_head(mut b, Entry { kind: .Symlink, name: std.bytes.of_str("a/link"), target: std.bytes.of_str("0") })
+    push_end(mut b)
+    // GNU tar fills up to 10 KB.
+    b.resize((b.len() + 10_239) / 10_240 * 10_240, 0)
+    (b, files)
+}
+
+priv struct Seen { files: Vec<(str, Vec<u8>)> = [], entries: u64 = 0, plain: str = "", packed: str = "", why: str = "" }
+
+priv fn read_all(mut f: Flow) -> Seen needs { Kernel, std.Unsafe } {
+    let s = Seen {}
+    try {
+        while next_entry(mut f)? is .Some(e) {
+            s.entries += 1
+            if e.kind != .File { continue }
+            let data: Vec<u8> = []
+            loop { let (at, n) = next_piece(mut f, 100_000)?; if n == 0 { break }; data.push_bytes(f.data.view_range(at, at + n)) }
+            s.files.push((readable_name(e.name), data))
+        }
+        while pass_rest(mut f)? {}
+        s.plain = hex_of(f.plain_sum.finish())
+        s.packed = hex_of(f.packed_sum.finish())
+    } catch { Refused { why, .. } => s.why = why.clone() }
+    s
+}
+
+test "an archive, however it is packed" (seed: u64) {
+    provide { Kernel, std.Unsafe } {
+        let r = std.rand.seeded(seed)
+        let (plain, files) = sample(mut r)
+        let sum = hex_of(std.crypto.sha256(plain))
+        let gzip = std.compress.gzip.compress(plain)
+        let zstd: Vec<u8> = std.compress.zstd.compress(plain.view_of())
+        let parts = std.compress.gzip.compress(plain.view_range(0, 1000))
+        parts.push_bytes(std.compress.gzip.compress(plain.view_range(1000, plain.len())))
+        // tar on macOS fills up what it has packed, too.
+        let filled = zstd.clone()
+        for _ in 0..777 { filled.push(0) }
+        for data in [owned(plain.view_of()), gzip, zstd, parts, filled] {
+            let f = flow_of(data)
+            let s = read_all(mut f)
+            assert s.why == "" && s.files == files && s.entries == 9 && s.plain == sum && s.packed == hex_of(std.crypto.sha256(data)) && f.packed == data.len()
+        }
+    }
+}
+
+test "an archive that is cut off is never taken for a whole one" {
+    provide { Kernel, std.Unsafe } {
+        let r = std.rand.seeded(1)
+        let (plain, _) = sample(mut r)
+        let gzip = std.compress.gzip.compress(plain)
+        let end = plain.len()
+        while end > 0 && plain.byte(end - 1) == 0 { end -= 1 }
+        for n in [1u64, 511, 513, 1500, 3000, end / 2, end - 600, end] { let f = flow_of(plain.view_range(0, n)); assert read_all(mut f).why != "" }
+        for k in 1..20 { let f = flow_of(gzip.view_of()[0..gzip.len() * k / 20]); assert read_all(mut f).why != "" }
+        let none = flow_of(b"")
+        assert read_all(mut none).entries == 0
+    }
+}
+
+test "the frame and the files give the same archive again" (seed: u64) {
+    provide { Kernel, std.Unsafe } {
+        let r = std.rand.seeded(seed)
+        let (plain, files) = sample(mut r)
+        let f = flow_of(plain.view_of())
+        f.collects = true
+        assert read_all(mut f).why == ""
+        let frame = owned(f.frame.view_of())
+        assert frame.len() < 20_000
+        let g = flow_of(frame)
+        g.hollow = true
+        g.collects = true
+        let again = std.bytes.Bytes.new()
+        let k: u64 = 0
+        while next_entry(mut g)? is .Some(e) {
+            again.push_bytes(g.frame.view_of())
+            g.frame.clear()
+            if e.kind != .File { continue }
+            if is_kept_apart(e) { again.push_bytes(files[k].1) } else { loop { let (at, n) = next_piece(mut g, 1000)?; if n == 0 { break }; again.push_bytes(g.data.view_range(at, at + n)) } }
+            k += 1
+        }
+        loop { again.push_bytes(g.frame.view_of()); g.frame.clear(); if !pass_rest(mut g)? { break } }
+        assert again.view_of() == plain.view_of()
+    }
+}
+
+test "damaged archives end, whatever they say" (seed: u64) {
+    provide { Kernel, std.Unsafe } {
+        let r = std.rand.seeded(seed)
+        let b = std.bytes.Bytes.new()
+        for k in 0..5 { push_head(mut b, Entry { name: std.bytes.of_str("x".repeat(k * 60 + 1)), size: 300, traits: [(std.bytes.of_str("user.a"), std.bytes.of_str("b"))] }); b.resize(b.len() + 512, 65) }
+        push_end(mut b)
+        let gzip = std.compress.gzip.compress(b)
+        let zstd = std.compress.zstd.compress(b.view_of())
+        for round in 0..150 {
+            let data = [owned(b.view_of()), gzip.clone(), zstd.clone()][round % 3].clone()
+            for _ in 0..r.below(5) + 1 { let at = r.below(data.len()); data[at] = r.below(256).to_u8() }
+            let f = flow_of(data)
+            let s = read_all(mut f)
+            assert s.entries < 1000
+        }
+    }
+}
+
+test "a body in chunks, and one that lies about them" {
+    provide { Kernel, std.Unsafe } {
+        for (text, wanted, broken) in [("5\r\nhello\r\n1;x=y\r\n!\r\n0\r\n\r\n", "hello!", false), ("0\r\n\r\n", "", false), ("zz\r\n", "", true), ("5\r\nhelloworld\r\n0\r\n\r\n", "hello", true), ("fffffffffffffffff\r\n", "", true), ("\r\n", "", true)] {
+            let body = Body { have: std.bytes.Bytes.from_vec(std.bytes.of_str(text)), chunked: true }
+            let out: Vec<u8> = []
+            while more_of(mut body, mut out) {}
+            assert std.text.from_utf8_lossy(out) == wanted && body.broken.is_empty() != broken
+        }
+    }
+}

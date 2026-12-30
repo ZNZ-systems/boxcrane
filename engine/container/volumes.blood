@@ -161,8 +161,9 @@ priv fn load_volumes(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs, std.
 
 pub fn volume_folder(name: str) -> str { "$VOLUMES/$name/_data" }
 
-/// Makes a volume, unless there is one with this name.
-priv fn make_volume(mut e: Engine, name: str, labels: str, anonymous: bool) -> Option<str> needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+/// Makes a volume, unless there is one with this name. `lasts`: it outlives the workspace's sudden end once the client has
+/// its answer, see once_saved().
+priv fn make_volume(mut e: Engine, name: str, labels: str, anonymous: bool, lasts: bool) -> Option<str> needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } {
     // Whoever gets here has checked it. This is the last place before it becomes a path.
     if !is_name(name) { return .Some(bad_volume_name(name)) }
     if e.volumes.contains(name) { return .None }
@@ -173,7 +174,9 @@ priv fn make_volume(mut e: Engine, name: str, labels: str, anonymous: bool) -> O
     if made < 0 && made != -17 { return .Some("cannot make the volume $name: ${error_name(-made)}") }
     // What it is before what is in it: without the second it is no volume yet.
     if put_file(mut e.area, "$dir/volume.json", std.json.encode(v), 0o600) != 0 || !one_of("${make_dir(mut e.area, "$dir/_data")}", ["0", "-17"]) { return .Some("cannot make the volume $name, is the disk full?") }
+    if lasts { save_file(mut e, 'W', "$dir/volume.json", std.json.encode(v)) }
     e.volumes.insert(name.clone(), v)
+    happened(mut e, "volume", "create", name, [("driver", "local")])
     .None
 }
 
@@ -188,7 +191,7 @@ priv fn settle_volumes(mut e: Engine, mut setup: Setup, mut kept: Vec<Kept>) -> 
             if name.is_empty() { name = new_id(mut e.area) }
             kept.push(Kept { to: w.to.clone(), name: name.clone(), anonymous: w.name.is_empty() })
         }
-        if make_volume(mut e, name, w.labels, w.name.is_empty()) is .Some(why) { return .Some(why) }
+        if make_volume(mut e, name, w.labels, w.name.is_empty(), !setup.remove || !w.name.is_empty()) is .Some(why) { return .Some(why) }
         more.push(Bind { from: volume_folder(name), to: w.to.clone(), read_only: w.read_only, fill: !w.no_copy })
     }
     setup.unsettled = false
@@ -221,6 +224,7 @@ priv fn drop_volume(mut e: Engine, name: str) -> bool needs { Kernel, std.Unsafe
     std.sys.Fs.rename("$VOLUMES/$name", "$STORE/$trash") catch { std.sys.IoError { .. } => return false }
     let _ = e.volumes.shift_remove(name)
     throw_away(mut e, trash)
+    happened(mut e, "volume", "destroy", name, [("driver", "local")])
     true
 }
 
@@ -247,6 +251,8 @@ priv fn about_volumes(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Uns
     let users = users_of(e, name)
     if !users.is_empty() { refuse(mut e, i, 409, "remove $name: volume is in use - [${std.text.join(users, ", ")}]"); return }
     if !drop_volume(mut e, name) { refuse(mut e, i, 500, "remove $name: the disk does not take it"); return }
+    save_file(mut e, 'D', "$VOLUMES/.", "")
+    once_saved(mut e, i, .File)
     respond(mut e, i, 204, "")
 }
 
@@ -261,7 +267,8 @@ priv fn create_volume(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Uns
     let name = txt(body, "Name")
     let anonymous = name.is_empty()
     if anonymous { name = new_id(mut e.area) } else if !is_name(name) { refuse(mut e, i, 400, bad_volume_name(name)); return }
-    if make_volume(mut e, name, labels, anonymous) is .Some(why) { refuse(mut e, i, 500, why); return }
+    if make_volume(mut e, name, labels, anonymous, true) is .Some(why) { refuse(mut e, i, 500, why); return }
+    once_saved(mut e, i, .File)
     let w = std.json.Writer.new()
     describe_volume(e, name, mut w)
     respond(mut e, i, 201, w.finish())
@@ -283,7 +290,7 @@ priv fn describe_volume(e: Engine, name: str, mut w: std.json.Writer) {
 priv fn is_yes(word: str) -> bool { one_of(word, ["true", "1", "True", "TRUE", "t", "T"]) }
 
 priv fn list_volumes(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe } {
-    let f = match filters_of(r, ["name", "label", "driver", "dangling"]) { .Ok(v) => v.clone(), .Err(x) => { let (code, why) = (x.code, x.why.clone()); refuse(mut e, i, code, why); return } }
+    let f = match asked_filters(r, ["name", "label", "driver", "dangling"]) { .Ok(v) => v.clone(), .Err(x) => { let (code, why) = (x.code, x.why.clone()); refuse(mut e, i, code, why); return } }
     let (names, labels, drivers, lonely) = (filter_words(f, "name"), filter_words(f, "label"), filter_words(f, "driver"), filter_words(f, "dangling"))
     let used = Set.new<str>()
     if !lonely.is_empty() { for b in e.boxes { if b.used { for k in b.extra.kept { used.insert(k.name.clone()) } } } }
@@ -303,19 +310,19 @@ priv fn list_volumes(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsa
 }
 
 /// Bytes on the disk below a folder. Stops after so many files, so that nobody waits long for it.
-priv fn size_of(dir: str, mut left: u64) -> u64 needs { std.sys.Fs } {
+priv fn size_below(dir: str, mut left: u64) -> u64 needs { std.sys.Fs } {
     let sum: u64 = 0
     for item in std.sys.Fs.list(dir) ?? [] {
         if left == 0 { return sum }
         left -= 1
-        if item.kind == .Dir { sum += size_of("$dir/${item.name}", mut left) } else if item.kind == .File { if (try std.sys.Fs.stat("$dir/${item.name}")) is .Ok(s) { sum += s.len } }
+        if item.kind == .Dir { sum += size_below("$dir/${item.name}", mut left) } else if item.kind == .File { if (try std.sys.Fs.stat("$dir/${item.name}")) is .Ok(s) { sum += s.len } }
     }
     sum
 }
 
 /// Only volumes without a name, unless all=true is asked for. That is how Docker has it since 23.
 priv fn prune_volumes(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs } {
-    let f = match filters_of(r, ["label", "label!", "all"]) { .Ok(v) => v.clone(), .Err(x) => { let (code, why) = (x.code, x.why.clone()); refuse(mut e, i, code, why); return } }
+    let f = match asked_filters(r, ["label", "label!", "all"]) { .Ok(v) => v.clone(), .Err(x) => { let (code, why) = (x.code, x.why.clone()); refuse(mut e, i, code, why); return } }
     let (wanted, not, every) = (filter_words(f, "label"), filter_words(f, "label!"), filter_words(f, "all").any({ x => is_yes(x) }))
     let used = Set.new<str>()
     for b in e.boxes { if b.used { for k in b.extra.kept { used.insert(k.name.clone()) } } }
@@ -329,9 +336,12 @@ priv fn prune_volumes(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Uns
     let freed: u64 = 0
     let gone: Vec<str> = []
     for name in old {
-        let size = size_of(volume_folder(name), mut left)
+        let size = size_below(volume_folder(name), mut left)
         if drop_volume(mut e, name) { gone.push(name.clone()); freed += size }
     }
+    if !gone.is_empty() { save_file(mut e, 'D', "$VOLUMES/.", "") }
+    happened(mut e, "volume", "prune", "", [("reclaimed", "$freed")])
+    once_saved(mut e, i, .File)
     let w = std.json.Writer.new()
     w.begin_object()
     w.field("VolumesDeleted", gone)
@@ -363,12 +373,10 @@ priv fn describe_mounts(e: Engine, c: u64, mut w: std.json.Writer) {
 
 // ---- In the sandbox
 
-const NOFOLLOW: u64 = 0x8000
-const FOLDER_ONLY: u64 = 0x4000
 /// The marker beside _data that says that a volume was not filled to the end.
 const HALF: str = "filling"
 /// Folders in folders in folders. More than any path that Linux takes at once.
-const DEEPEST: u64 = 128
+const DEEPEST_FOLDER: u64 = 128
 
 /// What fill() needs for a volume, opened while the workspace's files are still there: the folder that has the marker.
 priv fn open_half(mut a: Area, from: str) -> i32 needs { Kernel, std.Unsafe } { open_file(mut a, std.path.parent(from) ?? "/", 0x20_0000 | FOLDER_ONLY) }
@@ -415,7 +423,7 @@ priv fn facts_of(mut a: Area, fd: i32) -> Option<Facts> needs { Kernel, std.Unsa
 }
 
 /// Owner, rights and times. The owner first, because Linux takes the setuid bit away with that.
-priv fn dress(mut a: Area, fd: i32, f: Facts) needs { Kernel, std.Unsafe } {
+priv fn dress_as(mut a: Area, fd: i32, f: Facts) needs { Kernel, std.Unsafe } {
     let _ = ask(FCHOWN, arg(fd), f.user, f.group)
     let _ = ask(52, arg(fd), f.mode & 0o7777) // fchmod
     let before = a.used
@@ -457,9 +465,9 @@ priv fn fill(mut a: Area, tree: i32, half: i32, to: str) needs { Kernel, std.Uns
         let _ = must(mark, "cannot mark the volume for $to")?
         let _ = Kernel.close(mark.to_i32())
         copy_folder(mut a, from, volume, Copying { device: r.device, again: unfinished }, 0, to)?
-        dress(mut a, volume, f)
+        dress_as(mut a, volume, f)
         let _ = ask(UNLINKAT, arg(half), marker, 0)
-    } else { dress(mut a, volume, f) }
+    } else { dress_as(mut a, volume, f) }
 }
 
 /// `again`: an earlier start was broken off in the middle of it, so what is there may still lack its owner and rights.
@@ -469,13 +477,13 @@ priv struct Copying { device: u64, again: bool }
 /// Copies all that is in one folder into another one. What is there already stays: it is from a time before this was
 /// broken off, or from another container.
 priv fn copy_folder(mut a: Area, from: i32, into: i32, how: Copying, depth: u64, place: str) needs { Kernel, std.Unsafe } fails { Trouble } {
-    if depth > DEEPEST { fail Trouble { what: "the image has too many folders in each other at $place" } }
+    if depth > DEEPEST_FOLDER { fail Trouble { what: "the image has too many folders in each other at $place" } }
     let .Some(all) = entries(mut a, from) else { fail Trouble { what: "cannot read what the image has at $place" } }
     for name in all {
         let before = a.used
         let at = bytes(mut a, name.view_of())
         // O_PATH: this opens nothing yet, so neither a device nor a pipe can make it wait.
-        let look = ask(OPENAT, arg(from), at, 0x20_0000 | NOFOLLOW | CLOEXEC).to_i32()
+        let look = ask(OPENAT, arg(from), at, 0x20_0000 | NO_FOLLOW | CLOEXEC).to_i32()
         let facts = if look < 0 { Option<Facts>.None } else { facts_of(mut a, look) }
         if facts is .Some(f) { copy_one(mut a, from, into, at, f, how, depth, place)? }
         if look >= 0 { let _ = Kernel.close(look) }
@@ -490,11 +498,11 @@ priv fn copy_one(mut a: Area, from: i32, into: i32, at: u64, f: Facts, how: Copy
             if f.device != how.device { return }
             let made = ask(MKDIRAT, arg(into), at, 0o700)
             if made < 0 && made != -17 { let _ = must(made, "cannot copy into the volume for $place")? }
-            let source = ask(OPENAT, arg(from), at, FOLDER_ONLY | NOFOLLOW | CLOEXEC).to_i32()
-            let target = ask(OPENAT, arg(into), at, FOLDER_ONLY | NOFOLLOW | CLOEXEC).to_i32()
+            let source = ask(OPENAT, arg(from), at, FOLDER_ONLY | NO_FOLLOW | CLOEXEC).to_i32()
+            let target = ask(OPENAT, arg(into), at, FOLDER_ONLY | NO_FOLLOW | CLOEXEC).to_i32()
             // Another container may have put something else there by now. Then it is that.
             let result: Result<(), Trouble> = if source >= 0 && target >= 0 { try copy_folder(mut a, source, target, how, depth + 1, place) } else { .Ok(()) }
-            if result is .Ok(_) && target >= 0 && (made == 0 || how.again) { dress(mut a, target, f) }
+            if result is .Ok(_) && target >= 0 && (made == 0 || how.again) { dress_as(mut a, target, f) }
             for fd in [source, target] { if fd >= 0 { let _ = Kernel.close(fd) } }
             if result is .Err(t) { fail Trouble { what: t.what.clone() } }
         },
@@ -514,7 +522,7 @@ priv fn copy_one(mut a: Area, from: i32, into: i32, at: u64, f: Facts, how: Copy
 
 /// A file gets its name only once all of it is there (O_TMPFILE), so none is ever half.
 priv fn copy_file(mut a: Area, from: i32, into: i32, at: u64, f: Facts, place: str) needs { Kernel, std.Unsafe } fails { Trouble } {
-    let source = ask(OPENAT, arg(from), at, NOFOLLOW | NONBLOCK | CLOEXEC).to_i32()
+    let source = ask(OPENAT, arg(from), at, NO_FOLLOW | NONBLOCK | CLOEXEC).to_i32()
     if source < 0 { fail Trouble { what: "cannot read a file of the image at $place: ${error_name(-source.to_i64())}" } }
     let target = ask(OPENAT, arg(into), text(mut a, "."), 0x40_4000 | 1 | CLOEXEC, 0o600).to_i32()
     let r: i64 = target.to_i64()
@@ -526,7 +534,7 @@ priv fn copy_file(mut a: Area, from: i32, into: i32, at: u64, f: Facts, place: s
     }
     if r >= 0 {
         copy_marks(mut a, source, target)
-        dress(mut a, target, f)
+        dress_as(mut a, target, f)
         // By its number here, as /proc is in place already (AT_SYMLINK_FOLLOW).
         r = ask(37, HERE, text(mut a, "/proc/self/fd/$target"), arg(into), at, 0x400) // linkat
         if r == -17 { r = 0 }

@@ -12,6 +12,21 @@ pub struct Request {
     pub last: bool = false
     /// It wants a stream after the answer.
     pub upgrade: bool = false
+    /// The body can have any size, so it is still in the connection: this long, or in chunks. See errands.blood.
+    pub open: bool = false
+    pub length: u64 = 0
+    pub chunked: bool = false
+    /// The client sends no body before it has heard "100 Continue".
+    pub hesitates: bool = false
+    /// X-Registry-Auth: who the client is for a registry.
+    pub auth: str = ""
+}
+
+/// Archives. They go to a process of their own, which reads them out of the connection.
+priv fn has_long_body(r: Request) -> bool {
+    let n = r.path.len()
+    if r.method == "PUT" { return n == 3 && r.path[0] == "containers" && r.path[2] == "archive" }
+    r.method == "POST" && n == 2 && r.path[0] == "images" && (r.path[1] == "load" || r.path[1] == "create" && !r.ask("fromSrc").is_empty())
 }
 
 /// `need`: with less than that there is no whole request.
@@ -78,6 +93,7 @@ pub fn parse_more(b: [u8], mut p: Part) -> Parsed {
         if read_head(b, end, mut p) is .Some(why) { return .Bad(why) }
     }
     let .Some(r) = p.request.take() else { return .Bad("this is no HTTP request") }
+    if r.open { r.length = p.length; r.chunked = p.chunked; return .Whole { request: r, used: p.at } }
     if !p.chunked {
         if b.len() < p.at + p.length { p.request = .Some(r); return .More(p.at + p.length) }
         for i in p.at..p.at + p.length { r.body.push(b[i]) }
@@ -119,9 +135,10 @@ priv fn read_head(b: [u8], end: u64, mut p: Part) -> Option<str> {
             p.length = std.num.parse_u64(value) ?? std.u64.MAX
             known = true
         } else if name == "transfer-encoding" { p.chunked = std.text.lower(value).contains("chunked") }
+        else if name == "expect" { r.hesitates = std.text.lower(value).contains("100-continue") }
+        else if name == "x-registry-auth" { r.auth = value }
         else if name == "connection" { let v = std.text.lower(value); if v.contains("close") { r.last = true }; if v.contains("upgrade") { r.upgrade = true } }
     }
-    if !p.chunked && p.length > BODY_LIMIT { return .Some("the body of the request is too long") }
     let target = first[1].clone()
     let query = ""
     if (try target.find("?")) is .Ok(at) { query = "${target[at + 1..target.len()]}"; target = "${target[0..at]}" }
@@ -132,6 +149,8 @@ priv fn read_head(b: [u8], end: u64, mut p: Part) -> Option<str> {
         let at = pair.find("=") catch { NotFound => pair.len() }
         r.query.push((decoded("${pair[0..at]}", true), if at < pair.len() { decoded("${pair[at + 1..pair.len()]}", true) } else { "" }))
     }
+    r.open = has_long_body(r)
+    if !r.open && !p.chunked && p.length > BODY_LIMIT { return .Some("the body of the request is too long") }
     p.request = .Some(r)
     p.at = end + 4
     .None
@@ -150,6 +169,6 @@ pub fn Request.wants(r: Request, name: str) -> bool { let v = std.text.lower(r.a
 pub fn reason(code: u64) -> str {
     match code {
         200 => "OK", 201 => "Created", 204 => "No Content", 304 => "Not Modified", 400 => "Bad Request", 404 => "Not Found",
-        409 => "Conflict", 500 => "Internal Server Error", 501 => "Not Implemented", 503 => "Service Unavailable", _ => "Status",
+        401 => "Unauthorized", 403 => "Forbidden", 409 => "Conflict", 507 => "Insufficient Storage", 500 => "Internal Server Error", 501 => "Not Implemented", 503 => "Service Unavailable", _ => "Status",
     }
 }

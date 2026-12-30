@@ -307,12 +307,19 @@ priv fn load_networks(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs, std
     }
     for n in mut all { n.index = 0 }
     e.nets = all
-    if e.nets.len() != known { let _ = save_networks(e) }
+    if e.nets.len() != known { save_networks(mut e) }
     if usual_network(e) is .Some(u) { e.nets[u].index = e.at.bridge }
 }
 
-priv fn save_networks(e: Engine) -> bool needs { std.sys.Fs } {
-    try { std.sys.write_text("$NETWORKS.new", std.json.encode(e.nets))?; std.sys.Fs.rename("$NETWORKS.new", NETWORKS)?; true } catch { std.sys.IoError { .. } => false }
+priv fn save_networks(mut e: Engine) { let list = std.json.encode(e.nets); save_file(mut e, 'W', NETWORKS, list) }
+
+/// Something about a network, for `docker events`.
+priv fn note_network(mut e: Engine, n: Network, action: str, more: Vec<(str, str)>) needs { Kernel, std.Unsafe } {
+    let traits = more.clone()
+    traits.push(("name", n.name.clone()))
+    traits.push(("type", n.driver.clone()))
+    let id = n.id.clone()
+    happened(mut e, "network", action, id, move traits)
 }
 
 priv fn usual_network(e: Engine) -> Option<u64> { e.nets.find_index({ n => n.name == "bridge" }) }
@@ -517,8 +524,10 @@ priv fn create_network(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Un
     // Somebody else's interface must not become a bridge of ours.
     if e.nets.any({ x => x.bridge == n.bridge }) || index_of(mut e.area, n.bridge) != 0 { refuse(mut e, i, 409, "there is an interface with the name ${n.bridge} already"); return }
     let id = n.id.clone()
-    e.nets.push(n)
-    if !save_networks(e) { let _ = e.nets.pop() catch { std.NotFound => return }; refuse(mut e, i, 500, "cannot write the list of networks, is the disk full?"); return }
+    e.nets.push(n.clone())
+    save_networks(mut e)
+    note_network(mut e, n, "create", [])
+    once_saved(mut e, i, .File)
     respond(mut e, i, 201, "{\"Id\":\"$id\",\"Warning\":\"\"}")
 }
 
@@ -533,12 +542,12 @@ priv fn is_in_use(e: Engine, n: u64) -> bool { e.boxes.any({ b => b.used && b.ex
 
 priv fn is_predefined(n: Network) -> bool { one_of(n.name, ["bridge", "host", "none"]) }
 
-/// Takes it off the list, and its bridge away. False if the disk is full. Then it stays.
-priv fn drop_network(mut e: Engine, n: u64) -> bool needs { Kernel, std.Unsafe, std.sys.Fs } {
-    let old = e.nets.remove(n) catch { std.NotFound => return false }
-    if !save_networks(e) { e.nets.push(old); return false }
+/// Takes it off the list, and its bridge away.
+priv fn drop_network(mut e: Engine, n: u64) needs { Kernel, std.Unsafe } {
+    let old = e.nets.remove(n) catch { std.NotFound => return }
+    save_networks(mut e)
     if old.index > 0 { unplug(e.at.route, old.bridge); let _ = renew_walls(mut e) }
-    true
+    note_network(mut e, old, "destroy", [])
 }
 
 priv fn remove_network(mut e: Engine, i: u64, n: u64) needs { Kernel, std.Unsafe, std.sys.Fs } {
@@ -552,12 +561,13 @@ priv fn remove_network(mut e: Engine, i: u64, n: u64) needs { Kernel, std.Unsafe
         refuse(mut e, i, 403, "error while removing network: network $name has active endpoints ($who)")
         return
     }
-    if !drop_network(mut e, n) { refuse(mut e, i, 500, "cannot write the list of networks, is the disk full?"); return }
+    drop_network(mut e, n)
+    once_saved(mut e, i, .File)
     respond(mut e, i, 204, "")
 }
 
 /// {"label":{"a=b":true}}. The filters that are asked for must be among `known`.
-priv fn filters_of(r: Request, known: Vec<str>) -> Result<std.json.Value, Refusal> {
+priv fn asked_filters(r: Request, known: Vec<str>) -> Result<std.json.Value, Refusal> {
     let v = std.json.Value.parse(if r.ask("filters").is_empty() { "{}" } else { r.ask("filters") }) catch { std.json.Bad { .. } => return .Err(Refusal { code: 400, why: "invalid filters" }) }
     if v is std.json.Value.Object { keys, .. } { for k in 0..keys.len() { if !known.contains(keys.get(k)) { return .Err(Refusal { code: if keys.get(k) == "until" { 501 } else { 400 }, why: "invalid filter '${keys.get(k)}'" }) } } }
     let words: u64 = 0
@@ -579,7 +589,7 @@ pub fn has_labels(labels: str, wanted: Vec<str>) -> bool {
 }
 
 priv fn prune_networks(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs } {
-    let f = match filters_of(r, ["label", "label!"]) { .Ok(v) => v.clone(), .Err(x) => { let (code, why) = (x.code, x.why.clone()); refuse(mut e, i, code, why); return } }
+    let f = match asked_filters(r, ["label", "label!"]) { .Ok(v) => v.clone(), .Err(x) => { let (code, why) = (x.code, x.why.clone()); refuse(mut e, i, code, why); return } }
     let (wanted, not) = (filter_words(f, "label"), filter_words(f, "label!"))
     let done: Vec<str> = []
     for n in 0..e.nets.len() {
@@ -591,7 +601,9 @@ priv fn prune_networks(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Un
         done.push(e.nets[k].name.clone())
     }
     let gone: Vec<str> = []
-    for name in done { if find_network(e, name) is .Some(k) { if drop_network(mut e, k) { gone.push(name.clone()) } } }
+    for name in done { if find_network(e, name) is .Some(k) { drop_network(mut e, k); gone.push(name.clone()) } }
+    happened(mut e, "network", "prune", "", [("reclaimed", "0")])
+    once_saved(mut e, i, .File)
     let w = std.json.Writer.new()
     w.begin_object()
     w.field("NetworksDeleted", gone)
@@ -600,7 +612,7 @@ priv fn prune_networks(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Un
 }
 
 priv fn list_networks(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe } {
-    let f = match filters_of(r, ["name", "id", "driver", "type", "label", "scope", "dangling"]) { .Ok(v) => v.clone(), .Err(x) => { let (code, why) = (x.code, x.why.clone()); refuse(mut e, i, code, why); return } }
+    let f = match asked_filters(r, ["name", "id", "driver", "type", "label", "scope", "dangling"]) { .Ok(v) => v.clone(), .Err(x) => { let (code, why) = (x.code, x.why.clone()); refuse(mut e, i, code, why); return } }
     let (names, ids, drivers, kinds, labels, scopes, lonely) = (filter_words(f, "name"), filter_words(f, "id"), filter_words(f, "driver"), filter_words(f, "type"), filter_words(f, "label"), filter_words(f, "scope"), filter_words(f, "dangling"))
     // Who is used by somebody that runs. Once, and not for each network.
     let busy = Set.new<str>()
@@ -705,7 +717,7 @@ priv fn describe_links(e: Engine, c: u64, mut w: std.json.Writer) {
             w.field_str("GlobalIPv6Address", "")
             w.field_i64("GlobalIPv6PrefixLen", 0)
             w.field_str("MacAddress", if here { l.mac } else { "" })
-            w.field("DNSNames", if known is .Some(n) && e.nets[n].name != "bridge" { names_in(e, c, l) } else { [] })
+            w.field("DNSNames", if known is .Some(n) && e.nets[n].name != "bridge" { names_there(e, c, l) } else { [] })
         }
     }
 }
@@ -749,7 +761,14 @@ priv fn connect_to(mut e: Engine, i: u64, n: u64, r: Request) needs { Kernel, st
         if opens_ports_late(mut e, c, ticket(e, i)) { remember(mut e, c); return }
         move_ports(mut e, c)
     } else { undo(mut e, main) }
+    is_connected(mut e, i, c, n)
+}
+
+/// Says so to the client that has asked for it, and to all who listen.
+priv fn is_connected(mut e: Engine, i: u64, c: u64, n: u64) needs { Kernel, std.Unsafe } {
     remember(mut e, c)
+    note_network(mut e, e.nets[n].clone(), "connect", [("container", e.boxes[c].id.clone())])
+    once_changed(mut e, i, c)
     respond(mut e, i, 200, "")
 }
 
@@ -786,6 +805,8 @@ priv fn disconnect_from(mut e: Engine, i: u64, n: u64, r: Request) needs { Kerne
         move_ports(mut e, c)
     }
     remember(mut e, c)
+    if find_network(e, id) is .Some(k) { note_network(mut e, e.nets[k].clone(), "disconnect", [("container", e.boxes[c].id.clone())]) }
+    once_changed(mut e, i, c)
     respond(mut e, i, 200, "")
 }
 

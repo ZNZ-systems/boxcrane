@@ -58,6 +58,14 @@ pub struct Setup {
     /// Ports of the Mac, and those that are only known, see publish.blood.
     pub ports: Vec<Publish> = []
     pub exposed: Vec<str> = []
+    /// Those of the image, and over them those of the client.
+    pub labels: Vec<(str, str)> = []
+    /// When it starts again by itself, and how often at most, or 0. See restart.blood.
+    pub restart: str = "no"
+    pub restart_most: u64 = 0
+    /// How large a file of its log may get, or 0, and how many there may be. See logs.blood.
+    pub log_size: u64 = 0
+    pub log_files: u64 = 1
     /// Both halves of what the client has sent, for docker inspect.
     pub config: str = "{}"
     pub host_config: str = "{}"
@@ -149,10 +157,25 @@ priv fn unknown_wish(v: std.json.Value, known: [str]) -> Option<str> {
 
 priv fn not_known(what: str) -> str { "this engine does not know $what yet. BOXCRANE_DOCKER=moby starts the workspace with Docker's own engine" }
 
+/// 10m, 500k, 1g or a number of bytes, and how many files.
+pub fn log_limits(size: str, files: str) -> Result<(u64, u64), str> {
+    let word = std.text.lower(size)
+    if word.ends_with("b") { word = "${word[0..word.len() - 1]}" }
+    let unit: u64 = if word.ends_with("k") { 1024 } else if word.ends_with("m") { 1_048_576 } else if word.ends_with("g") { 1_073_741_824 } else { 1 }
+    if unit > 1 { word = "${word[0..word.len() - 1]}" }
+    let n = if size.is_empty() { 0 } else { std.num.parse_u64(word) ?? std.u64.MAX }
+    if n > 1_000_000_000_000 / unit || !size.is_empty() && n == 0 { return .Err("invalid value for max-size: $size") }
+    let most = if files.is_empty() { 1 } else { std.num.parse_u64(files) ?? 0 }
+    if most == 0 || most > 1000 { return .Err("invalid value for max-file: $files") }
+    if size.is_empty() && most > 1 { return .Err("max-file cannot be used without max-size") }
+    .Ok((n * unit, most))
+}
+
 /// Wishes about the log are one level deeper.
 priv fn deeper_wish(host: std.json.Value) -> Option<str> {
     if host.get_view("LogConfig") is .Some(l) {
-        if !one_of(txt(l, "Type"), ["", "json-file"]) || asks_for(l, "Config") { return .Some("other logs than the usual ones") }
+        if !one_of(txt(l, "Type"), ["", "json-file", "local"]) { return .Some("other logs than the usual ones") }
+        if l.get_view("Config") is .Some(o) { if unknown_wish(o, ["max-size", "max-file"]) is .Some(key) { return .Some("--log-opt $key") } }
     }
     .None
 }
@@ -226,8 +249,15 @@ pub fn setup_of(body: std.json.Value, image: str) -> Result<Setup, str> {
     if unknown_wish(body, KNOWN) is .Some(key) { return .Err(not_known(key)) }
     if unknown_wish(host, KNOWN_HOST) is .Some(key) { return .Err(not_known("HostConfig.$key")) }
     if deeper_wish(host) is .Some(what) { return .Err(not_known(what)) }
-    let restart = if host.get_view("RestartPolicy") is .Some(r) { txt(r, "Name") } else { "" }
-    if !restart.is_empty() && restart != "no" { return .Err(not_known("--restart")) }
+    let (restart, restart_most) = if host.get_view("RestartPolicy") is .Some(r) { (txt(r, "Name"), num(r, "MaximumRetryCount")) } else { ("", 0i64) }
+    if restart.is_empty() { restart = "no" }
+    if !one_of(restart, ["no", "always", "unless-stopped", "on-failure"]) { return .Err("invalid restart policy: unknown policy '$restart'; use one of 'no', 'always', 'on-failure', or 'unless-stopped'") }
+    if restart_most < 0 || restart_most != 0 && restart != "on-failure" { return .Err("invalid restart policy: maximum retry count can only be used with 'on-failure', and cannot be negative") }
+    if restart != "no" && flag(host, "AutoRemove") { return .Err("can't create 'AutoRemove' container with restart policy") }
+    let (log_size, log_files): (u64, u64) = (0, 1)
+    if host.get_view("LogConfig") is .Some(l) { if l.get_view("Config") is .Some(o) { match log_limits(txt(o, "max-size"), txt(o, "max-file")) { .Ok(x) => { log_size = x.0; log_files = x.1 }, .Err(why) => return .Err(why.clone()) } } }
+    let labels = labels_of(from)
+    merge_labels(mut labels, labels_of(body))
     let ipc = txt(host, "IpcMode")
     if !one_of(ipc, ["", "private", "shareable"]) { return .Err("this engine does not know --ipc $ipc yet") }
 
@@ -264,6 +294,10 @@ pub fn setup_of(body: std.json.Value, image: str) -> Result<Setup, str> {
     }
     if num(host, "MemoryReservation") > 0 { limits.push(("memory.low", "${num(host, "MemoryReservation")}")) }
     let period = if num(host, "CpuPeriod") > 0 { num(host, "CpuPeriod") } else { 100_000 }
+    // As Docker has it. Linux takes no less, either.
+    if num(host, "NanoCpus") > 0 && num(host, "NanoCpus") < 10_000_000 { return .Err("range of CPUs is from 0.01 on") }
+    if num(host, "CpuQuota") > 0 && num(host, "CpuQuota") < 1000 { return .Err("CPU cfs quota can not be less than 1ms (i.e. 1000)") }
+    if num(host, "CpuPeriod") != 0 && (num(host, "CpuPeriod") < 1000 || num(host, "CpuPeriod") > 1_000_000) { return .Err("CPU cfs period can not be less than 1ms (i.e. 1000) or larger than 1s (i.e. 1000000)") }
     if num(host, "NanoCpus") > 0 { limits.push(("cpu.max", "${num(host, "NanoCpus") / 10_000} 100000")) }
     else if num(host, "CpuQuota") > 0 { limits.push(("cpu.max", "${num(host, "CpuQuota")} $period")) }
     let shares = num(host, "CpuShares")
@@ -286,8 +320,24 @@ pub fn setup_of(body: std.json.Value, image: str) -> Result<Setup, str> {
         },
         net: networks.net, links: networks.links.clone(), joins: networks.joins.clone(), names, volumes: places.volumes.clone(), make: places.make.clone(), ports: ports.ports.clone(), exposed: ports.exposed.clone(), limits, open_input: flag(body, "OpenStdin"), input_once: flag(body, "StdinOnce"), remove: flag(host, "AutoRemove"), stop_signal,
         stop_seconds: if asks_for(body, "StopTimeout") { num(body, "StopTimeout") } else { 10 }, hosts: texts(host, "ExtraHosts"),
-        config: without_host(body), host_config: host.encode(),
+        labels, restart, restart_most: restart_most.to_u64(), log_size, log_files, config: without_host(body), host_config: shown_host(host),
     })
+}
+
+/// The HostConfig as inspect shows it. Clients count on these two, and not all of them send them.
+priv fn shown_host(host: std.json.Value) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if host is std.json.Value.Object { keys, values } { for k in 0..keys.len() { if keys.get(k) != "NetworkMode" && keys.get(k) != "RestartPolicy" { w.key(keys.get(k)); w.value(values.get(k)) } } }
+    w.field_str("NetworkMode", if txt(host, "NetworkMode").is_empty() || txt(host, "NetworkMode") == "default" { "bridge" } else { txt(host, "NetworkMode") })
+    w.field_object("RestartPolicy") { mut w =>
+        let nothing = std.json.Value.Null
+        let r: view std.json.Value = if host.get_view("RestartPolicy") is .Some(r) { r } else { nothing }
+        w.field_str("Name", if txt(r, "Name").is_empty() { "no" } else { txt(r, "Name") })
+        w.field_i64("MaximumRetryCount", num(r, "MaximumRetryCount"))
+    }
+    w.end_object()
+    w.finish()
 }
 
 /// The request without the two parts that inspect shows elsewhere.

@@ -1,0 +1,251 @@
+/// The tar format, as Docker, GNU tar and BSD tar write it. Only the format: nothing here touches a file, see unpack.blood
+/// and pack.blood. Names are bytes, because Linux allows any.
+namespace container
+
+@derive(Copy, Eq)
+pub enum Kind { File, Folder, Symlink, Hardlink, Pipe, Device }
+
+pub struct Entry {
+    pub kind: Kind = .File
+    /// As the archive has it, see clean_name().
+    pub name: Vec<u8> = []
+    /// Where a link leads.
+    pub target: Vec<u8> = []
+    pub mode: u64 = 0o644
+    pub user: u64 = 0
+    pub group: u64 = 0
+    pub size: u64 = 0
+    pub time: i64 = 0
+    pub nanos: u64 = 0
+    /// Extended attributes, for example the capabilities of a program.
+    pub traits: Vec<(Vec<u8>, Vec<u8>)> = []
+}
+
+pub const BLOCK: u64 = 512
+/// Longer names and lists of attributes than this are refused, as by Docker.
+pub const LONGEST_EXTRA: u64 = 1_048_576
+/// Linux takes no longer path.
+const LONGEST_NAME: u64 = 4095
+
+/// What one block says. `flag` is the kind as the format has it.
+pub struct Head { pub flag: u8, pub entry: Entry }
+
+/// How much follows after `size` bytes up to the next whole block.
+pub fn padding(size: u64) -> u64 { (BLOCK - size % BLOCK) % BLOCK }
+
+/// Before there was a letter for folders, they were files whose names end with a slash. Only the whole name counts: what is in
+/// the block can be the first 100 bytes of it.
+pub fn is_old_folder(flag: u8, e: Entry) -> bool { (flag == '0' || flag == 0) && e.size == 0 && e.name.len() > 0 && e.name[e.name.len() - 1] == '/' }
+
+/// Up to the first 0.
+priv fn until_zero(b: [u8]) -> [u8] from { b } {
+    let end: u64 = 0
+    while end < b.len() && b[end] != 0 { end += 1 }
+    b[0..end]
+}
+
+priv fn owned(b: [u8]) -> Vec<u8> { let out = Vec.with_capacity<u8>(b.len()); out.push_bytes(b); out }
+
+/// Octal digits, or with the highest bit set the number itself, the highest byte first. None if it is neither.
+priv fn number_in(b: [u8]) -> Option<i64> {
+    if b.len() > 0 && b[0] & 0x80 != 0 {
+        // Bit 6 is the sign.
+        let negative = b[0] & 0x40 != 0
+        let n: u64 = if negative { std.u64.MAX } else { 0 }
+        for i in 0..b.len() {
+            let x = if i == 0 { if negative { b[0] | 0x80 } else { b[0] & 0x7F } } else { b[i] }
+            // What is cut off at the top has to be empty.
+            if n >> 55 != (if negative { 0x1FF } else { 0 }) { return .None }
+            n = n << 8 | x.to_u64()
+        }
+        return .Some(n.to_i64())
+    }
+    let n: u64 = 0
+    let seen = false
+    for x in b {
+        if x == ' ' || x == 0 { if seen { break }; continue }
+        if x < '0' || x > '7' || n >> 59 != 0 { return .None }
+        n = n * 8 + (x - '0').to_u64()
+        seen = true
+    }
+    .Some(n.to_i64())
+}
+
+/// Whether the sum in the block is right. Some old programs added up signed bytes.
+priv fn sum_is_right(b: [u8]) -> bool {
+    let (plain, signed): (i64, i64) = (0, 0)
+    for i in 0..BLOCK {
+        let x: u8 = if i >= 148 && i < 156 { ' ' } else { b[i] }
+        plain += x.to_i64()
+        signed += x.to_i8().to_i64()
+    }
+    let said = number_in(b[148..156]) ?? -1
+    said == plain || said == signed
+}
+
+pub fn is_empty_block(b: [u8]) -> bool { for x in b { if x != 0 { return false } }; true }
+
+/// Reads one block. None if it is no head.
+pub fn read_block(b: [u8]) -> Option<Head> {
+    if b.len() != BLOCK || !sum_is_right(b) { return .None }
+    let .Some(mode) = number_in(b[100..108]) else { return .None }
+    let .Some(user) = number_in(b[108..116]) else { return .None }
+    let .Some(group) = number_in(b[116..124]) else { return .None }
+    let .Some(size) = number_in(b[124..136]) else { return .None }
+    let .Some(time) = number_in(b[136..148]) else { return .None }
+    if size < 0 || user < 0 || group < 0 || user > 0xFFFF_FFFE || group > 0xFFFF_FFFE { return .None }
+    let name = owned(until_zero(b[0..100]))
+    // POSIX puts the beginning of a long name behind everything else. GNU has other things there.
+    if b[257] == 'u' && b[258] == 's' && b[259] == 't' && b[260] == 'a' && b[261] == 'r' && b[262] == 0 && b[345] != 0 {
+        let whole = owned(until_zero(b[345..500]))
+        whole.push('/')
+        whole.push_bytes(name)
+        name = whole
+    }
+    let flag = b[156]
+    let kind = match flag { '1' => Kind.Hardlink, '2' => Kind.Symlink, '3' => Kind.Device, '4' => Kind.Device, '5' => Kind.Folder, '6' => Kind.Pipe, _ => Kind.File }
+    .Some(Head { flag, entry: Entry { kind, name, target: owned(until_zero(b[157..257])), mode: mode.to_u64() & 0o7777, user: user.to_u64(), group: group.to_u64(), size: size.to_u64(), time } })
+}
+
+/// The extra lines of POSIX in front of an entry, "LENGTH KEY=VALUE\n" each, applied to it. What is wrong, or None.
+pub fn read_extras(b: [u8], mut e: Entry) -> Option<str> {
+    let at: u64 = 0
+    while at < b.len() {
+        let n: u64 = 0
+        let from = at
+        while from < b.len() && b[from] >= '0' && b[from] <= '9' && from < at + 8 { n = n * 10 + (b[from] - '0').to_u64(); from += 1 }
+        // A space, one letter, the equals sign and the end of the line at least.
+        if from == at || from >= b.len() || b[from] != ' ' || n > b.len() - at || at + n < from + 4 || b[at + n - 1] != '\n' { return .Some("a line with extras of a file is damaged") }
+        let line = b[from + 1..at + n - 1]
+        let split = std.bytes.find_byte(line, 0, line.len(), '=')
+        if split == 0 || split == line.len() { return .Some("a line with extras of a file has no name") }
+        let key = std.text.from_utf8_lossy(line[0..split])
+        let value = line[split + 1..line.len()]
+        if apply_extra(key, value, mut e) is .Some(why) { return .Some(why) }
+        at += n
+    }
+    .None
+}
+
+priv fn apply_extra(key: str, value: [u8], mut e: Entry) -> Option<str> {
+    let text = std.text.from_utf8_lossy(value)
+    match key {
+        "path" => { if value.len() == 0 { return .None }; e.name = owned(value) },
+        "linkpath" => e.target = owned(value),
+        "size" => { let n = std.num.parse_u64(text) ?? std.u64.MAX; if n > 0x7FFF_FFFF_FFFF_FFFF { return .Some("the size of a file is no number") }; e.size = n },
+        "uid" => { let n = std.num.parse_u64(text) ?? std.u64.MAX; if n > 0xFFFF_FFFE { return .Some("the owner of a file is no number") }; e.user = n },
+        "gid" => { let n = std.num.parse_u64(text) ?? std.u64.MAX; if n > 0xFFFF_FFFE { return .Some("the group of a file is no number") }; e.group = n },
+        "mtime" => {
+            let parts = text.split(".")
+            e.time = std.num.parse_i64(parts[0]) ?? 0
+            e.nanos = 0
+            if parts.len() > 1 && e.time >= 0 {
+                let digits = parts[1].clone()
+                while digits.len() < 9 { digits.push("0") }
+                e.nanos = std.num.parse_u64(digits[0..digits.floor_char_boundary(9)]) ?? 0
+            }
+        },
+        other => {
+            if other.starts_with("GNU.sparse.") { return .Some("files with holes are not supported in an archive") }
+            if other.starts_with("SCHILY.xattr.") { e.traits.push((std.bytes.of_str("${other[13..other.len()]}"), owned(value))) }
+        },
+    }
+    .None
+}
+
+/// A name without "./", double slashes and so on, relative to the root of the archive. The root itself is empty. None if it
+/// leads out, or is none that Linux could have.
+pub fn clean_name(name: [u8]) -> Option<Vec<u8>> {
+    if name.len() > LONGEST_NAME { return .None }
+    let parts: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for i in 0..=name.len() {
+        if i < name.len() && name[i] == 0 { return .None }
+        if i < name.len() && name[i] != '/' { continue }
+        let n = i - from
+        if n == 2 && name[from] == '.' && name[from + 1] == '.' { if parts.is_empty() { return .None }; let _ = parts.pop() ?? (0, 0) }
+        else if n > 0 && !(n == 1 && name[from] == '.') { parts.push((from, i)) }
+        from = i + 1
+    }
+    let out = Vec.with_capacity<u8>(name.len())
+    for (a, b) in parts { if !out.is_empty() { out.push('/') }; out.push_bytes(name[a..b]) }
+    .Some(out)
+}
+
+/// Splits a clean name into its folder and its last part.
+pub fn split_name(name: [u8]) -> (u64, u64) {
+    let i = name.len()
+    while i > 0 { if name[i - 1] == '/' { return (i - 1, i) }; i -= 1 }
+    (0, 0)
+}
+
+// ---- Writing
+
+priv fn put_octal(mut b: std.bytes.Bytes, at: u64, places: u64, value: u64) {
+    let n = value
+    for k in 0..places { b.set(at + places - 1 - k, '0' + (n & 7).to_u8()); n >>= 3 }
+}
+
+/// "LENGTH KEY=VALUE\n", where the length counts its own digits.
+pub fn push_extra(mut out: std.bytes.Bytes, key: [u8], value: [u8]) {
+    let rest = key.len() + value.len() + 3
+    let n = rest + 1
+    loop { let whole = rest + "$n".len(); if whole == n { break }; n = whole }
+    out.push_u64(n)
+    out.push_byte(' ')
+    out.push_bytes(key)
+    out.push_byte('=')
+    out.push_bytes(value)
+    out.push_byte('\n')
+}
+
+priv fn push_block(mut out: std.bytes.Bytes, flag: u8, name: [u8], front: [u8], target: [u8], e: Entry, size: u64) {
+    let b = std.bytes.Bytes.zeroed(BLOCK)
+    b.copy_from_slice(0, name, 0, std.num.min(name.len(), 100))
+    put_octal(mut b, 100, 7, e.mode & 0o7777)
+    put_octal(mut b, 108, 7, if e.user < 0o10000000 { e.user } else { 0 })
+    put_octal(mut b, 116, 7, if e.group < 0o10000000 { e.group } else { 0 })
+    put_octal(mut b, 124, 11, if size < 0o100000000000 { size } else { 0 })
+    put_octal(mut b, 136, 11, if e.time > 0 && e.time < 0o100000000000 { e.time.to_u64() } else { 0 })
+    b.set(156, flag)
+    b.copy_from_slice(157, target, 0, std.num.min(target.len(), 100))
+    b.copy_from_str(257, "ustar", 0, 5)
+    b.copy_from_str(263, "00", 0, 2)
+    b.copy_from_slice(345, front, 0, std.num.min(front.len(), 155))
+    let sum: u64 = 8 * 32
+    for x in b.view_of() { sum += x.to_u64() }
+    put_octal(mut b, 148, 6, sum)
+    b.set(155, ' ')
+    out.push_bytes(b.view_of())
+}
+
+/// The head of an entry, with lines in front for what does not fit in there. After it come `size` bytes and padding().
+pub fn push_head(mut out: std.bytes.Bytes, e: Entry) {
+    let name = e.name.clone()
+    if e.kind == .Folder && (name.is_empty() || name[name.len() - 1] != '/') { name.push('/') }
+    let extras = std.bytes.Bytes.new()
+    // A name of up to 255 bytes can be cut at a slash.
+    let cut: u64 = 0
+    if name.len() > 100 {
+        for i in 1..std.num.min(name.len() - 1, 156) { if name[i] == '/' && name.len() - i - 1 <= 100 { cut = i; break } }
+        if cut == 0 { push_extra(mut extras, b"path", name) }
+    }
+    if e.target.len() > 100 { push_extra(mut extras, b"linkpath", e.target) }
+    if e.size >= 0o100000000000 { push_extra(mut extras, b"size", std.bytes.of_str("${e.size}")) }
+    if e.user >= 0o10000000 { push_extra(mut extras, b"uid", std.bytes.of_str("${e.user}")) }
+    if e.group >= 0o10000000 { push_extra(mut extras, b"gid", std.bytes.of_str("${e.group}")) }
+    if e.time < 0 || e.time >= 0o100000000000 { push_extra(mut extras, b"mtime", std.bytes.of_str("${e.time}")) }
+    for (key, value) in e.traits { let k = std.bytes.of_str("SCHILY.xattr."); k.push_bytes(key); push_extra(mut extras, k, value) }
+    if !extras.is_empty() {
+        push_block(mut out, 'x', b"PaxHeaders/extra", b"", b"", Entry { mode: 0o644, time: e.time }, extras.len())
+        out.push_bytes(extras.view_of())
+        out.resize(out.len() + padding(extras.len()), 0)
+    }
+    let flag: u8 = match e.kind { .File => '0', .Hardlink => '1', .Symlink => '2', .Device => '3', .Folder => '5', .Pipe => '6' }
+    let front: [u8] = name.view_of()[0..cut]
+    let rest: [u8] = name.view_of()[if cut > 0 { cut + 1 } else { 0 }..name.len()]
+    push_block(mut out, flag, rest, front, e.target, e, if e.kind == .File { e.size } else { 0 })
+}
+
+/// What ends an archive.
+pub fn push_end(mut out: std.bytes.Bytes) { out.resize(out.len() + 2 * BLOCK, 0) }

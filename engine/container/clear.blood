@@ -1,0 +1,189 @@
+/// Deletes what containers and images leave behind.
+///
+/// A container can make a hundred thousand folders in one another, or millions of files in one. Whoever deletes that by
+/// going down needs memory and names that grow with the depth, and ends when there is no more. So this never goes down: it
+/// takes the folders at the top, one after the other, throws away the files in each, and moves the folders in it to the top.
+/// That needs two open folders and a few names, however deep it is.
+namespace container
+
+/// `More`: there was no time for all of it. `Stuck`: something in there cannot be deleted.
+@derive(Copy, Eq)
+pub enum Rest { Gone, More, Stuck }
+
+/// The next names in an open folder, as many as Linux gives at once. None at the end. `folders`: only those of folders.
+priv fn some_names(mut a: Area, fd: i32, folders: bool = false) -> Option<Vec<Vec<u8>>> needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let at = room(mut a, 65536)
+    let n = ask(GETDENTS, arg(fd), at, 65536)
+    a.used = before
+    if n <= 0 { return .None }
+    let out: Vec<Vec<u8>> = []
+    let data = copy_out(at, n.to_u64())
+    let i: u64 = 0
+    while i + 19 < data.len() {
+        let size = std.bytes.load_u16_le(data, i + 16).to_u64()
+        if size < 20 || i + size > data.len() { break }
+        let name = owned(until_zero(data.view_of()[i + 19..i + size]))
+        // The kind of the entry is before its name: DT_DIR
+        if !(folders && data[i + 18] != 4) && !(name.len() == 1 && name[0] == '.' || name.len() == 2 && name[0] == '.' && name[1] == '.') { out.push(name) }
+        i += size
+    }
+    .Some(out)
+}
+
+/// Whether that is a file which takes long to delete.
+priv fn is_large(mut a: Area, folder: i32, name: [u8]) -> bool needs { Kernel, std.Unsafe } { look_at(mut a, folder, name) is .Some(l) && is_file(l) && l.links == 1 && l.blocks * 512 > LARGE }
+
+/// A file, or a folder with nothing in it.
+priv fn remove_one(mut a: Area, folder: i32, name: [u8]) -> bool needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let at = raw_text(mut a, name)
+    let gone = ask(UNLINKAT, arg(folder), at, 0) == 0 || ask(UNLINKAT, arg(folder), at, 0x200) == 0
+    a.used = before
+    gone
+}
+
+/// Deletes a file or a folder with all that is in it, until the time `end`. Never follows a link.
+pub fn remove_all(mut a: Area, path: str, end: u64 = std.u64.MAX) -> Rest needs { Kernel, std.Unsafe } {
+    let gone = 0 - 2i64
+    let r = ask(UNLINKAT, HERE, text(mut a, path), 0)
+    if r == 0 || r == gone { return .Gone }
+    let top = open_file(mut a, path, FOLDER_ONLY | NO_FOLLOW)
+    if top < 0 { return .Stuck }
+    defer { let _ = Kernel.close(top) }
+    let hurry = end != std.u64.MAX
+    let moved: u64 = 0
+    loop {
+        // How much of all that there was could be deleted or moved in this turn.
+        let (found, done): (u64, u64) = (0, 0)
+        let _ = ask(62, arg(top), 0, 0) // lseek
+        while some_names(mut a, top) is .Some(names) {
+            for n in names {
+                if std.perf.now_ns() > end || hurry && is_large(mut a, top, n) { return .More }
+                found += 1
+                if remove_one(mut a, top, n) { done += 1; continue }
+                let before = a.used
+                let from = ask(OPENAT, arg(top), raw_text(mut a, n), FOLDER_ONLY | NO_FOLLOW | CLOEXEC).to_i32()
+                a.used = before
+                if from < 0 { continue }
+                while some_names(mut a, from) is .Some(inner) {
+                    for x in inner {
+                        if std.perf.now_ns() > end || hurry && is_large(mut a, from, x) { let _ = Kernel.close(from); return .More }
+                        if remove_one(mut a, from, x) { done += 1; continue }
+                        // renameat2() with RENAME_NOREPLACE, because anything can have that name already
+                        for _ in 0..1000 {
+                            moved += 1
+                            let r = ask(276, arg(from), raw_text(mut a, x), arg(top), text(mut a, "~$moved"), 1)
+                            a.used = before
+                            if r == 0 { done += 1 }
+                            if r != 0 - 17i64 { break }
+                        }
+                    }
+                }
+                let _ = Kernel.close(from)
+                if remove_one(mut a, top, n) { done += 1 }
+            }
+        }
+        if found == 0 { break }
+        if done == 0 { return .Stuck }
+    }
+    let r = ask(UNLINKAT, HERE, text(mut a, path), 0x200)
+    if r == 0 || r == gone { .Gone } else { .Stuck }
+}
+
+/// The undertaker has others to look after. So it deletes what goes quickly, but in each tenth of a second only for so long
+/// altogether. All the rest goes to a process beside it, by a pipe, one path in each line.
+const SHORT: u64 = 5_000_000
+const WINDOW: u64 = 100_000_000
+/// To delete a file takes longer the larger it is, and nobody can stop in the middle of one.
+const LARGE: u64 = 67_108_864
+const MOST_TRIES: u64 = 5
+/// So long that process waits for more to do before it ends.
+const IDLE: u64 = 2000
+
+pub struct Clearing {
+    /// The way to that process, or -1, and what it was given, with how often. It can end before it is done, for example when
+    /// memory runs out. What cannot be deleted stays until the next engine tries.
+    to: i32 = -1
+    given: Vec<(str, u64)> = []
+    /// Since when this tenth of a second is, and how much of it was used.
+    since: u64 = 0
+    used: u64 = 0
+}
+
+/// Deletes that without holding anybody up.
+priv fn remove_beside(mut a: Area, mut c: Clearing, path: str) needs { Kernel, std.Unsafe } {
+    let now = std.perf.now_ns()
+    if now > c.since + WINDOW { c.since = now; c.used = 0 }
+    if c.used < SHORT {
+        let r = remove_all(mut a, path, now + SHORT - c.used)
+        c.used += std.perf.now_ns() - now
+        if r == Rest.Gone { return }
+    }
+    c.given.push((path.clone(), 1))
+    if !give_path(c, path) { start_clearing(mut a, mut c) }
+}
+
+priv fn give_path(c: Clearing, path: str) -> bool needs { Kernel } { let line = "$path\n"; c.to >= 0 && (Kernel.write(c.to, line, line.len()) ?? 0) == line.len().to_i64() }
+
+/// Whether that process has ended. If it was not done, another one goes on.
+priv fn look_after_clearing(mut a: Area, mut c: Clearing) needs { Kernel, std.Unsafe } {
+    // POLLERR: nobody reads any more.
+    if c.to < 0 || !has_no_reader(mut a, c.to) { return }
+    close(mut c.to)
+    start_clearing(mut a, mut c)
+}
+
+priv fn has_no_reader(mut a: Area, fd: i32) -> bool needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let at = words(mut a, [arg(fd) & 0xFFFF_FFFF])
+    let r = ask(73, at, 1, words(mut a, [0, 0]), 0, 0) // ppoll
+    let gone = r > 0 && word(at) >> 48 & FAILED != 0
+    a.used = before
+    gone
+}
+
+/// Starts one for all that is still there.
+priv fn start_clearing(mut a: Area, mut c: Clearing) needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let left: Vec<(str, u64)> = []
+    for (p, tries) in c.given { if tries <= MOST_TRIES && ask(FSTATAT, HERE, text(mut a, p), room(mut a, 128), 0x100) == 0 { left.push((p.clone(), tries + 1)) }; a.used = before }
+    c.given = left
+    // One that is behind goes on with what it has, and ends at the end of its pipe.
+    close(mut c.to)
+    if c.given.is_empty() { return }
+    let line = new_pipe(mut a)
+    let _ = ask(FCNTL, arg(line.to), 1031, 1_048_576)
+    let child = if line.from < 0 { -1 } else { ask(220, 17) }
+    if child == 0 { only_keep([line.from, -1, -1, -1, -1, -1, -1]); clear_for(mut a, line.from); Kernel.exit(0) }
+    if line.from >= 0 { let _ = Kernel.close(line.from) }
+    if child < 0 {
+        // Then all have to wait, but nothing stays.
+        if line.to >= 0 { let _ = Kernel.close(line.to) }
+        for (p, _) in std.mem.take(mut c.given) { let _ = remove_all(mut a, p) }
+        return
+    }
+    let _ = ask(FCNTL, arg(line.to), 4, NONBLOCK | 1)
+    c.to = line.to
+    for (p, _) in c.given { if !give_path(c, p) { break } }
+}
+
+priv fn clear_for(mut a: Area, from: i32) needs { Kernel, std.Unsafe } {
+    call_it(mut a, "boxcrane-clear")
+    let have = std.bytes.Bytes.new()
+    let piece: [u8; 4096] = [0; 4096]
+    while poll(mut a, [from], IDLE)[0] {
+        let n = Kernel.read(from, mut piece, 4096) catch { std.os.Errno { code } => { if code == 4 { continue }; 0 } }
+        if n <= 0 { return }
+        have.push_bytes(piece[0..n.to_u64()])
+        loop {
+            let end = std.bytes.find_byte(have.view_of(), 0, have.len(), '\n')
+            if end == have.len() { break }
+            let path = std.text.from_utf8_lossy(have.view_range(0, end))
+            have.consume(end + 1)
+            // An errand that was at work in there may still be ending. If the engine ends before this, the next one begins
+            // anew.
+            for _ in 0..100 { a.used = 0; if remove_all(mut a, path) == Rest.Gone { break }; nap(mut a, 10_000_000) }
+        }
+    }
+}

@@ -1,0 +1,181 @@
+/// Restarts, logs, events, changes of images and of limits: all that can be said without Linux.
+namespace container
+
+test "how long a container waits for its next start" {
+    let (wait, all): (u64, Vec<u64>) = (0, [])
+    for _ in 0..12 { wait = next_wait(wait, 1_000_000); all.push(wait / 1_000_000) }
+    assert all == [100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600, 51200, 60000, 60000]
+    // It ran well in between.
+    assert next_wait(60_000_000_000, 10_000_000_000) == 100_000_000
+}
+
+test "which containers start again" {
+    // after their end: policy, most, count, code, stopped by somebody
+    assert !starts_again("no", 0, 0, 1, false)
+    assert starts_again("always", 0, 99, 0, false) && !starts_again("always", 0, 0, 0, true)
+    assert starts_again("unless-stopped", 0, 5, 137, false) && !starts_again("unless-stopped", 0, 5, 137, true)
+    assert starts_again("on-failure", 0, 1000, 1, false) && !starts_again("on-failure", 0, 0, 0, false) && !starts_again("on-failure", 0, 0, 1, true)
+    assert starts_again("on-failure", 3, 2, 1, false) && !starts_again("on-failure", 3, 3, 1, false)
+    // with the workspace
+    assert starts_with_workspace("always", 0, 0, 0, true) && !starts_with_workspace("unless-stopped", 0, 0, 0, true) && starts_with_workspace("unless-stopped", 0, 0, 0, false)
+    assert starts_with_workspace("on-failure", 0, 0, 137, true) && !starts_with_workspace("on-failure", 0, 0, 0, false) && !starts_with_workspace("no", 0, 0, 1, false)
+}
+
+priv fn piece(stream: u8, text: str, when: i64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([stream, if when > 0 { 1 } else { 0 }, 0, 0])
+    b.push_u32_be(text.len().to_u32())
+    if when > 0 { b.push_u64_be(when.to_u64()) }
+    b.push_str(text)
+    b.into_vec()
+}
+
+test "pieces of a log, old ones and new ones" {
+    let (old, new) = (piece(1, "abc", 0), piece(2, "defg", 77))
+    assert piece_at(old, 0) == (11, 8, 0) && piece_at(new, 0) == (20, 16, 77)
+    for n in 0..new.len() { assert piece_at(new.view_of()[0..n], 0).0 == 0 }
+    // Nonsense: longer than any piece.
+    assert piece_at([1, 1, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0], 0).0 == 0
+}
+
+priv fn as_seen(mut v: LogView, all: Vec<(u8, str)>) -> str {
+    let out = std.bytes.Bytes.new()
+    for (stream, text) in all { show_piece(mut v, mut out, stream, text, 1_700_000_000_000_000_005) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "how a log is shown" {
+    let plain = LogView { tty: true }
+    assert as_seen(mut plain, [(1, "a\nb"), (1, "c\n")]) == "a\nbc\n"
+    let stamped = LogView { tty: true, stamps: true }
+    let t = "2023-11-14T22:13:20.000000005Z "
+    // One time for each line, however many pieces it came in.
+    assert as_seen(mut stamped, [(1, "a\nb"), (1, "c\nd\n")]) == "${t}a\n${t}bc\n${t}d\n"
+    let errors = LogView { wants: [false, true] }
+    assert as_seen(mut errors, [(1, "no\n"), (2, "yes\n")]) == "\u{2}\0\0\0\0\0\0\u{4}yes\n"
+    // Lines of both streams that are not whole do not get mixed up.
+    let both = LogView { stamps: true }
+    let seen = as_seen(mut both, [(1, "a"), (2, "x\n"), (1, "b\n")])
+    assert std.text.count(seen, t) == 2 && seen.ends_with("b\n")
+    assert pass_lines("a\nb\nc", 2) == (4, 0) && pass_lines("a\nb", 2) == (3, 1) && pass_lines("a", 0) == (0, 0)
+}
+
+test "moments" {
+    assert moment_of("1700000000") == 1_700_000_000_000_000_000 && moment_of("1700000000.5") == 1_700_000_000_500_000_000 && moment_of("1700000000.000000005") == 1_700_000_000_000_000_005
+    assert moment_of("2023-11-14T22:13:20Z") == 1_700_000_000_000_000_000 && moment_of("") == 0 && moment_of("nonsense") == 0 && moment_of("1.2.3") == 0 && moment_of("99999999999999999999") == 0 && moment_of("1.x") == 0
+}
+
+test "events, and who wants to hear of them" {
+    let x = Event { kind: "container", action: "exec_start: sh -c true", id: "abcdef", traits: [("a", "1"), ("image", "alpine:3.21"), ("name", "web")], at: 5 }
+    assert is_of_interest(x, Interest {}) && is_of_interest(x, Interest { kinds: ["image", "container"], actions: ["exec_start"], containers: ["web"], images: ["alpine"], labels: ["a", "a=1"] })
+    for w in [Interest { kinds: ["image"] }, Interest { actions: ["exec"] }, Interest { containers: ["db"] }, Interest { images: ["ubuntu"] }, Interest { labels: ["a=2"] }, Interest { others: [("network", ["n"])] }] { assert !is_of_interest(x, w) }
+    assert is_of_interest(x, Interest { containers: ["abc"], images: ["alpine:3.21"] })
+    let v = std.json.Value.parse(write_event(Event { at: 1_700_000_000_000_000_005, ..x })) ?? std.json.Value.Null
+    assert txt(v, "status") == "exec_start: sh -c true" && txt(v, "from") == "alpine:3.21" && num(v, "time") == 1_700_000_000 && num(v, "timeNano") == 1_700_000_000_000_000_005
+}
+
+test "patterns for names of images" {
+    assert fits("alp*", "alpine") && fits("*/b", "a/b") && !fits("*", "a/b") && fits("a?c", "abc") && !fits("a?c", "a/c") && fits("*in*", "alpine") && !fits("alp", "alpine") && fits("", "") && fits("**", "x")
+    assert fits_reference("docker.io/library/alpine:3.21", "alpine") && fits_reference("docker.io/library/alpine:3.21", "alpine:3*") && !fits_reference("docker.io/library/alpine:3.21", "alp") && fits_reference("ghcr.io/a/b:c", "ghcr.io/*/b")
+}
+
+priv fn changed(lines: Vec<str>, from: Shape = Shape {}) -> str { let s = from.clone(); if apply_changes(mut s, lines) is .Some(why) { return why }; let w = std.json.Writer.new(); w.begin_object(); write_shape(mut w, "c", s); w.end_object(); w.finish() }
+
+test "changes as in a Dockerfile" {
+    assert changed(["CMD [\"a\", \"b c\"]", "ENV A=1 B=\"x y\"", "ENV C d e", "USER me", "WORKDIR /a", "WORKDIR b"]) == "{\"c\":{\"User\":\"me\",\"WorkingDir\":\"/a/b\",\"Env\":[\"A=1\",\"B=x y\",\"C=d e\"],\"Cmd\":[\"a\",\"b c\"]}}"
+    assert changed(["cmd echo $$HOME"]) == "{\"c\":{\"Cmd\":[\"/bin/sh\",\"-c\",\"echo $$HOME\"]}}"
+    assert changed(["ENTRYPOINT [\"x\"]\nEXPOSE 80 53/udp", "LABEL a=b \"c d\"=e", "VOLUME /data", "STOPSIGNAL SIGINT", "", "# nothing"], Shape { cmd: ["old"] }) == "{\"c\":{\"StopSignal\":\"SIGINT\",\"ExposedPorts\":{\"80/tcp\":{},\"53/udp\":{}},\"Entrypoint\":[\"x\"],\"Volumes\":{\"/data\":{}},\"Labels\":{\"a\":\"b\",\"c d\":\"e\"}}}"
+    for bad in ["RUN rm -rf /", "EXPOSE 0", "EXPOSE 80/what", "EXPOSE x", "USER", "ENV", "ENV \"a", "STOPSIGNAL NOPE", "VOLUME", "nonsense"] { assert !changed([bad.clone()]).starts_with("{") }
+    let both = over(Shape { env: ["A=2"], user: "me" }, Shape { env: ["A=1", "B=1"], cmd: ["run"], dir: "/x", labels: [("k", "v")] })
+    assert both.env == ["A=2", "B=1"] && both.cmd == ["run"] && both.user == "me" && both.dir == "/x" && both.labels.len() == 1
+    assert over(Shape { entry: ["new"] }, Shape { entry: ["old"], cmd: ["words"] }).cmd.is_empty()
+}
+
+test "other limits for a container that runs" {
+    let old = "{\"Image\":\"a\",\"HostConfig\":{\"Memory\":100000000,\"CpuQuota\":50000,\"Binds\":[\"/a:/b\"]}}"
+    let v = std.json.Value.parse("{\"Memory\":0,\"NanoCpus\":2000000000,\"PidsLimit\":null,\"RestartPolicy\":{\"Name\":\"\"},\"CpusetCpus\":\"\"}") ?? std.json.Value.Null
+    assert with_changes(old, v) == .Ok("{\"Image\":\"a\",\"HostConfig\":{\"Memory\":100000000,\"Binds\":[\"/a:/b\"],\"NanoCpus\":2000000000}}")
+    assert with_changes(old, std.json.Value.parse("{\"CpusetCpus\":\"0\"}") ?? std.json.Value.Null) is .Err(_)
+    assert with_changes(old, std.json.Value.parse("{\"NanoCpus\":1,\"CpuPeriod\":5}") ?? std.json.Value.Null) is .Err(_)
+    assert steps_between([("memory.max", "5"), ("pids.max", "7"), ("cpu.max", "1 2")], [("memory.max", "6"), ("cpu.max", "1 2")]) == [("memory.max", "6"), ("pids.max", "max")]
+}
+
+test "what Linux counts" {
+    assert number_after("usage_usec 12\nuser_usec 7\n", "user_usec") == 7 && number_after("a 1", "b") == 0
+    assert all_time("cpu  10 0 5 100 1 0 0 0 50 0\ncpu0 1 1\ncpu1 1 1\nintr 5\n") == (1_160_000_000, 2)
+    let cards = cards_of("Inter-|   Receive  | Transmit\n face |bytes |bytes\n    lo: 5 1 0 0 0 0 0 0 5 1 0 0 0 0 0 0\n  eth0: 10 2 0 0 0 0 0 0 20 3 0 0 0 0 0 0\n")
+    assert cards.len() == 1 && cards[0].0 == "eth0" && cards[0].1[0] == 10 && cards[0].1[8] == 20
+    assert transfers_of("254:0 rbytes=5 wbytes=7 rios=1\n\nnonsense\n") == [(254, 0, "read", 5), (254, 0, "write", 7)]
+    let wanted = Set.new<str>()
+    wanted.insert("7")
+    assert read_table("UID   PID  CMD\nroot    5  init\nweb     7  sh -c  a b\n", wanted) is .Some(t) && t.0 == ["UID", "PID", "CMD"] && t.1 == [["web", "7", "sh -c  a b"]]
+    assert read_table("CMD\nx\n", wanted) is .None && read_table("", wanted) is .None
+}
+
+test "modes as Go has them" { assert go_mode(0o040755) == 0x8000_01ED && go_mode(0o100644) == 0o644 && go_mode(0o120777) == 0x0800_01FF && go_mode(0o104755) == 0x0080_01ED && go_mode(0o041777) == 0x8010_01FF }
+
+test "who the client is for a registry" {
+    let who = login_of("eyJ1c2VybmFtZSI6Im1lIiwicGFzc3dvcmQiOiJhPz4_In0=")
+    assert who.username == "me" && who.password == "a?>?"
+    assert login_of("eyJ1c2VybmFtZSI6Im1lIn0").username == "me" && login_of("").username == "" && login_of("%%%").username == "" && login_of("e30=").username == ""
+}
+
+test "nothing a registry or a client says ends a line for curl" {
+    assert (line_for_curl("url", "https://x/a\"b\\c") ?? "") == "url = \"https://x/a\\\"b\\\\c\"\n"
+    for bad in ["a\nurl = \"x\"", "a\rb", "a\0b"] { assert (line_for_curl("url", bad) ?? "refused") == "refused" }
+    let r = Registry { base: "https://a.io", host: "a.io", path: "x", work: "", token: "secret" }
+    assert (rights_for(r, "https://a.io/v2/x") ?? "").contains("secret") && (rights_for(r, "https://a.io.evil.com/v2/") ?? "?") == "" && (rights_for(r, "https://b.io/v2/") ?? "?") == ""
+}
+
+test "what a process does with a signal" {
+    let status = "Name:\tx\nSigBlk:\t0000000000000000\nSigIgn:\t0000000000001000\nSigCgt:\t0000000000004002\n"
+    assert !has_usual_action(status, 15) && !has_usual_action(status, 2) && !has_usual_action(status, 13) && has_usual_action(status, 1) && has_usual_action(status, 3)
+}
+
+test "where the last lines can begin" {
+    assert is_before(Mark { lines: 5 }, 5) && !is_before(Mark { lines: 5, open: true }, 5) && is_before(Mark { lines: 5, open: true }, 6) && is_before(Mark {}, 0)
+}
+
+test "times of any year" {
+    assert stamp_of(1_700_000_000_000_000_005) == "2023-11-14T22:13:20.000000005Z" && stamp_of(0) == "1970-01-01T00:00:00.000000000Z" && stamp_of(-1) == "1969-12-31T23:59:59.999999999Z" && stamp_of(std.i64.MAX).starts_with("2262-04-11T") && stamp_of(std.i64.MIN).starts_with("1677-09-2")
+    assert stamp_at(10_413_792_000, 5) == "2300-01-01T00:00:00.000000005Z" && stamp_at(std.i64.MAX, 0) == "9999-12-31T23:59:59.000000000Z" && stamp_at(std.i64.MIN, 0) == "0001-01-01T00:00:00.000000000Z" && stamp_at(-86_401, 0) == "1969-12-30T23:59:59.000000000Z"
+}
+
+test "no name can stand in for the checksum of an image" {
+    let a = "ab".repeat(32)
+    let b = "cd".repeat(32)
+    for bad in [a.clone(), "sha256:$a", "sha256:latest", "docker.io/library/sha256:$a", "sha256"] { assert name_of(bad) is .None }
+    assert name_of("me/sha256:1") is .Some(_) && name_of("${a}0") is .Some(_) && name_of("$a:1") is .Some(_)
+    // Whoever has one from before still means the checksum.
+    let all: Vec<Image> = [Image { id: "sha256:$b", names: ["docker.io/library/$a:latest", "docker.io/library/sha256:$a"] }, Image { id: "sha256:$a", names: ["docker.io/library/x:1"] }]
+    assert find_image(all, "sha256:$a") == .Some(1) && find_image(all, a) == .Some(1) && find_image(all, "sha256:${"ef".repeat(32)}") is .None && find_image(all, "x:1") == .Some(1) && find_image(all, "cdcd") == .Some(0)
+}
+
+test "merges do not take long, however much there is" {
+    assert without_repeats(["b", "a", "b", "c", "a"]) == ["b", "a", "c"] && without_repeats([]).is_empty()
+    let labels: Vec<(str, str)> = [("b", "1"), ("a", "2")]
+    merge_labels(mut labels, [("b", "3"), ("c", "4"), ("b", "5")])
+    assert labels == [("b", "5"), ("a", "2"), ("c", "4")]
+    let since = std.perf.now_ns()
+    let many: Vec<str> = []
+    let pairs: Vec<(str, str)> = []
+    for i in 0..100_000 { many.push("${i % 60_000}/tcp"); pairs.push(("k${i % 60_000}", "$i")) }
+    let old = Shape { ports: many.clone(), volumes: many.clone(), labels: pairs.clone() }
+    let s = over(old, old)
+    assert s.ports.len() == 60_000 && s.volumes.len() == 60_000 && s.labels.len() == 60_000 && std.perf.now_ns() - since < 5_000_000_000
+}
+
+test "what the scribe gets" {
+    let b = std.bytes.Bytes.new()
+    push_paper(mut b, 'W', "/a/state.json", "{}")
+    push_paper(mut b, 'D', "/b", "")
+    push_paper(mut b, 'W', "/c", "x".repeat(70_000))
+    let all = read_papers(b.view_of())
+    assert all.len() == 3 && all[0].0 == 'W' && all[0].1 == "/a/state.json" && all[0].2 == std.bytes.of_str("{}") && all[1].0 == 'D' && all[1].2.is_empty() && all[2].2.len() == 70_000
+    for n in 0..60 { let _ = read_papers(b.view_range(0, n)) }
+}
+
+test "where a password goes without TLS" {
+    for good in ["http://localhost:5000/token", "http://127.0.0.1/t?x=@", "http://localhost"] { assert is_plain_local(good) }
+    for bad in ["http://localhost@127.0.0.2:5995/token", "http://localhost.evil.com/", "http://127.0.0.1.evil.com/", "http://evil.com/localhost", "http://evil.com#localhost/", "http://localhost\\@evil.com/", "https://localhost/", "ftp://localhost/", ""] { assert !is_plain_local(bad) }
+}

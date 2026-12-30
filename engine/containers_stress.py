@@ -27,10 +27,10 @@ def read(p):
 own, r = {}, {}
 for p in glob.glob("/proc/[0-9]*"):
     n = read(p + "/comm").strip()
-    if n.startswith("boxcrane-") and n[9:] in ("keeper", "docker", "maker", "digger", "porter") and ") Z " not in read(p + "/stat"): own[n[9:]] = p
+    if n.startswith("boxcrane-") and n[9:] in ("keeper", "docker", "maker", "digger", "porter", "scribe", "logger") and ") Z " not in read(p + "/stat"): own[n[9:]] = p
 r["files"] = sum(len(os.listdir(p + "/fd")) for p in own.values())
 r["processes"] = len(own)
-r["others"] = len([p for p in glob.glob("/proc/[0-9]*/comm") if read(p).strip() in ("boxcrane-spare", "boxcrane-enter", "boxcrane-pull")])
+r["others"] = len([p for p in glob.glob("/proc/[0-9]*/comm") if read(p).strip() in ("boxcrane-spare", "boxcrane-enter", "boxcrane-errand", "boxcrane-layer")])
 r["zombies"] = len([p for p in glob.glob("/proc/[0-9]*/stat") if ") Z " in read(p)])
 r["groups"] = len(glob.glob("/sys/fs/cgroup/docker/*/"))
 r["dying groups"] = int(read("/sys/fs/cgroup/cgroup.stat").split("nr_dying_descendants ")[1].split()[0])

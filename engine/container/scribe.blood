@@ -1,0 +1,319 @@
+/// What has to be on the disk before a client hears that it is done: the state of containers that are kept, that one is
+/// removed, and the list of images.
+///
+/// Each file gets a new content by a new file that takes its name. ext4 writes the content of a file before the name that
+/// it gets instead of another one, so whenever the VM ends, a file has its old content or its new one.
+///
+/// To wait for the disk takes a millisecond, or many seconds while containers write a lot. The engine has one thread for
+/// everybody, so it never waits. It notes what has changed, goes on, and holds the answer back (once_saved). A process of
+/// its own, the scribe, writes all that has changed meanwhile in one go, and once that is on the disk the answers leave.
+///
+/// Until then the notes for the next engine say how things are, see notes.blood. So the end of the engine loses nothing,
+/// and after the end of the VM nobody was told anything that is not so.
+namespace container
+
+/// What an answer that waits is about, for the case that it cannot be written.
+@derive(Copy)
+pub enum About { Nothing, NewBox { box: u64, turn: u64 }, Change { box: u64, turn: u64 }, List, ListInPieces, File }
+
+pub struct Papers {
+    /// Containers, with their turn, whose file is out of date. Removed ones, with the last hold on their mounts: their
+    /// folders can only go once they are gone for good. And whether the list of images is out of date.
+    boxes: Vec<(u64, u64)> = []
+    graves: Vec<(str, i32)> = []
+    list: bool = false
+    /// Other files: what to do (W or D, see write_papers), which one, and what is in it. The list of networks, and what
+    /// is known of a volume.
+    files: Vec<(u8, str, str)> = []
+    failed_files: Vec<(u8, str, str)> = []
+    /// Containers whose file could not be written, for example because the disk is full, and when to try again, or 0.
+    failed: Vec<(u64, u64)> = []
+    again_at: u64 = 0
+    /// The number that the next batch gets, and of the last one that is on the disk.
+    next: u64 = 1
+    done: u64 = 0
+    /// What is under way.
+    sent: bool = false
+    sent_boxes: Vec<(u64, u64)> = []
+    sent_graves: Vec<(str, i32)> = []
+    sent_list: bool = false
+    sent_files: Vec<(u8, str, str)> = []
+    /// Clients whose answers wait.
+    waiting: Vec<u64> = []
+    /// There may be layers that nobody needs any more. They can go once the list is on the disk that does without them. And
+    /// whether that is under way: until it is done, nobody can begin to use any.
+    clear: bool = false
+    sent_clear: bool = false
+}
+
+/// Whether anything is not on the disk yet.
+priv fn is_unsaved(e: Engine) -> bool { e.papers.sent || !e.papers.failed.is_empty() || !e.papers.failed_files.is_empty() || has_changes(e) }
+
+priv fn has_changes(e: Engine) -> bool { let p: view Papers = e.papers; p.list || !p.boxes.is_empty() || !p.graves.is_empty() || !p.files.is_empty() }
+
+/// Tries once more to write what could not be written.
+priv fn save_again(mut e: Engine) {
+    e.papers.again_at = 0
+    e.papers.boxes.append_move(std.mem.take(mut e.papers.failed))
+    e.papers.files.append_move(std.mem.take(mut e.papers.failed_files))
+}
+
+/// Has the scribe write a file, or note for good that something has left a folder: then `path` is any name in there.
+priv fn save_file(mut e: Engine, kind: u8, path: str, value: str) {
+    e.papers.files.retain { f => f.1 != path }
+    e.papers.failed_files.retain { f => f.1 != path }
+    e.papers.files.push((kind, path.clone(), value.clone()))
+}
+
+/// The same as once_saved() for whoever has changed a container. If that cannot be written, it has happened all the same, but
+/// who is told that it is done counts on it.
+priv fn once_changed(mut e: Engine, i: u64, c: u64) { let turn = e.boxes[c].turn; once_saved(mut e, i, .Change { box: c, turn }) }
+
+/// The list of images has changed.
+priv fn save_list(mut e: Engine) { e.papers.list = true }
+
+/// Holds back what this client gets from here on until all that has changed by now is on the disk.
+priv fn once_saved(mut e: Engine, i: u64, about: About) {
+    if e.conns[i].fd < 0 || !is_unsaved(e) { return }
+    let p: view Papers = e.papers
+    let last = if has_changes(e) { p.next } else { p.next - 1 }
+    if last <= p.done { return }
+    if e.conns[i].after <= e.papers.done { let me = ticket(e, i); e.conns[i].mark = e.conns[i].to.len(); e.papers.waiting.push(me) }
+    e.conns[i].after = last
+    e.conns[i].about = about
+}
+
+/// Sends the scribe all that has changed, unless it is still at work.
+priv fn send_papers(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if e.papers.sent || !has_changes(e) && !may_clear(e) { return }
+    let text = std.bytes.Bytes.new()
+    let boxes = std.mem.take(mut e.papers.boxes)
+    let there: Vec<(u64, u64)> = []
+    for (c, turn) in boxes {
+        if e.boxes[c].turn != turn || !e.boxes[c].used || !e.boxes[c].dirty { continue }
+        e.boxes[c].dirty = false
+        there.push((c, turn))
+        push_paper(mut text, 'W', "${folder_of(e.boxes[c].id)}/state.json", state_of(e.boxes[c]))
+    }
+    let graves = std.mem.take(mut e.papers.graves)
+    for (id, _) in graves { push_paper(mut text, 'D', "${folder_of(id)}/state.json", "") }
+    let files = std.mem.take(mut e.papers.files)
+    for (kind, path, value) in files { push_paper(mut text, kind, path, value) }
+    let list = e.papers.list
+    if list { push_paper(mut text, 'W', INDEX, std.json.encode(e.images)) }
+    // Last, because it counts on the list.
+    let clear = may_clear(e)
+    if clear { push_paper(mut text, 'C', "$STORE/$TRASH${e.papers.next}-${e.turn}", needed_files(e)); e.papers.clear = false }
+    e.papers.sent_clear = clear
+    e.papers.list = false
+    e.papers.sent_boxes = there
+    e.papers.sent_graves = graves
+    e.papers.sent_files = files
+    e.papers.sent_list = list
+    e.papers.sent = true
+    e.papers.next += 1
+    // All of them may have been removed again.
+    if text.is_empty() { take_receipt(mut e, ""); return }
+    let file = unnamed_file(mut e.area, text.view_of())
+    let sent = file >= 0 && send_with(mut e.area, e.scribe, "batch", [file])
+    if file >= 0 { let _ = Kernel.close(file) }
+    // There is no memory for it. Then none of it was written, and that is what they hear.
+    if !sent { take_receipt(mut e, "") }
+}
+
+/// One paper: what to do, the name of the file and what is in it, each with its length in front.
+priv fn push_paper(mut out: std.bytes.Bytes, kind: u8, path: str, value: str) {
+    out.push_byte(kind)
+    out.push_u32_le(path.len().to_u32())
+    out.push_u32_le(value.len().to_u32())
+    out.push_str(path)
+    out.push_str(value)
+}
+
+priv fn hear_scribe(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    loop {
+        let note = receive_with(mut e.area, e.scribe)
+        if note.over { e.broken = "the scribe has ended"; return }
+        if note.data.is_empty() { return }
+        take_receipt(mut e, std.text.from_utf8_lossy(note.data))
+    }
+}
+
+/// A batch is on the disk, but for what has a minus.
+priv fn take_receipt(mut e: Engine, said: str) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let boxes = std.mem.take(mut e.papers.sent_boxes)
+    let graves = std.mem.take(mut e.papers.sent_graves)
+    let files = std.mem.take(mut e.papers.sent_files)
+    let (list, clear) = (e.papers.sent_list, e.papers.sent_clear)
+    e.papers.sent = false
+    e.papers.sent_list = false
+    e.papers.sent_clear = false
+    e.papers.done = e.papers.next - 1
+    let data: [u8] = said
+    let k: u64 = 0
+    let lost: Vec<(u64, u64)> = []
+    let failed: Vec<(u64, u64)> = []
+    for (c, turn) in boxes {
+        let fine = k < data.len() && data[k] == '+'
+        k += 1
+        if e.boxes[c].turn != turn || !e.boxes[c].used { continue }
+        if fine {
+            e.boxes[c].filed = true
+            // From here on its file says how it is.
+            if !e.boxes[c].dirty && e.boxes[c].state != State.Running { let id = e.boxes[c].id.clone(); jot_end(mut e, id) }
+        } else if !e.boxes[c].filed { lost.push((c, turn)) }
+        else {
+            failed.push((c, turn))
+            // It may be on its way again already. When the workspace stops, there is no other time.
+            if !e.boxes[c].dirty && !e.leaving { e.boxes[c].dirty = true; e.papers.failed.push((c, turn)); e.papers.again_at = std.perf.now_ns() + 1_000_000_000 }
+        }
+    }
+    for (id, mounts) in graves { k += 1; dig(mut e, id, mounts, true) }
+    let unfiled = false
+    for f in files {
+        if !(k < data.len() && data[k] == '+') {
+            unfiled = true
+            // A newer one may be on its way already.
+            if !e.leaving && !e.papers.files.any({ x => x.1 == f.1 }) { e.papers.failed_files.push(f.clone()); e.papers.again_at = std.perf.now_ns() + 1_000_000_000 }
+        }
+        k += 1
+    }
+    let listed = !list || k < data.len() && data[k] == '+'
+    if !listed { e.save_at = std.perf.now_ns() + 1_000_000_000 }
+    if list { k += 1 }
+    if clear { if k < data.len() && data[k] == '+' { throw_away(mut e, "$TRASH${e.papers.done}-${e.turn}") } else if k >= data.len() || data[k] == '-' { e.papers.clear = true } }
+    for t in std.mem.take(mut e.papers.waiting) {
+        let .Some(i) = place(e, t) else { continue }
+        if e.conns[i].after > e.papers.done { e.papers.waiting.push(t); continue }
+        match e.conns[i].about {
+            .NewBox { box, turn } => if lost.contains((box, turn)) { take_back(mut e, i, "cannot write to $STORE/containers, is the disk full?", false) },
+            .Change { box, turn } => if failed.contains((box, turn)) { take_back(mut e, i, "This is done, but the disk of the workspace is full, so it is not saved yet. If the workspace stops before there is room again, container ${e.boxes[box].name} is as it was before", false) },
+            .List => if !listed { take_back(mut e, i, NO_LIST, false) },
+            .ListInPieces => if !listed { take_back(mut e, i, NO_LIST, true) },
+            .File => if unfiled { take_back(mut e, i, "This is done, but the disk of the workspace is full, so it is not saved yet. If the workspace stops before there is room again, all is as it was before", false) },
+            .Nothing => {},
+        }
+        e.conns[i].about = .Nothing
+        e.conns[i].after = 0
+        flush(mut e, i)
+    }
+    // Nobody was told of these.
+    for (c, turn) in lost { if e.boxes[c].used && e.boxes[c].turn == turn { remove_container(mut e, c) } }
+}
+
+const TRASH: str = "trash-"
+const NO_LIST: str = "cannot write the list of images, is the disk full?"
+
+/// Puts an error in place of an answer that has not left yet.
+priv fn take_back(mut e: Engine, i: u64, why: str, pieces: bool) needs { Kernel, std.Unsafe } {
+    let from = std.num.min(e.conns[i].mark, e.conns[i].to.len())
+    e.conns[i].to.truncate(from)
+    e.conns[i].after = 0
+    if !pieces { e.conns[i].last = true; refuse(mut e, i, 500, why); return }
+    add_piece(mut e, i, "${failed(why)}\r\n")
+    // If it goes on, its end comes by itself.
+    if !e.conns[i].busy { e.conns[i].to.push_str("0\r\n\r\n") }
+}
+
+// ---- The scribe
+
+/// Writes what the engine sends, all of it, also if the engine is gone meanwhile.
+pub fn scribe(mut a: Area, alive: i32) -> i32 needs { Kernel, std.Unsafe, std.sys.Fs } {
+    helper(mut a, "boxcrane-scribe", [alive, -1, -1]) { from, mut a =>
+        loop {
+            a.used = 0
+            let note = receive_with(mut a, from, true)
+            if note.over { return }
+            if note.fds.is_empty() { continue }
+            let said = write_papers(mut a, read_all_of(note.fds[0]))
+            // If the engine is gone, nobody wants to know.
+            for _ in 0..1000 { if send_with(mut a, from, said, []) || poll(mut a, [from], 1)[0] { break } }
+        }
+    }
+}
+
+/// All of a file, however large, which is closed after that.
+priv fn read_all_of(file: i32) -> Vec<u8> needs { Kernel } {
+    let out: Vec<u8> = []
+    let piece = Vec.filled<u8>(PIECE, 0)
+    loop {
+        let n = Kernel.read(file, mut piece.items.slice_mut(0, PIECE), PIECE) ?? 0
+        if n <= 0 { break }
+        out.push_bytes(piece.view_of()[0..n.to_u64()])
+    }
+    let _ = Kernel.close(file)
+    out
+}
+
+/// The papers in a batch: what to do, where, and what with.
+pub fn read_papers(b: [u8]) -> Vec<(u8, str, Vec<u8>)> {
+    let out: Vec<(u8, str, Vec<u8>)> = []
+    let at: u64 = 0
+    while at + 9 <= b.len() {
+        let (n, m) = (std.bytes.load_u32_le(b, at + 1).to_u64(), std.bytes.load_u32_le(b, at + 5).to_u64())
+        if n + m > b.len() - at - 9 { break }
+        out.push((b[at], std.text.from_utf8_lossy(b[at + 9..at + 9 + n]), owned(b[at + 9 + n..at + 9 + n + m])))
+        at += 9 + n + m
+    }
+    out
+}
+
+/// Takes away the layers and configurations that are not among `needed`, all into one folder that the undertaker deletes:
+/// half a layer must never look like a whole one. False if there were none.
+priv fn clear_store(mut a: Area, trash: str, needed: Set<str>) -> bool needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let any = false
+    // What says that a layer is whole goes after it.
+    for dir in [LAYERS, SUMS, FRAMES, CONFIGS] {
+        for item in std.sys.Fs.list(dir) ?? [] {
+            if needed.contains(item.name) { continue }
+            a.used = 0
+            if !any { let _ = make_dir(mut a, trash, 0o700); any = true }
+            let _ = ask(38, HERE, text(mut a, "$dir/${item.name}"), HERE, text(mut a, "$trash/${std.path.file_name(dir) ?? ""}-${item.name}"))
+        }
+    }
+    any
+}
+
+/// A plus or a minus for each, and a zero if there was nothing to do. First all get their names, and then it waits for the disk: with the first one all others
+/// before it are there, too, so many take hardly longer than one.
+priv fn write_papers(mut a: Area, batch: Vec<u8>) -> str needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let all = read_papers(batch)
+    let fine = Vec.filled<bool>(all.len(), false)
+    let open: Vec<(u64, i32)> = []
+    let idle = false
+    for k in 0..all.len() {
+        let (kind, path, value) = all[k].clone()
+        a.used = 0
+        if kind == 'C' {
+            settle_papers(mut open, mut fine)
+            // The list is the one before it, if it is there at all.
+            if k > 0 && all[k - 1].1 == INDEX && !fine[k - 1] { continue }
+            let needed = Set.new<str>()
+            for x in std.text.from_utf8_lossy(value).split("\n") { needed.insert(x.clone()) }
+            fine[k] = clear_store(mut a, path, needed)
+            idle = !fine[k]
+            continue
+        }
+        if kind == 'D' {
+            let _ = ask(UNLINKAT, HERE, text(mut a, path), 0)
+            let fd = open_file(mut a, std.path.parent(path) ?? "/", FOLDER_ONLY)
+            // Without a folder there is nothing that could come back.
+            if fd < 0 { fine[k] = true } else { open.push((k, fd)) }
+        } else {
+            let fd = open_file(mut a, "$path.new", 0x241, 0o600)
+            if fd < 0 { continue }
+            // renameat()
+            if send_all(fd, value) && ask(38, HERE, text(mut a, "$path.new"), HERE, text(mut a, path)) == 0 { open.push((k, fd)) } else { let _ = Kernel.close(fd) }
+        }
+        if open.len() >= 256 { settle_papers(mut open, mut fine) }
+    }
+    settle_papers(mut open, mut fine)
+    let out = std.text.join([(if f { "+" } else { "-" }) for f in fine], "")
+    if idle { "${out[0..out.len() - 1]}0" } else { out }
+}
+
+priv fn settle_papers(mut open: Vec<(u64, i32)>, mut fine: Vec<bool>) needs { Kernel } {
+    // fsync()
+    for (k, fd) in open { fine[k] = ask(82, arg(fd)) == 0; let _ = Kernel.close(fd) }
+    open.clear()
+}

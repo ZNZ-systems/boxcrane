@@ -1,0 +1,192 @@
+/// Makes an archive of files, for `docker cp`, `export` and `commit`, and answers with it while it is made.
+///
+/// The files can belong to a container that changes them meanwhile. No link is ever followed, only plain files are opened,
+/// and each gets as many bytes as its head has said, whatever becomes of it.
+namespace container
+
+const FLISTXATTR: i64 = 13
+const FGETXATTR: i64 = 10
+const READLINKAT: i64 = 78
+
+/// Where bytes go: a file, a pipe, or a client, as an answer in chunks.
+pub struct Sink { fd: i32, chunked: bool = false, buffer: std.bytes.Bytes = std.bytes.Bytes.new(), total: u64 = 0, broken: bool = false }
+
+/// False if nobody takes it any more.
+pub fn send_all(fd: i32, data: [u8]) -> bool needs { Kernel, std.Unsafe } {
+    let at: u64 = 0
+    while at < data.len() {
+        let n = Kernel.write(fd, data[at..data.len()], data.len() - at) catch { std.os.Errno { code } => { if code == 11 { wait_until(fd, 4); continue }; if code == 4 { continue }; return false } }
+        at += n.to_u64()
+    }
+    true
+}
+
+pub fn put(mut s: Sink, data: [u8]) needs { Kernel, std.Unsafe } {
+    s.buffer.push_bytes(data)
+    s.total += data.len()
+    if s.buffer.len() >= PIECE { pour(mut s) }
+}
+
+/// Sends what is held back.
+pub fn pour(mut s: Sink) needs { Kernel, std.Unsafe } {
+    if s.buffer.is_empty() || s.broken { s.buffer.clear(); return }
+    if s.chunked {
+        let head = std.bytes.Bytes.new()
+        head.push_hex(s.buffer.len(), 0, .Lower)
+        head.push_str("\r\n")
+        s.buffer.push_str("\r\n")
+        s.broken = !send_all(s.fd, head.view_of())
+    }
+    if !s.broken && !send_all(s.fd, s.buffer.view_of()) { s.broken = true }
+    s.buffer.clear()
+}
+
+/// The end of an answer in chunks. Without it a client knows that something is missing.
+pub fn finish(mut s: Sink) needs { Kernel, std.Unsafe } { pour(mut s); if s.chunked && !s.broken { s.broken = !send_all(s.fd, b"0\r\n\r\n") } }
+
+pub struct Packer {
+    a: Area
+    /// The files are what a container has changed, as overlayfs keeps it: say what is deleted as images do.
+    layer: bool = false
+    /// All of a container: its /proc, /sys and /dev are not its own, so they come without what is in them.
+    whole: bool = false
+    /// Files with several names, by where they were packed first.
+    seen: Map<(u64, u64), Vec<u8>> = Map.new()
+    piece: Vec<u8> = Vec.filled<u8>(PIECE, 0)
+}
+
+/// The attributes of an open file that an archive has.
+priv fn traits_of(mut p: Packer, fd: i32) -> Vec<(Vec<u8>, Vec<u8>)> needs { Kernel, std.Unsafe } {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    let before = p.a.used
+    let at = room(mut p.a, 65536)
+    let value = room(mut p.a, 65536)
+    let n = ask(FLISTXATTR, arg(fd), at, 65536)
+    if n > 0 {
+        let all = copy_out(at, n.to_u64())
+        let from: u64 = 0
+        while from < all.len() {
+            let key = owned(until_zero(all.view_of()[from..all.len()]))
+            from += key.len() + 1
+            if !may_bring(key) { continue }
+            let here = p.a.used
+            let size = ask(FGETXATTR, arg(fd), raw_text(mut p.a, key), value, 65536)
+            p.a.used = here
+            if size >= 0 { out.push((key.clone(), copy_out(value, size.to_u64()))) }
+        }
+    }
+    p.a.used = before
+    out
+}
+
+priv fn has_trait(mut a: Area, fd: i32, name: str) -> bool needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let value = room(mut a, 16)
+    let r = ask(FGETXATTR, arg(fd), text(mut a, name), value, 16)
+    let yes = r == 1 && word(value) & 0xFF == 'y'
+    a.used = before
+    yes
+}
+
+priv fn link_of(mut a: Area, folder: i32, name: [u8]) -> Vec<u8> needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let at = room(mut a, 4096)
+    let n = ask(READLINKAT, arg(folder), raw_text(mut a, name), at, 4096)
+    let out = if n > 0 { copy_out(at, n.to_u64()) } else { [] }
+    a.used = before
+    out
+}
+
+priv fn push_entry(mut s: Sink, e: Entry) needs { Kernel, std.Unsafe } { let head = std.bytes.Bytes.new(); push_head(mut head, e); put(mut s, head.view_of()) }
+
+/// Packs what is called `name` in the open folder, with all that is in it, as `shown`. With an empty `shown` only what is
+/// in it. What is gone by now is left out.
+pub fn pack(mut p: Packer, mut s: Sink, folder: i32, name: [u8], shown: [u8], depth: u64 = 0) needs { Kernel, std.Unsafe } fails { Refused } {
+    let .Some(l) = look_at(mut p.a, folder, name) else { return }
+    if s.broken { return }
+    if depth > 2048 { fail Refused { why: "there are too many folders in one another" } }
+    if p.layer && is_whiteout(l) {
+        let (_, from) = split_name(shown)
+        let mark = owned(shown[0..from])
+        mark.push_bytes(b".wh.")
+        mark.push_bytes(shown[from..shown.len()])
+        push_entry(mut s, Entry { name: mark, mode: 0, time: l.time })
+        return
+    }
+    let e = Entry { name: owned(shown), mode: l.mode & 0o7777, user: l.user, group: l.group, time: l.time }
+    match l.mode & 0o170000 {
+        0o040000 => {
+            let before = p.a.used
+            let fd = ask(OPENAT, arg(folder), raw_text(mut p.a, name), FOLDER_ONLY | NO_FOLLOW | CLOEXEC).to_i32()
+            p.a.used = before
+            if fd < 0 { return }
+            defer { let _ = Kernel.close(fd) }
+            e.kind = .Folder
+            e.traits = traits_of(mut p, fd)
+            if shown.len() > 0 { push_entry(mut s, e) }
+            let start = if shown.len() == 0 || shown[shown.len() - 1] == '/' { owned(shown) } else { let x = owned(shown); x.push('/'); x }
+            if p.layer && has_trait(mut p.a, fd, "trusted.overlay.opaque") {
+                let mark = start.clone()
+                mark.push_bytes(b".wh..wh..opq")
+                push_entry(mut s, Entry { name: mark, mode: 0, time: l.time })
+            }
+            if is_made_by_linux(mut p.a, fd) || p.whole && depth == 1 && one_of(readable_name(name), ["proc", "sys", "dev"]) { return }
+            for n in names_in(mut p.a, fd) {
+                let below = start.clone()
+                below.push_bytes(n)
+                pack(mut p, mut s, fd, n, below, depth + 1)?
+            }
+        },
+        0o100000 => {
+            if l.links > 1 {
+                if p.seen.get_view(l.node) is .Some(first) { e.kind = .Hardlink; e.target = first.to_owned(); push_entry(mut s, e); return }
+            }
+            let before = p.a.used
+            // Without waiting, should it be a pipe by now.
+            let fd = ask(OPENAT, arg(folder), raw_text(mut p.a, name), NO_FOLLOW | NONBLOCK | CLOEXEC).to_i32()
+            p.a.used = before
+            if fd < 0 { if fd == -2 { return }; fail Refused { why: "cannot read ${readable_name(shown)}: ${error_name(-fd.to_i64())}" } }
+            defer { let _ = Kernel.close(fd) }
+            let .Some(now) = look_at(mut p.a, fd, b"") else { return }
+            if !is_file(now) { return }
+            e.size = now.size
+            e.traits = traits_of(mut p, fd)
+            if l.links > 1 { p.seen.insert(l.node, owned(shown)) }
+            push_entry(mut s, e)
+            pack_content(mut p, mut s, fd, now.size)
+        },
+        0o120000 => { e.kind = .Symlink; e.target = link_of(mut p.a, folder, name); push_entry(mut s, e) },
+        0o010000 => { e.kind = .Pipe; push_entry(mut s, e) },
+        // A socket is nothing without its program, and a device is not for others.
+        _ => {},
+    }
+}
+
+/// Whether what is in a folder is no files but what Linux says about itself, by fstatfs(): proc, sysfs, cgroups, terminals
+/// and message queues.
+priv fn is_made_by_linux(mut a: Area, fd: i32) -> bool needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let at = room(mut a, 128)
+    let kind = if ask(44, arg(fd), at) == 0 { word(at) & 0xFFFF_FFFF } else { 0 }
+    a.used = before
+    kind == 0x9FA0 || kind == 0x6265_6572 || kind == 0x6367_7270 || kind == 0x1CD1 || kind == 0x1980_0202
+}
+
+/// So many bytes of a file, and then up to a whole block. If it has become shorter, zeros take the place of the rest.
+priv fn pack_content(mut p: Packer, mut s: Sink, fd: i32, size: u64) needs { Kernel, std.Unsafe } {
+    let left = size
+    while left > 0 && !s.broken {
+        let most = std.num.min(left, PIECE)
+        let n = Kernel.read(fd, mut p.piece.items.slice_mut(0, PIECE), most) ?? 0
+        if n <= 0 { break }
+        put(mut s, p.piece.view_of()[0..n.to_u64()])
+        left -= n.to_u64()
+    }
+    put_zeros(mut s, left + padding(size))
+}
+
+pub fn put_zeros(mut s: Sink, n: u64) needs { Kernel, std.Unsafe } {
+    let left = n
+    let none = Vec.filled<u8>(std.num.min(n, PIECE), 0)
+    while left > 0 && !s.broken { let k = std.num.min(left, PIECE); put(mut s, none.view_of()[0..k]); left -= k }
+}

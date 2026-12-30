@@ -23,6 +23,8 @@ import threading
 import time
 import unittest
 
+from containers_test_more import More
+
 BOX = Path(__file__).resolve().parent / "out" / "boxcrane"
 DOCKER = os.environ.get("DOCKER") or shutil.which("docker")
 ALPINE, UBUNTU, NAME = "alpine:3.21", "ubuntu:24.04", "engine-test"
@@ -218,7 +220,9 @@ class HelloFromTheMac(http.server.BaseHTTPRequestHandler):
         pass
 
 
-class Containers(unittest.TestCase):
+class Containers(More, unittest.TestCase):
+    DOCKER, NAME, APPLE = DOCKER, NAME, APPLE
+
     @classmethod
     def setUpClass(cls):
         kept = os.environ.get("TEST_HOME")
@@ -240,6 +244,9 @@ class Containers(unittest.TestCase):
         for image in (ALPINE, UBUNTU):
             if not cls.docker("images", "-q", image).strip():
                 cls.docker("pull", "-q", image)
+        # In the end there are only these two again, whatever the tests have made. Runs before the stop, see above.
+        cls.docker("image", "prune", "-f")
+        cls.addClassCleanup(lambda: print("images left behind:", [x for x in cls.run_docker("images", "--format", "{{.Repository}}:{{.Tag}} {{.ID}}").stdout.decode().splitlines() if x.split()[0] not in (ALPINE, UBUNTU)], file=__import__("sys").stderr))
 
     @classmethod
     def machine_command(cls, verb):
@@ -394,7 +401,7 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
         found = {}
         for line in self.guest("cd /proc; for p in [0-9]*; do read -r n <$p/comm && [[ $n == boxcrane-* && $(<$p/stat) != *') Z '* ]] && echo $n $p; done 2>/dev/null; true").splitlines():
             found[line.split()[0].removeprefix("boxcrane-")] = int(line.split()[1])
-        return {k: found.get(k, 0) for k in ("keeper", "docker", "maker", "digger", "porter")}
+        return {k: found.get(k, 0) for k in ("keeper", "docker", "maker", "digger", "porter", "scribe", "logger")}
 
     def test_a_spy_at_the_start_of_a_command(self):
         """A container that may trace sees a command before that begins. It must have the rights of the container and
@@ -439,13 +446,11 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
                 self.assertEqual(int(seen["CapInh"], 16) | int(seen["CapAmb"], 16), 0, line)
                 self.assertEqual(seen["Seccomp"], "2", line)
                 open_files = {k: v for k, v in seen.items() if re.fullmatch(r"fd\d+", k)}
-                # In the last moment before the program begins, the container's own /dev/null is there for what it does not
-                # have. It is caught so rarely that this test needs a very long PATH to see it each time.
-                open_files = {k: v for k, v in open_files.items() if v != "/dev/null"}
-                self.assertLessEqual(len(open_files), 9, line)
+                self.assertLessEqual(len(open_files), 10, line)
                 for v in open_files.values():
-                    # No socket: through that, somebody could send descriptors to the engine.
-                    self.assertRegex(v, r"^(pipe:\[\d+\]|/dev/pts/\d+)$", line)
+                    # No socket: through that, somebody could send descriptors to the engine. A command without input opens
+                    # the /dev/null of its container just before it begins. That of the workspace would have another name.
+                    self.assertRegex(v, r"^(pipe:\[\d+\]|/dev/pts/\d+|/dev/null)$", line)
                 self.assertEqual((seen["word0"], seen["word1"], seen["word2"]), ("0", "0", "0"), line)
                 self.assertNotIn(seen["stack"], engine, line)
             self.assertIn("word3=1", out.replace("word3=2", "word3=1").replace("word3=3", "word3=1"), "it reads no memory")
@@ -603,7 +608,7 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
         self.docker("inspect", "other", code=1)
 
     def test_what_is_missing_says_so(self):
-        for args in (["-p", "80:80/sctp"], ["--restart", "always"], ["--volume-driver", "nfs", "-v", "name:/data"], ["--pid", "host"]):
+        for args in (["-p", "80:80/sctp"], ["--volume-driver", "nfs", "-v", "name:/data"], ["--pid", "host"]):
             p = self.run_docker("run", *args, ALPINE, "true")
             self.assertNotEqual(p.returncode, 0, args)
             self.assertRegex(p.stderr.decode(), "yet|does not know|not have", args)
@@ -664,7 +669,7 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
         self.addCleanup(lambda: (silent.kill(), silent.wait(), silent.stdout.close()))
         self.assertEqual(silent.stdout.readline(), b"ready\n")
         before = self.processes()
-        count = lambda: int(self.guest("ls -d /var/lib/boxcrane/docker/pull-* 2>/dev/null | wc -l; true")) + int(self.guest("pgrep -c -x 'boxcrane-pull|curl' || true"))
+        count = lambda: int(self.guest("ls -d /var/lib/boxcrane/docker/pull-* 2>/dev/null | wc -l; true")) + int(self.guest("pgrep -c -x 'boxcrane-errand|curl' || true"))
         p = subprocess.Popen([DOCKER, "pull", "127.0.0.1:5999/some/thing"], env=self.cli, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(50):
             if count() >= 3:
@@ -938,7 +943,7 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
         """What a container could leave: cgroups, folders, cables, processes and open files of the engine."""
         return json.loads(self.guest("""python3 -c '
 import glob, json, os
-own = [p[:-5] for p in glob.glob("/proc/[0-9]*/comm") if open(p).read().strip() in ["boxcrane-" + n for n in ("keeper", "docker", "maker", "digger", "porter")] and ") Z " not in open(p[:-4] + "stat").read()]
+own = [p[:-5] for p in glob.glob("/proc/[0-9]*/comm") if open(p).read().strip() in ["boxcrane-" + n for n in ("keeper", "docker", "maker", "digger", "porter", "scribe", "logger")] and ") Z " not in open(p[:-4] + "stat").read()]
 print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders": len(os.listdir("/var/lib/boxcrane/docker/containers")), "cables": len(glob.glob("/sys/class/net/veth*")), "files": sum(len(os.listdir(p + "/fd")) for p in own), "processes": len(own), "mounts": open("/proc/self/mountinfo").read().count(chr(10))}))'"""))
 
     def test_nothing_is_left(self):
@@ -1130,7 +1135,7 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
         self.addCleanup(self.run_docker, "rm", "-f", "waits")
         look = ("inspect", "-f", "{{.Id}} {{.State.Pid}} {{.State.StartedAt}} {{.NetworkSettings.Networks.bridge.IPAddress}}", "counts", "echoes", "terminal", "goes")
         before = self.docker(*look)
-        for name in ("docker", "maker", "digger", "porter", "docker"):
+        for name in ("docker", "maker", "digger", "porter", "scribe", "logger", "docker"):
             self.end(name)
             # The same processes, not new ones.
             self.assertEqual(self.docker(*look), before, name)
@@ -1223,7 +1228,7 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
             kills = 0
             while time.time() < stop - 1:
                 time.sleep(.35 + kills % 7 * .06)
-                self.guest("pkill -KILL -x " + ("boxcrane-docker", "boxcrane-docker", "boxcrane-digger", "boxcrane-maker", "boxcrane-porter")[kills % 5] + " || true")
+                self.guest("pkill -KILL -x " + ("boxcrane-docker", "boxcrane-docker", "boxcrane-digger", "boxcrane-maker", "boxcrane-porter", "boxcrane-scribe")[kills % 6] + " || true")
                 kills += 1
             for j in jobs:
                 j.result()
@@ -2275,6 +2280,85 @@ except PermissionError: pass
         self.assertEqual(said.replace("b''\n", ""), "")
         self.server("still", "-p", "127.0.0.1:18120:80")
         self.assertEqual(self.ask(18120), b"this is still\n")
+
+    def test_networks_and_volumes_after_a_power_cut(self):
+        """Whoever has heard that a network or a volume is there, or gone, finds it so, however soon the power goes."""
+        nets = lambda: self.docker("network", "ls", "--format", "{{.Name}}").split()
+        volumes = lambda *f: self.docker("volume", "ls", "-q", *f).split()
+        on = lambda: self.docker("inspect", "-f", "{{range $n, $_ := .NetworkSettings.Networks}}{{$n}} {{end}}", "member").split()
+        self.addCleanup(self.run_docker, "network", "rm", "cut-a", "cut-b")
+        self.addCleanup(self.run_docker, "volume", "rm", "cut-c", "cut-d")
+        self.docker("network", "create", "cut-b")
+        self.docker("volume", "create", "cut-d")
+        self.docker("create", "--name", "member", "-v", "/own", ALPINE, "true")
+        self.addCleanup(self.run_docker, "rm", "-fv", "member")
+        for method, path, body, fine in (
+            ("POST", "/networks/create", {"Name": "cut-a", "Labels": {"team": "a"}}, lambda: "cut-a" in nets()),
+            ("POST", "/volumes/create", {"Name": "cut-c", "Labels": {"team": "c"}}, lambda: "cut-c" in volumes("--filter", "label=team=c")),
+            ("POST", "/networks/cut-a/connect", {"Container": "member"}, lambda: sorted(on()) == ["bridge", "cut-a"]),
+            ("POST", "/networks/cut-a/disconnect", {"Container": "member"}, lambda: on() == ["bridge"]),
+            ("DELETE", "/networks/cut-b", None, lambda: "cut-b" not in nets()),
+            ("DELETE", "/volumes/cut-d", None, lambda: "cut-d" not in volumes()),
+        ):
+            status, said = self.api(method, path, body)
+            self.pull_the_plug()
+            self.assertEqual(status // 100, 2, (path, said))
+            self.start()
+            self.assertTrue(fine(), (path, nets(), volumes(), on()))
+        self.docker("start", "-a", "member")
+
+    def test_ports_with_the_workspace(self):
+        """Once `bx start` is done, containers that start with the workspace can be reached."""
+        self.network("early")
+        self.server("comes", "--restart", "always", "--network", "early", "-p", "127.0.0.1:18197:80")
+        for _ in range(2):
+            self.machine("stop")
+            self.start()
+            with socket.create_connection(("127.0.0.1", 18197), 2) as s:
+                s.settimeout(2)
+                self.assertEqual(s.recv(100), b"this is comes\n")
+        # It ends by itself and comes back, with its port.
+        self.guest(f"kill -9 {self.docker('inspect', '-f', '{{.State.Pid}}', 'comes').strip()}")
+        for _ in range(60):
+            if self.ask(18197):
+                break
+            time.sleep(.1)
+        self.assertEqual(self.ask(18197), b"this is comes\n")
+        self.assertEqual(self.docker("inspect", "-f", "{{.RestartCount}}", "comes"), "1\n")
+
+    def test_copies_into_volumes(self):
+        """`docker cp` before the first start: the volume has what the image has there, and what was copied."""
+        self.volume("seeds")
+        self.guest("mkdir -p /srv/seeds && echo mine > /srv/seeds/mine")
+        mine = self.home / "mine"
+        mine.write_text("mine\n")
+        self.docker("create", "--name", "sown", "-v", "seeds:/etc/apk", "-v", "/etc/apk/keys", ALPINE, "sh", "-c", "cat /etc/apk/mine; ls /etc/apk; ls /etc/apk/keys | wc -l")
+        self.addCleanup(self.run_docker, "rm", "-fv", "sown")
+        self.docker("cp", str(mine), "sown:/etc/apk/mine")
+        said = self.docker("start", "-a", "sown").split()
+        self.assertEqual(said[0], "mine")
+        self.assertLessEqual({"arch", "keys", "mine", "repositories", "world"}, set(said))
+        self.assertGreater(int(said[-1]), 1)
+        self.docker("cp", "sown:/etc/apk/mine", str(self.home / "back"))
+        self.assertEqual((self.home / "back").read_text(), "mine\n")
+        self.docker("create", "--name", "locked", "-v", "seeds:/etc/apk:ro", ALPINE, "true")
+        self.addCleanup(self.run_docker, "rm", "-f", "locked")
+        self.assertNotEqual(self.run_docker("cp", str(mine), "locked:/etc/apk/other").returncode, 0)
+        self.assertNotIn("other", self.docker("run", "--rm", "-v", "seeds:/s", ALPINE, "ls", "/s").split())
+
+    def test_events_of_networks_and_volumes(self):
+        since = self.guest("date +%s.%N").strip()
+        self.docker("network", "create", "told")
+        self.docker("volume", "create", "told")
+        c = self.container("--name", "listens")
+        self.docker("network", "connect", "told", "listens")
+        self.docker("network", "disconnect", "told", "listens")
+        self.docker("network", "rm", "told")
+        self.docker("volume", "rm", "told")
+        until = self.guest("date +%s.%N").strip()
+        seen = lambda kind: self.docker("events", "--since", since, "--until", until, "--filter", f"type={kind}", "--format", "{{.Action}} {{.Actor.Attributes.name}} {{.Actor.Attributes.container}}").splitlines()
+        self.assertEqual(seen("network"), ["create told <no value>", f"connect told {c}", f"disconnect told {c}", "destroy told <no value>"])
+        self.assertEqual([x.split()[0] for x in seen("volume")], ["create", "destroy"])
 
     def test_networks_volumes_and_ports_after_a_restart(self):
         self.network("lasting", "--subnet", "10.96.0.0/24")

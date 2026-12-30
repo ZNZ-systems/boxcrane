@@ -87,10 +87,14 @@ pub fn error_name(code: i64) -> str {
         8 => "exec format error",
         12 => "cannot allocate memory",
         13 => "permission denied",
+        17 => "file exists",
         20 => "not a directory",
         21 => "is a directory",
         22 => "invalid argument",
         28 => "no space left on device",
+        30 => "read-only file system",
+        36 => "file name too long",
+        39 => "directory not empty",
         40 => "too many levels of symbolic links",
         n => "error $n",
     }
@@ -240,21 +244,45 @@ priv fn surround(network: i32, privileged: bool, mut a: Area) -> Around needs { 
 /// Whether the files that every container gets lie in this folder.
 priv fn is_below(to: str) -> bool { FILES[0].starts_with("${plain_path(to)}/") }
 
-/// Makes the image the root, with all of that in it. The workspace's files are out of reach from here on.
-priv fn enter(g: Guess, around: Around, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
+/// Makes the image the root. The workspace's files are out of reach from here on, but for the folders of `binds`, which
+/// come back open.
+priv fn switch_root(g: Guess, mut a: Area) -> Vec<i32> needs { Kernel, std.Unsafe } fails { Trouble } {
     // volatile: the end of a mount otherwise waits until the disk has everything, 2 ms and more. After a
     // crash such a folder may lack data, so only for files that nobody keeps.
     let options = "lowerdir=${g.lower},upperdir=${g.dir}/upper,workdir=${g.dir}/work,index=off,metacopy=off,redirect_dir=off${if g.throwaway { ",volatile" } else { "" }}"
     let _ = must(mount(mut a, "overlay", ROOT, "overlay", 0, options), "cannot mount the image")?
     let own: Vec<i32> = []
-    let halves: Vec<i32> = []
-    for b in g.binds { own.push(open_tree(mut a, b.from, b.read_only && !b.fill)?); halves.push(if b.fill { open_half(mut a, b.from) } else { -1 }) }
+    for b in g.binds { own.push(open_tree(mut a, b.from, b.read_only && !b.fill)?) }
     let _ = must(ask(CHDIR, text(mut a, ROOT)), "cannot enter the root")?
     // The new root over the old one, and then away with what is below.
     let here = text(mut a, ".")
     let _ = must(ask(PIVOT_ROOT, here, here), "cannot switch the root")?
     let _ = must(ask(UMOUNT, here, 2), "cannot leave the old root")?
     let _ = must(ask(CHDIR, text(mut a, "/")), "cannot enter the new root")?
+    own
+}
+
+/// What fill_volumes() needs of them, opened while the workspace's files are still there.
+priv fn open_halves(g: Guess, mut a: Area) -> Vec<i32> needs { Kernel, std.Unsafe } {
+    let all: Vec<i32> = []
+    for b in g.binds { all.push(if b.fill { open_half(mut a, b.from) } else { -1 }) }
+    all
+}
+
+/// Gives empty volumes what the image has there. Only now they can become read-only.
+priv fn fill_volumes(g: Guess, own: Vec<i32>, halves: Vec<i32>, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
+    for i in 0..own.len() {
+        if !g.binds[i].fill { continue }
+        fill(mut a, own[i], halves[i], g.binds[i].to)?
+        if halves[i] >= 0 { let _ = Kernel.close(halves[i]) }
+        if g.binds[i].read_only { lock_tree(mut a, own[i], g.binds[i].from)? }
+    }
+}
+
+/// The same with all that a container needs in it.
+priv fn enter(g: Guess, around: Around, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
+    let halves = open_halves(g, mut a)
+    let own = switch_root(g, mut a)?
     for i in 0..3 {
         own_folder(mut a, FOLDERS[i])?
         // move_mount() from an open file. A link at the target is not followed.
@@ -262,12 +290,7 @@ priv fn enter(g: Guess, around: Around, mut a: Area) needs { Kernel, std.Unsafe 
         let _ = Kernel.close(around.folders[i])
     }
     // While nothing but the image is there.
-    for i in 0..own.len() {
-        if !g.binds[i].fill { continue }
-        fill(mut a, own[i], halves[i], g.binds[i].to)?
-        if halves[i] >= 0 { let _ = Kernel.close(halves[i]) }
-        if g.binds[i].read_only { lock_tree(mut a, own[i], g.binds[i].from)? }
-    }
+    fill_volumes(g, own, halves, mut a)?
     // Something in place of all of /etc comes below these files. Then it is a user's folder and not the image's, so
     // nothing in it is taken away for them.
     let theirs = false

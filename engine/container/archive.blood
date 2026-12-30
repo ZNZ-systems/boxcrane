@@ -1,0 +1,197 @@
+/// `docker cp`: files into a container and out of it, whether it runs or not.
+///
+/// The container is hostile, and it may change its files meanwhile. So whoever copies first makes the container's root
+/// its own, for good, and gives up all rights but those over files. From there no link and no name leads anywhere else.
+/// It is none of the container's processes, so nobody in there can see it or reach what it has open.
+namespace container
+
+/// Waits with a request until nobody else is at work in the files of a container.
+pub struct Later { pub conn: u64, pub request: Request }
+
+priv fn come_later(mut e: Engine, i: u64, r: Request) { let me = ticket(e, i); e.later.push(Later { conn: me, request: r.clone() }) }
+
+/// Whether the files of a container can be used now: by way of its first process if it runs, and otherwise by a mount of
+/// one's own, which has to be the only one. A sandbox that waits for its start is taken back for that.
+priv fn has_free_files(mut e: Engine, c: u64) -> bool needs { Kernel, std.Unsafe, std.sys.Fs } {
+    if e.boxes[c].state == State.Running { return true }
+    let t = e.boxes[c].task
+    if is_made(e.tasks[t]) && !e.tasks[t].begun { undo(mut e, t) }
+    !e.boxes[c].burying && !is_made(e.tasks[t]) && !is_lent(e, c)
+}
+
+priv fn try_again(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    // Whoever still cannot have it asks to wait once more.
+    for x in std.mem.take(mut e.later) { if place(e, x.conn) is .Some(i) { answer(mut e, i, x.request) } }
+}
+
+/// What somebody needs to get into the root of a container.
+pub struct Way { pub pid: i64, pub guess: Guess, pub user: Plan }
+
+priv fn way_into(e: Engine, c: u64) -> Way {
+    let p: view Plan = e.tasks[e.boxes[c].task].setup.plan
+    let running = e.boxes[c].state == State.Running
+    Way { pid: if running { e.tasks[e.boxes[c].task].pid } else { 0 }, guess: Guess { lower: e.boxes[c].lower.clone(), dir: folder_of(e.boxes[c].id), binds: p.binds.clone() }, user: Plan { user: p.user.clone(), groups: p.groups.clone() } }
+}
+
+/// It ended between the engine's look and that of the errand. Nothing has been read or said by then.
+const TOO_LATE: u64 = 0
+
+/// The root of a process. Its main thread can have ended while others go on, and only they still have it then.
+priv fn open_root(mut a: Area, pid: i64) -> i32 needs { Kernel, std.Unsafe } {
+    let root = open_file(mut a, "/proc/$pid/root", PATH_ONLY | FOLDER_ONLY)
+    if root >= 0 { return root }
+    let all = open_file(mut a, "/proc/$pid/task", FOLDER_ONLY)
+    if all < 0 { return -1 }
+    for n in names_in(mut a, all) { if root < 0 { root = open_file(mut a, "/proc/$pid/task/${std.text.from_utf8_lossy(n)}/root", PATH_ONLY | FOLDER_ONLY) } }
+    let _ = Kernel.close(all)
+    root
+}
+
+/// Makes the root of a container that of this process. `held`: a descriptor of its first process, so that its number
+/// cannot be that of another one by now.
+priv fn go_into(mut a: Area, w: Way, held: i32) needs { Kernel, std.Unsafe } fails { Refused } {
+    if w.pid > 0 {
+        let root = open_root(mut a, w.pid)
+        if root < 0 || number_of(mut a, held) is .Some(n) && n != w.pid { fail Refused { why: "the container has just ended", code: TOO_LATE } }
+        // fchdir(), chroot()
+        if ask(50, arg(root)) != 0 || ask(51, text(mut a, ".")) != 0 { fail Refused { why: "cannot enter the container" } }
+        let _ = Kernel.close(root)
+    } else {
+        // Mounts of its own, which end with it.
+        if ask(UNSHARE, 0x2_0000) != 0 || mount(mut a, "", "/", "", PRIVATE | RECURSIVE) != 0 { fail Refused { why: "cannot separate the mounts" } }
+        // A volume gets what the image has there first, as at the start, or what is copied into it would be all that it has.
+        try { let halves = open_halves(w.guess, mut a); let own = switch_root(w.guess, mut a)?; fill_volumes(w.guess, own, halves, mut a)?; for i in 0..own.len() { attach(mut a, own[i], w.guess.binds[i].to)? } } catch { Trouble { what, .. } => fail Refused { why: what.clone() } }
+    }
+    if ask(CHDIR, text(mut a, "/")) != 0 { fail Refused { why: "cannot enter the container" } }
+    let _ = ask(UMASK, 0)
+    only_files(mut a, false)?
+}
+
+/// A place in a container: its folder, open, and its name in there. Empty if it is the folder itself.
+priv struct Spot { folder: i32, name: Vec<u8> = [], look: Look, shown: Vec<u8> = [] }
+
+/// Finds what a client names. The last part of the name is not followed if it is a link, unless a slash comes after it.
+priv fn find_spot(mut a: Area, root: i32, path: str) -> Spot needs { Kernel, std.Unsafe } fails { Refused } {
+    let gone = Refused { why: "Could not find the file $path in container", code: 404 }
+    // Relative to the root, and never above it.
+    let clean = std.path.normalize("/$path")
+    let name = std.bytes.of_str(clean[1..clean.len()])
+    let inside = path.ends_with("/") || path.ends_with("/.") || path == "."
+    let (end, from) = split_name(name)
+    let shown: Vec<u8> = if path.ends_with("/.") || path == "." { std.bytes.of_str(".") } else if name.is_empty() { std.bytes.of_str("/") } else { owned(name.view_of()[from..name.len()]) }
+    if inside || name.is_empty() {
+        let fd = open_within(mut a, root, name, PATH_ONLY | FOLDER_ONLY)
+        if fd < 0 { fail gone }
+        let .Some(look) = look_at(mut a, fd.to_i32(), b"") else { fail gone }
+        return Spot { folder: fd.to_i32(), look, shown }
+    }
+    let fd = open_within(mut a, root, name.view_of()[0..end], PATH_ONLY | FOLDER_ONLY)
+    if fd < 0 { fail gone }
+    let last = owned(name.view_of()[from..name.len()])
+    let .Some(look) = look_at(mut a, fd.to_i32(), last) else { fail gone }
+    Spot { folder: fd.to_i32(), name: last, look, shown }
+}
+
+priv fn is_link(l: Look) -> bool { l.mode & 0o170000 == 0o120000 }
+
+/// The name of an open folder in the container, by way of getcwd(): Linux knows it, whatever links lead there.
+priv fn name_of_folder(mut a: Area, fd: i32) -> str needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let at = room(mut a, 4096)
+    let n = if ask(50, arg(fd)) == 0 { ask(17, at, 4096) } else { -1 }
+    let out = if n > 1 { std.text.from_utf8_lossy(copy_out(at, n.to_u64() - 1)) } else { "/" }
+    a.used = before
+    out
+}
+
+/// Where a link leads in the end, also by way of others. Clients follow only one step.
+priv fn end_of_link(mut a: Area, root: i32, s: Spot) -> str needs { Kernel, std.Unsafe } {
+    let now = s.clone()
+    let where = ""
+    for _ in 0..40 {
+        let folder = name_of_folder(mut a, now.folder)
+        where = std.path.normalize("$folder/${readable_name(now.name)}")
+        if !is_link(now.look) { return where }
+        let to = readable_name(link_of(mut a, now.folder, now.name))
+        where = std.path.normalize(if to.starts_with("/") { to } else { "$folder/$to" })
+        let .Ok(next) = try find_spot(mut a, root, where) else { return where }
+        now = next.clone()
+    }
+    where
+}
+
+/// The mode as programs in Go have it.
+pub fn go_mode(mode: u64) -> u64 {
+    let kind: u64 = match mode & 0o170000 { 0o040000 => 1 << 31, 0o120000 => 1 << 27, 0o060000 => 1 << 26, 0o020000 => 1 << 26 | 1 << 21, 0o010000 => 1 << 25, 0o140000 => 1 << 24, _ => 0 }
+    mode & 0o777 | kind | (if mode & 0o4000 != 0 { 1 << 23 } else { 0 }) | (if mode & 0o2000 != 0 { 1 << 22 } else { 0 }) | (if mode & 0o1000 != 0 { 1 << 20 } else { 0 })
+}
+
+/// What X-Docker-Container-Path-Stat says.
+priv fn describe(mut a: Area, root: i32, s: Spot) -> str needs { Kernel, std.Unsafe } {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("name", std.text.from_utf8_lossy(s.shown))
+    w.field_u64("size", s.look.size)
+    w.field_u64("mode", go_mode(s.look.mode))
+    w.field_str("mtime", stamp_at(s.look.time, s.look.nanos))
+    w.field_str("linkTarget", if is_link(s.look) { end_of_link(mut a, root, s) } else { "" })
+    w.end_object()
+    "X-Docker-Container-Path-Stat: ${std.enc.base64_str(std.bytes.of_str(w.finish()), .Standard)}\r\n"
+}
+
+/// HEAD, GET and PUT /containers/ID/archive
+priv fn copy_files(mut e: Engine, i: u64, c: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let path = r.ask("path")
+    if path.is_empty() || path.contains("\0") || path.len() > LONGEST_NAME { refuse(mut e, i, 400, "bad parameter: path cannot be empty"); return }
+    if e.leaving { refuse(mut e, i, 503, "the workspace is stopping"); return }
+    if !has_free_files(mut e, c) { come_later(mut e, i, r); return }
+    let way = way_into(e, c)
+    let (t, turn) = (e.boxes[c].task, e.boxes[c].turn)
+    let what = r.method.clone()
+    let careful = r.wants("noOverwriteDirNonDir")
+    let as_user = r.wants("copyUIDGID")
+    if what == "PUT" { note_box(mut e, c, "extract-to-dir", []) } else if what == "GET" { note_box(mut e, c, "archive-path", []) }
+    let held = e.tasks[t].fd
+    let _ = send_out(mut e, i, r, Errand { lent: true, box: c, box_turn: turn }, held) { mut t, mut a =>
+        try {
+            go_into(mut a, way, t.more)?
+            close(mut t.more)
+            let root = open_file(mut a, "/", PATH_ONLY | FOLDER_ONLY)
+            if what == "PUT" { put_files(mut a, mut t, root, path, careful, if as_user { .Some(way.user.clone()) } else { .None })?; return }
+            let spot = find_spot(mut a, root, path)?
+            let head = describe(mut a, root, spot)
+            if what == "HEAD" {
+                write_line(t.out, ">")
+                let _ = send_all(t.client, std.bytes.of_str("HTTP/1.1 200 OK\r\n${COMMON}${head}Content-Length: 0\r\nConnection: close\r\n\r\n"))
+                return
+            }
+            let s = open_answer(t, "application/x-tar", head)
+            let there = look_at(mut a, root, b"")
+            let p = Packer { a, whole: there is .Some(l) && spot.name.is_empty() && l.node == spot.look.node }
+            pack(mut p, mut s, spot.folder, if spot.name.is_empty() { std.bytes.of_str(".") } else { spot.name }, spot.shown)?
+            let end = std.bytes.Bytes.new()
+            push_end(mut end)
+            put(mut s, end.view_of())
+            finish(mut s)
+        } catch { Refused { why, code } => if code == TOO_LATE { write_line(t.out, "~") } else { own_up(mut t, why, code) } }
+    }
+}
+
+priv fn put_files(mut a: Area, mut t: Trip, root: i32, path: str, careful: bool, owner: Option<Plan>) needs { Kernel, std.Unsafe } fails { Refused } {
+    let clean = std.path.normalize("/$path")
+    let r = open_within(mut a, root, std.bytes.of_str(clean[1..clean.len()]), PATH_ONLY | FOLDER_ONLY)
+    if r == -20 { fail Refused { why: "extraction point is not a directory", code: 400 } }
+    if r < 0 { fail Refused { why: "Could not find the file $path in container", code: 404 } }
+    let who: Option<(u64, u64)> = .None
+    if owner is .Some(p) && !p.user.is_empty() {
+        let u = find_user(p, mut a) catch { Trouble { what, .. } => fail Refused { why: what.clone(), code: 400 } }
+        who = .Some((u.id.to_u64(), u.group.to_u64()))
+    }
+    // From here on that folder is the root, so nothing in the archive leaves it, either.
+    if ask(50, r.to_u64()) != 0 { fail Refused { why: "cannot enter $path" } }
+    let u = Unpacker { a, root: r.to_i32(), careful, owner: who }
+    let f = flow_from(t.body.clone())
+    t.body.over = true
+    let went = try { unpack_all(mut f, mut u)?; "" } catch { Refused { why, code } => { drain(mut f.from); "!$code ${why.replace("\n", " ")}" } }
+    write_line(t.out, if went.is_empty() { "$$200 " } else { went })
+}
