@@ -33,6 +33,25 @@ pub struct Opening { key: str, wish: Publish, times: u64 = 0, again_at: u64 = 0 
 /// leads outside, and waits until its ports are open.
 pub struct Ports { waiting: Vec<Opening> = [], until: u64 = 0, holds: Vec<i32> = [], ready: bool = false, ip: u32 = 0, asked: Vec<u64> = [] }
 
+/// An address that nobody else gets yet: datagrams can still be on their way to the server that it had, see quiet in
+/// ../host/containers.blood. That is over within a millisecond, unless the workspace is stalled, and at the latest after
+/// REST. `owner`: the container that had it, which can have it again.
+pub struct Resting { ip: u32, port: u16, owner: str, until: u64 }
+
+const REST: u64 = 5_000_000_000
+
+priv fn let_rest(mut e: Engine, c: u64) needs { Kernel, std.Unsafe } {
+    let ip = e.boxes[c].ports.ip
+    if ip == 0 || ip == LOCALHOST { return }
+    let until = std.perf.now_ns() + REST
+    for o in e.boxes[c].extra.opened.clone() { if o.udp { e.resting.push(Resting { ip, port: o.guest, owner: e.boxes[c].id.clone(), until }) } }
+}
+
+priv fn is_resting(e: Engine, ip: u32, id: str = "") -> bool { !e.resting.is_empty() && e.resting.any({ r => r.ip == ip && r.owner != id }) }
+
+/// Whether a container wants an address of its choice that has to rest.
+priv fn waits_for_rest(e: Engine, links: Vec<Link>, id: str) -> bool { !e.resting.is_empty() && links.any({ l => l.wanted > 0 && is_resting(e, l.wanted, id) }) }
+
 /// The Mac calls, see open_mac_door().
 const CALL_LINE: u64 = 25
 
@@ -324,6 +343,7 @@ priv fn close_ports(mut e: Engine, c: u64) needs { Kernel, std.Unsafe } {
     if e.boxes[c].extra.opened.is_empty() && e.boxes[c].ports.waiting.is_empty() { e.boxes[c].ports.ready = false; return }
     let keys = both([o.key.clone() for o in e.boxes[c].extra.opened], [o.key.clone() for o in e.boxes[c].ports.waiting])
     let had_gates = !e.boxes[c].extra.opened.is_empty()
+    let_rest(mut e, c)
     for fd in e.boxes[c].ports.holds { let _ = Kernel.close(fd) }
     // It has ended meanwhile. The network is noted all the same.
     for s in std.mem.take(mut e.boxes[c].ports.asked) { if place(e, s) is .Some(i) { respond(mut e, i, 200, "") } }
@@ -351,6 +371,7 @@ priv fn close_ports(mut e: Engine, c: u64) needs { Kernel, std.Unsafe } {
 priv fn move_ports(mut e: Engine, c: u64) needs { Kernel, std.Unsafe } {
     let ip = address_for_ports(e, c)
     if e.boxes[c].extra.opened.is_empty() || ip == e.boxes[c].ports.ip { return }
+    let_rest(mut e, c)
     e.boxes[c].ports.ip = ip
     open_gates(mut e, c)
     say_where(mut e, c)
@@ -366,6 +387,7 @@ priv fn say_where(mut e: Engine, c: u64) needs { Kernel, std.Unsafe } {
 priv fn look_at_ports(mut e: Engine, now: u64) -> u64 needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if e.mac_door < 0 && now >= e.mac_door_at { open_mac_door(mut e, now) }
     let again = if e.mac_door < 0 { e.mac_door_at } else { NONE }
+    if !e.resting.is_empty() { e.resting.retain { r => r.until > now }; for r in e.resting { again = std.num.min(again, r.until) } }
     // This is asked in every round, and there can be thousands of containers.
     if !e.opens { return again }
     let why = if e.mac_door < 0 { "the Mac cannot call, because another program in the workspace has port $LINE for VM sockets" } else { "the Mac does not answer" }
@@ -438,6 +460,10 @@ priv fn hear_mac(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, 
         let w = std.text.from_utf8_lossy(e.conns[i].from.view_range(0, n)).split(" ")
         e.conns[i].from.consume(n + 1)
         if w[0] == "open" && w.len() == 4 { port_is_open(mut e, w[1], (std.num.parse_u64(w[2]) ?? 0).to_u16(), w[3]) }
+        if w[0] == "quiet" && w.len() == 3 {
+            let (ip, port) = (std.num.parse_u64(w[1]) ?? 0, std.num.parse_u64(w[2]) ?? 0)
+            if e.resting.find_index({ r => r.ip.to_u64() == ip && r.port.to_u64() == port }) is .Some(k) { let _ = e.resting.swap_remove(k) catch { std.NotFound => return } }
+        }
         if w[0] == "fail" && w.len() == 3 { port_is_refused(mut e, w[1], w[2]) }
     }
     if place(e, me) is .None { return }

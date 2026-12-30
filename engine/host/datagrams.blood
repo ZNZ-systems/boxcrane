@@ -19,19 +19,21 @@ const POST_UP: u64 = 1
 const POST_DOWN: u64 = 2
 const POST_MOVED: u64 = 3
 
-/// The ends of the pipes for that.
+/// The ends of the pipes for that. `quiet`: servers that are gone, address and port in one word each, once nothing is on
+/// its way to them any more.
 @derive(Copy)
-priv struct Office { tell: i32, done: i32 }
+priv struct Office { tell: i32, done: i32, quiet: i32 }
 
 priv fn open_office(vm: Vm, qos: Obj) -> Office needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
     let orders: [i32; 2] = [-1, -1]
     let done: [i32; 2] = [-1, -1]
-    if Mac.pipe(mut orders) != 0 || Mac.pipe(mut done) != 0 || !set_nonblock(orders[1]) { return Office { tell: -1, done: -1 } }
-    let (heard, say) = (orders[0], done[1])
-    let work = Mac.once() { pass_datagrams(vm, heard, say) }
+    let quiet: [i32; 2] = [-1, -1]
+    if Mac.pipe(mut orders) != 0 || Mac.pipe(mut done) != 0 || Mac.pipe(mut quiet) != 0 || !set_nonblock(orders[1]) { return Office { tell: -1, done: -1, quiet: -1 } }
+    let (heard, say, calm) = (orders[0], done[1], quiet[1])
+    let work = Mac.once() { pass_datagrams(vm, heard, say, calm) }
     Mac.submit(Mac.queue(c"boxcrane.datagrams", .Some(qos)), work)
     objc.once_block_release(move work)
-    Office { tell: orders[1], done: done[0] }
+    Office { tell: orders[1], done: done[0], quiet: quiet[0] }
 }
 
 /// Has the thread do this, and waits until it has. That thread never waits for anybody, so this takes microseconds.
@@ -62,11 +64,14 @@ priv struct Mail {
     again: u64 = 0
     /// Another thread is calling it. It writes the descriptor, or -1, into this pipe.
     calling: bool = false
+    /// Servers of which the guest has not said yet that nothing goes there any more, and where to say that.
+    leaving: Vec<u64> = []
+    calm: i32
     phone: [i32; 2] = [-1, -1]
 }
 
-priv fn pass_datagrams(vm: Vm, orders: i32, say: i32) needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
-    let m = Mail {}
+priv fn pass_datagrams(vm: Vm, orders: i32, say: i32, calm: i32) needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+    let m = Mail { calm }
     if Mac.pipe(mut m.phone) != 0 { return }
     let qos = Mac.queue_attr_qos(.None, 0x21, 0)
     let piece = Vec.filled<u8>(262_144, 0)
@@ -106,7 +111,7 @@ priv fn pass_datagrams(vm: Vm, orders: i32, say: i32) needs { Mac, objc.BlockRun
     }
 }
 
-priv fn hang_up_guest(mut m: Mail) needs { Mac } { if m.peer >= 0 { let _ = Mac.close(m.peer) }; m.peer = -1; m.to.clear(); m.begun = 0; m.from.clear() }
+priv fn hang_up_guest(mut m: Mail) needs { Mac } { if m.peer >= 0 { let _ = Mac.close(m.peer) }; m.peer = -1; m.to.clear(); m.begun = 0; m.from.clear(); for w in std.mem.take(mut m.leaving) { let _ = Mac.write_words(m.calm, [w], 8) } }
 
 /// How long the guest has for its answer, in milliseconds.
 const CALL_LIMIT: i32 = 10_000
@@ -147,6 +152,11 @@ priv fn hear_guest(mut m: Mail, mut piece: Vec<u8>, now: u64) needs { Mac } {
     while wire.datagram_at(m.from, at) is .Some(d) {
         let begin = at + 12
         at = d.end
+        if d.client == 0 {
+            let word = d.ip.to_u64() << 16 | d.port.to_u64()
+            if m.leaving.find_index({ w => w == word }) is .Some(k) { let _ = m.leaving.swap_remove(k) catch { std.NotFound => continue }; let _ = Mac.write_words(m.calm, [word], 8) }
+            continue
+        }
         // Whoever is not there any more gets nothing, and nobody else does.
         let .Some(i) = m.senders.find_index({ s => s.number == d.client }) else { continue }
         let s = m.senders[i]
@@ -187,8 +197,9 @@ priv fn obey_order(mut m: Mail, orders: i32, say: i32) needs { Mac } {
         m.senders.retain { s => s.post != w[1] }
         // Nor may anything still go there. Somebody else can have that address next.
         wire.drop_datagrams(mut m.to, m.begun, m.posts[i].ip, m.posts[i].port)
-        // The guest drops what is there already, if it was too slow for it.
-        if m.peer >= 0 || m.calling { wire.say_gone(mut m.to, m.posts[i].ip, m.posts[i].port) }
+        // The guest drops what is there already, if it was too slow for it, and says when that is so.
+        let word = m.posts[i].ip.to_u64() << 16 | m.posts[i].port.to_u64()
+        if m.peer >= 0 || m.calling { wire.say_gone(mut m.to, m.posts[i].ip, m.posts[i].port); m.leaving.push(word) } else { let _ = Mac.write_words(m.calm, [word], 8) }
         if w[0] == POST_MOVED { m.posts[i].ip = w[3].to_u32(); m.posts[i].port = w[4].to_u16() }
         if w[0] == POST_DOWN {
             for fd in m.posts[i].ends { if fd >= 0 { let _ = Mac.close(fd) } }
