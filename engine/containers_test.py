@@ -1816,10 +1816,12 @@ while True:
                 pid = self.docker("inspect", "-f", "{{.State.Pid}}", f"turn{k - 1}").strip()
                 self.guest(f"(setsid nsenter -t {pid} -n sleep 2 >/dev/null 2>&1 </dev/null &); sleep .1")
             self.run_docker("rm", "-f", f"turn{k - 1}")
-            self.server(f"turn{k}", "--network", "turns", "--ip", "10.95.0.9")
+            # Some choose their hardware address, and the others know another one by then.
+            self.server(f"turn{k}", "--network", "turns", "--ip", "10.95.0.9", "-p", "127.0.0.1:18199:80", *(["--mac-address", f"02:42:0a:5f:77:{k:02x}"] if k % 3 == 1 else []))
             t = time.time()
             said = self.says("asks", "for i in 1 2 3 4 5 6 7 8 9; do nc -w 1 10.95.0.9 80 && break; sleep .02; done")
             self.assertEqual(said, f"this is turn{k}\n")
+            self.assertEqual(self.ask(18199), b"this is turn%d\n" % k)
             self.assertLess(time.time() - t, .9)
         self.docker("rm", "-f", "turn19")
         for _ in range(60):
@@ -2146,7 +2148,23 @@ print("mine", flush=True); time.sleep(999)
         self.assertLess(time.time() - t, 8)
         self.docker("inspect", "refused", code=1)
         self.docker("run", "--rm", ALPINE, "true")
+        # A container that runs gets its first network that leads outside, and meanwhile the engine ends.
+        self.network("inside", "--internal")
+        self.network("outside")
+        self.server("late", "--network", "inside", "-p", "127.0.0.1:18196:80")
+        t = threading.Thread(target=lambda: self.run_docker("network", "connect", "outside", "late"))
+        t.start()
+        time.sleep(1)
+        self.end("docker")
+        t.join()
         self.guest(end)
+        if "outside" not in self.docker("inspect", "-f", "{{json .NetworkSettings.Networks}}", "late"):
+            self.docker("network", "connect", "outside", "late")
+        for _ in range(50):
+            if self.ask(18196):
+                break
+            time.sleep(.1)
+        self.assertEqual(self.ask(18196), b"this is late\n")
         self.server("again", "-p", "127.0.0.1:18193:80")
         self.assertEqual(self.ask(18193), b"this is again\n")
 
@@ -2189,6 +2207,31 @@ listen(80, up)
         ends = eval(self.ask(18196))
         self.assertGreater(len(ends), 25 if APPLE else 60)
         self.assertEqual([n for n in ends if n >= 0], [])
+        # The same for one with the network of the workspace.
+        self.container("--name", "cuthost", "--network", "host", "-p", "127.0.0.1:18197:9080", "-p", "127.0.0.1:18198:9082")
+        self.in_network_of("cuthost", """
+import socket, threading
+ends = []
+def up(c):
+    try:
+        while c.recv(1 << 16): pass
+        ends.append(1)
+    except ConnectionResetError: ends.append(-1)
+    c.close()
+def tell(c): c.sendall(repr(ends).encode()); c.close()
+def listen(port, what):
+    s = socket.create_server(("127.0.0.1" if port == 9080 else "::1", port), family=socket.AF_INET if port == 9080 else socket.AF_INET6, backlog=128)
+    while True: c, _ = s.accept(); threading.Thread(target=what, args=(c,), daemon=True).start()
+threading.Thread(target=listen, args=(9082, tell)).start(); listen(9080, up)
+""")
+        for k in range(16):
+            with socket.create_connection(("127.0.0.1", 18197), 10) as s:
+                s.sendall(bytes(300_000 * (k % 8 + 1)))
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
+        time.sleep(1)
+        ends = eval(self.ask(18198))
+        self.assertGreater(len(ends), 4)
+        self.assertEqual(set(ends), {-1})
         for _ in range(20):
             got = 0
             with socket.create_connection(("127.0.0.1", 18195), 10) as s:
@@ -2198,6 +2241,78 @@ listen(80, up)
                     self.assertEqual(got, 5_000_000)
                 except ConnectionResetError:
                     pass
+
+    def test_whoever_leaves_makes_room(self):
+        """As many clients as a port may have leave in the middle of a download, or read nothing and their server is gone. The
+        next ones do not wait for those. And a server that answers before it has read all, and closes, is still heard."""
+        many = 32 if APPLE else 192
+        self.container("--name", "gives", *(x for k in range(3) for x in ("-p", f"127.0.0.1:{18200 + k}:{80 + k}")))
+        self.in_network_of("gives", """
+import socket, struct, threading
+def small(c): c.sendall(b"here"); c.close()
+def give(c):
+    word = c.recv(1)
+    if word == b"?": return small(c)
+    try:
+        for _ in range(60 if word == b"r" else 100000): c.sendall(b"g" * (1 << 20))
+    except OSError: pass
+    if word == b"r": c.setsockopt(1, 13, struct.pack("ii", 1, 0))
+    c.close()
+def reset(c):
+    word = c.recv(1)
+    if word == b"?": return small(c)
+    c.settimeout(1)
+    try:
+        while True: c.sendall(b"g" * (1 << 20))
+    except OSError: pass
+    c.setsockopt(1, 13, struct.pack("ii", 1, 0)); c.close()
+def early(c): c.recv(1000); c.sendall(b"413 too large"); c.close()
+def listen(port, what):
+    s = socket.create_server(("", port), backlog=512)
+    while True: c, _ = s.accept(); threading.Thread(target=what, args=(c,), daemon=True).start()
+for port, what in ((82, early), (81, reset)): threading.Thread(target=listen, args=(port, what)).start()
+listen(80, give)
+""")
+
+        def called(port, word):
+            s = socket.create_connection(("127.0.0.1", port), 20)
+            self.addCleanup(s.close)
+            s.sendall(word)
+            return s
+
+        def next_ones(port, limit):
+            t = time.time()
+            with concurrent.futures.ThreadPoolExecutor(8) as pool:
+                self.assertEqual(set(pool.map(lambda _: self.ask(port, data=b"?"), range(16))), {b"here"})
+            self.assertLess(time.time() - t, limit)
+
+        all = [called(18200, b"d") for _ in range(many)]
+        for s in all:
+            s.settimeout(20)
+            self.assertEqual(s.recv(1), b"g")
+        for k, s in enumerate(all):
+            if k % 2:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, b"\1\0\0\0\0\0\0\0")
+            s.close()
+        next_ones(18200, 3)
+        # These still have what macOS has taken for them, so they may keep their places for ten seconds, but no longer.
+        all = [called(18201, b"r") for _ in range(many)]
+        time.sleep(1.5)
+        next_ones(18201, 18)
+        # What they were sent before is there, and then they hear of it.
+        self.assertGreater(len(all[0].recv(1000)), 0)
+        with self.assertRaises(ConnectionResetError):
+            while all[0].recv(1 << 20):
+                pass
+        heard = []
+        for _ in range(20):
+            with socket.create_connection(("127.0.0.1", 18202), 5) as s:
+                s.settimeout(5)
+                with contextlib.suppress(ConnectionError):
+                    s.sendall(bytes(5_000_000))
+                with contextlib.suppress(ConnectionError):
+                    heard.append(s.recv(100))
+        self.assertEqual(heard, [b"413 too large"] * 20)
 
     def test_every_question_of_a_connection_is_answered(self):
         """Thousands are asked in one go, and the answers are read late, in small pieces and with pauses."""
@@ -2280,6 +2395,15 @@ except PermissionError: pass
         self.assertEqual(said.replace("b''\n", ""), "")
         self.server("still", "-p", "127.0.0.1:18120:80")
         self.assertEqual(self.ask(18120), b"this is still\n")
+
+    def test_a_network_that_an_engine_before_has_used(self):
+        """Its bridge goes with it, or nobody could have the same range again."""
+        for _ in range(2):
+            self.docker("network", "create", "--subnet", "10.94.0.0/24", "again")
+            self.docker("run", "--rm", "--network", "again", ALPINE, "true")
+            self.end("docker")
+            self.docker("network", "rm", "again")
+            self.assertNotIn("10.94.0", self.guest("ip -4 address"))
 
     def test_networks_and_volumes_after_a_power_cut(self):
         """Whoever has heard that a network or a volume is there, or gone, finds it so, however soon the power goes."""

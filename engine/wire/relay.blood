@@ -553,8 +553,15 @@ pub fn go_on(mut st: Stream) -> Step needs { std.Unsafe, Sockets, std.sys.Clock 
         }
         let x = fds[0] >> 48
         let y = fds[1] >> 48
-        if ((x | y) & 0x28) != 0 || (st.stop >= 0 && fds[2] >> 48 != 0) { return .Ended { drained: false } }
-        if !serve_events(mut st, x, y, want_peer_r) { return .Ended { drained: false } }
+        // What somebody has said before they have reset the connection is still there, for example the answer to an upload
+        // that a server does not want to have.
+        let last_words = st.patience > 0 && want_tcp_r && x & 0x29 == 9 && y & 0x28 == 0
+        if ((x | y) & 0x28) != 0 && !last_words || (st.stop >= 0 && fds[2] >> 48 != 0) { return .Ended { drained: false } }
+        if !serve_events(mut st, x, y, want_peer_r) {
+            // The same in a ring, if the other side has left meanwhile.
+            if st.patience > 0 && st.slot.rx.on { let _ = turn(mut st) }
+            return .Ended { drained: false }
+        }
     }
 }
 
@@ -579,6 +586,9 @@ pub fn be_patient(mut st: Stream, patience: u64 = 600_000_000_000) { st.patience
 
 pub fn is_patient(st: Stream) -> bool { st.patience > 0 }
 
+/// For be_patient(): it never gives up as long as anybody is there.
+pub const FOR_EVER: u64 = 1 << 62
+
 priv fn is_over(mut st: Stream) -> bool needs { std.Unsafe, Sockets, std.sys.Clock } {
     // This is asked all the time while a ring is full.
     let now = std.sys.Clock.now()
@@ -600,21 +610,29 @@ priv fn is_over(mut st: Stream) -> bool needs { std.Unsafe, Sockets, std.sys.Clo
 /// gone. What was read until then ends with an error.
 priv fn is_end(state: i32) -> bool { state == 5 || state == 7 || state == 8 || state == 10 }
 
-/// SO_ERROR of macOS. It is gone once somebody has asked, so only whoever ends the stream then may do that.
+/// SO_ERROR. It is gone once somebody has asked, so only whoever ends the stream then may do that.
 priv fn has_failed(fd: i32) -> bool needs { Sockets } {
     let trouble: [i32; 1] = [0]
     let size: [u32; 1] = [4]
-    Sockets.option_of(fd, std.os.SOL_SOCKET, 0x1007, mut trouble, mut size) != 0 || trouble[0] != 0
+    let linux = std.os.target() is .Linux
+    Sockets.option_of(fd, if linux { 1 } else { std.os.SOL_SOCKET }, if linux { 4 } else { 0x1007 }, mut trouble, mut size) != 0 || trouble[0] != 0
 }
 
-/// macOS's state of a TCP connection: the first byte of TCP_CONNECTION_INFO. 0 once it is over for good, by a reset or by
-/// both ends. ESTABLISHED is 4, and 9 after our own end alone. Only the Mac asks.
+/// The state of a TCP connection with macOS's numbers: the first byte of TCP_CONNECTION_INFO, or of TCP_INFO in Linux. 0
+/// once it is over for good, by a reset or by both ends. ESTABLISHED is 4, and 9 after our own end alone.
 priv fn state_of(fd: i32) -> i32 needs { Sockets } {
-    if std.os.target() is .Linux { return 4 }
     let info: [i32; 64] = [0; 64]
     let size: [u32; 1] = [256]
-    if Sockets.option_of(fd, std.os.IPPROTO_TCP, 0x106, mut info, mut size) != 0 { 0 } else { info[0] & 0xFF }
+    let linux = std.os.target() is .Linux
+    if Sockets.option_of(fd, std.os.IPPROTO_TCP, if linux { 11 } else { 0x106 }, mut info, mut size) != 0 { return 0 }
+    let state = info[0] & 0xFF
+    if !linux { return state }
+    // Linux counts ESTABLISHED, SYN_SENT, SYN_RECV, FIN_WAIT1, FIN_WAIT2, TIME_WAIT, CLOSE, CLOSE_WAIT, LAST_ACK, LISTEN, CLOSING.
+    match state { 4 => 6, 5 => 9, 6 => 10, 7 => 0, 8 => 5, 9 => 8, 11 => 7, _ => 4 }
 }
+
+/// Whether a connection is over for good, so that nothing in it arrives any more.
+pub fn is_closed(fd: i32) -> bool needs { Sockets } { state_of(fd) == 0 }
 
 /// Whether the error of a read only says that a client is gone that had finished before.
 priv fn is_late_end(st: Stream, code: i32) -> bool { st.finished && code == std.os.ECONNRESET }
