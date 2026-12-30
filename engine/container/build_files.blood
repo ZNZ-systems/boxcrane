@@ -90,16 +90,17 @@ priv fn sync_folder(mut b: Build, root: i32, name: str, follow: Vec<str>, leave_
                 if from == to {
                     let c = coming.swap_remove(i) ?? Coming { id: 0, fd: -1, path: "", mode: 0, when: 0 }
                     if c.fd < 0 { c.fd = new_file(mut b.area, root, c.path) }
+                    if c.fd < 0 { wrong = "cannot make ${c.path}: ${error_name(-c.fd.to_i64())}"; break }
                     let _ = ask(FCHMOD, arg(c.fd), c.mode)
                     let set = try set_attributes(mut b.area, c.fd, c.attributes)
                     if set.err() is .Some(t) { wrong = t.why.clone(); break }
                     set_mtime(mut b.area, c.fd, [], c.when / 1_000_000_000, c.when % 1_000_000_000)
-                    if c.fd >= 0 { let _ = Kernel.close(c.fd) }
+                    let _ = Kernel.close(c.fd)
                     waiting -= 1
                     continue
                 }
                 if coming[i].fd < 0 { coming[i].fd = new_file(mut b.area, root, coming[i].path) }
-                let r = write_whole(coming[i].fd, p[from..to])
+                let r = if coming[i].fd < 0 { coming[i].fd.to_i64() } else { write_whole(coming[i].fd, p[from..to]) }
                 if r < 0 { wrong = "cannot write ${coming[i].path}: ${error_name(-r)}"; break }
             },
             FAILURE => { wrong = std.text.from_utf8_lossy(p[from..to]); break },
@@ -130,7 +131,7 @@ priv fn split_path(path: str) -> (str, str) { if (try std.text.rfind(path, "/"))
 priv fn new_file(mut a: Area, root: i32, path: str) -> i32 needs { Kernel, std.Unsafe } {
     let (above, name) = split_path(path)
     let dir = open_below(mut a, root, std.bytes.of_str(above), AS_FOLDER)
-    if dir < 0 { return -1 }
+    if dir < 0 { return dir.to_i32() }
     let _ = remove_below(mut a, dir.to_i32(), std.bytes.of_str(name))
     let fd = open_below(mut a, dir.to_i32(), std.bytes.of_str(name), 1 | 0x40 | 0x80, 0o600)
     let _ = Kernel.close(dir.to_i32())
@@ -292,7 +293,7 @@ pub fn client_folder(mut b: Build, name: str) -> u64 needs { Kernel, std.Unsafe,
     let x = begin_vertex(mut b.voice, b.line, "[internal] load .dockerignore")
     let (root, sums) = open_store(mut b, name)?
     // One for this Dockerfile alone wins.
-    let own = open_ignore(mut b.area, b.folders, b.file_name)
+    let own = open_ignore(mut b.area, b.folders, b.file_name)?
     let leave_out: Vec<str> = if own is .Some(text) { ignored_names(text) } else { ignored_in(mut b, name, x)? }
     end_vertex(b.voice, b.line, x)
     let y = begin_vertex(mut b.voice, b.line, "[internal] load build context")
@@ -310,16 +311,24 @@ pub fn client_folder(mut b: Build, name: str) -> u64 needs { Kernel, std.Unsafe,
 priv fn ignored_in(mut b: Build, name: str, x: Vertex) -> Vec<str> needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { Wrong } {
     let (small, _) = open_store(mut b, "$name .dockerignore")?
     let _ = sync_folder(mut b, small, name, [".dockerignore"], [], x)?
-    let fd = open_below(mut b.area, small, std.bytes.of_str(".dockerignore"), 0)
-    let text = if fd >= 0 { read_whole(fd.to_i32()) } else { "" }
+    let fd = open_below(mut b.area, small, std.bytes.of_str(".dockerignore"), NONBLOCK)
+    let text = rule_file(mut b.area, fd, ".dockerignore")? ?? ""
     let _ = Kernel.close(small)
     ignored_names(text)
 }
 
-priv fn open_ignore(mut a: Area, folders: Vec<Folder>, file: str) -> Option<str> needs { Kernel, std.Unsafe } {
+/// What is in a file that says how to build. None if it is not there. Somebody can have sent something else under that name,
+/// such as a pipe, which nobody ever ends.
+priv fn rule_file(mut a: Area, fd: i64, name: str) -> Option<str> needs { Kernel, std.Unsafe } fails { Wrong } {
+    if fd < 0 { return .None }
+    if (facts_at(mut a, fd.to_i32(), []) ?? FileFacts {}).kind != FILE_KIND { let _ = Kernel.close(fd.to_i32()); fail Wrong { why: "cannot read $name: that is no file" } }
+    .Some(read_whole(fd.to_i32()))
+}
+
+priv fn open_ignore(mut a: Area, folders: Vec<Folder>, file: str) -> Option<str> needs { Kernel, std.Unsafe } fails { Wrong } {
     let .Some(i) = folders.find_index({ f => f.name == "dockerfile" }) else { return .None }
-    let fd = open_below(mut a, folders[i].root, std.bytes.of_str("${clean_path(file)}.dockerignore"), 0)
-    if fd < 0 { .None } else { .Some(read_whole(fd.to_i32())) }
+    let fd = open_below(mut a, folders[i].root, std.bytes.of_str("${clean_path(file)}.dockerignore"), NONBLOCK)
+    rule_file(mut a, fd, "$file.dockerignore")?
 }
 
 /// Checksums of files that are known now, for the next build. Several stages may each know a part.
@@ -356,11 +365,11 @@ pub fn fetch_dockerfile(mut b: Build) needs { Kernel, std.Unsafe, std.sys.Fs, st
 }
 
 pub fn read_dockerfile_in(mut b: Build, root: i32) needs { Kernel, std.Unsafe } fails { Wrong } {
-    let fd = open_in(mut b.area, root, std.bytes.of_str(clean_path(b.file_name)), 0)
+    let fd = open_in(mut b.area, root, std.bytes.of_str(clean_path(b.file_name)), NONBLOCK)
     // As Docker does if there is no Dockerfile.
-    if fd < 0 { fd = open_in(mut b.area, root, std.bytes.of_str(std.text.lower(clean_path(b.file_name))), 0) }
-    if fd < 0 { fail Wrong { why: "failed to read dockerfile: open ${b.file_name}: no such file or directory" } }
-    b.source = read_whole(fd.to_i32())
+    if fd < 0 { fd = open_in(mut b.area, root, std.bytes.of_str(std.text.lower(clean_path(b.file_name))), NONBLOCK) }
+    let .Some(text) = rule_file(mut b.area, fd, b.file_name)? else { fail Wrong { why: "failed to read dockerfile: open ${b.file_name}: no such file or directory" } }
+    b.source = text
     b.file = read_dockerfile(b.source)?
 }
 

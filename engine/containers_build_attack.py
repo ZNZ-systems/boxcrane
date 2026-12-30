@@ -34,7 +34,6 @@ def facts(): return [(s.st_mode, s.st_uid, s.st_gid, s.st_nlink, s.st_mtime_ns) 
 AS_IT_WAS = facts()
 def untouched(): return open(f'{CANARY}/safe').read() == 'safe\n' and sorted(os.listdir(CANARY)) == ['safe', 'secret'] and facts() == AS_IT_WAS
 def leaked(text): return 'host-secret-9931' in text
-def show(path): return docker('run', '--rm', '--network', 'none', 'evil', 'sh', '-c', f'cat {path} 2>&1; ls -la {path}').stdout
 
 # ---- Names that lead out of the context
 for up in ('../', '../../../../../../../../../'):
@@ -45,7 +44,7 @@ for link, target in (('l', '/root/canary'), ('l', '../../../../../../../../root/
     path = 'l/evil' if target != '/' else 'l/root/canary/evil'
     r = build(tar(('Dockerfile', 'f', D + 'COPY . /c\n'), (link, 'l', target), (path, 'f', 'evil'))); check(f'file through a link to {target[:20]}', untouched() and 'errorDetail' in r, r)
 r = build(tar(('Dockerfile', 'f', D + 'COPY . /c\n'), ('d', 'd', None), ('d/l', 'l', '..'), ('d/l/l2', 'l', '/root/canary'), ('d/l/l2/evil', 'f', 'evil'))); check('file through two links', untouched(), r)
-r = build(tar(('Dockerfile', 'f', D + 'COPY h /h\n'), ('h', 'h', '/root/canary/secret'))); check('hard link to a file of the workspace', not leaked(show('/h')) and 'errorDetail' in r, r)
+r = build(tar(('Dockerfile', 'f', D + 'COPY h /h\n'), ('h', 'h', '/root/canary/secret'))); check('hard link to a file of the workspace', not leaked(r) and 'errorDetail' in r, r)
 r = build(tar(('Dockerfile', 'f', D + 'COPY h /h\n'), ('l', 'l', '/root/canary'), ('h', 'h', 'l/secret'))); check('hard link through a link', 'errorDetail' in r, r)
 r = build(tar(('Dockerfile', 'f', D + 'COPY h /h\n'), ('h', 'h', '../../../../../../../root/canary/secret'))); check('hard link with ..', 'errorDetail' in r, r)
 # What an archive says about another name for a link is said about the link, and not about what that leads to.

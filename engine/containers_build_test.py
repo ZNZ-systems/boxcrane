@@ -314,6 +314,7 @@ CMD ["/busybox", "cat", "installed", "server.js"]
             ("names of arguments alone", "ARG G=g\n" + a + "ENV E=e\nARG L=x M=y G=own\nARG L E G\nARG N\nRUN echo $L $M $G $E ${N-none} > /o\n", "cat /o", {}, "x y g e none".split()),
             ("texts in ONBUILD", a.strip() + " AS p\nENV W=who\nONBUILD COPY <<EOF /m\nhello $W\n  two\nEOF\nONBUILD COPY <<-'EOF' /n\n\t$W\n\tEOF\n"
              "ONBUILD RUN <<A cat > /r && cat <<B >> /r\nfrom $W\nA\nb\nB\nFROM p\n", "cat /m /n /r", {}, "hello who two $W from who b".split()),
+            ("names that end in dots", a + "WORKDIR /w/v\nCOPY f /name..\nCOPY f /d/..\nCOPY f /e/x../\nCOPY f ..\n", "cd /; for f in name.. f e/x../f w/f; do [ -f $f ] && echo $f; done", {"f": ""}, "name.. f e/x../f w/f".split()),
             ("limits", a + "RUN ulimit -n > /o\n", "cat /o", {}, ["99"], "--ulimit", "nofile=99:200"),
         ]
         for name, dockerfile, look, files, expected, *args in cases:
@@ -401,6 +402,28 @@ mkdir k; touch k/.wh.gone k/new k/.wh..wh..opq; tar -cf k.tar k/new k/.wh.gone k
         whole = packed(*((n, tarfile.REGTYPE, 0o644, b"x" * 3000) for n in "abc"))
         z = zlib.compressobj(0, zlib.DEFLATED, 31)
         self.build({"Dockerfile": ALPINE + "ADD c.tgz /c/\n", "c.tgz": (z.compress(whole) + z.flush())[:15 + 2 * 3584]}, code=1)
+        # The same for zstd: a frame of two blocks, and the first one has two whole files.
+        block = lambda data, last: (len(data) << 3 | last).to_bytes(3, "little") + data
+        frame = b"\x28\xb5\x2f\xfd\x00\x58" + block(whole[:2 * 3584], 0)
+        self.build({"Dockerfile": ALPINE + "ADD c.tar.zst /c/\n", "c.tar.zst": frame}, code=1)
+        self.build({"Dockerfile": ALPINE + "ADD c.tar.zst /c/\n", "c.tar.zst": frame + block(whole[2 * 3584:], 1)})
+        self.assertEqual(self.look("ls /c").split(), ["a", "b", "c"])
+        # Before there were folders in archives, a / at the end of a name said so.
+        old = bytearray(packed(("d", tarfile.REGTYPE, 0o750, b""), ("d/x", tarfile.REGTYPE, 0o640, b"x")))
+        old[1], old[156] = ord("/"), 0
+        old[148:156] = b"%06o\0 " % (sum(old[:148]) + 8 * 32 + sum(old[156:512]))
+        self.build({"Dockerfile": ALPINE + "ADD d.tar /o/\n", "d.tar": bytes(old)})
+        self.assertEqual(self.look("stat -c '%F %a' /o/d /o/d/x").splitlines(), ["directory 750", "regular file 640"])
+        device = tarfile.TarInfo("c")
+        device.type, device.devmajor, device.devminor = tarfile.CHRTYPE, 300, 70000
+        self.build({"Dockerfile": ALPINE + "ADD c.tar /o/\n", "c.tar": device.tobuf(tarfile.USTAR_FORMAT) + bytes(1024)})
+        self.assertEqual(self.look("stat -c '%t %T' /o/c").split(), ["12c", "11170"])
+        # A pipe in the place of a file that says how to build would never end.
+        for name in "Dockerfile", ".dockerignore":
+            context = packed(*((n, tarfile.FIFOTYPE if n == name else tarfile.REGTYPE, 0o644, b"" if n == name else data) for n, data in (("Dockerfile", ALPINE.encode()), (".dockerignore", b""))))
+            for old in (False, True):
+                if name == "Dockerfile" or old:
+                    self.assertIn("that is no file", self.build({}, "-", data=context, old=old, code=1))
 
     def test_no_cache_means_none(self):
         """--no-cache also begins with empty folders for --mount=type=cache, once for all steps of a build."""
@@ -781,6 +804,31 @@ RUN --mount=type=secret,id=no true; ls -d /ctx /m /t /c /run/secrets 2>/dev/null
                 ended.set()
             self.assertGreater(sum(p.result() for p in pruning), 5)
 
+    def test_a_client_that_is_far_behind_at_the_end(self):
+        """It takes nothing for a while, as when somebody has stopped the output of a terminal. In that time its build fails. Why it
+        does is what it hears then, however much is still on its way."""
+        def build(kilobytes):
+            d = self.folder({"Dockerfile": ALPINE + f"RUN echo ready; sleep 1; yes {'x' * 99} | head -n {kilobytes * 10}; exit 73\n"})
+            with open(d / "said", "w+b") as said:
+                p = subprocess.Popen([base.DOCKER, "build", "--no-cache", "--progress", "plain", str(d)], env=self.cli, stdout=said, stderr=said, start_new_session=True)
+                try:
+                    self.wait_for(lambda: re.search(rb"\d ready$", (d / "said").read_bytes(), re.M))
+                    # The command and buildx, which it has started.
+                    os.killpg(p.pid, signal.SIGSTOP)
+                    time.sleep(2)
+                    os.killpg(p.pid, signal.SIGCONT)
+                    p.wait(timeout=30)
+                    return (d / "said").read_bytes()[-400:].decode()
+                finally:
+                    if p.poll() is None:
+                        os.killpg(p.pid, signal.SIGKILL)
+                    p.wait()
+        # Around the point from which on the builder waits for this client. A build has up to seven connections, and to a VM of
+        # Apple's there can only be 24.
+        with ThreadPoolExecutor(2 if base.APPLE else 4) as pool:
+            for said in pool.map(build, range(950, 1350, 50)):
+                self.assertIn("exit code: 73", said)
+
     @contextlib.contextmanager
     def lost_session(self):
         """A build whose client answers no more questions, because only that connection has ended. The one on which it waits
@@ -817,18 +865,18 @@ RUN --mount=type=secret,id=no true; ls -d /ctx /m /t /c /run/secrets 2>/dev/null
     def test_builds_at_the_same_time(self):
         """All with a network, which each has to itself, and with the same folder of the client."""
         d = self.folder({"Dockerfile": ALPINE + "ARG N\nCOPY f /f\nRUN ip -4 -o addr show eth0 | awk '{print $4}' > /ip; echo $N > /n; sleep .5\n", "f": "f"})
-        results = {}
+        all_of_them = range(base.AT_ONCE // 2 * 2)
 
         def one(n):
             p = subprocess.run([base.DOCKER, "build", "--no-cache", "-t", f"many{n}", "--build-arg", f"N={n}", str(d)], env={**self.cli, "DOCKER_BUILDKIT": str(n % 2)}, capture_output=True, timeout=60)
-            results[n] = p.returncode, p.stderr[-500:]
-        all_of_them = [threading.Thread(target=one, args=(n,)) for n in range(base.AT_ONCE // 2 * 2)]
-        [t.start() for t in all_of_them]; [t.join() for t in all_of_them]
-        self.assertEqual({r[0] for r in results.values()}, {0}, results)
-        seen = [self.look("cat /ip /n", f"many{n}").split() for n in results]
-        self.assertEqual([int(s[1]) for s in seen], list(results))
+            return p.returncode, p.stderr[-500:]
+        with ThreadPoolExecutor(len(all_of_them)) as pool:
+            for code, said in pool.map(one, all_of_them):
+                self.assertEqual(code, 0, said)
+        seen = [self.look("cat /ip /n", f"many{n}").split() for n in all_of_them]
+        self.assertEqual([int(s[1]) for s in seen], list(all_of_them))
         self.assertEqual(len({s[0] for s in seen}), len(seen))
-        self.docker("rmi", *(f"many{n}" for n in results))
+        self.docker("rmi", *(f"many{n}" for n in all_of_them))
 
     def test_cache_and_prune(self):
         d = self.folder({"Dockerfile": ALPINE + f"RUN head -c 3000000 /dev/urandom > /{time.time_ns()}\nRUN --mount=type=cache,target=/c,id=pruned head -c 1000000 /dev/urandom > /c/x\n"})

@@ -149,6 +149,8 @@ pub fn serve_builds(from: i32) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.C
     loop {
         b.area.used = 0
         let now = std.perf.now_ns()
+        // Before it is seen who has to be told something.
+        let parked = refuse_parked(mut b, now)
         // Who is heard: the engine, the clients, the children by their line and by their end.
         let watched: Vec<(i32, u64, u64)> = [(b.engine, READABLE, 0)]
         for i in 0..b.peers.len() { let p: view Peer = b.peers[i]; if p.fd >= 0 { watched.push((p.fd, (if hears_nothing(p) { 0 } else { READABLE }) | (if has_more(p) { WRITABLE } else { 0 }), 1 << 32 | i)) } }
@@ -166,7 +168,6 @@ pub fn serve_builds(from: i32) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.C
         }
         let busy = b.works.any({ w => w.used }) || !b.solves.is_empty() || b.clearing
         if busy && !(b.tidy && b.solves.is_empty()) { b.idle = now }
-        let parked = refuse_parked(mut b, now)
         let end = if parked || b.solves.any({ s => s.waiting is .Some(_) }) { now + 500_000_000 } else { b.idle + IDLE_TIME }
         if !busy && now >= b.idle + IDLE_TIME {
             if b.tidy { let _ = send_with(mut b.area, b.engine, "Z${b.taken}", []); b.idle = now } else {
@@ -650,7 +651,8 @@ priv fn try_solve(mut b: Builder, s: u64, now: u64) needs { Kernel, std.Unsafe, 
         if now < x.since + SESSION_WAIT { return }
         b.solves[s].waiting = .None
         let why = "no active session for ${x.session}: the client has not opened it"
-        if peer_at(b, x.peer) is .Some(p) { if q.0 != x.stream { end_call(mut b.peers[p].link, q.0, 14, why); b.peers[p].calls.retain { c => c.stream != q.0 } } else { end_solve(mut b, s, 14, why, []) } }
+        if q.0 != x.stream { if peer_at(b, x.peer) is .Some(p) { end_call(mut b.peers[p].link, q.0, 14, why); b.peers[p].calls.retain { c => c.stream != q.0 } } }
+        end_solve(mut b, s, 14, why, [])
         return
     }
     b.solves[s].waiting = .None
@@ -755,8 +757,11 @@ priv fn flush_work(mut b: Builder, w: u64) needs { Kernel } {
     }
 }
 
-priv fn hear_work(mut b: Builder, w: u64, mut piece: Vec<u8>) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } {
-    for _ in 0..64 {
+/// `last`: its process has ended, and what is still in the line is all that comes. That is not much, and how the build went
+/// is at its end, so it does not matter whether the client has taken the rest.
+priv fn hear_work(mut b: Builder, w: u64, mut piece: Vec<u8>, last: bool = false) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    let most: u64 = if last { 65536 } else { 64 }
+    for _ in 0..most {
         if b.works[w].line < 0 { return }
         let n = Kernel.read(b.works[w].line, mut piece.items.slice_mut(0, LINE_PIECE + 8), LINE_PIECE + 8) catch { std.os.Errno { code } => { if code == 11 { return }; if code == 4 { continue }; 0 } }
         // Its process ends, which is heard of by another way.
@@ -766,7 +771,7 @@ priv fn hear_work(mut b: Builder, w: u64, mut piece: Vec<u8>) needs { Kernel, st
         if m[1] == 1 { continue }
         let data = std.mem.take(mut b.works[w].parts).into_vec()
         obey_work(mut b, w, m[0], std.bytes.load_u32_le(m, 4).to_u64(), data)
-        if is_flooded(b, w) { return }
+        if !last && is_flooded(b, w) { return }
     }
 }
 
@@ -925,8 +930,7 @@ priv fn clear_now(mut b: Builder) needs { Kernel, std.Unsafe } {
 /// The process of a child has ended.
 priv fn work_ended(mut b: Builder, w: u64, mut piece: Vec<u8>) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let .Some(status) = end_of(mut b.area, b.works[w].process) else { return }
-    // What it has said last.
-    hear_work(mut b, w, mut piece)
+    hear_work(mut b, w, mut piece, true)
     // One of the old way answers its client by itself.
     let old = b.works[w].peer == NONE
     if !b.works[w].answered && !(old && status == 0) {
