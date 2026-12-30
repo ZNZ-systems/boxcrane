@@ -43,3 +43,47 @@ test "a stream from a hostile guest ends, and nothing else happens" (seed: u64) 
         }
     }
 }
+
+/// A client that waits for something may be ended. Its place is needed for others, see DOCKER_CLIENTS.
+test "a stream ends with its client, although the guest says nothing" {
+    provide { std.Unsafe, Sockets, Test, std.sys.Host } {
+        let (client, guest) = (pair(), pair())
+        assert Sockets.write(client[1], b"wait", 4) == 4
+        let _ = Sockets.close(client[1])
+        assert !relay(client[0], guest[0], DOCKER, -1, -1, true)
+        // What it has said has arrived: a head, the four bytes, and the end.
+        let got: [u8; 64] = [0; 64]
+        assert (Sockets.read(guest[1], mut got, 64) ?? 0) == 12 && got[0] == 4 && got[4] == 'w' && got[8] == 0
+        for fd in guest { let _ = Sockets.close(fd) }
+    }
+}
+
+/// The guest answers once it has heard that no more comes, and that after a while.
+priv fn answer_late(peer: i32) needs { Sockets, std.sys.Clock } {
+    let got: [u8; 64] = [0; 64]
+    let _ = Sockets.read(peer, mut got, 64) ?? 0
+    // The other side has asked several times by now whether its client is still there.
+    std.sys.Clock.sleep(std.time.millis(600))
+    // Data, the end, and that all has arrived.
+    let frames = std.bytes.Bytes.new()
+    frames.push_u32_le(5)
+    frames.push_str("hello")
+    frames.push_u32_le(0)
+    frames.push_u32_le(HDR_EOF_ACK)
+    let _ = Sockets.write(peer, frames.view_of(), frames.len())
+}
+
+test "whoever only sends no more still gets the answer" {
+    provide { Test, Sockets, std.Unsafe, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let (client, guest) = (pair(), pair())
+        let _ = Sockets.shutdown(client[1], 1)
+        scope {
+            let g = fork { answer_late(guest[1]) }
+            assert relay(client[0], guest[0], DOCKER, -1, -1, true)
+            g.join_ok()
+        }
+        let got: [u8; 64] = [0; 64]
+        assert (Sockets.read(client[1], mut got, 64) ?? 0) == 5 && got[0] == 'h'
+        for fd in [client[1], guest[0], guest[1]] { let _ = Sockets.close(fd) }
+    }
+}

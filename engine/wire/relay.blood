@@ -97,6 +97,7 @@ pub struct Stream {
     up_eof_acked: bool
     down_eof_recv: bool
     down_eof_acked: bool
+    asks: bool
 }
 
 // A worker reuses its VM socket across TCP connections. Each stream starts
@@ -394,9 +395,11 @@ pub enum Step {
 /// non-blocking sockets with in-band EOF framing so the VM socket can be reused
 /// cleanly across connections once both EOFs and all credits have drained.
 /// Ends early once `stop` is readable or closed. Writes one byte to `leaving` when nothing
-/// more comes from tcp, since the other side may need a while to end too, or at the end.
-pub fn relay(tcp: i32, peer: i32, size: u8 = PLAIN, stop: i32 = -1, leaving: i32 = -1) -> bool needs { std.Unsafe, Sockets, std.sys.Clock } {
+/// more comes from tcp, since the other side may need a while to end too, or at the end. With `asks` it also
+/// ends once nobody is left at tcp who could take an answer.
+pub fn relay(tcp: i32, peer: i32, size: u8 = PLAIN, stop: i32 = -1, leaving: i32 = -1, asks: bool = false) -> bool needs { std.Unsafe, Sockets, std.sys.Clock } {
     let .Some(st) = open(tcp, peer, size, stop, leaving) else { return false }
+    st.asks = asks
     defer close(mut st)
     // Without RINGS it asks for nothing on the way.
     go_on(mut st) is .Ended(drained) && drained
@@ -420,7 +423,7 @@ pub fn open(tcp: i32, peer: i32, size: u8, stop: i32 = -1, leaving: i32 = -1, ma
     .Some(Stream {
         tcp, peer, stop, leaving, told: leaving < 0, peer_flags, slot: Slot { may: size & RINGS != 0, mac },
         window, chunk, down: DownBuf {}, peer_out: peer_out_new(chunk), rx, send_credit: window,
-        hdr: [0, 0, 0, 0], hdr_got: 0, frame_rem: 0, down_credits: 0, up_eof_sent: false, up_eof_acked: false, down_eof_recv: false, down_eof_acked: false,
+        hdr: [0, 0, 0, 0], hdr_got: 0, frame_rem: 0, down_credits: 0, up_eof_sent: false, up_eof_acked: false, down_eof_recv: false, down_eof_acked: false, asks: false,
     })
 }
 
@@ -448,7 +451,7 @@ priv fn buffers_empty(st: Stream) -> bool { st.down.len == 0 && peer_out_len(st.
 pub struct Numbers {
     tcp: i32, peer: i32, stop: i32, leaving: i32, told: bool, peer_flags: i32, slot: Slot, window: u64, chunk: u64,
     hdr: [u8; 4], hdr_got: u64, frame_rem: u64, send_credit: u64, down_credits: u64,
-    up_eof_sent: bool, up_eof_acked: bool, down_eof_recv: bool, down_eof_acked: bool,
+    up_eof_sent: bool, up_eof_acked: bool, down_eof_recv: bool, down_eof_acked: bool, asks: bool,
 }
 
 /// None while its buffers hold something. That may be a BELL whose flag is already gone, so nobody would ring
@@ -458,7 +461,7 @@ pub fn numbers_of(st: Stream) -> Option<Numbers> {
     .Some(Numbers {
         tcp: st.tcp, peer: st.peer, stop: st.stop, leaving: st.leaving, told: st.told, peer_flags: st.peer_flags, slot: st.slot, window: st.window, chunk: st.chunk,
         hdr: st.hdr, hdr_got: st.hdr_got, frame_rem: st.frame_rem, send_credit: st.send_credit, down_credits: st.down_credits,
-        up_eof_sent: st.up_eof_sent, up_eof_acked: st.up_eof_acked, down_eof_recv: st.down_eof_recv, down_eof_acked: st.down_eof_acked,
+        up_eof_sent: st.up_eof_sent, up_eof_acked: st.up_eof_acked, down_eof_recv: st.down_eof_recv, down_eof_acked: st.down_eof_acked, asks: st.asks,
     })
 }
 
@@ -469,7 +472,7 @@ pub fn stream_of(n: Numbers) -> Stream {
         tcp: n.tcp, peer: n.peer, stop: n.stop, leaving: n.leaving, told: n.told, peer_flags: n.peer_flags, slot: n.slot, window: n.window, chunk: n.chunk,
         down: DownBuf {}, peer_out: peer_out_new(n.chunk), rx,
         hdr: n.hdr, hdr_got: n.hdr_got, frame_rem: n.frame_rem, send_credit: n.send_credit, down_credits: n.down_credits,
-        up_eof_sent: n.up_eof_sent, up_eof_acked: n.up_eof_acked, down_eof_recv: n.down_eof_recv, down_eof_acked: n.down_eof_acked,
+        up_eof_sent: n.up_eof_sent, up_eof_acked: n.up_eof_acked, down_eof_recv: n.down_eof_recv, down_eof_acked: n.down_eof_acked, asks: n.asks,
     }
 }
 
@@ -486,7 +489,9 @@ pub fn go_on(mut st: Stream) -> Step needs { std.Unsafe, Sockets, std.sys.Clock 
         if st.slot.settles > 0 && buffers_empty(st) && becomes_fast(mut st.slot, std.sys.Clock.now()) { return .Settled }
 
         let rings = st.slot.rx.on || st.slot.tx.on
-        let wait: i32 = -1
+        let asks = st.asks && st.up_eof_sent && peer_out_len(st.peer_out) == 0
+        if asks && is_gone(st.tcp) { return .Ended { drained: false } }
+        let wait: i32 = if asks { ASK_AGAIN } else { -1 }
         if rings {
             match turn(mut st) {
                 .Broken => return .Ended { drained: false },
@@ -519,6 +524,14 @@ pub fn go_on(mut st: Stream) -> Step needs { std.Unsafe, Sockets, std.sys.Clock 
         if ((x | y) & 0x28) != 0 || (st.stop >= 0 && fds[2] >> 48 != 0) { return .Ended { drained: false } }
         if !serve_events(mut st, x, y, want_peer_r) { return .Ended { drained: false } }
     }
+}
+
+/// How often to ask, in milliseconds.
+const ASK_AGAIN: i32 = 250
+
+/// Whoever only sends no more looks the same as whoever has closed the socket, but to the latter nothing can be sent.
+priv fn is_gone(fd: i32) -> bool needs { Sockets } {
+    match try Sockets.send(fd, [], 0, std.os.MSG_NOSIGNAL) { .Ok(_) => false, .Err(e) => e.code == std.os.EPIPE || e.code == std.os.ENOTCONN }
 }
 
 priv fn serve_events(mut st: Stream, x: u64, y: u64, want_peer_r: bool) -> bool needs { std.Unsafe, Sockets, std.sys.Clock } {
