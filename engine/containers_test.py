@@ -2133,6 +2133,15 @@ E""").split()[-1]
         self.container("--name", "second", "--network", "next", "--ip", "10.97.0.10", "-p", "127.0.0.1:18192:53/udp", command=("nc", "-ul", "-p", "53"))
         time.sleep(2.5)
         self.assertEqual(self.docker("logs", "second"), "")
+        # Nothing answers for long, and nobody else says anything to the engine: the address does not rest for ever.
+        self.docker("rm", "-f", "second")
+        self.container("--name", "first", "--network", "next", "--ip", "10.97.0.10", "-p", "127.0.0.1:18192:53/udp", command=("nc", "-ul", "-p", "53"))
+        self.guest(f"(setsid sh -c 'kill -STOP {slow}; sleep 9; kill -CONT {slow}' >/dev/null 2>&1 </dev/null &); sleep .3")
+        self.docker("rm", "-f", "first")
+        t = time.time()
+        self.container("--name", "second", "--network", "next", "--ip", "10.97.0.10", "-p", "127.0.0.1:18192:53/udp", command=("nc", "-ul", "-p", "53"))
+        self.assertLess(time.time() - t, 6.5)
+        time.sleep(4)
         # It gets its own all the same.
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.sendto(b"for you\n", ("127.0.0.1", 18192))
@@ -2364,6 +2373,20 @@ listen(80, give)
                 whole += got == 1_200_000
         self.assertGreater(whole, 2)
 
+        def patient(_):
+            """Reads nothing for a while, and then all."""
+            with socket.create_connection(("127.0.0.1", 18202), 20) as s:
+                got = 0
+                with contextlib.suppress(ConnectionError):
+                    s.sendall(b"L" * 3000)
+                    time.sleep(5)
+                    while d := s.recv(1 << 16):
+                        got += len(d)
+                return got
+
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            self.assertGreater(max(pool.map(patient, range(8))), 1_000_000)
+
     def test_every_question_of_a_connection_is_answered(self):
         """Thousands are asked in one go, and the answers are read late, in small pieces and with pauses."""
         self.network("many")
@@ -2502,6 +2525,16 @@ except PermissionError: pass
         self.docker("volume", "rm", "busy")
         self.docker("volume", "create", "busy")
         self.assertEqual(self.docker("run", "--rm", "-v", "busy:/b", ALPINE, "ls", "/b"), "")
+        # All of them are on a disk of their own.
+        self.guest("mkdir -p /srv/elsewhere && mount --bind /srv/elsewhere /var/lib/boxcrane/docker/volumes")
+        try:
+            for name in ("away1", "away2"):
+                self.docker("volume", "create", name)
+                self.docker("run", "--rm", "-v", f"{name}:/a", ALPINE, "touch", "/a/file")
+                self.docker("volume", "rm", name)
+            self.until(lambda: self.guest("ls -A /srv/elsewhere") == "")
+        finally:
+            self.guest("umount /var/lib/boxcrane/docker/volumes")
         self.addCleanup(self.run_docker, "volume", "rm", "late")
         self.fill()
         for _ in range(3):

@@ -25,8 +25,9 @@ pub struct Publish { pub guest: u16, pub udp: bool = false, pub address: str = "
 pub struct Opened { pub key: str, pub guest: u16, pub udp: bool = false, pub address: str = "", pub port: u16 = 0, pub four: bool = true, pub six: bool = false }
 
 /// One for which the Mac has not answered yet.
-/// `again_at`: somebody else had it, and it is asked for once more then.
-pub struct Opening { key: str, wish: Publish, times: u64 = 0, again_at: u64 = 0 }
+/// `again_at`: somebody else had it, and it is asked for once more then. `refused`: that has happened. `bx start` does not
+/// wait for such a container.
+pub struct Opening { key: str, wish: Publish, times: u64 = 0, again_at: u64 = 0, refused: bool = false }
 
 /// What an engine has of the ports of a container. `holds`: sockets that keep others away from them in the workspace.
 /// `ip`: where the Mac sends their clients. `asked`: who has connected a container that runs with its first network that
@@ -44,13 +45,22 @@ priv fn let_rest(mut e: Engine, c: u64) needs { Kernel, std.Unsafe } {
     let ip = e.boxes[c].ports.ip
     if ip == 0 || ip == LOCALHOST { return }
     let until = std.perf.now_ns() + REST
+    // The Mac may have opened these already, and says in a moment that they are shut.
+    for o in e.boxes[c].ports.waiting { if o.wish.udp { e.resting.push(Resting { ip, port: o.wish.guest, owner: e.boxes[c].id.clone(), until: std.num.min(until, std.perf.now_ns() + 200_000_000) }) } }
     for o in e.boxes[c].extra.opened.clone() { if o.udp { e.resting.push(Resting { ip, port: o.guest, owner: e.boxes[c].id.clone(), until }) } }
 }
 
-priv fn is_resting(e: Engine, ip: u32, id: str = "") -> bool { !e.resting.is_empty() && e.resting.any({ r => r.ip == ip && r.owner != id }) }
+priv fn is_resting(e: Engine, ip: u32, id: str = "") -> bool {
+    if e.resting.is_empty() { return false }
+    let now = std.perf.now_ns()
+    e.resting.any({ r => r.ip == ip && r.owner != id && r.until > now })
+}
 
-/// Whether a container wants an address of its choice that has to rest.
-priv fn waits_for_rest(e: Engine, links: Vec<Link>, id: str) -> bool { !e.resting.is_empty() && links.any({ l => l.wanted > 0 && is_resting(e, l.wanted, id) }) }
+/// Whether a container wants an address that has to rest: one of its choice, or any if no other is left.
+priv fn waits_for_rest(e: Engine, links: Vec<Link>, id: str) -> bool {
+    if e.resting.is_empty() { return false }
+    links.any({ l => if l.wanted > 0 { is_resting(e, l.wanted, id) } else if find_network(e, l.network) is .Some(n) { find_ip(e, n, id) is .None && e.resting.any({ r => r.ip >= e.nets[n].first && r.ip <= e.nets[n].last && is_resting(e, r.ip, id) }) } else { false } })
+}
 
 /// The Mac calls, see open_mac_door().
 const CALL_LINE: u64 = 25
@@ -295,7 +305,7 @@ priv fn port_is_refused(mut e: Engine, key: str, why: str) needs { Kernel, std.U
     // a moment to end.
     let again = std.perf.now_ns() + 250_000_000
     if why == "taken" && e.boxes[c].start_after.is_empty() && e.boxes[c].ports.asked.is_empty() && again < e.boxes[c].ports.until {
-        e.boxes[c].ports.waiting[k] = Opening { key: "${new_id(mut e.area)[0..16]}", wish: p, again_at: again }
+        e.boxes[c].ports.waiting[k] = Opening { key: "${new_id(mut e.area)[0..16]}", wish: p, again_at: again, refused: true }
         return
     }
     let at = place_text(p.address, p.first)
@@ -461,6 +471,7 @@ priv fn hear_mac(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, 
         e.conns[i].from.consume(n + 1)
         if w[0] == "open" && w.len() == 4 { port_is_open(mut e, w[1], (std.num.parse_u64(w[2]) ?? 0).to_u16(), w[3]) }
         if w[0] == "quiet" && w.len() == 3 {
+            // What Linux itself still holds for this address goes when that is given out, see plug_link().
             let (ip, port) = (std.num.parse_u64(w[1]) ?? 0, std.num.parse_u64(w[2]) ?? 0)
             if e.resting.find_index({ r => r.ip.to_u64() == ip && r.port.to_u64() == port }) is .Some(k) { let _ = e.resting.swap_remove(k) catch { std.NotFound => return } }
         }

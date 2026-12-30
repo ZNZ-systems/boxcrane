@@ -14,7 +14,7 @@ namespace container
 
 /// What an answer that waits is about, for the case that it cannot be written.
 @derive(Copy)
-pub enum About { Nothing, NewBox { box: u64, turn: u64 }, Change { box: u64, turn: u64 }, List, ListInPieces, File, Removal { id: u64 } }
+pub enum About { Nothing, NewBox { box: u64, turn: u64 }, Change { box: u64, turn: u64 }, List, ListInPieces, File { of: u64 }, Removal { id: u64, of: u64 } }
 
 pub struct Papers {
     /// Containers, with their turn, whose file is out of date. Removed ones, with the last hold on their mounts: their
@@ -65,6 +65,13 @@ priv fn file_again(mut e: Engine) {
     for f in std.mem.take(mut e.papers.failed_files) { if e.papers.named.insert(f.1.clone()) { e.papers.files.push(f.clone()) } }
 }
 
+/// A number for a file, by which a client waits for that one and no other, see About. 0 stands for all in a batch.
+priv fn mark_of(path: str) -> u64 {
+    let h: u64 = 0xCBF2_9CE4_8422_2325
+    for b in std.bytes.of_str(path) { h = (h ^ b.to_u64()).wrapping_mul(0x100_0000_01B3) }
+    h | 1
+}
+
 /// Has the scribe do this. What was to happen to the same file before that has not begun yet, and does not count any more.
 priv fn save_file(mut e: Engine, kind: u8, path: str, value: str) {
     if !e.papers.named.insert(path.clone()) { e.papers.files.retain { f => f.1 != path } }
@@ -82,7 +89,7 @@ priv fn save_list(mut e: Engine) { e.papers.list = true }
 /// Holds back what this client gets from here on until all that has changed by now is on the disk.
 priv fn once_saved(mut e: Engine, i: u64, about: About) {
     // What could not be written before may be just what this client counts on, for example a volume that is there already.
-    if about is .File || about is .Removal(_) { file_again(mut e) }
+    if about is .File(of) { if of == 0 || e.papers.failed_files.any({ f => mark_of(f.1) == of }) { file_again(mut e) } }
     if e.conns[i].fd < 0 || !is_unsaved(e) { return }
     let p: view Papers = e.papers
     let last = if has_changes(e) { p.next } else { p.next - 1 }
@@ -179,16 +186,16 @@ priv fn take_receipt(mut e: Engine, said: str) needs { Kernel, std.Unsafe, std.s
         }
     }
     for (id, mounts) in graves { k += 1; dig(mut e, id, mounts, true) }
-    let unfiled = false
+    let unfiled: Vec<u64> = []
     let barred: Vec<(u64, str)> = []
     for f in files {
         if k < data.len() && data[k] == '!' {
             if put_volume_back(mut e, f.1) is .Some(x) { barred.push(x.clone()) }
         } else if !(k < data.len() && data[k] == '+') {
-            unfiled = true
+            unfiled.push(mark_of(f.1))
             // A newer one may be on its way already.
             if !e.leaving && !e.papers.named.contains(f.1) { e.papers.failed_files.push(f.clone()); e.papers.again_at = std.perf.now_ns() + 1_000_000_000 }
-        } else if f.0 | 32 == 'r' { e.removed.retain { r => r.0 != f.1 }; throw_away(mut e, std.path.file_name(f.2) ?? "") }
+        } else if f.0 | 32 == 'r' { e.removed.retain { r => r.0 != f.1 }; throw_away(mut e, "volumes/${std.path.file_name(f.2) ?? ""}") }
         k += 1
     }
     let listed = !list || k < data.len() && data[k] == '+'
@@ -203,8 +210,8 @@ priv fn take_receipt(mut e: Engine, said: str) needs { Kernel, std.Unsafe, std.s
             .Change { box, turn } => if failed.contains((box, turn)) { take_back(mut e, i, "This is done, but the disk of the workspace is full, so it is not saved yet. If the workspace stops before there is room again, container ${e.boxes[box].name} is as it was before", false) },
             .List => if !listed { take_back(mut e, i, NO_LIST, false) },
             .ListInPieces => if !listed { take_back(mut e, i, NO_LIST, true) },
-            .File => if unfiled { take_back(mut e, i, UNFILED, false) },
-            .Removal { id } => if barred.find_index({ b => b.0 == id }) is .Some(b) { take_back(mut e, i, "remove ${barred[b].1}: the workspace uses its folder in another way, perhaps something is mounted there", false) } else if unfiled { take_back(mut e, i, UNFILED, false) },
+            .File { of } => if of == 0 && !unfiled.is_empty() || unfiled.contains(of) { take_back(mut e, i, UNFILED, false) },
+            .Removal { id, of } => if barred.find_index({ b => b.0 == id }) is .Some(b) { take_back(mut e, i, "remove ${barred[b].1}: the workspace uses its folder in another way, perhaps something is mounted there", false) } else if unfiled.contains(of) { take_back(mut e, i, UNFILED, false) },
             .Nothing => {},
         }
         e.conns[i].about = .Nothing
@@ -325,8 +332,8 @@ priv fn write_papers(mut a: Area, batch: Vec<u8>) -> str needs { Kernel, std.Uns
         if kind | 32 == 'r' {
             // If it is not there, nobody has made it yet.
             let r = ask(38, HERE, text(mut a, path), HERE, text(mut a, std.text.from_utf8_lossy(value)))
-            // EPERM, EACCES, EBUSY: it is not the disk that has no room.
-            if r == 0 - 1i64 || r == 0 - 13i64 || r == 0 - 16i64 { barred[k] = true }
+            // Only a disk without room (ENOSPC, EDQUOT) can take it later.
+            if r != 0 && r != 0 - 2i64 && r != 0 - 28i64 && r != 0 - 122i64 { barred[k] = true }
             if r != 0 && r != 0 - 2i64 { continue }
             let fd = if kind == 'R' { open_file(mut a, std.path.parent(path) ?? "/", FOLDER_ONLY) } else { -1 }
             if fd < 0 { fine[k] = true } else { open.push((k, fd)) }

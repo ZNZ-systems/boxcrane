@@ -115,6 +115,10 @@ pub struct Stream {
     credited: u64
     /// The server has closed the connection, so what comes for it is thrown away, see pass_rest().
     deaf: bool
+    /// When the other side last heard how much was taken.
+    told_at: u64
+    /// When the client has last taken something of the rest, see pass_rest().
+    took_at: u64
 }
 
 // A worker reuses its VM socket across TCP connections. Each stream starts
@@ -263,7 +267,10 @@ priv fn deliver_down(mut d: DownBuf, tcp: i32, data: [u8], window: u64, mut cred
     down_push(mut d, data, window)
 }
 
-priv fn maybe_credit(mut st: Stream) -> bool needs { std.Unsafe, Sockets } {
+/// In nanoseconds.
+const SOON: u64 = 1_000_000_000
+
+priv fn maybe_credit(mut st: Stream) -> bool needs { std.Unsafe, Sockets, std.sys.Clock } {
     if st.down_eof_recv && st.down.len == 0 && !st.down_eof_acked && ring_empty(st) {
         // If the client has finished, macOS forgets the connection with this. Later nobody could tell that from a reset.
         if st.patience > 0 && !st.up_eof_sent && !st.finished { st.finished = is_end(state_of(st.tcp)) }
@@ -271,9 +278,11 @@ priv fn maybe_credit(mut st: Stream) -> bool needs { std.Unsafe, Sockets } {
         if !peer_out_push_hdr(mut st.peer_out, HDR_EOF_ACK | st.down_credits.to_u32()) { return false }
         st.down_credits = 0
         st.down_eof_acked = true
-    } else if !st.down_eof_acked && st.down_credits >= st.chunk {
+    } else if !st.down_eof_acked && (st.down_credits >= st.chunk || st.patience > 0 && st.down_credits > 0 && std.sys.Clock.now() - st.told_at > SOON) {
+        // Whoever takes little at a time is also somebody who takes something, see pass_rest().
         if !peer_out_push_hdr(mut st.peer_out, HDR_CREDIT | st.down_credits.to_u32()) { return false }
         st.down_credits = 0
+        if st.patience > 0 { st.told_at = std.sys.Clock.now() }
     }
     flush_peer(mut st.peer_out, st.peer)
 }
@@ -449,7 +458,7 @@ pub fn open(tcp: i32, peer: i32, size: u8, stop: i32 = -1, leaving: i32 = -1, ma
     .Some(Stream {
         tcp, peer, stop, leaving, told: leaving < 0, peer_flags, slot: Slot { may: size & RINGS != 0, mac },
         window, chunk, down: DownBuf {}, peer_out: peer_out_new(chunk), rx, send_credit: window,
-        hdr: [0, 0, 0, 0], hdr_got: 0, frame_rem: 0, down_credits: 0, up_eof_sent: false, up_eof_acked: false, down_eof_recv: false, down_eof_acked: false, asks: false, left: 0, patience: 0, finished: false, stood: 0, mark: 0, credited: 0, deaf: false,
+        hdr: [0, 0, 0, 0], hdr_got: 0, frame_rem: 0, down_credits: 0, up_eof_sent: false, up_eof_acked: false, down_eof_recv: false, down_eof_acked: false, asks: false, left: 0, patience: 0, finished: false, stood: 0, mark: 0, credited: 0, deaf: false, told_at: 0, took_at: 0,
     })
 }
 
@@ -477,7 +486,7 @@ priv fn buffers_empty(st: Stream) -> bool { st.down.len == 0 && peer_out_len(st.
 pub struct Numbers {
     tcp: i32, peer: i32, stop: i32, leaving: i32, told: bool, peer_flags: i32, slot: Slot, window: u64, chunk: u64,
     hdr: [u8; 4], hdr_got: u64, frame_rem: u64, send_credit: u64, down_credits: u64,
-    up_eof_sent: bool, up_eof_acked: bool, down_eof_recv: bool, down_eof_acked: bool, asks: bool, left: u64, patience: u64, finished: bool, stood: u64, mark: u64, credited: u64, deaf: bool,
+    up_eof_sent: bool, up_eof_acked: bool, down_eof_recv: bool, down_eof_acked: bool, asks: bool, left: u64, patience: u64, finished: bool, stood: u64, mark: u64, credited: u64, deaf: bool, told_at: u64, took_at: u64,
 }
 
 /// None while its buffers hold something. That may be a BELL whose flag is already gone, so nobody would ring
@@ -487,7 +496,7 @@ pub fn numbers_of(st: Stream) -> Option<Numbers> {
     .Some(Numbers {
         tcp: st.tcp, peer: st.peer, stop: st.stop, leaving: st.leaving, told: st.told, peer_flags: st.peer_flags, slot: st.slot, window: st.window, chunk: st.chunk,
         hdr: st.hdr, hdr_got: st.hdr_got, frame_rem: st.frame_rem, send_credit: st.send_credit, down_credits: st.down_credits,
-        up_eof_sent: st.up_eof_sent, up_eof_acked: st.up_eof_acked, down_eof_recv: st.down_eof_recv, down_eof_acked: st.down_eof_acked, asks: st.asks, left: st.left, patience: st.patience, finished: st.finished, stood: st.stood, mark: st.mark, credited: st.credited, deaf: st.deaf,
+        up_eof_sent: st.up_eof_sent, up_eof_acked: st.up_eof_acked, down_eof_recv: st.down_eof_recv, down_eof_acked: st.down_eof_acked, asks: st.asks, left: st.left, patience: st.patience, finished: st.finished, stood: st.stood, mark: st.mark, credited: st.credited, deaf: st.deaf, told_at: st.told_at, took_at: st.took_at,
     })
 }
 
@@ -498,7 +507,7 @@ pub fn stream_of(n: Numbers) -> Stream {
         tcp: n.tcp, peer: n.peer, stop: n.stop, leaving: n.leaving, told: n.told, peer_flags: n.peer_flags, slot: n.slot, window: n.window, chunk: n.chunk,
         down: DownBuf {}, peer_out: peer_out_new(n.chunk), rx,
         hdr: n.hdr, hdr_got: n.hdr_got, frame_rem: n.frame_rem, send_credit: n.send_credit, down_credits: n.down_credits,
-        up_eof_sent: n.up_eof_sent, up_eof_acked: n.up_eof_acked, down_eof_recv: n.down_eof_recv, down_eof_acked: n.down_eof_acked, asks: n.asks, left: n.left, patience: n.patience, finished: n.finished, stood: n.stood, mark: n.mark, credited: n.credited, deaf: n.deaf,
+        up_eof_sent: n.up_eof_sent, up_eof_acked: n.up_eof_acked, down_eof_recv: n.down_eof_recv, down_eof_acked: n.down_eof_acked, asks: n.asks, left: n.left, patience: n.patience, finished: n.finished, stood: n.stood, mark: n.mark, credited: n.credited, deaf: n.deaf, told_at: n.told_at, took_at: n.took_at,
     }
 }
 
@@ -509,8 +518,9 @@ pub fn go_on(mut st: Stream) -> Step needs { std.Unsafe, Sockets, std.sys.Clock 
     step
 }
 
-/// How long nothing may move in pass_rest(), here and there, and how long all of it may take, in nanoseconds.
-const REST_LEFT: u64 = 3_000_000_000
+/// How long nothing may move in pass_rest(), in the guest and on the Mac, and how long all of it may take, in nanoseconds.
+const REST_LEFT: u64 = 6_000_000_000
+pub const LAST_BYTES: u64 = 8_000_000_000
 const REST_IN_ALL: u64 = 60_000_000_000
 
 /// A stream has broken off, see be_patient(). What is there already goes on its way all the same, above all what a server
@@ -543,20 +553,32 @@ priv fn pass_rest(mut st: Stream) needs { std.Unsafe, Sockets, std.sys.Clock } {
         }
     }
     // The guest has said that, and has left.
+    st.took_at = begin
     for _ in 0..8 { if !read_peer(mut st) { break } }
     loop {
-        let (left, done) = (st.down.len, st.slot.rx.done)
+        let (left, done, before) = (st.down.len, st.slot.rx.done, on_its_way(st.tcp))
         // Only this ring, and not turn(): after a reset, the next read from the client would look like its end.
         let moved = false
         st.slot.full = false
         if st.down.len > 0 { let _ = down_flush(mut st.down, st.tcp, mut st.down_credits) } else if st.slot.rx.on && !st.down_eof_acked { let _ = empty_ring(mut st, mut moved) }
         if st.down.len == 0 && (!st.slot.rx.on || st.down_eof_acked || st.slot.rx.seen == st.slot.rx.done) || is_closed(st.tcp) { return }
         let now = std.sys.Clock.now()
-        if st.down.len != left || st.slot.rx.done != done { since = now }
-        if now - since > REST_LEFT || now - begin > REST_IN_ALL { return }
+        if now - since > LAST_BYTES || now - begin > REST_IN_ALL { return }
         let fds: [u64; 1] = [watch(st.tcp, false, true)]
         let _ = try Sockets.poll_mac(mut fds, 1, 100)
+        // It may only take what macOS has already.
+        if st.down.len != left || st.slot.rx.done != done || on_its_way(st.tcp) < before { since = now; st.took_at = now }
     }
+}
+
+/// Since when the client of a stream that has broken off takes nothing. 0 if nobody has looked.
+pub fn idle_since(st: Stream) -> u64 { st.took_at }
+
+/// How many bytes the client has not taken yet from macOS: SO_NWRITE.
+pub fn on_its_way(fd: i32) -> i32 needs { Sockets } {
+    let bytes: [i32; 1] = [0]
+    let size: [u32; 1] = [4]
+    if Sockets.option_of(fd, std.os.SOL_SOCKET, 0x1024, mut bytes, mut size) == 0 { bytes[0] } else { 0 }
 }
 
 /// The last of what goes to the Mac.

@@ -373,7 +373,14 @@ priv fn is_given(e: Engine, n: u64, ip: u32) -> bool {
 }
 
 /// The next address, in turn, so that each rests for long before it is used again.
-priv fn next_ip(mut e: Engine, n: u64) -> Option<u32> {
+priv fn next_ip(mut e: Engine, n: u64, id: str) -> Option<u32> {
+    let ip = find_ip(e, n, id)?
+    if e.nets[n].name == "bridge" { e.host = ip & 0xFFFF } else { e.nets[n].given = ip }
+    .Some(ip)
+}
+
+/// Which one that is, for the container `id`.
+priv fn find_ip(e: Engine, n: u64, id: str) -> Option<u32> {
     let (first, last) = (e.nets[n].first, e.nets[n].last)
     if first > last { return .None }
     let used = Set.new<u32>()
@@ -382,10 +389,9 @@ priv fn next_ip(mut e: Engine, n: u64) -> Option<u32> {
     // There most containers get theirs from next_host(), and an engine does not begin just anywhere, see first_host().
     let ip = if usual { RANGE | e.host } else { e.nets[n].given }
     // There are at most so many in use, and the workspace's own.
-    for _ in 0..used.len() + e.boxes.len() + e.spares.len() + 16 {
+    for _ in 0..used.len() + e.boxes.len() + e.spares.len() + e.resting.len() + 16 {
         ip = if ip < first || ip >= last { first } else { ip + 1 }
-        if ip == e.nets[n].gateway || used.contains(ip) || usual && is_given(e, n, ip) || is_resting(e, ip) { continue }
-        if usual { e.host = ip & 0xFFFF } else { e.nets[n].given = ip }
+        if ip == e.nets[n].gateway || used.contains(ip) || usual && is_given(e, n, ip) || is_resting(e, ip, id) { continue }
         return .Some(ip)
     }
     .None
@@ -430,7 +436,7 @@ priv fn plug_link(mut e: Engine, c: u64, k: u64, net: i32) -> Option<str> needs 
     let ip = wish.wanted
     // Its own claim counts as given, so look at those who really have it.
     if ip > 0 && e.boxes.any({ b => b.used && b.extra.links.any({ l => l.ip == ip && l.network == wish.network }) }) { return .Some("Address already in use") }
-    if ip == 0 { let .Some(x) = next_ip(mut e, n) else { return .Some("no available IPv4 addresses on this network's address pools: ${e.nets[n].name}") }; ip = x }
+    if ip == 0 { let .Some(x) = next_ip(mut e, n, e.boxes[c].id) else { return .Some("no available IPv4 addresses on this network's address pools: ${e.nets[n].name}") }; ip = x }
     // eth0 for the first one. Those that come later take the next name that is free.
     let device = ""
     for i in 0..e.boxes[c].extra.links.len() + 2 {
@@ -449,12 +455,14 @@ priv fn plug_link(mut e: Engine, c: u64, k: u64, net: i32) -> Option<str> needs 
     // container does not run yet, it ends then, and its cables with it.
     if e.boxes[c].state == State.Running { e.boxes[c].extra.links[k] = Link { cable: name.clone(), ..wish.clone() }; jot(mut e, c) }
     let mac = mac_of(wish.mac) ?? hardware_of(ip)
+    // Packets for the one before can wait there, because nobody has answered for this address.
+    forget_neighbour(e.at.route, e.nets[n].index, ip)
     let r = plug_in(e.at.home, e.at.route, net, name, device, Plug { bridge: e.nets[n].index, outer, inside, mac, ip, bits: e.nets[n].bits, gateway })
     if r < 0 { return .Some("cannot connect the container with the network ${e.nets[n].name}: ${error_name(-r)}") }
     // Usually the hardware address follows from the other one, so nobody can know a wrong one.
     let chosen = mac_of(wish.mac) is .Some(_)
     // An engine before this one may have known of others.
-    if chosen || e.odd_ones.contains(ip) || std.perf.now_ns() < e.begun_at + 120_000_000_000 { announce(mut e.area, e.at.route, e.nets[n].index, ip, mac) }
+    if chosen || e.odd_ones.contains(ip) || std.perf.now_ns() < e.begun_at + 120_000_000_000 { announce(mut e.area, e.nets[n].index, ip, mac) }
     if chosen { e.odd_ones.insert(ip) }
     let endpoint = new_id(mut e.area)
     e.boxes[c].extra.links[k] = Link { ip, cable: name, device, endpoint, ..wish }
@@ -534,7 +542,7 @@ priv fn create_network(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Un
     e.nets.push(n.clone())
     save_networks(mut e)
     note_network(mut e, n, "create", [])
-    once_saved(mut e, i, .File)
+    once_saved(mut e, i, .File { of: mark_of(NETWORKS) })
     respond(mut e, i, 201, "{\"Id\":\"$id\",\"Warning\":\"\"}")
 }
 
@@ -570,7 +578,7 @@ priv fn remove_network(mut e: Engine, i: u64, n: u64) needs { Kernel, std.Unsafe
         return
     }
     drop_network(mut e, n)
-    once_saved(mut e, i, .File)
+    once_saved(mut e, i, .File { of: mark_of(NETWORKS) })
     respond(mut e, i, 204, "")
 }
 
@@ -611,7 +619,7 @@ priv fn prune_networks(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Un
     let gone: Vec<str> = []
     for name in done { if find_network(e, name) is .Some(k) { drop_network(mut e, k); gone.push(name.clone()) } }
     happened(mut e, "network", "prune", "", [("reclaimed", "0")])
-    once_saved(mut e, i, .File)
+    once_saved(mut e, i, .File { of: mark_of(NETWORKS) })
     let w = std.json.Writer.new()
     w.begin_object()
     w.field("NetworksDeleted", gone)
