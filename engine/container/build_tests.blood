@@ -1,0 +1,188 @@
+/// What building is made of and needs no Linux: archives, configurations, --mount, and which stages are needed.
+namespace container
+
+priv fn from_bytes(data: Vec<u8>) -> Source { Source { fd: -1, held: std.bytes.Bytes.from_vec(data.clone()), over: true } }
+
+/// An archive with these files, as pack_tree() writes them.
+priv fn archive_of(files: Vec<(str, u8, str, str)>, more: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<u8> needs { Kernel } {
+    let out = std.bytes.Bytes.new()
+    for (name, kind, link, data) in files {
+        let s = Bale {}
+        put_head(mut s, std.bytes.of_str(name), kind, FileFacts { mode: 0o644, user: 3_000_000, group: 7, when: 1_700_000_000, device: 0x103 }, data.len(), std.bytes.of_str(link), more)
+        out.push_bytes(s.held.view_of())
+        out.push_str(data)
+        while out.len() % 512 != 0 { out.push_byte(0) }
+    }
+    out.resize(out.len() + 1024, 0)
+    out.into_vec()
+}
+
+priv fn packed_files(data: Vec<u8>) -> Result<Vec<Packed>, str> needs { Kernel } {
+    let s = from_bytes(data)
+    let out: Vec<Packed> = []
+    try {
+        loop { let .Some(e) = next_packed(mut s)? else { break }; if !skip_content(mut s, e.facts.size) { fail Broken { why: "short" } }; out.push(e); if out.len() > 10000 { fail Broken { why: "no end" } } }
+    } catch { Broken { why } => return .Err(why) }
+    .Ok(out)
+}
+
+test "what is packed can be read" {
+    provide { Kernel } {
+        let long = std.text.repeat("folder/", 40)
+        let files: Vec<(str, u8, str, str)> = [("a", '0', "", "text"), ("${long}file", '0', "", ""), ("l", '2', "${long}x", ""), ("h", '1', "a", ""), ("d/", '5', "", ""), ("c", '3', "", ""), ("häfen", '0', "", std.text.repeat("x", 513))]
+        let .Ok(all) = packed_files(archive_of(files, [(std.bytes.of_str("security.capability"), [1, 0, 0, 2, 0, 0x20])])) else { assert false; return }
+        assert all.len() == 7
+        for i in 0..7 {
+            assert readable(all[i].name) == files[i].0 && all[i].kind == files[i].1 && readable(all[i].link) == files[i].2 && all[i].facts.size == files[i].3.len()
+            assert all[i].facts.user == 3_000_000 && all[i].facts.group == 7 && all[i].facts.mode == 0o644 && all[i].facts.when == 1_700_000_000
+            assert all[i].attributes.len() == 1 && readable(all[i].attributes[0].0) == "security.capability" && all[i].attributes[0].1 == [1, 0, 0, 2, 0, 0x20]
+        }
+        assert all[5].facts.device == 0x103
+    }
+}
+
+test "damaged archives are errors and nothing else" {
+    provide { Kernel } {
+        let good = archive_of([("a", '0', "", "text"), ("b/", '5', "", ""), (std.text.repeat("n", 200), '2', "a", "")], [(std.bytes.of_str("user.x"), [1])])
+        for n in 0..good.len() / 64 { let _ = packed_files(good.view_of()[0..n * 64].to_vec()) is .Ok(_) }
+        let seed: u64 = 5
+        for _ in 0..3000 {
+            let bad = good.clone()
+            for _ in 0u64..3 { seed = (seed * 48271 + 11) % 2147483647; bad[seed % bad.len()] = (seed >> 9 & 255).to_u8() }
+            // With a right checksum, so that more than that is looked at.
+            for at in 0..bad.len() / 512 {
+                if at % 2 == 1 { continue }
+                let sum: u64 = 256
+                for i in 0..512 { if i < 148 || i >= 156 { sum += bad[at * 512 + i].to_u64() } }
+                let digits = std.bytes.Bytes.new()
+                octal(mut digits, sum, 7)
+                for i in 0..7 { bad[at * 512 + 148 + i] = digits.byte(i) }
+            }
+            let _ = packed_files(bad) is .Ok(_)
+        }
+        // A size that does not fit, a number below 0, a header without end.
+        assert octal_in([0x80, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]) is .None
+        assert octal_in([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]) is .None
+        assert octal_in([0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]) == .Some(256)
+        assert octal_in(b" 644\x00") == .Some(0o644) && octal_in(b"9") is .None
+        for text in ["99999999999999999999 a=b\n", "5 a=b", "0 a=b\n", "3 a\n", "x", "12 path=../x\n"] { let _ = records_in(std.bytes.of_str(text)) }
+        assert records_in(std.bytes.of_str("11 path=abc\n")).len() == 0 && records_in(std.bytes.of_str("12 path=abc\n")).len() == 1
+    }
+}
+
+test "paths that lead out are none" {
+    for bad in ["..", "../x", "a/../b", "/..", "a/.."] { assert parts_of(std.bytes.of_str(bad)) is .None }
+    let .Some(p) = parts_of(std.bytes.of_str("/a//./b/")) else { assert false; return }
+    assert p.len() == 2 && readable(p[1]) == "b"
+    // What would change how Linux shows other layers stays behind.
+    assert may_bring(std.bytes.of_str("security.capability")) && may_bring(std.bytes.of_str("user.x")) && !may_bring(std.bytes.of_str("trusted.overlay.opaque")) && !may_bring(std.bytes.of_str("security.selinux"))
+}
+
+priv fn steps_on(lines: str) -> Draft {
+    let d = state_of_nothing()
+    let file = read_dockerfile("FROM scratch\n$lines") catch { Wrong { why, .. } => { dbg(why); assert false; return d } }
+    for s in file.stages[0].steps { let _ = change_shape(mut d, s, '\\') catch { Wrong { why, .. } => { dbg(why); assert false; return d } } }
+    d
+}
+
+test "steps that change the configuration" {
+    let d = steps_on("ENV A=1 B=2\nENV A=3\nENTRYPOINT [\"e\"]\nCMD c d\nEXPOSE 80 53/udp 1000-1002\nVOLUME /v\nLABEL b=2 a=1\nUSER u\nSTOPSIGNAL INT\nHEALTHCHECK --interval=5s --retries=2 CMD curl x\nSHELL [\"/bin/zsh\", \"-c\"]\nONBUILD RUN x\n")
+    assert config_text(d) == "{\"architecture\":\"arm64\",\"os\":\"linux\",\"config\":{\"User\":\"u\",\"ExposedPorts\":{\"1000/tcp\":{},\"1001/tcp\":{},\"1002/tcp\":{},\"53/udp\":{},\"80/tcp\":{}},\"Env\":[\"$PATH\",\"A=3\",\"B=2\"],\"Entrypoint\":[\"e\"],\"Cmd\":[\"/bin/sh\",\"-c\",\"c d\"],\"Volumes\":{\"/v\":{}},\"WorkingDir\":\"/\",\"OnBuild\":[\"RUN x\"],\"Labels\":{\"a\":\"1\",\"b\":\"2\"},\"StopSignal\":\"INT\",\"Healthcheck\":{\"Test\":[\"CMD-SHELL\",\"curl x\"],\"Interval\":5000000000,\"Retries\":2},\"Shell\":[\"/bin/zsh\",\"-c\"]},\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[]},\"history\":[]}"
+    // What comes back from that is the same.
+    let again = Draft { shape: shape_from(config_text(d)) }
+    assert config_text(again).replace("\"rootfs\"", "") == config_text(d).replace("\"rootfs\"", "")
+    // A new ENTRYPOINT takes the command of the image away, but not one of the same file.
+    let image = Draft { shape: Outline { cmd: ["old"] } }
+    let _ = change_shape(mut image, Step { word: "ENTRYPOINT", rest: "[\"n\"]", items: ["n"], is_list: true }, '\\') ?? .None
+    assert image.shape.cmd.is_empty()
+    for bad in ["EXPOSE 99999", "EXPOSE x", "STOPSIGNAL NOPE", "HEALTHCHECK FOO x", "HEALTHCHECK --interval=x CMD y", "SHELL sh", "ONBUILD FROM x", "VOLUME \"\""] {
+        let file = read_dockerfile("FROM scratch\n$bad\n") catch { Wrong { .. } => continue }
+        let e = state_of_nothing()
+        assert (try change_shape(mut e, file.stages[0].steps[0], '\\')) is .Err(_)
+    }
+}
+
+test "mounts of a step" {
+    assert fixture_of("type=cache,target=c,sharing=locked,mode=0700,uid=5", "/w") is .Ok(f) && f.kind == "cache" && f.to == "/w/c" && f.id == "/w/c" && f.sharing == "locked" && f.mode == 0o700 && f.user == 5
+    assert fixture_of("target=/x,rw", "/") is .Ok(f) && f.kind == "bind" && f.read_only == .Some(false)
+    assert fixture_of("type=secret,id=a", "/") is .Ok(f) && f.to == "/run/secrets/a"
+    assert fixture_of("type=secret,id=a,env=A", "/") is .Ok(f) && f.to.is_empty() && f.variable == "A"
+    assert fixture_of("type=tmpfs,target=/../../t,size=1g", "/") is .Ok(f) && f.to == "/t" && f.size == 1_073_741_824
+    for bad in ["type=nope,target=/x", "type=cache", "type=bind,target=/", "type=cache,target=/x,sharing=x", "type=cache,target=/x,what=y", "type=tmpfs,target=/x,size=1z", "type=secret", "type=cache,target=/x,mode=9"] { assert fixture_of(bad, "/") is .Err(_) }
+    assert split_commas("a,\"b,c\",") == ["a", "b,c", ""]
+}
+
+priv fn needed_for(b: Build, i: u64) -> Vec<bool> {
+    let args = args_of_all(b) ?? []
+    let out = Vec.filled<bool>(b.file.stages.len(), false)
+    need_stage(b, i, [expand(s.base, args, '\\') ?? "" for s in b.file.stages], [[] for _ in b.file.stages], mut out)
+    out
+}
+
+test "which stages are needed" {
+    let b = Build { line: Line { fd: -1 }, voice: Voice {}, area: Area { at: 0, size: 0 }, place: Place { home: -1, route: -1, bridge: 0, store: -1, kit: Kit {} } }
+    b.file = read_dockerfile("ARG B=one\nFROM x AS one\nFROM x AS two\nFROM $$B AS three\nCOPY --from=1 /a /b\nFROM x AS four\nFROM three\nRUN --mount=type=bind,from=four,target=/m true\nCOPY --from=image /a /a\n") ?? Dockerfile {}
+    assert needed_for(b, 4) == [true, true, true, true, true]
+    assert needed_for(b, 2) == [true, true, true, false, false] && needed_for(b, 1) == [false, true, false, false, false]
+    b.attrs = [("build-arg:B", "two")]
+    assert needed_for(b, 2) == [false, true, true, false, false]
+    assert needs_of(b, 4, "three", []) == [2, 3] && needs_of(b, 1, "x", [Step { word: "COPY", flags: [("from", "one")] }]) == [0]
+    assert wanted_files(b, [true, true, true, true, true]).is_empty()
+    b.file = read_dockerfile("FROM x\nCOPY a b/c /to/\nADD http://x/y /z\nCOPY <<E /e\nx\nE\n") ?? Dockerfile {}
+    assert wanted_files(b, [true]) == ["a", "b/c"]
+    b.file = read_dockerfile("FROM x\nCOPY a /to/\nCOPY . /all\n") ?? Dockerfile {}
+    assert wanted_files(b, [true]).is_empty()
+}
+
+test "a stage goes from one process to another as it is" {
+    let d = steps_on("ENV A=\"x y\"\nLABEL z=1\nCMD [\"a\"]\n")
+    d.layers = ["l1"]
+    d.sums = ["sha256:1"]
+    d.args = [("N", "v"), ("M", "")]
+    d.late = [("A", "z")]
+    d.size = 7
+    let .Some(e) = carried_draft(carry_draft(d)) else { assert false; return }
+    assert carry_draft(e) == carry_draft(d) && names_known(e) == names_known(d) && e.shape.own_cmd
+    assert value_of(names_known(d), "A") == .Some("z") && value_of(names_known(d), "N") == .Some("v")
+}
+
+test "requests for the builder keep what others lose" {
+    let text = "POST /v1.47/build?t=a&t=b HTTP/1.1\r\nX-Registry-Config: e30=\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello"
+    assert parse_request(text) is .Whole { request, used } && request.chunked && request.heads.len() == 2 && used == text.len() - 8 && is_for_builder(request)
+    assert parse_request("POST /build HTTP/1.1\r\nContent-Length: 99999999999\r\n\r\n") is .Whole { request, .. } && request.length == 99999999999
+    // For everybody else the old limits count, and nothing is kept.
+    assert parse_request("POST /containers/create HTTP/1.1\r\nContent-Length: 99999999999\r\n\r\n") is .Bad(_)
+    assert parse_request("GET /build HTTP/1.1\r\n\r\n") is .Whole { request, .. } && request.heads.is_empty() && !is_for_builder(request)
+    assert in_pairs(in_a_row([("a", "b"), ("c", "d")])) == [("a", "b"), ("c", "d")]
+}
+
+test "names that are no text come back as they were" {
+    let names: Vec<Vec<u8>> = [b"plain".to_vec(), b"\xfe".to_vec(), b"a\xff\xfeb".to_vec(), b"caf\xc3\xa9".to_vec(), b"\xc3".to_vec(), b"\xf4\x8f\x9c\x80".to_vec(), b"\xed\xa0\x80".to_vec(), b"\xe2\x82".to_vec(), b"\xf0\x9f\x98\x80x".to_vec(), []]
+    for name in names { assert raw_name(shown_name(name)) == name }
+    assert shown_name(b"caf\xc3\xa9") == "caf\u{e9}" && shown_name(b"\xfe") != shown_name(b"\xff")
+}
+
+// Each of these was asked of Docker's own builder.
+test "modes in letters" {
+    for (letters, before, folder, expected) in [
+        ("u=rwX,go=rX", 0o640u64, false, 0o644u64), ("u=rwX,go=rX", 0o750, false, 0o755), ("u=rwX,go=rX", 0o710, true, 0o755), ("+x", 0o640, false, 0o751), ("a-w", 0o640, false, 0o440), ("u+s", 0o640, false, 0o4640), ("go=", 0o750, false, 0o700),
+        ("g=u", 0o640, false, 0o660), ("a=rw,u+x", 0o710, true, 0o766), ("ug+w,o-r", 0o710, true, 0o730), ("u=r,u+w", 0o750, false, 0o650), ("-x", 0o710, true, 0o600), ("o+t", 0o640, false, 0o640), ("=r", 0o750, false, 0o444),
+    ] { if by_letters(letters, before, folder) != .Some(expected) { dbg("$letters $before"); assert false } }
+    for bad in ["X", "zz", "u=q", "", "u", "rw", "u=r,", "+x,go"] { assert by_letters(bad, 0, false) is .None }
+}
+
+test "a result goes through a client as it was" {
+    let what = "{\"layers\":[\"a\"],\"config\":\"\u{e9}\"}"
+    let (entry, all) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    put_text(mut entry, 1, "0-base")
+    put_bytes(mut entry, 2, result_as_source(what).view_of())
+    put_text(mut all, 2, "dockerfile.v0")
+    put_bytes(mut all, 13, entry.view_of())
+    assert results_in(all.view_of()) == [("input:0-base", what)] && results_in(b"nothing of that kind, but longer than its beginning").is_empty()
+}
+
+test "no two steps have the same key" {
+    let keys = Set.new<str>()
+    let all: Vec<Vec<str>> = [["/a b", "c"], ["/a", "b c"], ["/a b c"], ["/a", "b", "c"], ["/a\"", "b"], ["/a", "\"b"], ["/a\n", "b"], ["/a", "\nb"], ["", "/a"], ["/a", ""]]
+    for parts in all { assert keys.insert(key_of(parts.clone())) }
+}

@@ -1,0 +1,461 @@
+/// Folders as tar archives, in both directions: what a layer or a context is when it travels. The files on this side are
+/// treated as in tree.blood, and what an archive says is as hostile as they are.
+namespace container
+
+/// Where an archive goes: only its checksum, or also into a file or a pipe. `files`: how much is in its files together.
+pub struct Bale { sum: std.crypto.Sha256 = std.crypto.Sha256.new(), to: i32 = -1, size: u64 = 0, files: u64 = 0, held: std.bytes.Bytes = std.bytes.Bytes.new(), trouble: i64 = 0 }
+
+pub fn put_into(mut s: Bale, data: [u8]) needs { Kernel } {
+    s.held.push_bytes(data)
+    if s.held.len() >= 262_144 { empty_sink(mut s) }
+}
+
+priv fn empty_sink(mut s: Bale) needs { Kernel } {
+    s.sum.update(s.held.view_of())
+    s.size += s.held.len()
+    if s.to >= 0 && s.trouble == 0 { s.trouble = write_whole(s.to, s.held.view_of()) }
+    s.held.clear()
+}
+
+/// The end of an archive, and its checksum.
+pub fn end_sink(mut s: Bale) -> str needs { Kernel } {
+    put_into(mut s, Vec.filled<u8>(1024, 0))
+    empty_sink(mut s)
+    "sha256:${std.enc.hex_32(s.sum.finish())}"
+}
+
+priv fn octal(mut b: std.bytes.Bytes, x: u64, width: u64) {
+    let digits = std.bytes.Bytes.new()
+    for i in 0..width - 1 { digits.push_byte('0' + (x >> (3 * (width - 2 - i)) & 7).to_u8()) }
+    b.push_bytes(digits.view_of())
+    b.push_byte(0)
+}
+
+/// One record of a header that says what the fixed one has no room for: its length, the name, the value.
+priv fn put_record(mut b: std.bytes.Bytes, name: [u8], value: [u8]) {
+    let n = name.len() + value.len() + 3
+    let all = n + "$n".len()
+    if "$all".len() > "$n".len() { all += 1 }
+    b.push_str("$all ")
+    b.push_bytes(name)
+    b.push_byte('=')
+    b.push_bytes(value)
+    b.push_byte('\n')
+}
+
+/// The header of one file. `kind` is a letter: 0 file, 1 another name for one, 2 link, 3 and 4 devices, 5 folder, 6 pipe.
+priv fn put_head(mut s: Bale, name: [u8], kind: u8, f: FileFacts, size: u64, link: [u8], more: Vec<(Vec<u8>, Vec<u8>)>) needs { Kernel } {
+    let records = std.bytes.Bytes.new()
+    if name.len() > 100 { put_record(mut records, b"path", name) }
+    if link.len() > 100 { put_record(mut records, b"linkpath", link) }
+    let most: u64 = 0o7777777
+    if size > 0o77777777777 { put_record(mut records, b"size", std.bytes.of_str("$size")) }
+    if f.user > most { put_record(mut records, b"uid", std.bytes.of_str("${f.user}")) }
+    if f.group > most { put_record(mut records, b"gid", std.bytes.of_str("${f.group}")) }
+    for (key, value) in more { let k = std.bytes.Bytes.new(); k.push_str("SCHILY.xattr."); k.push_bytes(key); put_record(mut records, k.view_of(), value) }
+    if !records.is_empty() {
+        put_block_of(mut s, b"PaxHeaders/x", 'x', FileFacts { mode: 0o644 }, records.len(), [])
+        put_into(mut s, records.view_of())
+        put_into(mut s, Vec.filled<u8>((512 - records.len() % 512) % 512, 0))
+    }
+    put_block_of(mut s, name, kind, f, size, link)
+}
+
+priv fn put_block_of(mut s: Bale, name: [u8], kind: u8, f: FileFacts, size: u64, link: [u8]) needs { Kernel } {
+    let b = std.bytes.Bytes.with_capacity(512)
+    b.push_bytes(name[0..std.num.min(name.len(), 100)])
+    b.resize(100, 0)
+    octal(mut b, f.mode, 8)
+    octal(mut b, if f.user > 0o7777777 { 0 } else { f.user }, 8)
+    octal(mut b, if f.group > 0o7777777 { 0 } else { f.group }, 8)
+    octal(mut b, if size > 0o77777777777 { 0 } else { size }, 12)
+    octal(mut b, std.num.max(f.when, 0).to_u64() & 0o77777777777, 12)
+    b.push_str("        ")
+    b.push_byte(kind)
+    b.push_bytes(link[0..std.num.min(link.len(), 100)])
+    b.resize(257, 0)
+    b.push_str("ustar")
+    b.push_byte(0)
+    b.push_str("00")
+    b.resize(329, 0)
+    // Major and minor number of a device, as Linux packs them.
+    let device = kind == '3' || kind == '4'
+    octal(mut b, if device { f.device >> 8 & 0xFFF } else { 0 }, 8)
+    octal(mut b, if device { f.device & 0xFF | f.device >> 12 & 0xFFF00 } else { 0 }, 8)
+    b.resize(512, 0)
+    let sum: u64 = 0
+    for x in b.view_of() { sum += x.to_u64() }
+    let digits = std.bytes.Bytes.new()
+    octal(mut digits, sum, 7)
+    b.copy_from_slice(148, digits.view_of(), 0, 7)
+    put_into(mut s, b.view_of())
+}
+
+/// Writes a layer as an archive: all files below `folder`. The same files always give the same bytes. What overlayfs
+/// has marked as deleted gets the names that images have for that.
+pub fn pack_tree(mut a: Area, mut s: Bale, folder: i32, path: [u8], mut seen: Map<str, Vec<u8>>) needs { Kernel, std.Unsafe } fails { Broken } {
+    for name in names_below(mut a, folder)? {
+        let .Some(f) = facts_at(mut a, folder, name) else { continue }
+        let full = std.bytes.Bytes.new()
+        full.push_bytes(path)
+        if f.kind == DEVICE_KIND && f.device == 0 { full.push_str(".wh."); full.push_bytes(name); put_head(mut s, full.view_of(), '0', FileFacts { when: f.when }, 0, [], []); continue }
+        full.push_bytes(name)
+        if full.len() > LONGEST_PATH { fail Broken { why: TOO_DEEP.clone() } }
+        match f.kind {
+            FOLDER_KIND => {
+                let fd = must_open(open_below(mut a, folder, name, AS_FOLDER), name)?
+                full.push_byte('/')
+                put_head(mut s, full.view_of(), '5', f, 0, [], attributes_of(mut a, fd))
+                if hides_all(mut a, fd) { let mark = std.bytes.Bytes.new(); mark.push_bytes(full.view_of()); mark.push_str(".wh..wh..opq"); put_head(mut s, mark.view_of(), '0', FileFacts { when: f.when }, 0, [], []) }
+                let done = try pack_tree(mut a, mut s, fd, full.view_of(), mut seen)
+                let _ = Kernel.close(fd)
+                if done.err() is .Some(t) { fail Broken { why: t.why.clone() } }
+            },
+            FILE_KIND => {
+                let key = "${f.inode}"
+                if f.links > 1 && seen.get_view(key) is .Some(old) { put_head(mut s, full.view_of(), '1', f, 0, old.view_of(), []); continue }
+                let fd = must_open(open_below(mut a, folder, name, NONBLOCK), name)?
+                put_head(mut s, full.view_of(), '0', f, f.size, [], attributes_of(mut a, fd))
+                s.files += f.size
+                let done = pack_bytes(mut s, fd, f.size)
+                let _ = Kernel.close(fd)
+                if !done { fail Broken { why: "${readable(name)} changes while it is read" } }
+                if f.links > 1 { seen.insert(key, full.into_vec()) }
+            },
+            LINK_KIND => put_head(mut s, full.view_of(), '2', f, 0, link_text(mut a, folder, name), []),
+            DEVICE_KIND => put_head(mut s, full.view_of(), '3', f, 0, [], []),
+            0o060000 => put_head(mut s, full.view_of(), '4', f, 0, [], []),
+            0o010000 => put_head(mut s, full.view_of(), '6', f, 0, [], []),
+            // Sockets have no place in an archive.
+            _ => {},
+        }
+        if s.trouble < 0 { fail Broken { why: "cannot write: ${error_name(-s.trouble)}" } }
+    }
+}
+
+/// Exactly `size` bytes, as the header has promised.
+priv fn pack_bytes(mut s: Bale, fd: i32, size: u64) -> bool needs { Kernel } {
+    let piece = Vec.filled<u8>(262_144, 0)
+    let left = size
+    while left > 0 {
+        let n = Kernel.read(fd, mut piece.items.slice_mut(0, 262_144), std.num.min(left, 262_144)) catch { std.os.Errno { code } => { if code == 4 { continue }; return false } }
+        if n == 0 { return false }
+        put_into(mut s, piece.view_of()[0..n.to_u64()])
+        left -= n.to_u64()
+    }
+    put_into(mut s, piece.view_of()[0..0])
+    if size % 512 != 0 { put_into(mut s, Vec.filled<u8>(512 - size % 512, 0)) }
+    true
+}
+
+/// A folder of a layer that shows nothing of the layers below it.
+priv fn hides_all(mut a: Area, fd: i32) -> bool needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let to = room(mut a, 8)
+    let n = ask(FGETXATTR, arg(fd), text(mut a, "trusted.overlay.opaque"), to, 8)
+    let out = n == 1 && word(to) & 0xFF == 0x79 // y
+    a.used = before
+    out
+}
+
+/// Where an archive comes from: a pipe or a file, or pieces that somebody hands over.
+/// `fate` says at the end whether the program that unpacks it was content: one byte, 0 if so.
+pub struct Source { fd: i32, held: std.bytes.Bytes = std.bytes.Bytes.new(), at: u64 = 0, over: bool = false, total: u64 = 0, fate: i32 = -1 }
+
+/// Makes sure that `n` bytes are there, unless it ends before that.
+priv fn fill_source(mut s: Source, n: u64) -> bool needs { Kernel } {
+    if s.at > 1_048_576 { let at = s.at; s.held.consume(at); s.at = 0 }
+    let piece: [u8; 65536] = [0; 65536]
+    while !s.over && s.held.len() - s.at < n {
+        let got = Kernel.read(s.fd, mut piece, 65536) catch { std.os.Errno { code } => { if code == 4 { continue }; 0 } }
+        if got <= 0 { s.over = true; break }
+        s.held.push_bytes(piece[0..got.to_u64()])
+        s.total += got.to_u64()
+    }
+    s.held.len() - s.at >= n
+}
+
+/// Whether all of a packed archive was there. Only asked once nothing more comes.
+priv fn ended_well(s: Source) -> bool needs { Kernel } {
+    if s.fate < 0 { return true }
+    let one: [u8; 1] = [1]
+    loop {
+        let n = Kernel.read(s.fate, mut one, 1) catch { std.os.Errno { code } => { if code == 4 { continue }; return false } }
+        return n == 1 && one[0] == 0
+    }
+}
+
+priv fn take(mut s: Source, n: u64) -> Vec<u8> { let out = s.held.view_range(s.at, s.at + n).to_vec(); s.at += n; out }
+
+/// A number in a header: in octal, or for large ones as bytes with the first bit set.
+priv fn octal_in(b: [u8]) -> Option<u64> {
+    if b[0] & 128 != 0 {
+        let out = (b[0] & 63).to_u64()
+        for i in 1..b.len() { if out >> 55 != 0 { return .None }; out = out << 8 | b[i].to_u64() }
+        return if b[0] & 64 != 0 { .None } else { .Some(out) }
+    }
+    let out: u64 = 0
+    for x in b { if x == ' ' || x == 0 { if out > 0 { break }; continue }; if x < '0' || x > '7' { return .None }; if out >> 60 != 0 { return .None }; out = out << 3 | (x - '0').to_u64() }
+    .Some(out)
+}
+
+priv fn text_until_zero(b: [u8]) -> Vec<u8> { let end: u64 = 0; while end < b.len() && b[end] != 0 { end += 1 }; b[0..end].to_vec() }
+
+/// One file of an archive.
+/// `pieces`: of a file with holes, where in it which part of the content goes, and `whole` is how long it is with them.
+pub struct Packed { name: Vec<u8> = [], kind: u8 = '0', link: Vec<u8> = [], facts: FileFacts = FileFacts {}, attributes: Vec<(Vec<u8>, Vec<u8>)> = [], pieces: Vec<(u64, u64)> = [], whole: Option<u64> = .None }
+
+/// All that is said about one file in front of it has to fit in here.
+const LARGEST_HEAD: u64 = 1_048_576
+
+/// The next file of an archive, whose content comes next. None at the end.
+pub fn next_packed(mut s: Source) -> Option<Packed> needs { Kernel } fails { Broken } {
+    let more: Vec<(Vec<u8>, Vec<u8>)> = []
+    let (long_name, long_link): (Vec<u8>, Vec<u8>) = ([], [])
+    loop {
+        if !fill_source(mut s, 512) { if s.held.len() - s.at == 0 && ended_well(s) { return .None }; fail Broken { why: "the archive ends in the middle of a file" } }
+        let b = take(mut s, 512)
+        if b.view_of().all({ x => x == 0 }) { return .None }
+        let h: [u8] = b
+        let sum: u64 = 0
+        for i in 0..512 { sum += if i >= 148 && i < 156 { 32 } else { h[i].to_u64() } }
+        if octal_in(h[148..156]) != .Some(sum) { fail Broken { why: "this is no archive, or it is damaged" } }
+        let numbers: Vec<u64> = []
+        for (from, to) in [(100u64, 108u64), (108, 116), (116, 124), (124, 136), (136, 148)] { numbers.push(octal_in(h[from..to]) ?? (if from == 136 { 0 } else { std.u64.MAX })) }
+        let kind = h[156]
+        let size = numbers[3]
+        if size == std.u64.MAX { fail Broken { why: "the archive has a file with a wrong size" } }
+        if kind == 'x' || kind == 'g' || kind == 'L' || kind == 'K' {
+            if size > LARGEST_HEAD || !fill_source(mut s, padded(size)) { fail Broken { why: "the archive has a header that is too long" } }
+            let body = take(mut s, size)
+            s.at += padded(size) - size
+            match kind { 'L' => long_name = text_until_zero(body), 'K' => long_link = text_until_zero(body), 'x' => more = records_in(body), _ => {} }
+            continue
+        }
+        let e = Packed { kind: if kind == 0 || kind == '7' { '0' } else { kind }, name: text_until_zero(h[0..100]), link: text_until_zero(h[157..257]) }
+        // "ustar" and a 0: names can have a front part.
+        if h[257..263] == b"ustar\x00" && h[345] != 0 { let n = text_until_zero(h[345..500]); n.push('/'); for x in e.name { n.push(x) }; e.name = n }
+        if !long_name.is_empty() { e.name = long_name }
+        if !long_link.is_empty() { e.link = long_link }
+        e.facts = FileFacts { mode: numbers[0] & 0o7777, user: numbers[1], group: numbers[2], size, when: numbers[4].to_i64(), device: octal_in(h[329..337]).unwrap_or(0) << 8 | octal_in(h[337..345]).unwrap_or(0) & 0xFF }
+        let (sparse, map, offset): (bool, str, u64) = (false, "", 0)
+        for (key, value) in more {
+            let k = readable(key)
+            let n: Option<u64> = try std.num.parse_u64(readable(value).split(".")[0])
+            let small = n ?? 0
+            match k {
+                "path" => e.name = value.clone(),
+                "linkpath" => e.link = value.clone(),
+                "size" => { if n is .None { fail Broken { why: "the archive has a file with a wrong size" } }; e.facts.size = small },
+                "uid" => e.facts.user = small,
+                "gid" => e.facts.group = small,
+                "mtime" => e.facts.when = (small & 0xFF_FFFF_FFFF).to_i64(),
+                // GNU tar has three ways to say where the holes are.
+                "GNU.sparse.name" => e.name = value.clone(),
+                "GNU.sparse.size" | "GNU.sparse.realsize" => e.whole = .Some(small),
+                "GNU.sparse.major" => sparse = small == 1,
+                "GNU.sparse.map" => map = readable(value),
+                "GNU.sparse.offset" => offset = small,
+                "GNU.sparse.numbytes" => e.pieces.push((offset, small)),
+                _ => if k.starts_with("SCHILY.xattr.") { e.attributes.push((key.view_of()[13..key.len()].to_vec(), value.clone())) },
+            }
+        }
+        if e.facts.user > 0xFFFF_FFFE || e.facts.group > 0xFFFF_FFFE || e.facts.size > 1 << 50 { fail Broken { why: "the archive has a file with impossible numbers" } }
+        if e.kind != '0' { e.facts.size = 0; e.whole = .None }
+        if e.whole is .Some(whole) {
+            if !map.is_empty() { let all: Vec<u64> = [std.num.parse_u64(x) ?? std.u64.MAX for x in map.split(",")]; for i in 0..all.len() / 2 { e.pieces.push((all[2 * i], all[2 * i + 1])) } }
+            if sparse { read_holes(mut s, mut e)? }
+            let (at, held): (u64, u64) = (0, 0)
+            for (from, n) in e.pieces { if from < at || n > whole || from > whole - n { fail Broken { why: "the archive has a file with impossible holes" } }; at = from + n; held += n }
+            if whole > 1 << 50 || held != e.facts.size { fail Broken { why: "the archive has a file with impossible holes" } }
+        }
+        if e.name.view_of().any({ x => x == 0 }) || e.link.view_of().any({ x => x == 0 }) { fail Broken { why: "the archive has a name with a 0 in it" } }
+        return .Some(e)
+    }
+}
+
+priv fn padded(n: u64) -> u64 { (n + 511) / 512 * 512 }
+
+/// The list of what is in a file with holes, which in the newest way stands in front of its content: how many there are, and
+/// then where and how long each is, a number on each line, filled up to a whole block.
+priv fn read_holes(mut s: Source, mut e: Packed) needs { Kernel } fails { Broken } {
+    let numbers: Vec<u64> = []
+    let (n, digits, blocks): (u64, u64, u64) = (0, 0, 0)
+    loop {
+        if !numbers.is_empty() && numbers.len() == 2 * numbers[0] + 1 { break }
+        if blocks * 512 >= LARGEST_HEAD || (blocks + 1) * 512 > e.facts.size || !fill_source(mut s, 512) { fail Broken { why: "the archive has a file with impossible holes" } }
+        blocks += 1
+        for b in take(mut s, 512) {
+            if b == '\n' && digits > 0 { numbers.push(n); n = 0; digits = 0; if numbers[0] > LARGEST_HEAD { break }; if numbers.len() == 2 * numbers[0] + 1 { break }; continue }
+            if b < '0' || b > '9' || digits > 18 { fail Broken { why: "the archive has a file with impossible holes" } }
+            n = n * 10 + (b - '0').to_u64()
+            digits += 1
+        }
+        if numbers.len() > 0 && numbers[0] > LARGEST_HEAD { fail Broken { why: "the archive has a file with impossible holes" } }
+    }
+    e.facts.size -= blocks * 512
+    e.pieces = [(numbers[2 * i + 1], numbers[2 * i + 2]) for i in 0..numbers[0]]
+}
+
+/// "30 mtime=1350244992.023960108\n", one after the other.
+priv fn records_in(b: [u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let (n, i): (u64, u64) = (0, at)
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' && n < LARGEST_HEAD { n = n * 10 + (b[i] - '0').to_u64(); i += 1 }
+        if i >= b.len() || b[i] != ' ' || n < i - at + 3 || n > b.len() - at || b[at + n - 1] != 0x0A { break }
+        let part: [u8] = b[i + 1..at + n - 1]
+        let eq: u64 = 0
+        while eq < part.len() && part[eq] != '=' { eq += 1 }
+        if eq < part.len() { out.push((part[0..eq].to_vec(), part[eq + 1..part.len()].to_vec())) }
+        at += n
+    }
+    out
+}
+
+/// Leaves out the content of a file.
+pub fn skip_content(mut s: Source, size: u64) -> bool needs { Kernel } {
+    let left = padded(size)
+    while left > 0 {
+        if !fill_source(mut s, 1) { return false }
+        let n = std.num.min(left, s.held.len() - s.at)
+        s.at += n
+        left -= n
+    }
+    true
+}
+
+/// Unpacks an archive below `root`. `links`: the root is an image, whose own links count. Otherwise the archive is what
+/// somebody has sent to build, and a file whose way leads through a link of the same archive is refused.
+pub fn unpack_into(mut a: Area, mut s: Source, root: i32, links: bool, changes: Changes) needs { Kernel, std.Unsafe } fails { Broken } {
+    // A folder gets its time once nothing comes into it any more.
+    let times: Vec<(Vec<u8>, i64)> = []
+    // What has come out of this archive, for an image.
+    let mine: Vec<Vec<u8>> = []
+    let how: u64 = if links { 0x12 } else { 0x0E }
+    loop {
+        let .Some(e) = next_packed(mut s)? else { break }
+        let .Some(parts) = parts_of(e.name) else { fail Broken { why: "the archive has a file outside of itself: ${readable(e.name)}" } }
+        if parts.is_empty() { if !skip_content(mut s, e.facts.size) { fail Broken { why: "the archive is not whole" } }; continue }
+        let path = std.bytes.Bytes.new()
+        for i in 0..parts.len() - 1 { path.push_bytes(parts[i]); path.push_byte('/') }
+        let name: view Vec<u8> = parts[parts.len() - 1]
+        let above = folder_in(mut a, root, path.view_of(), links)?
+        // In an image this is how a layer says that a file is gone, or all that was in a folder before. That does not mean
+        // what the same archive has brought.
+        if links && name.len() > 4 && name.view_of()[0..4] == b".wh." {
+            if name.view_of() == b".wh..wh..opq" {
+                for n in names_below(mut a, above)? {
+                    let whole = path.view_of().to_vec()
+                    for x in n { whole.push(x) }
+                    if !mine.any({ m => m.view_of().starts_with(whole) && (m.len() == whole.len() || m[whole.len()] == '/') }) { let _ = remove_below(mut a, above, n) }
+                }
+            } else if !name.view_of()[4..name.len()].starts_with(b".wh.") { let _ = remove_below(mut a, above, name.view_of()[4..name.len()]) }
+            let _ = Kernel.close(above)
+            if !skip_content(mut s, e.facts.size) { fail Broken { why: "the archive is not whole" } }
+            continue
+        }
+        let user = if changes.user >= 0 { changes.user.to_u64() } else { e.facts.user }
+        let group = if changes.group >= 0 { changes.group.to_u64() } else { e.facts.group }
+        let mode = e.facts.mode
+        if links { let whole = path.view_of().to_vec(); for x in name.view_of() { whole.push(x) }; mine.push(whole) }
+        let done = try unpack_next(mut a, mut s, root, above, name, e, user, group, mode, how)
+        let _ = Kernel.close(above)
+        if done.err() is .Some(t) { fail Broken { why: t.why.clone() } }
+        if e.kind == '5' { path.push_bytes(name.view_of()); times.push((path.into_vec(), e.facts.when)) }
+    }
+    for (path, when) in times { let fd = open_how(mut a, root, path, AS_FOLDER, 0, how); if fd >= 0 { set_mtime(mut a, fd.to_i32(), [], when, 0); let _ = Kernel.close(fd.to_i32()) } }
+}
+
+priv fn unpack_next(mut a: Area, mut s: Source, root: i32, above: i32, name: Vec<u8>, e: Packed, user: u64, group: u64, mode: u64, how: u64) needs { Kernel, std.Unsafe } fails { Broken } {
+    let before = a.used
+    if e.kind == '5' {
+        let r = ask(MKDIRAT, arg(above), name_at(mut a, name), 0o755)
+        a.used = before
+        if r == -17 {
+            // Another kind of file with that name makes room, also a link to a folder.
+            let there = open_how(mut a, above, name, AS_FOLDER, 0, 0x0E)
+            if there >= 0 { let _ = Kernel.close(there.to_i32()) } else {
+                must_do(unlink_at(mut a, above, name), name)?
+                r = ask(MKDIRAT, arg(above), name_at(mut a, name), 0o755)
+                a.used = before
+                must_do(r, name)?
+            }
+        } else { must_do(r, name)? }
+        let fd = must_open(open_below(mut a, above, name, AS_FOLDER), name)?
+        let _ = ask(FCHOWN, arg(fd), user, group)
+        let _ = ask(FCHMOD, arg(fd), mode)
+        let done = try set_attributes(mut a, fd, e.attributes)
+        let _ = Kernel.close(fd)
+        if done.err() is .Some(t) { fail Broken { why: t.why.clone() } }
+        return
+    }
+    let gone = remove_below(mut a, above, name)
+    if gone != -2 { must_do(gone, name)? }
+    match e.kind {
+        '0' => {
+            let fd = must_open(open_below(mut a, above, name, 1 | 0x40 | 0x80, 0o600), name)?
+            let trouble = ""
+            let pieces: Vec<(u64, u64)> = if e.whole is .None { [(0, e.facts.size)] } else { e.pieces.clone() }
+            for (from, size) in pieces {
+                if from > 0 { let _ = ask(62, arg(fd), from, 0) } // lseek
+                let left = size
+                while left > 0 && trouble.is_empty() {
+                    if !fill_source(mut s, 1) { trouble = "the archive is not whole"; break }
+                    let n = std.num.min(left, s.held.len() - s.at)
+                    let r = write_whole(fd, s.held.view_range(s.at, s.at + n))
+                    if r < 0 { trouble = "cannot write ${readable(name)}: ${error_name(-r)}" }
+                    s.at += n
+                    left -= n
+                }
+            }
+            if e.whole is .Some(n) { let r = ask(46, arg(fd), n); if r < 0 { trouble = "cannot write ${readable(name)}: ${error_name(-r)}" } } // ftruncate
+            let rest = padded(e.facts.size) - e.facts.size
+            if trouble.is_empty() { if fill_source(mut s, rest) { s.at += rest } else { trouble = "the archive is not whole" } }
+            let _ = ask(FCHOWN, arg(fd), user, group)
+            let _ = ask(FCHMOD, arg(fd), mode)
+            if (try set_attributes(mut a, fd, e.attributes)).err() is .Some(t) { trouble = t.why.clone() }
+            set_mtime(mut a, fd, [], e.facts.when, 0)
+            let _ = Kernel.close(fd)
+            if !trouble.is_empty() { fail Broken { why: trouble } }
+            return
+        },
+        '1' => {
+            // Another name for a file that has come before. Not for one that a link leads to.
+            let .Some(parts) = parts_of(e.link) else { fail Broken { why: "the archive has a file outside of itself: ${readable(e.link)}" } }
+            let path = std.bytes.Bytes.new()
+            for p in parts { if !path.is_empty() { path.push_byte('/') }; path.push_bytes(p) }
+            let old = must_open(open_how(mut a, root, path.view_of(), AS_PATH | NO_LINK, 0, how), e.link)?
+            // AT_EMPTY_PATH
+            let r = ask(LINKAT, arg(old), text(mut a, ""), arg(above), name_at(mut a, name), 0x1000)
+            a.used = before
+            let _ = Kernel.close(old)
+            must_do(r, name)?
+            // What is said about the file here counts as well, as the last word.
+            if e.facts.mode != 0 {
+                let _ = ask(FCHOWNAT, arg(above), name_at(mut a, name), user, group, 0x100)
+                a.used = before
+                set_mode(mut a, above, name, mode)
+                set_mtime(mut a, above, name, e.facts.when, 0)
+            }
+            return
+        },
+        '2' => { let r = ask(SYMLINKAT, name_at(mut a, e.link), arg(above), name_at(mut a, name)); a.used = before; must_do(r, name)? },
+        '3' | '4' | '6' => {
+            // Whoever sends something to build has no use for a device in it.
+            if how != 0x12 && e.kind != '6' { return }
+            let kind: u64 = match e.kind { '3' => DEVICE_KIND, '4' => 0o060000, _ => 0o010000 }
+            // 0:0 means to overlayfs that a file is deleted.
+            if e.kind == '3' && e.facts.device == 0 { return }
+            let r = ask(MKNODAT, arg(above), name_at(mut a, name), kind | mode, e.facts.device)
+            a.used = before
+            must_do(r, name)?
+        },
+        _ => fail Broken { why: "the archive has a kind of file that nobody here knows: ${readable(name)}" },
+    }
+    let _ = ask(FCHOWNAT, arg(above), name_at(mut a, name), user, group, 0x100)
+    a.used = before
+    if e.kind != '2' { set_mode(mut a, above, name, mode) }
+    set_mtime(mut a, above, name, e.facts.when, 0)
+}

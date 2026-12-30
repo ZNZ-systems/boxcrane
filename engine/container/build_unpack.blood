@@ -1,0 +1,126 @@
+/// What ADD does beyond COPY: it unpacks archives, whatever they are packed with, and fetches files from addresses.
+namespace container
+
+/// What the first bytes of a file say about how it is packed: the program that unpacks it, or "" for not at all.
+priv fn packed_with(b: [u8]) -> str {
+    if b.len() >= 3 && b[0] == 0x1F && b[1] == 0x8B { "gzip" } else if b.len() >= 3 && b[0] == 'B' && b[1] == 'Z' && b[2] == 'h' { "bzip2" } else if b.len() >= 6 && b[0] == 0xFD && b[1] == '7' && b[2] == 'z' && b[3] == 'X' && b[4] == 'Z' { "xz" }
+    else if b.len() >= 4 && b[0] == 0x28 && b[1] == 0xB5 && b[2] == 0x2F && b[3] == 0xFD { "zstd" } else { "" }
+}
+
+/// Unpacks a stream with a program that has no rights at all: what it reads is hostile, and it needs nothing but its
+/// two ends.
+priv fn unpacked(mut a: Area, s: Source) -> Source needs { Kernel, std.Unsafe, std.sys.Fs } fails { Wrong } {
+    let from = Source { fd: s.fd, held: s.held.clone(), at: s.at, over: s.over, total: s.total }
+    let _ = fill_source(mut from, 512)
+    let how = packed_with(from.held.view_range(from.at, from.held.len()))
+    if how.is_empty() { return from }
+    let program = "/usr/bin/$how"
+    if how != "zstd" && !(std.sys.Fs.exists(program) ?? false) { fail Wrong { why: "this is packed with $how, which this workspace does not have: sudo apt-get install ${if how == "xz" { "xz-utils" } else { how }}" } }
+    let (into, out, fate) = (new_pipe(mut a), new_pipe(mut a), new_pipe(mut a))
+    if fate.to < 0 { fail Wrong { why: "too many open files" } }
+    // One child writes what is there and what comes, the other one unpacks.
+    if ask(220, 17) == 0 {
+        only_keep([from.fd, into.to, -1, -1, -1, -1, -1])
+        loop {
+            if write_whole(into.to, from.held.view_range(from.at, from.held.len())) < 0 { break }
+            from.at = from.held.len()
+            if !fill_source(mut from, 1) { break }
+        }
+        Kernel.exit(0)
+    }
+    if ask(220, 17) == 0 {
+        // And one waits for that, and passes on how it went.
+        children_go(mut a, false)
+        let worker = ask(220, 17)
+        if worker != 0 {
+            only_keep([fate.to, -1, -1, -1, -1, -1, -1])
+            let end = words(mut a, [1])
+            while worker > 0 && ask(260, worker.to_u64(), end, 0, 0) == EINTR {} // wait4
+            let _ = write_whole(fate.to, [if word(end) == 0 { 0 } else { 1 }])
+            Kernel.exit(0)
+        }
+        let _ = ask(DUP3, arg(into.from), 0, 0)
+        let _ = ask(DUP3, arg(out.to), 1, 0)
+        let nothing = open_file(mut a, "/dev/null", 1)
+        let _ = ask(DUP3, arg(nothing), 2, 0)
+        only_keep([-1; 7])
+        give_up_all(mut a)
+        if how == "zstd" { Kernel.exit(if unpack_zstd() { 0 } else { 1 }) }
+        let _ = ask(EXECVE, text(mut a, program), list(mut a, [program, "-dc"]), list(mut a, ["PATH=/usr/bin:/bin"]))
+        Kernel.exit(127)
+    }
+    for fd in [into.from, into.to, out.to, fate.to] { let _ = Kernel.close(fd) }
+    Source { fd: out.from, fate: fate.from }
+}
+
+/// Closes what unpacked() has opened.
+priv fn close_unpacked(s: Source, fd: i32) needs { Kernel } { if s.fd != fd { for x in [s.fd, s.fate] { let _ = Kernel.close(x) } } }
+
+/// From its input to its output, as `zstd -dc` does it, which Ubuntu does not bring along.
+priv fn unpack_zstd() -> bool needs { Kernel } {
+    // As much memory as `zstd` itself allows a stream to want.
+    let d = std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: 134_217_728 })
+    let piece = Vec.filled<u8>(262_144, 0)
+    loop {
+        let n = Kernel.read(0, mut piece.items.slice_mut(0, 262_144), 262_144) catch { std.os.Errno { code } => { if code == 4 { continue }; return false } }
+        let at: u64 = 0
+        loop {
+            let out: Vec<u8> = []
+            let (used, made) = d.push_bounded(piece.view_of()[at..n.to_u64()], 1_048_576, mut out) catch { _ => return false }
+            at += used
+            if made > 0 && write_whole(1, out) < 0 { return false }
+            if made == 0 && at >= n.to_u64() { break }
+        }
+        if n == 0 { return true }
+    }
+}
+
+/// For a program that only calculates: no capabilities, nobody's user, and the filter for calls that containers have.
+priv fn give_up_all(mut a: Area) needs { Kernel, std.Unsafe } {
+    let _ = ask(PRCTL, 38, 1)
+    let ok = (try narrow(0, true, filter(0), Kit {}, mut a)) is .Ok(_)
+    if !ok || ask(SETGROUPS, 0, 0) < 0 || ask(SETGID, 65534) < 0 || ask(SETUID, 65534) < 0 { Kernel.exit(126) }
+}
+
+/// An open file for reading, from one that was only opened as a path.
+priv fn reopen(mut a: Area, fd: i32) -> i32 needs { Kernel, std.Unsafe } { open_file(mut a, "/proc/self/fd/$fd", NONBLOCK) }
+
+priv fn is_archive(mut a: Area, file: i32) -> bool needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let fd = reopen(mut a, file)
+    if fd < 0 { return false }
+    if (facts_at(mut a, fd, []) ?? FileFacts {}).kind != FILE_KIND { let _ = Kernel.close(fd); return false }
+    let out = try { let s = unpacked(mut a, Source { fd })?; let e = next_packed(mut s) catch { Broken { .. } => .None }; close_unpacked(s, fd); e is .Some(_) } catch { Wrong { .. } => false }
+    let _ = Kernel.close(fd)
+    out
+}
+
+priv fn unpack_file(mut a: Area, root: i32, path: str, file: i32, changes: Changes, owner: (u64, u64), new_mode: u64) needs { Kernel, std.Unsafe, std.sys.Fs } fails { Broken } {
+    let fd = reopen(mut a, file)
+    let into = folder_in(mut a, root, raw_name(path), true, owner.0, owner.1, new_mode)?
+    let s = unpacked(mut a, Source { fd }) catch { Wrong { why, .. } => fail Broken { why } }
+    let done = try unpack_into(mut a, mut s, into, true, changes)
+    close_unpacked(s, fd)
+    for x in [fd, into] { let _ = Kernel.close(x) }
+    if done.err() is .Some(t) { fail Broken { why: t.why.clone() } }
+}
+
+/// ADD with an address.
+priv fn fetch_file(mut b: Build, url: str, id: str, sum: str, n: u64) -> Item needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Process } fails { Wrong } {
+    let plain = url.split("#")[0].split("?")[0]
+    if !(url.starts_with("http://") || url.starts_with("https://")) || plain.ends_with(".git") { fail Wrong { why: "ADD $url: this engine does not know how to get a Git repository yet. RUN git clone does the same" } }
+    if url.contains("\"") || url.contains("\\") || url.contains("\n") { fail Wrong { why: "ADD: this is no address: $url" } }
+    let parts = plain.split("/")
+    let name = parts[parts.len() - 1].clone()
+    if parts.len() < 4 || name.is_empty() || name == ".." || name == "." { name = "index" }
+    let file = "${folder_of(id)}/work/$n"
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = ["-fsSL", "--retry", "3", "--connect-timeout", "20", "--proto", "=https,http", "--proto-redir", "=https,http", "-R", "-o", file.clone(), "--", url.clone()]
+    children_go(mut b.area, false)
+    let ran = try std.sys.Process.run_status(cmd)
+    children_go(mut b.area, true)
+    let .Ok(done) = ran else { fail Wrong { why: "cannot start curl" } }
+    if !(done.status is .Code { code: 0 }) { fail Wrong { why: "failed to load $url: ${done.stderr.trim()}" } }
+    let _ = ask(53, HERE, text(mut b.area, file), 0o600) // fchmodat
+    if !sum.is_empty() && checksum(file) != sum { fail Wrong { why: "digest mismatch ${checksum(file)}: $sum" } }
+    Item { fd: open_file(mut b.area, file, AS_PATH), path: name, folder: false, url: url.clone(), of_step: true }
+}

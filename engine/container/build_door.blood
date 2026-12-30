@@ -1,0 +1,160 @@
+/// The engine's side of building: it starts the builder with the first request for a build, hands over the client's
+/// connection, takes in the images that come out, and clears away after the builder has ended. The engine itself never
+/// reads what a build is made of.
+namespace container
+
+/// The builder, if there is one, and the ones before it that had nothing to do and are just ending.
+pub struct Door {
+    process: i32 = -1
+    line: i32 = -1
+    handed: u64 = 0
+    ending: Vec<i32> = []
+    /// What it waits for, in the order in which it has asked: the batch of the scribe that has to be on the disk for that,
+    /// see scribe.blood, or CLEARED, and what is wrong.
+    due: Vec<(u64, str)> = []
+    /// No build is at work, and none begins until the layers are gone that nobody needs.
+    clears: bool = false
+    /// The cgroup of builds is still there after them, see sweep_builds().
+    left: bool = false
+}
+
+const CLEARED: u64 = std.u64.MAX
+
+/// Whether a request is for the builder. Such a request is passed on as soon as its head is there: what comes after
+/// that can be of any size, or no HTTP at all.
+pub fn is_for_builder(r: Request) -> bool { r.method == "POST" && (r.path.len() == 1 && one_of(r.path[0], ["build", "grpc", "session"]) || r.path.len() == 2 && r.path[0] == "build" && r.path[1] == "prune") }
+
+/// Starts the builder. An error, or "".
+priv fn open_door(mut e: Engine) -> str needs { Kernel, std.Unsafe, std.sys.Fs } {
+    if e.door.process >= 0 && e.door.line >= 0 { return "" }
+    // It has ended by itself a moment ago, and Linux says so in the next one.
+    for _ in 0..200 { if e.door.process < 0 { break }; builder_ended(mut e); if e.door.process >= 0 { nap(mut e.area, 500_000) } }
+    if e.door.process >= 0 { return "the last builder does not end" }
+    let _ = make_dir(mut e.area, BUILD_GROUP)
+    let _ = tell(mut e.area, "$BUILD_GROUP/cgroup.subtree_control", "+cpu +memory +pids +io +cpuset")
+    let r = attach_rules(mut e.area, BUILD_GROUP, device_rules(), 1)
+    if r < 0 { return "cannot limit the devices of builds: ${error_name(-r)}" }
+    let _ = make_dir(mut e.area, "$BUILD_GROUP/server")
+    let folder = open_file(mut e.area, "$BUILD_GROUP/server", 0x20_0000)
+    let ends = new_pair(mut e.area)
+    let process = words(mut e.area, [0])
+    // CLONE_INTO_CGROUP, CLONE_PIDFD
+    let pid = if folder < 0 || ends.to < 0 { -24 } else { ask(CLONE3, words(mut e.area, [0x2_0000_1000, process, 0, 0, 17, 0, 0, 0, 0, 0, arg(folder)]), 88) }
+    if pid == 0 {
+        // As a new program, so that nothing that the engine has seen is in its memory.
+        let me = e.at.kit.me
+        only_keep([ends.to, me, -1, -1, -1, -1, -1])
+        let _ = tell(mut e.area, "/proc/self/oom_score_adj", "0")
+        usual_signals(mut e.area)
+        let _ = ask(FCNTL, arg(ends.to), 2, 0)
+        let _ = run_self(mut e.area, me, ["boxcrane-build", BUILDER_WORD, "${ends.to}"])
+        Kernel.exit(127)
+    }
+    for fd in [folder, ends.to] { if fd >= 0 { let _ = Kernel.close(fd) } }
+    if pid < 0 { if ends.from >= 0 { let _ = Kernel.close(ends.from) }; return "cannot start the builder: ${error_name(-pid)}" }
+    e.door.process = (word(process) & 0xFFFF_FFFF).to_i32()
+    e.door.line = ends.from
+    e.door.handed = 0
+    e.door.due = []
+    e.door.clears = false
+    e.door.left = false
+    watch(mut e.area, e.epoll, e.door.line, READABLE | ONCE, tag(BUILDER, 0, 0))
+    watch(mut e.area, e.epoll, e.door.process, READABLE | ONCE, tag(BUILDER_ENDED, 0, 0))
+    ""
+}
+
+/// Gives a connection away, with the request and all that has come after it.
+priv fn hand_client(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if e.leaving { e.conns[i].last = true; refuse(mut e, i, 503, "the workspace is stopping"); return }
+    flush(mut e, i)
+    if e.conns[i].fd < 0 { return }
+    // Until that is done nobody can begin to use any layers.
+    if e.papers.sent_clear && e.door.process < 0 { come_later(mut e, i, r); return }
+    let why = open_door(mut e)
+    // Its body is still on its way, so nothing else can be said on this connection.
+    if !why.is_empty() || e.conns[i].to.len() > 0 { e.conns[i].last = true; refuse(mut e, i, 503, if why.is_empty() { "too much is on its way" } else { why }); return }
+    let text = std.json.encode(Handed { path: r.path.clone(), query: in_a_row(r.query), heads: in_a_row(r.heads), chunked: r.chunked, length: r.length })
+    let early = unnamed_bytes(mut e.area, e.conns[i].from.view_of())
+    let fds: Vec<i32> = [e.conns[i].fd, early]
+    let file = if text.len() > LONGEST - 1024 { unnamed_bytes(mut e.area, std.bytes.of_str(text)) } else { -1i32 }
+    if file >= 0 { fds.push(file); text = "file" }
+    if early < 0 || !send_with(mut e.area, e.door.line, "C$text", fds) { e.conns[i].last = true; refuse(mut e, i, 503, "the builder is busy") } else {
+        e.door.handed += 1
+        // The socket goes on without the engine, so it must not hear of it any more.
+        let _ = ask(EPOLL_CTL, arg(e.epoll), 2, arg(e.conns[i].fd), words(mut e.area, [0, 0]))
+        close(mut e.conns[i].fd)
+        e.conns[i] = Conn { turn: e.conns[i].turn }
+        e.free.push(i)
+    }
+    for fd in [early, file] { if fd >= 0 { let _ = Kernel.close(fd) } }
+}
+
+priv fn hear_builder(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    while e.door.line >= 0 {
+        let note = receive_with(mut e.area, e.door.line)
+        if note.over { close(mut e.door.line); return }
+        if note.data.is_empty() { return }
+        let text = std.text.from_utf8_lossy(note.data.view_of()[1..note.data.len()])
+        if text == "file" && !note.fds.is_empty() { text = read_whole(note.fds[0]) }
+        match note.data[0] {
+            // It has nothing to do. If nothing is on its way to it, it may go. See leave_nothing().
+            'Z' => if text == "${e.door.handed}" { close(mut e.door.line); e.door.ending.push(e.door.process); e.door.process = -1 },
+            'I' => { let why = take_image(mut e, text); e.door.due.push((if why.is_empty() { e.papers.next } else { 0 }, why)) },
+            'G' => { clear_layers(mut e); e.door.clears = true; e.door.due.push((CLEARED, "")) },
+            _ => {},
+        }
+    }
+}
+
+/// An image that was built, or that a build has fetched. What is wrong, or "".
+priv fn take_image(mut e: Engine, text: str) -> str needs { Kernel, std.Unsafe } {
+    let image = std.json.decode<Image>(text) catch { std.json.Bad { .. } => return "the image cannot be read" }
+    let (id, names, fetched) = (image.id.clone(), image.names.clone(), !image.digests.is_empty())
+    add_image(mut e.images, move image)
+    save_list(mut e)
+    if !fetched { note_image(mut e, "create", id, id) }
+    for n in names { note_image(mut e, if fetched { "pull" } else { "tag" }, if fetched { short(n) } else { id }, short(n)) }
+    ""
+}
+
+/// The list of images could not be written with the batch that has just come back.
+priv fn note_unlisted(mut e: Engine) { for d in mut e.door.due { if d.0 == e.papers.done && d.1.is_empty() { d.1 = NO_LIST.clone() } } }
+
+/// Tells the builder what has become of what it has asked for.
+priv fn answer_builder(mut e: Engine) needs { Kernel, std.Unsafe } {
+    // Somebody else is at work with layers, for example a download. Then they go later, and builds do not wait for that.
+    if e.door.clears && !e.papers.sent_clear && !may_clear(e) { e.door.clears = false }
+    while !e.door.due.is_empty() {
+        let (batch, why) = e.door.due[0].clone()
+        let waits = if batch == CLEARED { e.door.clears } else { batch > e.papers.done }
+        if waits { return }
+        let _ = e.door.due.remove(0) ?? (0, "")
+        if e.door.line >= 0 { let _ = send_with(mut e.area, e.door.line, "K$why", []) }
+    }
+}
+
+/// The process of a builder has ended, because it had nothing to do, or for another reason. Then its builds end too.
+priv fn builder_ended(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let left: Vec<i32> = []
+    for fd in std.mem.take(mut e.door.ending) { if end_of(mut e.area, fd) is .None { left.push(fd) } else { let _ = Kernel.close(fd) } }
+    e.door.ending = left
+    if e.door.process >= 0 {
+        if end_of(mut e.area, e.door.process) is .None { return }
+        close(mut e.door.process)
+        close(mut e.door.line)
+    }
+    // The next one may be there already, or the last one still.
+    if !e.door.ending.is_empty() { return }
+    end_builds(mut e)
+    for item in std.sys.Fs.list("$STORE/containers") ?? [] { if item.name.starts_with("build") { let _ = dig(mut e, item.name, -1, true) } }
+    clear_layers(mut e)
+}
+
+/// Ends all that belongs to builds. A process that waits for the disk can take seconds for that, and here nobody waits for it.
+priv fn end_builds(mut e: Engine) needs { Kernel, std.Unsafe } { e.door.left = tell(mut e.area, "$BUILD_GROUP/cgroup.kill", "1") >= 0 }
+
+/// Removes the cgroup of builds once the last of them is gone. True if that is still to come.
+priv fn sweep_builds(mut e: Engine) -> bool needs { Kernel, std.Unsafe } {
+    if e.door.left { e.door.left = remove_group(mut e.area, 0 - 100i32, std.bytes.of_str(BUILD_GROUP)) != 0 }
+    e.door.left
+}

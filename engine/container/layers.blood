@@ -29,6 +29,8 @@ pub struct LayerNote {
     pub from: str = ""
     /// It has no frame.
     pub lossy: bool = false
+    /// A build has made it here. It needs no frame: packed once more it is the same archive, see pack_tree().
+    pub ours: bool = false
 }
 
 /// The name of the folder. Linux takes no more than a page of folders for one mount, so it is not the whole checksum.
@@ -218,8 +220,44 @@ pub fn settle(mut a: Area, work: str, notes: Vec<LayerNote>) needs { Kernel, std
     }
 }
 
+/// Whether the archive of a layer can be put together again.
+pub fn can_rebuild(n: LayerNote) -> bool needs { std.sys.Fs } { n.ours || !n.lossy && (std.sys.Fs.exists("$FRAMES/${layer_name(n.sum)}") ?? false) }
+
+/// Packs a layer that was built here once more.
+priv fn pack_again(mut a: Area, sum: str, mut out: Sink) needs { Kernel, std.Unsafe } fails { Refused } {
+    let line = new_pipe(mut a)
+    let _ = ask(FCNTL, arg(line.to), 1031, 1_048_576)
+    let child = if line.from < 0 { -24 } else { ask(220, 17) }
+    if child < 0 { fail Refused { why: "cannot start a process: ${error_name(-child)}" } }
+    if child == 0 {
+        let _ = Kernel.close(line.from)
+        let s = Bale { to: line.to }
+        let seen = Map.new<str, Vec<u8>>()
+        let fine = try {
+            shut_in(mut a, "$LAYERS/${layer_name(sum)}", true)?
+            let root = open_file(mut a, "/", FOLDER_ONLY)
+            pack_tree(mut a, mut s, root, [], mut seen) catch { Broken { why } => fail Refused { why } }
+            end_sink(mut s) == sum && s.trouble == 0
+        } catch { Refused { why, .. } => { log_quietly(why); false } }
+        Kernel.exit(if fine { 0 } else { 1 })
+    }
+    let _ = Kernel.close(line.to)
+    let piece = Vec.filled<u8>(PIECE, 0)
+    while !out.broken {
+        let n = Kernel.read(line.from, mut piece.items.slice_mut(0, PIECE), PIECE) catch { std.os.Errno { code } => { if code == 4 { continue }; 0 } }
+        if n <= 0 { break }
+        put(mut out, piece.view_of()[0..n.to_u64()])
+    }
+    let _ = Kernel.close(line.from)
+    let status = words(mut a, [0])
+    let _ = ask(WAIT, child.to_u64(), status, 0, 0)
+    if out.broken { fail Refused { why: "nobody takes the archive" } }
+    if word(status) & 0xFFFF_FFFF != 0 { fail Refused { why: "layer ${sum[7..19]} is damaged" } }
+}
+
 /// Puts the archive of a layer together again.
 pub fn rebuild(mut a: Area, sum: str, mut out: Sink) needs { Kernel, std.Unsafe, std.sys.Fs } fails { Refused } {
+    if note_of(sum) is .Some(n) { if n.ours { pack_again(mut a, sum, mut out)?; return } }
     let name = layer_name(sum)
     let frame = open_file(mut a, "$FRAMES/$name", 0)
     let root = open_file(mut a, "$LAYERS/$name", PATH_ONLY | FOLDER_ONLY)

@@ -1,0 +1,192 @@
+/// What builds leave on the disk, how much that is, and how it goes: docker builder prune, docker buildx du, and by
+/// itself once it is too much.
+///
+/// A step in the cache is a file named by its key, and a layer below LAYERS that it names. Such a layer can belong to an
+/// image as well, so only the engine deletes layers, see clear_layers(). For that there is an empty file for each layer
+/// that the cache still wants, in MARKS.
+namespace container
+
+const MARKS: str = "/var/lib/boxcrane/docker/build/marks"
+
+/// Without anybody asking, steps that nobody has used for a month go, and the oldest ones beyond this size.
+const MOST_KEPT: u64 = 21_474_836_480
+const OLDEST: i64 = 2_592_000
+
+pub struct Prune { all: bool = false, older: u64 = 0, most: u64 = 0, filters: Vec<str> = [], looks: bool = false }
+
+/// One thing that builds have left.
+priv struct Left { id: str, path: str, size: u64 = 0, when: i64 = 0, what: str, kind: str, shared: bool = false, layer: str = "" }
+
+/// The bytes on the disk of all files below a folder. What is very deep does not count.
+priv fn weigh(mut a: Area, folder: i32, depth: u64 = 0) -> u64 needs { Kernel, std.Unsafe } {
+    if depth > 1000 { return 0 }
+    let total: u64 = 0
+    for n in names_below(mut a, folder) ?? [] {
+        let .Some(f) = facts_at(mut a, folder, n) else { continue }
+        if f.kind != FOLDER_KIND { total += f.size / std.num.max(f.links, 1); continue }
+        let fd = open_below(mut a, folder, n, AS_FOLDER)
+        if fd >= 0 { total += weigh(mut a, fd.to_i32(), depth + 1); let _ = Kernel.close(fd.to_i32()) }
+    }
+    total
+}
+
+priv fn all_left(mut a: Area) -> Vec<Left> needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let used = Set.new<str>()
+    for m in load_images() ?? [] { for l in m.layers { used.insert(l.clone()) } }
+    let out: Vec<Left> = []
+    let seen = Set.new<str>()
+    for dir in [CACHE, FRESH] {
+        let folder = open_file(mut a, dir, AS_FOLDER)
+        for i in std.sys.Fs.list(dir) ?? [] {
+            if i.name.len() != 64 { continue }
+            let m = std.json.decode<Made>(std.sys.Fs.read_text("$dir/${i.name}") ?? "") ?? Made {}
+            let first = !m.layer.is_empty() && seen.insert(m.layer.clone())
+            let f = facts_at(mut a, folder, std.bytes.of_str(i.name)) ?? FileFacts {}
+            out.push(Left { id: i.name[0..25].clone(), path: "$dir/${i.name}", size: if first { m.size } else { 0 }, when: f.when, what: "a step", kind: "regular", shared: used.contains(m.layer), layer: m.layer.clone() })
+        }
+        close(mut folder)
+    }
+    for (dir, kind_name, what) in [("$BUILD/mounts", "exec.cachemount", "cached mount"), ("$BUILD/context", "source.local", "local source for context")] {
+        for i in std.sys.Fs.list(dir) ?? [] {
+            if i.kind != .Dir || i.name.len() != 32 { continue }
+            let path = "$dir/${i.name}"
+            let fd = open_file(mut a, path, AS_FOLDER)
+            let f = facts_at(mut a, fd, []) ?? FileFacts {}
+            let name = std.sys.Fs.read_text("$path/name") ?? ""
+            out.push(Left { id: i.name[0..25].clone(), path, size: weigh(mut a, fd), when: f.when, what: "$what $name".trim(), kind: kind_name.clone() })
+            close(mut fd)
+        }
+    }
+    out
+}
+
+/// Deletes one of them, unless a build uses it just now.
+priv fn let_go(mut a: Area, l: Left) -> bool needs { Kernel, std.Unsafe, std.sys.Fs } {
+    if l.kind == "regular" { return (try std.sys.Fs.remove(l.path)) is .Ok(_) }
+    // It gets another name first, while no build looks for its caches, see take_cache(). A new one can have the old name as
+    // soon as that is done.
+    let folder = l.path[0..l.path.len() - 33]
+    let all = open_file(mut a, folder, AS_FOLDER)
+    let _ = ask(32, arg(all), LOCK_ALONE)
+    let lock = open_file(mut a, l.path, AS_FOLDER)
+    let old = "$folder/${new_id(mut a)[0..32]}"
+    let free = lock >= 0 && ask(32, arg(lock), LOCK_ALONE | LOCK_NOW) == 0 && (try std.sys.Fs.rename(l.path, old)) is .Ok(_)
+    close(mut all)
+    if free { for n in names_below(mut a, lock) ?? [] { let _ = remove_below(mut a, lock, n) }; let _ = remove_all(mut a, old) }
+    close(mut lock)
+    free
+}
+
+/// Notes which layers the cache wants, by what is there now.
+priv fn renew_marks(mut a: Area) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let wanted = Set.new<str>()
+    for i in std.sys.Fs.list(CACHE) ?? [] { if i.name.len() == 64 { let m = std.json.decode<Made>(std.sys.Fs.read_text("$CACHE/${i.name}") ?? "") ?? Made {}; if !m.layer.is_empty() { wanted.insert(m.layer.clone()) } } }
+    for i in std.sys.Fs.list(MARKS) ?? [] { if !wanted.contains(i.name) { std.sys.Fs.remove("$MARKS/${i.name}") ?? () } }
+    for l in wanted.items_view() { mark_layer(mut a, l) }
+}
+
+pub fn mark_layer(mut a: Area, layer: str) needs { Kernel, std.Unsafe } { let fd = open_file(mut a, "$MARKS/$layer", 0x41, 0o600); close(mut fd) }
+
+/// For the engine: layers that no image needs but the cache does.
+pub fn marked_layers() -> Vec<str> needs { std.sys.Fs } { [i.name.clone() for i in std.sys.Fs.list(MARKS) ?? []] }
+
+/// Removes what fits. Answers what is gone.
+priv fn prune_all(mut a: Area, p: Prune, now: i64, each: (Left) -> ()) -> Result<(Vec<Left>, u64), str> needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let (older, kinds, ids): (i64, Vec<str>, Vec<str>) = ((p.older / 1_000_000_000).to_i64(), [], [])
+    for f in p.filters {
+        for one in f.split(",") {
+            if one.starts_with("type==") { kinds.push(one[6..one.len()].clone()) } else if one.starts_with("type=") { kinds.push(one[5..one.len()].clone()) }
+            else if one.starts_with("id~=") { ids.push(one[4..one.len()].clone().replace("^", "")) } else if one.starts_with("id==") { ids.push(one[4..one.len()].clone()) } else if one.starts_with("id=") { ids.push(one[3..one.len()].clone()) }
+            else if !one.is_empty() { return .Err("this engine does not know the filter $one") }
+        }
+    }
+    let all = all_left(mut a)
+    all.sort_by({ x, y => x.when.cmp(y.when) })
+    let total: u64 = 0
+    for l in all { total += l.size }
+    let gone: Vec<Left> = []
+    let freed: u64 = 0
+    for l in all {
+        if !kinds.is_empty() && !kinds.contains(l.kind) || !ids.is_empty() && !ids.any({ i => l.id.starts_with(i) }) { continue }
+        if older > 0 && now - l.when < older { continue }
+        if p.most > 0 && total - freed <= p.most { break }
+        // Without --all, what an image is made of stays, so that building it again is quick.
+        if !p.all && l.shared { continue }
+        if !p.looks && !let_go(mut a, l) { continue }
+        freed += l.size
+        each(l)
+        gone.push(l.clone())
+    }
+    if !p.looks { renew_marks(mut a) }
+    .Ok((gone, freed))
+}
+
+/// As BuildKit describes such a thing.
+priv fn record_of(l: Left) -> std.bytes.Bytes {
+    let r = std.bytes.Bytes.new()
+    put_text(mut r, 1, l.id)
+    put_number(mut r, 2, if l.kind == "regular" { 0 } else { 1 })
+    put_number(mut r, 4, l.size)
+    put_time(mut r, 6, l.when * 1_000_000_000)
+    put_time(mut r, 7, l.when * 1_000_000_000)
+    put_number(mut r, 8, 1)
+    put_text(mut r, 9, l.what)
+    put_text(mut r, 10, l.kind)
+    put_number(mut r, 11, if l.shared { 1 } else { 0 })
+    r
+}
+
+/// docker builder prune and docker buildx du.
+priv fn prune_for_kit(mut l: Line, mut a: Area, p: Prune) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    let line = Line { fd: l.fd }
+    let done = prune_all(mut a, p, clock_now() / 1_000_000_000) { x => if !p.looks { send_line(line, 'S', 0, record_of(x).view_of()) } }
+    let out = std.bytes.Bytes.new()
+    match done {
+        .Ok(r) => {
+            if p.looks {
+                let all = std.bytes.Bytes.new()
+                for x in r.0 { put_bytes(mut all, 1, record_of(x).view_of()) }
+                // Even without anything there has to be an answer.
+                if r.0.is_empty() { all.push_bytes([0xF8, 1, 0]) }
+                put_bytes(mut out, 6, all.view_of())
+            } else { put_number(mut out, 5, 1) }
+        },
+        .Err(why) => { put_number(mut out, 2, 3); put_text(mut out, 3, why) },
+    }
+    send_line(l, 'R', 0, out.view_of())
+}
+
+/// POST /build/prune, which docker system prune still uses.
+priv fn prune_for_old(mut l: Line, mut a: Area, conn: i32, q: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    let _ = ask(FCNTL, arg(conn), 4, 2)
+    let older: u64 = 0
+    let filters = std.json.Value.parse(if q.ask("filters").is_empty() { "{}" } else { q.ask("filters") }) ?? std.json.Value.Null
+    for u in filter_words(filters, "until") { older = std.num.max(duration_of(u) ?? 0, 0).to_u64() }
+    let most = if q.ask("max-used-space").is_empty() { q.ask("keep-storage") } else { q.ask("max-used-space") }
+    let p = Prune { all: q.wants("all"), older, most: std.num.parse_u64(most) ?? 0 }
+    let done = prune_all(mut a, p, clock_now() / 1_000_000_000) { _ => {} }
+    match done {
+        .Ok(r) => {
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field("CachesDeleted", [x.id.clone() for x in r.0])
+            w.field_u64("SpaceReclaimed", r.1)
+            w.end_object()
+            let out = std.bytes.Bytes.new()
+            put_number(mut out, 5, 1)
+            send_line(l, 'R', 0, out.view_of())
+            answer_old(conn, 200, w.finish())
+        },
+        .Err(why) => answer_old(conn, 400, std.json.encode(Message { message: why.clone() })),
+    }
+}
+
+/// Before the builder ends, without anybody asking: what is too old, and what is too much.
+priv fn tidy_cache(l: Line, mut a: Area) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    let now = clock_now() / 1_000_000_000
+    let some = false
+    for p in [Prune { all: true, older: OLDEST.to_u64() * 1_000_000_000 }, Prune { all: true, most: MOST_KEPT }] { let done = prune_all(mut a, p, now) { _ => {} }; if done is .Ok(r) { some = some || !r.0.is_empty() } }
+    let out = std.bytes.Bytes.new()
+    put_number(mut out, 5, if some { 1 } else { 0 })
+    send_line(l, 'R', 0, out.view_of())
+}

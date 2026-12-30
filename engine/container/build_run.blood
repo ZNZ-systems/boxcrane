@@ -1,0 +1,627 @@
+/// RUN: a command in a sandbox of its own, as every container has one, over the layers so far. What it leaves in the
+/// folder on top is the next layer.
+///
+/// --mount brings in more: folders that stay from build to build, files of the client or of another stage, secrets, and
+/// the way to the client's SSH agent. All of that is mounted first in the namespace of this process, below BENCH, where
+/// the names are ours. The sandbox then takes it from there. Secrets are only in memory, and never in a layer, a key
+/// or a message.
+namespace container
+
+/// One --mount.
+priv struct Fixture {
+    kind: str = "bind"
+    id: str = ""
+    to: str = ""
+    source: str = ""
+    from: str = ""
+    sharing: str = "shared"
+    read_only: Option<bool> = .None
+    mode: i64 = -1
+    user: u64 = 0
+    group: u64 = 0
+    /// One of these three was named.
+    owned: bool = false
+    /// Its id is another one than it would have without a name.
+    named: bool = false
+    /// A checksum of the files that it brings.
+    sum: str = ""
+    required: bool = false
+    variable: str = ""
+    size: u64 = 0
+}
+
+/// Parts between commas that are not in quotes, without the quotes.
+priv fn split_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let part = std.bytes.Bytes.new()
+    let quoted = false
+    for b in std.bytes.of_str(s) {
+        if b == '"' { quoted = !quoted } else if b == ',' && !quoted { out.push(std.mem.take(mut part).into_str_lossy()) } else { part.push_byte(b) }
+    }
+    out.push(part.into_str_lossy())
+    out
+}
+
+/// 64m, 1g, 1048576: in bytes.
+priv fn bytes_meant(s: str) -> Option<u64> {
+    let t = std.text.lower(s)
+    let digits: u64 = 0
+    while digits < t.len() && t.byte(digits) >= '0' && t.byte(digits) <= '9' { digits += 1 }
+    let .Some(n): Option<u64> = try std.num.parse_u64(t[0..digits]) else { return .None }
+    let scale: u64 = match t[digits..t.len()] { "" | "b" => 1, "k" | "kb" | "kib" => 1024, "m" | "mb" | "mib" => 1_048_576, "g" | "gb" | "gib" => 1_073_741_824, _ => return .None }
+    if n > (1 << 50) / scale { .None } else { .Some(n * scale) }
+}
+
+priv fn fixture_of(s: str, cwd: str) -> Result<Fixture, str> {
+    let f = Fixture {}
+    let named = false
+    for part in split_commas(s) {
+        let at = part.find("=") catch { NotFound => part.len() }
+        let (key, bare) = (std.text.lower(part[0..at]), at == part.len())
+        let value = if bare { "" } else { part[at + 1..part.len()].clone() }
+        let yes = bare || one_of(std.text.lower(value), ["true", "1"])
+        match key {
+            "type" => f.kind = std.text.lower(value),
+            "id" => { f.id = value; named = true },
+            "target" | "dst" | "destination" => f.to = value,
+            "source" | "src" => f.source = value,
+            "from" => f.from = value,
+            "sharing" => { if !one_of(value, ["shared", "private", "locked"]) { return .Err("unsupported sharing value \"$value\"") }; f.sharing = value },
+            "ro" | "readonly" => f.read_only = .Some(yes),
+            "rw" | "readwrite" => f.read_only = .Some(!yes),
+            "required" => f.required = yes,
+            "env" => f.variable = value,
+            "mode" => { let .Some(m) = mode_of(value) else { return .Err("invalid value $value for mode") }; f.mode = m; f.owned = true },
+            "uid" | "gid" => { let .Some(n) = number(value) else { return .Err("invalid value $value for $key") }; f.owned = true; if key == "uid" { f.user = n.to_u64() } else { f.group = n.to_u64() } },
+            "size" => { let .Some(n) = bytes_meant(value) else { return .Err("invalid value for size: $value") }; f.size = n },
+            other => return .Err("unexpected key '$other' in '$part'"),
+        }
+    }
+    if !one_of(f.kind, ["bind", "cache", "tmpfs", "secret", "ssh"]) { return .Err("unsupported mount type \"${f.kind}\"") }
+    if f.kind == "secret" {
+        // Without an id it is the name of the file.
+        if f.id.is_empty() { let parts = (if f.source.is_empty() { f.to } else { f.source }).split("/"); f.id = parts[parts.len() - 1].clone() }
+        if f.id.is_empty() { return .Err("one of source, target required") }
+        if f.to.is_empty() && f.variable.is_empty() { f.to = "/run/secrets/${f.id}" }
+    } else if f.kind == "ssh" { if f.id.is_empty() { f.id = "default" } } else if f.to.is_empty() { return .Err("target is required for a mount of the type ${f.kind}") }
+    if !f.to.is_empty() { f.to = "/${clean_path(if f.to.starts_with("/") { f.to } else { "$cwd/${f.to}" })}"; if f.to == "/" { return .Err("invalid mount target \"/\"") } }
+    if f.kind == "cache" && !named { f.id = f.to.clone() }
+    f.named = f.id != f.to
+    .Ok(f)
+}
+
+/// The command as it runs, and as the history shows it. A script of its own comes back as the third.
+priv fn command_line(d: Draft, step: Step) -> (Vec<str>, str) {
+    if step.is_list { return (step.items.clone(), "") }
+    let args = shell_of(d.shape)
+    let words = split_blank(step.rest)
+    if step.docs.len() == 1 && words.len() == 1 && words[0].starts_with("<<") {
+        let text = step.docs[0].text.clone()
+        if text.starts_with("#!") { return (["/dev/pipes/${step.docs[0].name}"], text) }
+        args.push(text)
+        return (args, "")
+    }
+    let line = step.rest.clone()
+    // The shell reads these texts itself.
+    for doc in step.docs { line.push("\n${doc.text}${doc.name}") }
+    args.push(line)
+    (args, "")
+}
+
+/// What a step gets beside its files. `caches`: the name of each cache of the step, in its order, and its files as an open
+/// folder. `held`: what stays open until the command has ended, and with it the locks of the caches.
+priv struct Extras { binds: Vec<Bind> = [], tmpfs: Vec<Bind> = [], env: Vec<str> = [], agents: Vec<(str, i32)> = [], held: Vec<i32> = [], caches: Vec<(str, i32)> = [], shm: u64 = USUAL_SHM, anew: bool = false }
+
+priv fn run_step(mut b: Build, mut d: Draft, step: Step, stage: u64, stage_name: str, name: str, mut x: Vertex) -> bool needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Wrong } {
+    let known = names_known(d)
+    let fixtures: Vec<Fixture> = []
+    let network = wish(b, "force-network-mode")
+    for (flag_name, raw) in step.flags {
+        match flag_name {
+            "mount" => {
+                if raw.contains("from=$$") { fail at_step("'from' doesn't support variable expansion, define alias stage instead", step) }
+                match fixture_of(expand(raw, known, b.file.escape)?, d.shape.cwd) { .Ok(f) => fixtures.push(f.clone()), .Err(why) => fail at_step(why, step) }
+            },
+            "network" => {
+                if !one_of(raw, ["default", "none", "host"]) { fail at_step("unsupported network mode \"$raw\"", step) }
+                if raw == "host" && !b.entitlements.contains("network.host") && network != "host" { fail at_step("network.host is not allowed: use --allow network.host", step) }
+                if raw != "default" { network = raw.clone() }
+            },
+            "security" => if raw != "sandbox" { fail at_step("security.insecure is not allowed: this engine builds only in sandboxes", step) },
+            other => fail at_step("unknown flag: --$other", step),
+        }
+    }
+    let net = match network { "" | "default" => Net.Bridge, "none" => Net.Alone, "host" => Net.Host, other => fail at_step("this engine cannot build in the network $other yet", step) }
+    let (args, script) = command_line(d, step)
+    if args.any({ a => a.contains("\0") }) { fail at_step(ZERO, step) }
+    let env: Vec<str> = [PATH.clone()]
+    merge(mut env, [("${a.0}=${a.1}") for a in d.args])
+    merge(mut env, d.shape.env)
+    merge(mut env, [("${l.0}=${l.1}") for l in d.late])
+    let parts: Vec<str> = [begin_of(d), "RUN", std.json.encode(args), std.json.encode(env), d.shape.cwd.clone(), d.shape.user.clone(), network.clone(), text_sum(script)]
+    // A command can see these, too.
+    for (k, v) in b.attrs { if one_of(k, ["add-hosts", "shm-size", "ulimit"]) || k.starts_with("limit:") { parts.push(k.clone()); parts.push(v.clone()) } }
+    x = begin_vertex(mut b.voice, b.line, name)
+    let sums: Vec<str> = []
+    for f in fixtures {
+        let brings = ""
+        // Of a cache it does not count which one it is, only that somebody has said it.
+        parts.push(key_of(if f.kind == "cache" { [f.kind.clone(), f.to.clone(), "${f.named || f.sharing != "shared"}", owner_of_cache(f), "${f.read_only ?? false}"] } else { [f.kind.clone(), f.to.clone(), f.id.clone(), f.source.clone(), f.from.clone(), f.variable.clone(), "${f.mode} ${f.user} ${f.group} ${f.size} ${f.required} ${f.read_only ?? (f.kind == "bind")}"] }))
+        // What it reads counts, not what it is called.
+        if f.kind == "bind" || f.kind == "cache" && !f.from.is_empty() {
+            let (root, origin) = root_named(mut b, f.from, stage, step)?
+            let source = clean_path(f.source)
+            let fd = open_in(mut b.area, root, std.bytes.of_str(source), AS_PATH)
+            if fd < 0 { fail at_step("failed to compute cache key: failed to calculate checksum of ref: \"/$source\": not found", step) }
+            let folder = is_folder(fd.to_i32(), mut b.area)
+            let sum = try contents_of(mut b, stage_name, root, origin, [Item { fd: fd.to_i32(), path: source.clone(), source, folder }], Changes {}, [])
+            let _ = Kernel.close(fd.to_i32())
+            match sum { .Ok(s) => { parts.push(s.clone()); brings = s.clone() }, .Err(w) => fail at_step(w.why, step) }
+        }
+        sums.push(brings)
+    }
+    for k in 0..sums.len() { fixtures[k].sum = sums[k].clone() }
+    let key = key_of(parts)
+    let shown_args = if step.is_list { std.text.join(args, " ") } else if script.is_empty() { std.text.join(args, " ") } else { script.clone() }
+    let set = if d.args.is_empty() { "" } else { "|${d.args.len()} ${std.text.join([("${a.0}=${a.1}") for a in d.args], " ")} " }
+    let said = "RUN $set$shown_args # buildkit"
+    if recall(b, stage_name, key) is .Some(m) { x.cached = true; end_vertex(b.voice, b.line, x); add_made(mut d, key, m, said); return true }
+    // What the client passes on for the way out counts for no cache.
+    for p in PROXIES { if has_wish(b, "build-arg:$p") { merge(mut env, ["$p=${wish(b, "build-arg:$p")}"]) } }
+
+    if net == Net.Bridge && b.place.bridge == 0 { fail at_step("this workspace has no network for containers. RUN --network=none needs none", step) }
+    let id = open_box(mut b, d.layers)?
+    let extras = Extras { anew: wants_new(b, stage_name) }
+    let ready = try { let l = limits_of(wish(b, "ulimit"))?; prepare_fixtures(mut b, id, fixtures, stage, step, script, mut extras)?; l }
+    let ended: Result<i64, Wrong> = match ready {
+        .Err(w) => .Err(Wrong { ..w }),
+        .Ok(l) => {
+            merge(mut env, extras.env)
+            let plan = Plan {
+                hostname: "buildkitsandbox", args: args.clone(), env, cwd: d.shape.cwd.clone(), user: d.shape.user.clone(), throwaway: true, tmpfs: extras.tmpfs.clone(), shm: extras.shm, rlimits: l.clone(),
+            }
+            try run_in_sandbox(mut b, id, d, net, plan, extras, x)
+        },
+    }
+    for fd in extras.held { let _ = Kernel.close(fd) }
+    for a in extras.agents { let _ = Kernel.close(a.1) }
+    let code = match ended { .Ok(c) => c, .Err(w) => { close_box(mut b, id, -1); fail at_step(w.why, step) } }
+    if code != 0 {
+        close_box(mut b, id, -1)
+        let command = std.text.join(args, " ")
+        fail Wrong { why: if b.voice.classic { "The command '$command' returned a non-zero code: $code" } else { "process ${std.json.encode(command)} did not complete successfully: exit code: $code" }, from: step.from, to: step.to, code }
+    }
+    let targets: Vec<str> = [f.to.clone() for f in extras.binds]
+    for t in extras.tmpfs { targets.push(t.to.clone()) }
+    // Where that is behind all links. A working folder that was missing stays, as the first command in it would have it.
+    let before = view_of_layers(mut b, d.layers)?
+    for t in targets.clone() { if (try way_of(mut b.area, before, t)) is .Ok(w) { targets.push("/${w.0}") } }
+    clear_stubs(mut b, id, d.layers, targets)?
+    let made = take_layer(mut b, id) catch { Wrong { why, .. } => { close_box(mut b, id, -1); fail at_step(why, step) } }
+    close_box(mut b, id, -1)
+    note_down(mut b.area, key, made)
+    end_vertex(b.voice, b.line, x)
+    add_made(mut d, key, made, said)
+    false
+}
+
+// ---- What is mounted
+
+/// An open file or folder at a name of ours, in the namespace of this process.
+priv fn put_on_bench(mut b: Build, fd: i32) -> str needs { Kernel, std.Unsafe } fails { Wrong } {
+    b.spots += 1
+    let path = "$BENCH/${b.spots}"
+    if is_folder(fd, mut b.area) { let _ = make_dir(mut b.area, path) } else { let f = open_file(mut b.area, path, 0x40, 0o600); close(mut f) }
+    let r = mount(mut b.area, "/proc/self/fd/$fd", path, "", BIND_MOUNT)
+    if r < 0 { fail Wrong { why: "cannot mount what the step wants: ${error_name(-r)}" } }
+    path
+}
+
+priv fn prepare_fixtures(mut b: Build, id: str, all: Vec<Fixture>, stage: u64, step: Step, script: str, mut e: Extras) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Wrong } {
+    let size = wish(b, "shm-size")
+    if !size.is_empty() { let .Some(n) = bytes_meant(size) else { fail Wrong { why: "invalid shm-size: $size" } }; e.shm = n }
+    if !script.is_empty() {
+        b.spots += 1
+        let path = "$BENCH/${b.spots}"
+        if put_file(mut b.area, path, script, 0o755) < 0 { fail Wrong { why: "cannot write a script" } }
+        e.binds.push(Bind { from: path, to: "/dev/pipes/${step.docs[0].name}", read_only: true })
+    }
+    take_caches(mut b, all, id, stage, step, mut e)?
+    let taken: u64 = 0
+    for f in all {
+        match f.kind {
+            "tmpfs" => e.tmpfs.push(Bind { from: if f.size > 0 { "size=${f.size}" } else { "" }, to: f.to.clone() }),
+            "bind" => {
+                let (root, _) = root_named(mut b, f.from, stage, step)?
+                let fd = open_in(mut b.area, root, std.bytes.of_str(clean_path(f.source)), AS_PATH)
+                if fd < 0 { fail Wrong { why: "\"/${clean_path(f.source)}\": not found" } }
+                let path = put_on_bench(mut b, fd.to_i32())?
+                let folder = is_folder(fd.to_i32(), mut b.area)
+                let _ = Kernel.close(fd.to_i32())
+                let read_only = f.read_only ?? true
+                if !read_only {
+                    // It may write, but nobody keeps that.
+                    b.spots += 1
+                    let (top, over) = ("${folder_of(id)}/top${b.spots}", "$BENCH/${b.spots}")
+                    if !folder {
+                        let _ = make_dir(mut b.area, top)
+                        let into = open_file(mut b.area, top, AS_FOLDER)
+                        let from = reopen(mut b.area, open_file(mut b.area, path, AS_PATH))
+                        let work = Copy { root: into, changes: Changes {} }
+                        let done = try copy_tree(mut b.area, mut work, from, [], into, b"file", [], "")
+                        for x in [from, into] { let _ = Kernel.close(x) }
+                        if done.err() is .Some(t) { fail Wrong { why: t.why.clone() } }
+                        e.binds.push(Bind { from: "$top/file", to: f.to.clone(), read_only })
+                        continue
+                    }
+                    for dir in [top.clone(), "$top/upper", "$top/work", over.clone()] { let _ = make_dir(mut b.area, dir) }
+                    let r = mount(mut b.area, "overlay", over, "overlay", 0, "lowerdir=$path,upperdir=$top/upper,workdir=$top/work,index=off,metacopy=off,redirect_dir=off,volatile")
+                    if r < 0 { fail Wrong { why: "cannot mount ${f.to} writable: ${error_name(-r)}" } }
+                    path = over
+                }
+                e.binds.push(Bind { from: path, to: f.to.clone(), read_only })
+            },
+            "cache" => { let bind = cache_at(mut b, f, e.caches[taken].1)?; taken += 1; e.binds.push(bind) },
+            "secret" => {
+                let question = std.bytes.Bytes.new()
+                put_text(mut question, 1, f.id)
+                let answer: Result<Vec<u8>, str> = if b.voice.classic { .Err("the old builder has no secrets") } else { call_once(mut b.line, "/moby.buildkit.secrets.v1.Secrets/GetSecret", question.view_of()) }
+                let .Ok(body) = answer else { if f.required { fail Wrong { why: "secret ${f.id}: not found" } }; continue }
+                let data: Vec<u8> = []
+                for field in fields(body) { if field.number == 1 { data = body.view_of()[field.from..field.to].to_vec() } }
+                if !f.variable.is_empty() { e.env.push("${f.variable}=${std.text.from_utf8_lossy(data)}") }
+                if f.to.is_empty() { continue }
+                b.spots += 1
+                let path = "$BENCH/${b.spots}"
+                let fd = open_file(mut b.area, path, 0x241, 0o600)
+                let r = write_whole(fd, data)
+                let _ = ask(FCHOWN, arg(fd), f.user, f.group)
+                let _ = ask(FCHMOD, arg(fd), if f.mode >= 0 { f.mode.to_u64() } else { 0o400 })
+                close(mut fd)
+                if r < 0 { fail Wrong { why: "cannot keep the secret ${f.id} in memory: ${error_name(-r)}" } }
+                e.binds.push(Bind { from: path, to: f.to.clone(), read_only: true })
+            },
+            _ => {
+                let question = std.bytes.Bytes.new()
+                put_text(mut question, 1, f.id)
+                let answer: Result<Vec<u8>, str> = if b.voice.classic { .Err("") } else { call_once(mut b.line, "/moby.sshforward.v1.SSH/CheckAgent", question.view_of()) }
+                if answer is .Err(_) { if f.required { fail Wrong { why: "no SSH key \"${f.id}\" forwarded from the client" } }; continue }
+                b.spots += 1
+                let (path, to) = ("$BENCH/${b.spots}", if f.to.is_empty() { "/run/buildkit/ssh_agent.${e.agents.len()}" } else { f.to.clone() })
+                let address = std.bytes.Bytes.new()
+                address.push_u16_le(1)
+                address.push_str(path)
+                address.push_byte(0)
+                let fd = listen_at(mut b.area, bytes(mut b.area, address.view_of()), address.len(), 1)
+                if fd < 0 { fail Wrong { why: "cannot make a socket for the SSH agent" } }
+                let _ = ask(54, HERE, text(mut b.area, path), f.user, f.group, 0) // fchownat
+                let _ = ask(53, HERE, text(mut b.area, path), if f.mode >= 0 { f.mode.to_u64() } else { 0o600 }) // fchmodat
+                if e.agents.is_empty() { e.env.push("SSH_AUTH_SOCK=$to") }
+                e.agents.push((f.id.clone(), fd))
+                e.binds.push(Bind { from: path, to })
+            },
+        }
+    }
+}
+
+/// flock()
+const LOCK_SHARED: u64 = 1
+const LOCK_ALONE: u64 = 2
+const LOCK_NOW: u64 = 4
+
+/// RLIMIT_*
+const LIMITS: [(str, u64); 15] = [("core", 4), ("cpu", 0), ("data", 2), ("fsize", 1), ("locks", 10), ("memlock", 8), ("msgqueue", 12), ("nice", 13), ("nofile", 7), ("nproc", 6), ("rss", 5), ("rtprio", 14), ("rttime", 15), ("sigpending", 11), ("stack", 3)]
+
+/// nofile=100:200,nproc=5
+priv fn limits_of(s: str) -> Vec<u64> fails { Wrong } {
+    let out: Vec<u64> = []
+    for one in s.split(",") {
+        if one.is_empty() { continue }
+        let sides = one.split("=")
+        let .Some(k) = LIMITS.find_index({ l => l.0 == sides[0] }) else { fail Wrong { why: "invalid ulimit type: ${sides[0]}" } }
+        let values: Vec<u64> = []
+        if sides.len() == 2 { for v in sides[1].split(":") { let n: Option<u64> = if v == "-1" { .Some(std.u64.MAX) } else { try std.num.parse_u64(v) }; if n is .Some(x) { values.push(x) } } }
+        if values.is_empty() || values.len() > 2 { fail Wrong { why: "invalid ulimit argument: $one" } }
+        let most = values[values.len() - 1]
+        if values[0] > most { fail Wrong { why: "ulimit soft limit must be less than or equal to hard limit: ${values[0]} > $most" } }
+        for n in [LIMITS[k].1, values[0], most] { out.push(n) }
+    }
+    out
+}
+
+/// The owner and mode of a cache, once one of them was named.
+priv fn owner_of_cache(f: Fixture) -> str { if f.owned { "${f.user} ${f.group} ${if f.mode >= 0 { f.mode } else { 0o755 }}" } else { "" } }
+
+/// The name of the folder of --mount=type=cache, and what it begins with, if anything. It is the same for all builds that
+/// name it, with the same owner and mode and the same files to begin with.
+priv fn cache_named(mut b: Build, f: Fixture, stage: u64, step: Step) -> (str, i32) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Wrong } {
+    let (root, origin) = if f.from.is_empty() { (-1i32, "") } else { let (r, o) = root_named(mut b, f.from, stage, step)?; (r, if o.is_empty() { f.sum.clone() } else { o }) }
+    (text_sum(key_of([f.id.clone(), owner_of_cache(f), origin, if f.from.is_empty() { "" } else { f.source.clone() }]))[0..32].clone(), root)
+}
+
+/// Takes all caches of a step, before anything is mounted. Always in the order of their names and never as they stand in
+/// the step: two steps that want the same two for themselves would otherwise wait for each other for ever.
+priv fn take_caches(mut b: Build, all: Vec<Fixture>, id: str, stage: u64, step: Step, mut e: Extras) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Wrong } {
+    let wanted: Vec<(str, i32, u64)> = []
+    for i in 0..all.len() {
+        if all[i].kind != "cache" { continue }
+        let (name, root) = cache_named(mut b, all[i], stage, step)?
+        e.caches.push((name.clone(), -1))
+        // One step can have it at several places.
+        if !wanted.any({ w => w.0 == name }) { wanted.push((name, root, i)) }
+    }
+    wanted.sort_by({ x, y => x.0.cmp(y.0) })
+    for (name, root, i) in wanted {
+        let files = take_cache(mut b, all[i], name, root, id, mut e)?
+        for c in mut e.caches { if c.0 == name { c.1 = files } }
+    }
+}
+
+/// Makes a cache if it is not there, and waits until this step may have it. Answers its files as an open folder: until the
+/// step has its other caches, too, the name can have come to mean a new one, see --no-cache.
+priv fn take_cache(mut b: Build, f: Fixture, name: str, root: i32, id: str, mut e: Extras) -> i32 needs { Kernel, std.Unsafe, std.sys.Fs } fails { Wrong } {
+    let mode: u64 = if f.mode >= 0 { f.mode.to_u64() & 0o755 } else { 0o755 }
+    let how: u64 = match f.sharing { "locked" => LOCK_ALONE, "private" => LOCK_ALONE | LOCK_NOW, _ => LOCK_SHARED }
+    let dir = "$BUILD/mounts/$name"
+    let lock = -1i32
+    loop {
+        // One build after the other looks for its caches and makes what is not there.
+        let all = open_file(mut b.area, "$BUILD/mounts", AS_FOLDER)
+        let _ = ask(32, arg(all), LOCK_ALONE)
+        // With --no-cache a build begins with empty ones, which its steps then share. One without a name is not complete.
+        let old = ""
+        if (std.sys.Fs.exists(dir) ?? false) && (e.anew && (std.sys.Fs.read_text("$dir/by") ?? "") != b.id || !(std.sys.Fs.exists("$dir/name") ?? false)) {
+            old = "$BUILD/mounts/${new_id(mut b.area)[0..32]}"
+            std.sys.Fs.rename(dir, old) ?? ()
+        }
+        let fresh = make_dir(mut b.area, dir, 0o700) == 0
+        if fresh { let _ = put_file(mut b.area, "$dir/by", b.id, 0o600) }
+        lock = open_file(mut b.area, dir, AS_FOLDER)
+        let filled: Result<(), Wrong> = if fresh && lock >= 0 { try fill_cache(mut b, f, dir, mode, root) } else { .Ok(()) }
+        close(mut all)
+        // Unless somebody still has it. Then it goes with the next `docker builder prune`.
+        if !old.is_empty() { let _ = let_go(mut b.area, Left { id: "", path: old, what: "", kind: "exec.cachemount" }) }
+        if filled.err() is .Some(w) { close(mut lock); fail Wrong { ..w } }
+        if lock < 0 { fail Wrong { why: "cannot make the folder for the cache ${f.id}, is the disk full?" } }
+        if ask(32, arg(lock), how) < 0 {
+            // Another build has it. This one gets an empty one.
+            close(mut lock)
+            dir = "${folder_of(id)}/cache-$name"
+            if make_dir(mut b.area, dir, 0o700) == 0 { fill_cache(mut b, f, dir, mode, root)? }
+            lock = open_file(mut b.area, dir, AS_FOLDER)
+            break
+        }
+        // Whoever had it before may have moved it away or deleted it. Then its name means another one, or none.
+        if is_at(mut b.area, lock, dir) { break }
+        close(mut lock)
+    }
+    // It was used just now.
+    let _ = ask(UTIMENSAT, arg(lock), 0, 0, 0)
+    let files = open_below(mut b.area, lock, b"files", AS_FOLDER).to_i32()
+    for fd in [lock, files] { if fd >= 0 { e.held.push(fd) } }
+    if files < 0 { fail Wrong { why: "cannot open the cache ${f.id}: ${error_name(-files.to_i64())}" } }
+    files
+}
+
+/// Whether an open folder is the one at this path.
+priv fn is_at(mut a: Area, fd: i32, path: str) -> bool needs { Kernel, std.Unsafe } {
+    let .Some(x) = facts_at(mut a, fd, []) else { return false }
+    let .Some(y) = facts_at(mut a, fd, std.bytes.of_str(path)) else { return false }
+    x.disk == y.disk && x.inode == y.inode
+}
+
+/// What a new cache has: nothing, or a copy of a folder of a stage or an image.
+priv fn fill_cache(mut b: Build, f: Fixture, dir: str, mode: u64, root: i32) needs { Kernel, std.Unsafe } fails { Wrong } {
+    let files = "$dir/files"
+    let _ = make_dir(mut b.area, files)
+    let fd = open_file(mut b.area, files, AS_FOLDER)
+    let _ = ask(FCHOWN, arg(fd), f.user, f.group)
+    let _ = ask(FCHMOD, arg(fd), mode)
+    if root >= 0 {
+        let from = open_in(mut b.area, root, std.bytes.of_str(clean_path(f.source)), AS_PATH)
+        let work = Copy { root: fd, changes: Changes {} }
+        let done: Result<(), Broken> = if from < 0 { .Err(Broken { why: "\"/${clean_path(f.source)}\": not found" }) } else { try copy_tree(mut b.area, mut work, from.to_i32(), [], fd, [], [], "", true) }
+        if from >= 0 { let _ = Kernel.close(from.to_i32()) }
+        // Half of it must not look like all of it.
+        if done.err() is .Some(t) { close(mut fd); let _ = remove_all(mut b.area, dir); fail Wrong { why: t.why.clone() } }
+    }
+    close(mut fd)
+    let _ = put_file(mut b.area, "$dir/name", f.id, 0o600)
+}
+
+/// The files of a cache, or with source= a folder in it, for its place in the sandbox.
+priv fn cache_at(mut b: Build, f: Fixture, files: i32) -> Bind needs { Kernel, std.Unsafe } fails { Wrong } {
+    let inside = if f.from.is_empty() && !f.source.is_empty() { open_in(mut b.area, files, std.bytes.of_str(clean_path(f.source)), AS_FOLDER).to_i32() } else { files }
+    if inside < 0 { fail Wrong { why: "the cache ${f.id} has no folder ${f.source}: open /${clean_path(f.source)}: no such file or directory" } }
+    let path = put_on_bench(mut b, inside)?
+    if inside != files { let _ = Kernel.close(inside) }
+    Bind { from: path, to: f.to.clone(), read_only: f.read_only ?? false }
+}
+
+/// Removes from the new layer what was only made to mount something there.
+priv fn clear_stubs(mut b: Build, id: str, layers: Vec<str>, targets: Vec<str>) needs { Kernel, std.Unsafe } fails { Wrong } {
+    let before = view_of_layers(mut b, layers)?
+    let upper = open_file(mut b.area, "${folder_of(id)}/upper", AS_FOLDER)
+    let paths: Vec<str> = []
+    for t in targets {
+        let part = ""
+        for p in t.split("/") { if !p.is_empty() { part = if part.is_empty() { p.clone() } else { "$part/$p" }; if !paths.contains(part) { paths.push(part.clone()) } } }
+    }
+    for f in PLACES { paths.push(f[1..f.len()].clone()) }
+    paths.push("etc")
+    // The deepest first.
+    paths.sort_by({ x, y => y.split("/").len().cmp(x.split("/").len()) })
+    // Folders that have got a new time only because of what is removed here.
+    let touched = Set.new<str>()
+    for p in paths {
+        let above = open_below(mut b.area, upper, std.bytes.of_str(std.path.parent(p) ?? ""), AS_FOLDER)
+        if above < 0 { continue }
+        let parts = p.split("/")
+        let name = std.bytes.of_str(parts[parts.len() - 1])
+        let (old, new) = (facts_in(mut b.area, before, p), facts_at(mut b.area, above.to_i32(), name))
+        if new is .Some(n) {
+            if old is .Some(o) {
+                // It was there. Then only a folder that is the same as before, or a file in place of a link that led nowhere.
+                if n.kind == FOLDER_KIND && o.kind == FOLDER_KIND && o.mode == n.mode && o.user == n.user && o.group == n.group && (o.when == n.when && o.part == n.part || touched.contains(p)) && nothing_said(mut b.area, before, p, above.to_i32(), name) { let _ = unlink_at(mut b.area, above.to_i32(), name, 0x200) }
+                else if n.kind == FILE_KIND && n.size == 0 && o.kind == LINK_KIND { let _ = unlink_at(mut b.area, above.to_i32(), name) }
+            } else if (if n.kind == FOLDER_KIND { unlink_at(mut b.area, above.to_i32(), name, 0x200) } else if n.kind == FILE_KIND && n.size == 0 { unlink_at(mut b.area, above.to_i32(), name) } else { -1 }) == 0 { touched.insert(std.path.parent(p) ?? "") }
+        }
+        let _ = Kernel.close(above.to_i32())
+    }
+    // An image without these has them from its first command on.
+    for dir in ["dev", "proc", "sys"] { if facts_in(mut b.area, before, dir) is .None { let _ = ask(MKDIRAT, arg(upper), text(mut b.area, dir), 0o755) } }
+    let _ = Kernel.close(upper)
+}
+
+/// Whether a folder in a new layer has the attributes of the one below it, and does not hide what is in there. One that was
+/// deleted and made again does.
+priv fn nothing_said(mut a: Area, before: i32, path: str, above: i32, name: [u8]) -> bool needs { Kernel, std.Unsafe } {
+    let (old, new) = (open_in(mut a, before, std.bytes.of_str(path), AS_FOLDER), open_below(mut a, above, name, AS_FOLDER))
+    let same = old >= 0 && new >= 0 && !hides_all(mut a, new.to_i32()) && {
+        let (x, y) = (attributes_of(mut a, old.to_i32()), attributes_of(mut a, new.to_i32()))
+        let as_many = x.len() == y.len()
+        for i in 0..std.num.min(x.len(), y.len()) { if x[i].0.view_of() != y[i].0.view_of() || x[i].1.view_of() != y[i].1.view_of() { as_many = false } }
+        as_many
+    }
+    for fd in [old, new] { if fd >= 0 { let _ = Kernel.close(fd.to_i32()) } }
+    same
+}
+
+priv fn facts_in(mut a: Area, root: i32, path: str) -> Option<FileFacts> needs { Kernel, std.Unsafe } {
+    let above = open_in(mut a, root, std.bytes.of_str(std.path.parent(path) ?? ""), AS_FOLDER)
+    if above < 0 { return .None }
+    let parts = path.split("/")
+    let out = facts_at(mut a, above.to_i32(), std.bytes.of_str(parts[parts.len() - 1]))
+    let _ = Kernel.close(above.to_i32())
+    out
+}
+
+// ---- The command
+
+/// Which of these can be read or have ended. Below 0 never can. Waits for so many milliseconds at most, or without end.
+priv fn poll_all(mut a: Area, fds: Vec<i32>, ms: u64 = 0) -> Vec<bool> needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let slots: Vec<u64> = [arg(fd) & 0xFFFF_FFFF | 1 << 32 for fd in fds]
+    let at = words(mut a, slots)
+    let limit = if ms == 0 { 0 } else { words(mut a, [ms / 1000, ms % 1000 * 1_000_000]) }
+    let _ = ask(73, at, fds.len(), limit, 0, 0) // ppoll
+    let out: Vec<bool> = [word(at + 8 * i) >> 48 != 0 for i in 0..fds.len()]
+    a.used = before
+    out
+}
+
+/// More than that of what one step prints nobody sees, as with BuildKit.
+const LONGEST_SAID: u64 = 2_097_152
+
+/// Runs a command to its end. Answers how it has ended.
+priv fn run_in_sandbox(mut b: Build, id: str, d: Draft, net: Net, plan: Plan, extras: Extras, x: Vertex) -> i64 needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    b.area.used = 0
+    let host: u32 = if net == Net.Bridge { (std.num.parse_u64(ask_line(mut b.line, 'A', std.bytes.of_str(id))) ?? 0).to_u32() } else { 0 }
+    if net == Net.Bridge && host == 0 { fail Wrong { why: "there is no network for the build" } }
+    let guess = Guess { lower: lower_with(d.layers, STUBS), throwaway: true, dir: folder_of(id), binds: extras.binds.clone(), own_name: true }
+    let s = match make_spare(mut b.area, b.place, id, net, host, "vb${id[5..16]}", false, guess) { .Ok(s) => s.clone(), .Err(why) => fail Wrong { why: why.clone() } }
+    // What the old builder may use at most.
+    for (k, v) in b.attrs { if k.starts_with("limit:") { let _ = tell(mut b.area, "${group_of(id)}/${k[6..k.len()]}", v) } }
+    let order_plan = plan.clone()
+    let hosts: Vec<str> = [h.replace("=", ":") for h in split_commas(wish(b, "add-hosts")) if !h.is_empty()]
+    // host-gateway, and host.docker.internal, as containers have it.
+    order_plan.hosts = hosts_text(mut b.area, plan.hostname, net, host, hosts, "", mac_in(routes_of(get_file(mut b.area, "/proc/net/route"))))
+    order_plan.names = if net == Net.Alone { "" } else { get_file(mut b.area, "/etc/resolv.conf") }
+    let order = std.json.encode(order_plan)
+    let sent = if order.len() < LONGEST - 1024 { send_with(mut b.area, s.go, order, []) } else {
+        let file = unnamed_file(mut b.area, order)
+        let ok = file >= 0 && send_with(mut b.area, s.go, "file", [file])
+        close(mut file)
+        ok
+    }
+    if sent { let _ = Kernel.write(s.go, "g", 1) ?? 0 }
+    let result = try watch_command(mut b, s, extras, x)
+    end_process(s.fd)
+    for _ in 0..5000 { if end_of(mut b.area, s.fd) is .Some(_) { break }; nap(mut b.area, 1_000_000) }
+    // With the last hold on its mounts they end, and nobody can write to the folder on top any more.
+    for fd in [s.fd, s.go, s.spoke, s.input, s.output, s.errors, s.mounts] { if fd >= 0 { let _ = Kernel.close(fd) } }
+    match result { .Ok(code) => code, .Err(w) => fail Wrong { why: w.why.clone() } }
+}
+
+/// A connection of the command to the client's SSH agent, and the call that carries it.
+priv struct Forward { fd: i32, call: u64 }
+
+priv fn watch_command(mut b: Build, s: Spare, extras: Extras, x: Vertex) -> i64 needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    let trouble = ""
+    let (spoke, output, errors) = (s.spoke, s.output, s.errors)
+    // A client can stop to send, and leave later. Linux only says the first of these by itself, see has_left().
+    let (conn, silent) = (if b.voice.classic { b.voice.conn } else { -1 }, false)
+    let input = s.input
+    close(mut input)
+    for fd in [output, errors, spoke] { let _ = ask(FCNTL, arg(fd), 4, NONBLOCK) }
+    let shown_bytes: u64 = 0
+    let forwards: Vec<Forward> = []
+    let piece = Vec.filled<u8>(65536, 0)
+    loop {
+        // The first six always have the same place.
+        let fds: Vec<i32> = [spoke, output, errors, s.fd, if silent { -1 } else { conn }, if forwards.is_empty() { -1 } else { b.line.fd }]
+        for a in extras.agents { fds.push(a.1) }
+        for f in forwards { fds.push(f.fd) }
+        let ready = poll_all(mut b.area, fds, if silent { 200 } else { 0 })
+        if ready[0] {
+            let note = receive_with(mut b.area, spoke)
+            if note.over { spoke = -1 } else if !note.data.is_empty() { trouble.push(std.text.from_utf8_lossy(note.data).trim()) }
+            for fd in note.fds { let _ = Kernel.close(fd) }
+        }
+        for (k, stream) in [(1u64, 1u64), (2, 2)] {
+            if !ready[k] { continue }
+            let over = pass_output(mut b, fds[k], stream, x, mut piece, mut shown_bytes, 16)
+            if over { if k == 1 { output = -1 } else { errors = -1 } }
+        }
+        if ready[4] || silent { if has_left(conn) { fail Wrong { why: "the client has left" } }; silent = true }
+        if ready[5] { take_forwarded(mut b, mut forwards) }
+        for i in 0..extras.agents.len() {
+            if !ready[6 + i] { continue }
+            let fd = ask(ACCEPT, arg(extras.agents[i].1), 0, 0, CLOEXEC).to_i32()
+            if fd < 0 { continue }
+            let call = begin_call(mut b.line, "/moby.sshforward.v1.SSH/ForwardAgent", [("buildkit.ssh.id", extras.agents[i].0.clone())])
+            forwards.push(Forward { fd, call })
+        }
+        for i in 6 + extras.agents.len()..fds.len() {
+            if !ready[i] { continue }
+            let .Some(k) = forwards.find_index({ f => f.fd == fds[i] }) else { continue }
+            let n = Kernel.read(fds[i], mut piece.items.slice_mut(0, 65536), 65536) ?? 0
+            if n > 0 { let m = std.bytes.Bytes.new(); put_bytes(mut m, 1, piece.view_of()[0..n.to_u64()]); send_line(b.line, 'M', forwards[k].call, m.view_of()) } else {
+                send_line(b.line, 'E', forwards[k].call, [])
+                let _ = Kernel.close(fds[i])
+                let _ = forwards.swap_remove(k) catch { std.NotFound => continue }
+            }
+        }
+        if ready[3] {
+            let .Some(status) = end_of(mut b.area, s.fd) else { continue }
+            // What it has said last can still be in the pipes.
+            if spoke >= 0 { let note = receive_with(mut b.area, spoke); if !note.data.is_empty() { trouble.push(std.text.from_utf8_lossy(note.data).trim()) } }
+            for (fd, stream) in [(output, 1u64), (errors, 2)] { if fd >= 0 { let _ = pass_output(mut b, fd, stream, x, mut piece, mut shown_bytes, 64) } }
+            for f in forwards { send_line(b.line, 'X', f.call, []); let _ = Kernel.close(f.fd) }
+            if !trouble.is_empty() { fail Wrong { why: "failed to start the command: $trouble" } }
+            return exit_code(status)
+        }
+    }
+}
+
+/// Reads what was printed, at most so many pieces. True at the end.
+priv fn pass_output(mut b: Build, fd: i32, stream: u64, x: Vertex, mut piece: Vec<u8>, mut count: u64, most: u64) -> bool needs { Kernel, std.sys.Clock } {
+    for _ in 0..most {
+        let n = Kernel.read(fd, mut piece.items.slice_mut(0, 65536), 65536) catch { std.os.Errno { code } => { if code == 4 { continue }; return code != 11 } }
+        if n == 0 { return true }
+        let before = count
+        count += n.to_u64()
+        if before < LONGEST_SAID { tell_output(mut b.voice, b.line, x, stream, piece.view_of()[0..n.to_u64()]) }
+        if before < LONGEST_SAID && count >= LONGEST_SAID { tell_output(mut b.voice, b.line, x, stream, "\n[output clipped, log limit 2MiB reached]\n") }
+    }
+    false
+}
+
+/// What the client's SSH agent has said.
+priv fn take_forwarded(mut b: Build, mut forwards: Vec<Forward>) needs { Kernel } {
+    let s = hear_any(mut b.line)
+    let .Some(k) = forwards.find_index({ f => f.call == s.call }) else { return }
+    if s.kind == 'M' { for f in fields(s.data) { if f.number == 1 { let _ = write_whole(forwards[k].fd, s.data.view_of()[f.from..f.to]) } }; return }
+    let _ = Kernel.close(forwards[k].fd)
+    let _ = forwards.swap_remove(k) catch { std.NotFound => return }
+}

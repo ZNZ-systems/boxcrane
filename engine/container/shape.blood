@@ -1,0 +1,269 @@
+/// The configuration of an image while it is being built, and what the steps of a Dockerfile change in it that touch no
+/// file: ENV, CMD, LABEL and so on.
+namespace container
+
+pub struct Outline {
+    user: str = ""
+    env: Vec<str> = []
+    entry: Vec<str> = []
+    cmd: Vec<str> = []
+    /// Set by this Dockerfile. A new ENTRYPOINT takes away the command of the image below, but not one of its own.
+    own_cmd: bool = false
+    cwd: str = ""
+    ports: Vec<str> = []
+    volumes: Vec<str> = []
+    labels: Vec<(str, str)> = []
+    stop: str = ""
+    /// As JSON, or "".
+    health: str = ""
+    shell: Vec<str> = []
+    triggers: Vec<str> = []
+    author: str = ""
+}
+
+/// One stage up to some step: its files, its configuration, and what it was made of.
+pub struct Draft {
+    /// Folders below LAYERS, the lowest first, and the checksum of each.
+    layers: Vec<str> = []
+    sums: Vec<str> = []
+    size: u64 = 0
+
+    shape: Outline = Outline {}
+    /// The history of the image, each step as JSON.
+    past: Vec<str> = []
+    created: str = ""
+    /// What ARG has set, and those of it that came after an ENV of the same name.
+    args: Vec<(str, str)> = []
+    late: Vec<(str, str)> = []
+    /// If all that is new shall say that it is from this time.
+    epoch: str = ""
+    /// Stands for all steps until here that could have changed files, also in caches, where no layer shows it.
+    chain: str = ""
+}
+
+priv fn keys_in(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(x) { if x is std.json.Value.Object { keys, .. } { for i in 0..keys.len() { out.push(keys.get(i).clone()) } } }
+    out
+}
+
+priv fn shape_from(config: str) -> Outline {
+    let whole = std.json.Value.parse(config) ?? std.json.Value.Null
+    let nothing = std.json.Value.Null
+    let c: view std.json.Value = if whole.get_view("config") is .Some(x) { x } else { nothing }
+    let s = Outline {
+        user: txt(c, "User"), env: texts(c, "Env"), entry: texts(c, "Entrypoint"), cmd: texts(c, "Cmd"), cwd: txt(c, "WorkingDir"), ports: keys_in(c, "ExposedPorts"), volumes: keys_in(c, "Volumes"),
+        stop: txt(c, "StopSignal"), shell: texts(c, "Shell"), triggers: texts(c, "OnBuild"), author: txt(whole, "author"),
+    }
+    if c.get_view("Labels") is .Some(x) { if x is std.json.Value.Object { keys, values } { for i in 0..keys.len() { s.labels.push((keys.get(i).clone(), values.get(i).as_str() ?? "")) } } }
+    if c.get_view("Healthcheck") is .Some(h) { if h.is_object() { s.health = h.encode() } }
+    s
+}
+
+/// What the key of a step begins with: its files, and the steps before it.
+pub fn begin_of(d: Draft) -> str { "${files_in(d)} ${d.chain}" }
+
+/// Stands for all files of a stage. The same text means the same files.
+pub fn files_in(d: Draft) -> str { text_sum("${std.text.join(d.layers, " ")}\n${std.text.join(d.sums, " ")}") }
+
+/// What a stage begins with if it is based on an image.
+pub fn state_of_image(m: Image) -> Draft needs { Kernel, std.Unsafe } {
+    let config = config_of(m)
+    let whole = std.json.Value.parse(config) ?? std.json.Value.Null
+    let sums = if whole.get_view("rootfs") is .Some(f) { texts(f, "diff_ids") } else { [] }
+    let past: Vec<str> = []
+    if whole.get_view("history") is .Some(h) { for i in 0..h.len() { if h.at_view(i) is .Some(x) { past.push(x.encode()) } } }
+    Draft { layers: m.layers.clone(), sums, size: m.size, shape: shape_from(config), past, created: txt(whole, "created") }
+}
+
+/// FROM scratch.
+pub fn state_of_nothing() -> Draft { Draft { shape: Outline { env: [PATH.clone()], cwd: "/" } } }
+
+priv fn put_set(mut w: std.json.Writer, name: str, items: Vec<str>) {
+    if items.is_empty() { return }
+    let sorted = items.clone()
+    sorted.sort()
+    w.field_object(name) { mut w => for i in sorted { w.field_object(i) { mut w => {} } } }
+}
+
+/// The configuration as images have it, on one line. Its checksum is the name of the image.
+pub fn config_text(s: Draft) -> str {
+    let c: view Outline = s.shape
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("architecture", "arm64")
+    w.field_str("os", "linux")
+    if !s.created.is_empty() { w.field_str("created", s.created) }
+    if !c.author.is_empty() { w.field_str("author", c.author) }
+    w.field_object("config") { mut w =>
+        if !c.user.is_empty() { w.field_str("User", c.user) }
+        put_set(mut w, "ExposedPorts", c.ports)
+        w.field("Env", c.env)
+        if !c.entry.is_empty() { w.field("Entrypoint", c.entry) }
+        if !c.cmd.is_empty() { w.field("Cmd", c.cmd) }
+        put_set(mut w, "Volumes", c.volumes)
+        if !c.cwd.is_empty() { w.field_str("WorkingDir", c.cwd) }
+        if !c.triggers.is_empty() { w.field("OnBuild", c.triggers) }
+        if !c.labels.is_empty() {
+            let sorted = c.labels.clone()
+            sorted.sort_by({ x, y => x.0.cmp(y.0) })
+            w.field_object("Labels") { mut w => for l in sorted { w.field_str(l.0, l.1) } }
+        }
+        if !c.stop.is_empty() { w.field_str("StopSignal", c.stop) }
+        if !c.health.is_empty() { w.field_raw("Healthcheck", c.health) ?? () }
+        if !c.shell.is_empty() { w.field("Shell", c.shell) }
+    }
+    w.field_object("rootfs") { mut w => w.field_str("type", "layers"); w.field("diff_ids", s.sums) }
+    w.field_array("history") { mut w => for p in s.past { w.raw(p) ?? () } }
+    w.end_object()
+    w.finish()
+}
+
+/// Notes a step in the history.
+pub fn add_past(mut s: Draft, by: str, when: str, empty: bool) {
+    let w = std.json.Writer.new()
+    let time = if s.epoch.is_empty() { when.clone() } else { s.epoch.clone() }
+    if !s.epoch.is_empty() { s.created = s.epoch.clone() }
+    w.begin_object()
+    if !time.is_empty() { w.field_str("created", time) }
+    w.field_str("created_by", by)
+    w.field_str("comment", "buildkit.dockerfile.v0")
+    if empty { w.field_bool("empty_layer", true) }
+    w.end_object()
+    s.past.push(w.finish())
+}
+
+/// ["a" "b"], as histories have it.
+priv fn listed(items: Vec<str>) -> str { "[${std.text.join([std.json.encode(i) for i in items], " ")}]" }
+
+/// All that a text in this stage may name. The last one of a name counts.
+pub fn names_known(s: Draft) -> Vec<(str, str)> {
+    let out = s.args.clone()
+    for e in s.shape.env { let at = e.find("=") catch { NotFound => continue }; out.push((e[0..at].clone(), e[at + 1..e.len()].clone())) }
+    for l in s.late { out.push(l.clone()) }
+    out
+}
+
+priv fn set_label(mut all: Vec<(str, str)>, name: str, value: str) {
+    all.retain { l => l.0 != name }
+    all.push((name.clone(), value.clone()))
+}
+
+/// 80, 80/tcp, 8000-8010/udp. None if it is none of these.
+priv fn ports_of(s: str) -> Option<Vec<str>> {
+    let parts = s.split("/")
+    let kind = if parts.len() > 1 { std.text.lower(parts[1]) } else { "tcp" }
+    if parts.len() > 2 || !one_of(kind, ["tcp", "udp", "sctp"]) { return .None }
+    // Of an address and a port of the machine in front of it nobody makes any use.
+    let sides = parts[0].split(":")
+    let ends = sides[sides.len() - 1].split("-")
+    let first = std.num.parse_u64(ends[0]) ?? std.u64.MAX
+    let last = if ends.len() > 1 { std.num.parse_u64(ends[1]) ?? 0 } else { first }
+    if ends.len() > 2 || last < first || last > 65535 { return .None }
+    .Some([("$p/$kind") for p in first..=last])
+}
+
+/// The JSON of HEALTHCHECK.
+priv fn health_of(step: Step, shell: Vec<str>) -> Result<str, str> {
+    let words = split_blank(step.rest)
+    let kind = std.text.upper(words[0])
+    if kind == "NONE" { return if words.len() == 1 { .Ok("{\"Test\":[\"NONE\"]}") } else { .Err("HEALTHCHECK NONE takes no arguments") } }
+    if kind != "CMD" { return .Err("Unknown type in HEALTHCHECK: ${words[0]} (try CMD)") }
+    let rest = "${step.rest[words[0].len()..step.rest.len()]}".trim()
+    if rest.is_empty() { return .Err("Missing command after HEALTHCHECK CMD") }
+    let how: Vec<str> = []
+    let list = list_of(rest) catch { Wrong { why } => return .Err(why) }
+    if list is .Some(items) { how.push("CMD"); for i in items { how.push(i.clone()) } } else { how.push("CMD-SHELL"); how.push(rest) }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("Test", how)
+    for (name, value) in step.flags {
+        if name == "retries" { let .Some(n): Option<u64> = try std.num.parse_u64(value) else { return .Err("--retries must be a number") }; w.field_u64("Retries", n); continue }
+        let key = match name { "interval" => "Interval", "timeout" => "Timeout", "start-period" => "StartPeriod", "start-interval" => "StartInterval", _ => return .Err("unknown flag: --$name") }
+        let .Some(ns) = duration_of(value) else { return .Err("invalid duration for --$name: $value") }
+        if ns > 0 && ns < 1_000_000 { return .Err("Interval \"$name\" cannot be less than 1ms") }
+        w.field_i64(key, ns)
+    }
+    w.end_object()
+    .Ok(w.finish())
+}
+
+/// Does a step that only changes the configuration. Answers what the history says about it. None if the step is of
+/// another kind.
+pub fn change_shape(mut s: Draft, step: Step, escape: u8) -> Option<str> fails { Wrong } {
+    let env = names_known(s)
+    match step.word {
+        "ENV" => {
+            let done: Vec<str> = []
+            // All of one line see the values from before it.
+            for (name, value) in settings_of(step, escape)? { let n = expand(name, env, escape)?; let v = expand(value ?? "", env, escape)?; s.late.retain { l => l.0 != n }; done.push("$n=$v") }
+            for d in done { merge(mut s.shape.env, [d.clone()]) }
+            .Some("ENV ${std.text.join(done, " ")}")
+        },
+        "LABEL" => {
+            let done: Vec<str> = []
+            for (name, value) in settings_of(step, escape)? { let n = expand(name, env, escape)?; let v = expand(value ?? "", env, escape)?; set_label(mut s.shape.labels, n, v); done.push("$n=$v") }
+            .Some("LABEL ${std.text.join(done, " ")}")
+        },
+        "MAINTAINER" => { s.shape.author = step.rest.clone(); .Some("MAINTAINER ${step.rest}") },
+        "CMD" | "ENTRYPOINT" => {
+            let items = if step.is_list { step.items.clone() } else { shell_of(s.shape) }
+            if !step.is_list { items.push(step.rest.clone()) }
+            let said = "${step.word} ${listed(items)}"
+            if step.word == "CMD" { s.shape.cmd = items; s.shape.own_cmd = true } else { s.shape.entry = items; if !s.shape.own_cmd { s.shape.cmd = [] } }
+            .Some(said)
+        },
+        "EXPOSE" => {
+            let done: Vec<str> = []
+            for w in expand_words(step.rest, env, escape)? {
+                let .Some(all) = ports_of(w) else { fail Wrong { why: "invalid containerPort: $w", from: step.from, to: step.to } }
+                for p in all { if !s.shape.ports.contains(p) { s.shape.ports.push(p.clone()) }; done.push(p.clone()) }
+            }
+            .Some("EXPOSE [${std.text.join(done, " ")}]")
+        },
+        "VOLUME" => {
+            let items = if step.is_list { step.items.clone() } else { split_blank(step.rest) }
+            let done: Vec<str> = []
+            for i in items {
+                let v = expand(i, env, escape)?
+                if v.is_empty() { fail Wrong { why: "VOLUME specified can not be an empty string", from: step.from, to: step.to } }
+                if !s.shape.volumes.contains(v) { s.shape.volumes.push(v.clone()) }
+                done.push(v)
+            }
+            .Some("VOLUME [${std.text.join(done, " ")}]")
+        },
+        "USER" => { s.shape.user = expand(step.rest, env, escape)?; .Some("USER ${s.shape.user}") },
+        "STOPSIGNAL" => {
+            let v = expand(step.rest, env, escape)?
+            if signal_of(v) is .None && (v.is_empty() || !std.bytes.of_str(v).all({ c => is_digit(c) })) { fail Wrong { why: "invalid signal: $v", from: step.from, to: step.to } }
+            s.shape.stop = v
+            .Some("STOPSIGNAL ${s.shape.stop}")
+        },
+        "HEALTHCHECK" => match health_of(step, s.shape.shell) { .Ok(j) => { s.shape.health = j.clone(); .Some("HEALTHCHECK ${step.rest}") }, .Err(why) => fail Wrong { why: why.clone(), from: step.from, to: step.to } },
+        "SHELL" => {
+            if !step.is_list || step.items.is_empty() { fail Wrong { why: "SHELL requires the arguments to be in JSON form", from: step.from, to: step.to } }
+            s.shape.shell = step.items.clone()
+            .Some("SHELL ${listed(step.items)}")
+        },
+        "ONBUILD" => {
+            let first = std.text.upper(split_blank(step.rest)[0])
+            if one_of(first, ["ONBUILD", "FROM", "MAINTAINER"]) { fail Wrong { why: "$first isn't allowed as an ONBUILD trigger", from: step.from, to: step.to } }
+            let text = trigger_text(step)
+            s.shape.triggers.push(text.clone())
+            .Some("ONBUILD $text")
+        },
+        _ => .None,
+    }
+}
+
+pub fn shell_of(c: Outline) -> Vec<str> { if c.shell.is_empty() { ["/bin/sh", "-c"] } else { c.shell.clone() } }
+
+/// What everybody may pass to a build without an ARG for it. It counts for no cache and shows in no history.
+const PROXIES: [str; 10] = ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "FTP_PROXY", "ftp_proxy", "NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy"]
+
+/// What a Dockerfile can ask for about the machine.
+pub fn machine_args() -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for side in ["BUILD", "TARGET"] { out.push(("${side}PLATFORM", "linux/arm64")); out.push(("${side}OS", "linux")); out.push(("${side}ARCH", "arm64")); out.push(("${side}VARIANT", "")) }
+    out
+}

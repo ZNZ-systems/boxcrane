@@ -1,0 +1,274 @@
+/// COPY and ADD: finds what a pattern means, asks the cache for a layer with the same files, and otherwise makes one.
+namespace container
+
+/// One thing to be copied: an open folder or file, and what it is called.
+/// `of_step`: it came with the step itself, as a text or from an address, and is in none of those folders.
+priv struct Item { fd: i32, path: str, source: str = "", folder: bool, archive: bool = false, url: str = "", of_step: bool = false }
+
+/// All files below `root` that a pattern means, in order, as texts for raw_name(). `deep`: with --parents, where ** stands
+/// for folders in each other. Otherwise it is one star.
+priv fn matching(mut a: Area, root: i32, pattern: str, deep: bool) -> Vec<str> needs { Kernel, std.Unsafe } {
+    let whole = clean_path(pattern)
+    if !is_pattern(whole) { return [whole] }
+    let parts = whole.split("/")
+    let first = parts.find_index({ p => is_pattern(p) }) ?? 0
+    let left: Vec<(str, u64)> = [("", 0)]
+    let out: Vec<str> = []
+    loop {
+        let one: Option<(str, u64)> = try left.pop()
+        let .Some((at, k)) = one else { break }
+        if k == parts.len() { out.push(at); continue }
+        let front = if at.is_empty() { "" } else { "$at/" }
+        let (part, last, stars) = (parts[k].clone(), k + 1 == parts.len(), deep && parts[k] == "**")
+        if !is_pattern(part) && k < first { left.push(("$front$part", k + 1)); continue }
+        if stars && !last { left.push((at.clone(), k + 1)) }
+        let dir = open_in(mut a, root, raw_name(at), AS_FOLDER)
+        if dir < 0 { continue }
+        for n in names_below(mut a, dir.to_i32()) ?? [] {
+            let name = shown_name(n)
+            if stars && !last { if (facts_at(mut a, dir.to_i32(), n) ?? FileFacts {}).kind == FOLDER_KIND { left.push(("$front$name", k)) }; continue }
+            if stars || (if is_pattern(part) { is_match(part, name) } else { name == part }) { left.push(("$front$name", k + 1)) }
+        }
+        let _ = Kernel.close(dir.to_i32())
+    }
+    out.sort()
+    // A folder brings all that is in it.
+    let kept = Set.new<str>()
+    let once: Vec<str> = []
+    for f in out {
+        let above = f.clone()
+        let there = kept.contains(f)
+        while deep && !there { above = std.path.parent(above) ?? ""; if above.is_empty() { break }; there = kept.contains(above) }
+        if !there { kept.insert(f.clone()); once.push(f.clone()) }
+    }
+    once
+}
+
+/// --chmod: a number, or letters as `chmod` has them.
+priv fn read_mode(s: str) -> Result<(i64, str), str> {
+    if s.is_empty() { return .Ok((-1, "")) }
+    if mode_of(s) is .Some(m) { return .Ok((m, "")) }
+    if s.byte(0) >= '0' && s.byte(0) <= '9' { return .Err("invalid chmod parameter: '$s'. it should be octal string and between 0 and 07777") }
+    if by_letters(s, 0, true) is .None { .Err("invalid chmod parameter: '$s': invalid syntax") } else { .Ok((-1, s.clone())) }
+}
+
+priv fn mode_of(s: str) -> Option<i64> {
+    if s.is_empty() || s.len() > 5 || !std.bytes.of_str(s).all({ c => c >= '0' && c <= '7' }) { return .None }
+    let out: i64 = 0
+    for c in std.bytes.of_str(s) { out = out * 8 + (c - '0').to_i64() }
+    .Some(out)
+}
+
+/// A checksum of what these files hold. For those of the client it is known which have not changed since the last time.
+/// `origin`: stands for the layers that they are from, which never change, so that all of it can be noted down. `bare`:
+/// not whose the folders themselves are, because only what is in them is copied.
+priv fn contents_of(mut b: Build, stage: str, root: i32, origin: str, items: Vec<Item>, changes: Changes, hidden: Vec<str>, parents: bool = false, bare: bool = false) -> str needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    let key = key_of([origin.clone(), "contents", "${changes.user} ${changes.group} ${changes.mode} ${changes.letters}", key_of(changes.leave_out.clone()), key_of([i.source.clone() for i in items]), if parents { key_of([i.path.clone() for i in items]) } else { "$bare" }])
+    let noted = !origin.is_empty() && items.all({ i => !i.source.is_empty() || i.folder })
+    if noted && recall(b, stage, key) is .Some(m) { return m.sum }
+    let h = std.crypto.Sha256.new()
+    let folder = b.folders.find_index({ f => f.root == root && root >= 0 })
+    let known = if folder is .Some(f) { std.mem.replace(mut b.folders[f].known, Known {}) } else { Known {} }
+    let wrong = ""
+    for i in items {
+        let path = if folder is .Some(_) && !i.of_step { "/${i.source}" } else { "" }
+        let mine = Changes { leave_out: leave_out_of(changes, hidden, i, parents), ..changes.clone() }
+        let twins = Twins {}
+        hash_tree(mut b.area, mut h, mut known, mut twins, i.fd, [], mine, if parents { i.path } else { "" }, path, bare) catch { Broken { why } => { wrong = why; break } }
+    }
+    if folder is .Some(f) { b.folders[f].known = known }
+    if !wrong.is_empty() { fail Wrong { why: wrong } }
+    let sum = std.enc.hex_32(h.finish())
+    if noted { note_down(mut b.area, key, Made { sum: sum.clone(), when: stamp() }) }
+    sum
+}
+
+priv fn copy_step(mut b: Build, mut d: Draft, step: Step, stage: u64, stage_name: str, name: str, mut x: Vertex) -> bool needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Wrong } {
+    let add = step.word == "ADD"
+    let env = names_known(d)
+    let words: Vec<str> = []
+    for w in if step.is_list { step.items.clone() } else { split_blank(step.rest) } { words.push(if w.starts_with("<<") { w.clone() } else { expand(w, env, b.file.escape)? }) }
+    if words.len() < 2 { fail at_step("${step.word} requires at least two arguments, but only one was provided. Destination could not be determined", step) }
+    let to = words.pop() ?? ""
+    if to.is_empty() || words.any({ w => w.is_empty() }) || to.contains("\0") || words.any({ w => w.contains("\0") }) { fail at_step("${step.word}: a name cannot be empty", step) }
+    let (from, owner, mode, letters, sum) = ("", "", -1i64, "", "")
+    let (parents, link, unpack, leave_out): (bool, bool, bool, Vec<str>) = (false, false, add, [])
+    for (flag_name, raw) in step.flags {
+        let value = expand(raw, env, b.file.escape)?
+        match flag_name {
+            "link" => link = value.is_empty() || std.text.lower(value) == "true",
+            "from" => { if raw.contains("$$") { fail at_step("variable expansion is not supported for --from, define a new stage with FROM using ARG from global scope as a workaround", step) }; from = raw.clone() },
+            "chown" => owner = value,
+            "chmod" => match read_mode(value) { .Ok(m) => { mode = m.0; letters = m.1.clone() }, .Err(why) => fail at_step(why, step) },
+            "parents" => parents = value.is_empty() || std.text.lower(value) == "true",
+            "exclude" => { let p = clean_pattern(value); if p == "!" { fail at_step("invalid excludepatterns: [$value]: illegal exclusion pattern: \"!\"", step) }; if !p.is_empty() { leave_out.push(p) } },
+            "checksum" => { if !add { fail at_step("unknown flag: --checksum", step) }; sum = value },
+            "unpack" => { if !add { fail at_step("unknown flag: --unpack", step) }; unpack = std.text.lower(value) != "false" },
+            // Only for a Git address, which fetch_file() refuses.
+            "keep-git-dir" => {},
+            other => fail at_step("unknown flag: --$other", step),
+        }
+    }
+    let docs = step.docs.clone()
+    let from_client = from.is_empty() && words.any({ w => !w.starts_with("<<") && !w.contains("://") })
+    let (root, origin) = (-1i32, "")
+    if !from.is_empty() || from_client { let (r, o) = root_named(mut b, from, stage, step)?; root = r; origin = o }
+    // These two may be there without being meant for a copy, see build_for_old().
+    let hidden: Vec<str> = []
+    if from_client { for f in b.folders { if f.name == "context" { hidden = f.leave_out.clone() } } }
+    x = begin_vertex(mut b.voice, b.line, name)
+    // What is copied, and a checksum of all of it.
+    let items: Vec<Item> = []
+    // With --link the new layer knows nothing of those below.
+    let below = if owner.is_empty() || !link { -1 } else { view_of_layers(mut b, d.layers)? }
+    let key = ""
+    let c = begin_canvas(mut b, if link { [] } else { d.layers.clone() })?
+    let made: Result<bool, Wrong> = try {
+        let (user, group) = owner_of(mut b.area, if below >= 0 { below } else { c.root }, owner)
+        let changes = Changes { user: if owner.is_empty() { -1 } else { user.to_i64() }, group: if owner.is_empty() { -1 } else { group.to_i64() }, mode, letters: letters.clone(), leave_out }
+        for w in words {
+            if w.starts_with("<<") {
+                let doc = docs.remove(0) ?? Doc { name: "" }
+                let file = "${folder_of(c.id)}/work/${items.len()}"
+                let data = if doc.expands { expand_doc(doc.text, env)? } else { doc.text.clone() }
+                if put_file(mut b.area, file, data, 0o644) < 0 { fail Wrong { why: "cannot write a file, is the disk full?" } }
+                items.push(Item { fd: open_file(mut b.area, file, AS_PATH), path: doc.name.clone(), folder: false, of_step: true })
+            } else if w.contains("://") || w.starts_with("git@") {
+                if !add { fail Wrong { why: "source can't be a URL for COPY" } }
+                let item = fetch_file(mut b, w, c.id, sum, items.len())?
+                items.push(item)
+            } else {
+                // With --parents what stands before /./ is not kept.
+                let front = if parents && w.contains("/./") { clean_path(w.split("/./")[0]) } else { "" }
+                let found = matching(mut b.area, root, w, parents)
+                for f in found {
+                    let kept = if front.is_empty() || !f.starts_with("$front/") { f.clone() } else { f[front.len() + 1..f.len()].clone() }
+                    // Without --parents what is named itself is never left out.
+                    let some: Option<bool> = if parents { try keeps_some(mut b.area, root, raw_name(f), changes.leave_out, kept, true) } else { .None }
+                    if is_ignored(hidden, f) || parents && is_ignored(changes.leave_out, kept) && some != .Some(true) { if !is_pattern(w) { fail Wrong { why: "failed to compute cache key: failed to calculate checksum of ref: \"/$f\": not found" } }; continue }
+                    let fd = open_in(mut b.area, root, raw_name(f), AS_PATH)
+                    if fd < 0 { fail Wrong { why: if fd == -2 { "failed to compute cache key: failed to calculate checksum of ref: \"/$f\": not found" } else { "/$f: ${file_error(-fd)}" } } }
+                    items.push(Item { fd: fd.to_i32(), path: kept, source: f.clone(), folder: is_folder(fd.to_i32(), mut b.area) })
+                }
+            }
+        }
+        for k in 0..items.len() {
+            let i: view Item = items[k]
+            if add && unpack && !i.folder && i.url.is_empty() || add && step.flags.any({ f => f.0 == "unpack" }) && unpack && !i.folder { items[k].archive = is_archive(mut b.area, i.fd) }
+        }
+        let sum_of_all = contents_of(mut b, stage_name, root, if items.any({ i => i.of_step }) { "" } else { origin }, items, changes, hidden, parents, !parents)?
+        let marks: Vec<str> = [("${if i.folder { "d" } else { "f" }}${if i.archive { "a" } else { "" }} ${if i.folder && !parents { "" } else { i.path }}") for i in items]
+        // With --parents the folders on the way to a file come along, without what else is in them.
+        if parents { for i in items { marks.push(ways_to(mut b.area, root, i)) } }
+        // Not whose the files are in the end: an archive keeps the owners in it unless somebody else is named, also if that
+        // is root.
+        key = key_of([if link { "link" } else { begin_of(d) }, step.word.clone(), d.shape.cwd.clone(), to.clone(), "$parents ${changes.user} ${changes.group} $mode $letters", sum_of_all, key_of(marks)])
+        let flags = std.text.join([(" --${f.0}=${f.1}") for f in step.flags if f.0 != "from"], "")
+        let said = "${step.word}$flags ${std.text.join(words, " ")} $to # buildkit"
+        if recall(b, stage_name, key) is .Some(m) { x.cached = true; add_made(mut d, key, m, said); true } else {
+            put_items(mut b, c, d, items, to, if parents { root } else { -1 }, changes, hidden, (user, group))?
+            false
+        }
+    }
+    for i in items { let _ = Kernel.close(i.fd) }
+    let used = if made is .Ok(u) { u } else { false }
+    let m = end_canvas(mut b, c, made is .Ok(_) && !used)?
+    if made.err() is .Some(w) { fail Wrong { ..w } }
+    if !used {
+        note_down(mut b.area, key, m)
+        let flags = std.text.join([(" --${f.0}=${f.1}") for f in step.flags if f.0 != "from"], "")
+        add_made(mut d, key, m, "${step.word}$flags ${std.text.join(words, " ")} $to # buildkit")
+    }
+    end_vertex(b.voice, b.line, x)
+    used
+}
+
+/// What of a source is not copied. Patterns begin at the source, and with --parents at what of its name is kept. The names
+/// that are hidden begin at the whole folder.
+priv fn leave_out_of(changes: Changes, hidden: Vec<str>, i: Item, parents: bool) -> Vec<str> {
+    let out = changes.leave_out.clone()
+    let front = if parents && !i.path.is_empty() { "${i.path}/" } else { "" }
+    if i.folder { for h in hidden { if i.source.is_empty() { out.push(h.clone()) } else if h.starts_with("${i.source}/") { out.push("$front${h[i.source.len() + 1..h.len()]}") } } }
+    out
+}
+
+/// With --parents: the folder that the kept names of an item begin in, and those names in front of its own.
+priv fn way_to(i: Item) -> (str, Vec<str>) {
+    let front = i.source[0..i.source.len() - std.num.min(i.path.len(), i.source.len())].clone()
+    let parts = i.path.split("/")
+    (front, parts.slice(0, parts.len() - 1))
+}
+
+/// Owner, mode and attributes of these folders, for a key.
+priv fn ways_to(mut a: Area, root: i32, i: Item) -> str needs { Kernel, std.Unsafe } {
+    let (at, parts) = way_to(i)
+    let out: Vec<str> = []
+    for p in parts {
+        at = if at.is_empty() || at.ends_with("/") { "$at$p" } else { "$at/$p" }
+        let fd = open_in(mut a, root, raw_name(at), AS_FOLDER)
+        if fd < 0 { continue }
+        let f = facts_at(mut a, fd.to_i32(), []) ?? FileFacts {}
+        out.push("$at ${f.mode} ${f.user} ${f.group}")
+        for (k, v) in attributes_of(mut a, fd.to_i32()) { out.push(shown_name(k)); out.push(shown_name(v)) }
+        let _ = Kernel.close(fd.to_i32())
+    }
+    key_of(out)
+}
+
+/// Copies all of it to where it goes. `parents`: the folder that the sources are in, or -1 without --parents.
+priv fn put_items(mut b: Build, c: Canvas, d: Draft, items: Vec<Item>, to: str, parents: i32, changes: Changes, hidden: Vec<str>, owner: (u64, u64)) needs { Kernel, std.Unsafe, std.sys.Fs } fails { Wrong } {
+    let into = to.ends_with("/") || to == "." || to.ends_with("/.") || to.ends_with("..") || parents >= 0
+    let path = clean_path(if to.starts_with("/") { to } else { "${d.shape.cwd}/$to" })
+    let work = Copy { root: c.root, changes: changes.clone() }
+    // Folders that only have to be there for the others.
+    let new_mode: u64 = if changes.mode >= 0 { changes.mode.to_u64() & 0o755 } else { 0o755 }
+    // What the folder has that a name with /./ in it begins at.
+    let last: Option<FileFacts> = .None
+    try {
+        // This one is there even if nothing comes into it.
+        if parents >= 0 { let _ = Kernel.close(folder_in(mut b.area, c.root, raw_name(path), true, owner.0, owner.1, new_mode)?) }
+        for i in items {
+            b.area.used = 0
+            work = Copy { root: c.root, changes: Changes { leave_out: leave_out_of(changes, hidden, i, parents >= 0), ..changes.clone() } }
+            if i.archive { unpack_file(mut b.area, c.root, path, i.fd, changes, owner, 0o755)?; continue }
+            let place = path.clone()
+            if parents >= 0 {
+                // Each file keeps the folders in front of it, and those what they are.
+                let (at, parts) = way_to(i)
+                if !at.is_empty() { let dir = open_in(mut b.area, parents, raw_name(at), AS_FOLDER); if dir >= 0 { last = facts_at(mut b.area, dir.to_i32(), []); let _ = Kernel.close(dir.to_i32()) } }
+                if i.folder { let all = i.path.split("/"); parts.push(all[all.len() - 1].clone()) }
+                for p in parts {
+                    at = if at.is_empty() || at.ends_with("/") { "$at$p" } else { "$at/$p" }
+                    place = if place.is_empty() { p.clone() } else { "$place/$p" }
+                    let dir = open_in(mut b.area, parents, raw_name(at), AS_FOLDER)
+                    let made = try folder_like(mut b.area, changes, dir.to_i32(), c.root, place)
+                    if dir >= 0 { let _ = Kernel.close(dir.to_i32()) }
+                    if made.err() is .Some(t) { fail Broken { why: t.why.clone() } }
+                }
+            }
+            if i.folder {
+                let fd = folder_in(mut b.area, c.root, raw_name(place), true, owner.0, owner.1, new_mode)?
+                let done = try copy_tree(mut b.area, mut work, i.fd, [], fd, [], raw_name(place), if parents >= 0 { i.path } else { "" }, true)
+                // Of the folder itself only the time comes along. One that was there keeps its owner and mode.
+                if facts_at(mut b.area, i.fd, []) is .Some(f) { set_mtime(mut b.area, fd, [], f.when, f.part) }
+                let _ = Kernel.close(fd)
+                if done.err() is .Some(t) { fail Broken { why: t.why.clone() } }
+                continue
+            }
+            let there = open_in(mut b.area, c.root, raw_name(place), AS_FOLDER)
+            if there >= 0 { let _ = Kernel.close(there.to_i32()) }
+            let as_name = into || there >= 0
+            // Somebody who names a link means what it leads to, also if that is not there yet.
+            if !as_name { place = way_of(mut b.area, c.root, place)?.0 }
+            let above = if as_name { place.clone() } else { std.path.parent("/$place") ?? "/" }
+            let parts = (if as_name { i.path } else { place }).split("/")
+            let name = parts[parts.len() - 1].clone()
+            if name.is_empty() { fail Broken { why: "cannot copy to ${if to.is_empty() { "/" } else { to }}: it is a folder" } }
+            let fd = folder_in(mut b.area, c.root, raw_name(above), true, owner.0, owner.1, new_mode)?
+            let done = try copy_tree(mut b.area, mut work, i.fd, [], fd, raw_name(name), raw_name(clean_path(above)), i.path)
+            let _ = Kernel.close(fd)
+            if done.err() is .Some(t) { fail Broken { why: t.why.clone() } }
+        }
+        if last is .Some(f) { let fd = open_in(mut b.area, c.root, raw_name(path), AS_FOLDER); if fd >= 0 { set_mtime(mut b.area, fd.to_i32(), [], f.when, f.part); let _ = Kernel.close(fd.to_i32()) } }
+    } catch { Broken { why } => fail Wrong { why } }
+}

@@ -1,0 +1,980 @@
+/// The builder: a process beside the engine that is only there while somebody builds. The engine starts it with the first
+/// request for a build and hands it the client's connection. A minute after the last build it ends, and with it goes
+/// all memory that it had.
+///
+/// Clients speak BuildKit's protocol, gRPC over two connections. On one of them the client asks for a build and hears
+/// how it goes. On the other one, the session, it is the builder that asks: for files, for secrets, for the SSH agent.
+/// The old way, POST /build with an archive, is one connection, and goes to the process of that build as a whole.
+///
+/// This process has one thread that waits for everything at once and never for one thing alone. For each build it makes
+/// a child, see build.blood, and talks to it as described in line.blood.
+///
+///     engine ── line ──► builder ── a line each ──► build ──► sandbox of a RUN
+namespace container
+
+/// How this program is started as the builder: with this word, and the descriptor of its line to the engine.
+pub const BUILDER_WORD: str = "build"
+/// All of that is in one cgroup, so that it can be ended together: `server` with this process and the builds, and one
+/// for each sandbox.
+pub const BUILD_GROUP: str = "/sys/fs/cgroup/boxcrane-build"
+
+const IDLE_TIME: u64 = 60_000_000_000
+/// A client that has asked for a build has to open its session within this.
+const SESSION_WAIT: u64 = 20_000_000_000
+/// A call about a build that nobody knows waits for so long, in case the build is on its way.
+const EARLY_WAIT: u64 = 2_000_000_000
+
+/// Addresses for sandboxes of builds, the last ones below 172.17.0.0/16. The engine gives out those before them.
+const BUILD_FIRST: u32 = 65024
+const BUILD_LAST: u32 = 65534
+
+/// What the engine passes on with a connection. Names and values follow each other.
+@derive(std.Json)
+pub struct Handed { pub path: Vec<str>, pub query: Vec<str> = [], pub heads: Vec<str> = [], pub chunked: bool = false, pub length: u64 = 0 }
+
+pub fn in_a_row(all: Vec<(str, str)>) -> Vec<str> { let out: Vec<str> = []; for (k, v) in all { out.push(k.clone()); out.push(v.clone()) }; out }
+priv fn in_pairs(all: Vec<str>) -> Vec<(str, str)> { [(all[2 * i].clone(), all[2 * i + 1].clone()) for i in 0..all.len() / 2] }
+
+/// A call of a client that has no answer yet.
+priv struct Asked { stream: u64, path: str, build: str, data: Vec<u8> = [], heard: bool = false, since: u64 = 0 }
+
+/// A connection to a client.
+priv struct Peer {
+    fd: i32 = -1
+    turn: u64 = 0
+    link: H2
+    /// Sent before anything of the link.
+    first: str = ""
+    sent: u64 = 0
+    /// The name of its session, if it is one.
+    session: str = ""
+    shared: str = ""
+    methods: Vec<str> = []
+    calls: Vec<Asked> = []
+    since: u64 = 0
+}
+
+/// What a client calls a solve: a name, a result, and who watches.
+priv struct Solve {
+    name: str
+    peer: u64
+    stream: u64
+    session: str
+    names: Vec<str> = []
+    entitlements: Vec<str> = []
+    exports: bool = false
+    /// The question for a build that waits for the session: stream and data, and since when.
+    waiting: Option<(u64, Vec<(str, str)>)> = .None
+    since: u64 = 0
+    /// News, for those who come later, and how much of it is only what commands have printed.
+    news: Vec<Vec<u8>> = []
+    printed: u64 = 0
+    watchers: Vec<(u64, u64)> = []
+    answer: Vec<(str, str)> = []
+    config: str = ""
+}
+
+/// A build, or something else that a child does.
+priv struct Work {
+    used: bool = false
+    process: i32 = -1
+    line: i32 = -1
+    /// Which solve it is for, and the stream of its question.
+    solve: str = ""
+    peer: u64 = NONE
+    stream: u64 = 0
+    session: u64 = NONE
+    /// Its calls to the client: the number that it has given, and the stream.
+    calls: Vec<(u64, u64)> = []
+    /// Messages for it, and for how many bytes of which stream the client may send more once it has taken them.
+    out: std.VecDeque<(Vec<u8>, u64, u64)> = std.VecDeque.new()
+    /// The parts of a message that have come.
+    parts: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Sandboxes and folders that it has, and the addresses of those that have one.
+    boxes: Vec<str> = []
+    hosts: Vec<(str, u32)> = []
+    answered: bool = false
+    /// It removes what builds have left, for a client that hears of each thing.
+    prunes: bool = false
+}
+
+/// A session inside another connection: a call in which both sides pass on bytes. Behind `fd` it is a client like others.
+priv struct Tunnel { peer: u64, stream: u64, fd: i32, out: std.VecDeque<Vec<u8>> = std.VecDeque.new(), at: u64 = 0 }
+
+priv struct Builder {
+    area: Area
+    engine: i32
+    peers: Vec<Peer> = []
+    works: Vec<Work> = []
+    solves: Vec<Solve> = []
+    tunnels: Vec<Tunnel> = []
+    /// How many connections the engine has handed over.
+    taken: u64 = 0
+    host: u32 = BUILD_FIRST
+    /// Which builds wait for a word of the engine, in order. NONE: the builder itself does. GONE: that build has ended.
+    asking: Vec<(u64, u64)> = []
+    /// Since when nothing happens.
+    idle: u64 = 0
+    /// Layers are being cleared away. Nothing begins until that is done.
+    clearing: bool = false
+    /// Builds of the old way that wait for that.
+    parked: Vec<(i32, Handed, Vec<u8>)> = []
+    /// It has looked for what is too old since the last client came.
+    tidy: bool = false
+    /// Solves that are over, with their news, for whoever asks a moment too late.
+    past: std.VecDeque<(str, Vec<Vec<u8>>)> = std.VecDeque.new()
+}
+
+const LAST_SOLVES: u64 = 16
+/// So much of what builds have printed is kept for those who come later: of one build, and of all that are over. Clients ask
+/// for it together with the build, so it is only for a moment.
+const MOST_NEWS: u64 = 2_097_152
+/// So much may all clients together have on its way to the builder. Then the one with the most goes.
+const MOST_HELD: u64 = 268_435_456
+const GONE: u64 = std.u64.MAX - 1
+
+// ---- The process
+
+pub fn serve_builds(from: i32) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let a = new_area()
+    let _ = ask(PRCTL, 4, 0)
+    call_it(mut a, "boxcrane-build")
+    let _ = ask(FCNTL, arg(from), 2, 1)
+    crash_alone(mut a)
+    // Children clear themselves away. How they ended is read from their descriptor, see end_of().
+    children_go(mut a, true)
+    let _ = ask(SIGACTION, 13, words(mut a, [1, 0, 0, 0]), 0, 8)
+    let b = Builder { area: a, engine: from, idle: std.perf.now_ns() }
+    let piece = Vec.filled<u8>(LINE_PIECE + 8, 0)
+    loop {
+        b.area.used = 0
+        let now = std.perf.now_ns()
+        // Who is heard: the engine, the clients, the children by their line and by their end.
+        let watched: Vec<(i32, u64, u64)> = [(b.engine, READABLE, 0)]
+        for i in 0..b.peers.len() { let p: view Peer = b.peers[i]; if p.fd >= 0 { watched.push((p.fd, (if hears_nothing(p) { 0 } else { READABLE }) | (if has_more(p) { WRITABLE } else { 0 }), 1 << 32 | i)) } }
+        for i in 0..b.works.len() {
+            let w: view Work = b.works[i]
+            if !w.used { continue }
+            // A child whose news nobody takes has to wait.
+            if w.line >= 0 { watched.push((w.line, (if is_flooded(b, i) { 0 } else { READABLE }) | (if w.out.is_empty() { 0 } else { WRITABLE }), 2 << 32 | i)) }
+            watched.push((w.process, READABLE, 3 << 32 | i))
+        }
+        for k in 0..b.tunnels.len() {
+            let t: view Tunnel = b.tunnels[k]
+            let full = if peer_at(b, t.peer) is .Some(i) { hears_nothing(b.peers[i]) || unsaid(b.peers[i].link, t.stream) > HELD } else { true }
+            watched.push((t.fd, (if full { 0 } else { READABLE }) | (if t.out.is_empty() { 0 } else { WRITABLE }), 4 << 32 | k))
+        }
+        let busy = b.works.any({ w => w.used }) || !b.solves.is_empty() || b.clearing
+        if busy && !(b.tidy && b.solves.is_empty()) { b.idle = now }
+        let parked = refuse_parked(mut b, now)
+        let end = if parked || b.solves.any({ s => s.waiting is .Some(_) }) { now + 500_000_000 } else { b.idle + IDLE_TIME }
+        if !busy && now >= b.idle + IDLE_TIME {
+            if b.tidy { let _ = send_with(mut b.area, b.engine, "Z${b.taken}", []); b.idle = now } else {
+                b.tidy = true
+                let _ = begin_work(mut b, Work { prunes: true }, -1) { mut l, mut a => tidy_cache(l, mut a) }
+                // And then it goes at once.
+                b.idle = now - std.num.min(now, IDLE_TIME)
+                continue
+            }
+        }
+        let ready = poll_some(mut b.area, watched, (std.num.max(end, now) - now) / 1_000_000 + 1)
+        for k in 0..watched.len() {
+            if ready[k] == 0 { continue }
+            let i = watched[k].2 & 0xFFFF_FFFF
+            match watched[k].2 >> 32 {
+                0 => if !hear_engine(mut b) { leave_nothing(mut b); return },
+                1 => if b.peers[i].fd == watched[k].0 { if ready[k] & READABLE != 0 { hear_peer(mut b, i, mut piece) }; flush_peer(mut b, i) },
+                2 => if b.works[i].used && b.works[i].line == watched[k].0 { if ready[k] & READABLE != 0 { hear_work(mut b, i, mut piece) }; flush_work(mut b, i) },
+                3 => if b.works[i].used && b.works[i].process == watched[k].0 { work_ended(mut b, i, mut piece) },
+                _ => if i < b.tunnels.len() && b.tunnels[i].fd == watched[k].0 { if ready[k] & READABLE != 0 { hear_tunnel(mut b, i, mut piece) }; flush_tunnel(mut b, i) },
+            }
+        }
+        b.tunnels.retain { t => t.fd >= 0 }
+        for k in 0..b.solves.len() { if k < b.solves.len() { try_solve(mut b, k, std.perf.now_ns()) } }
+        if !b.clearing { for (fd, h, early) in std.mem.take(mut b.parked) { take_client(mut b, fd, h, early) } }
+        for i in 0..b.peers.len() { flush_peer(mut b, i) }
+        for i in 0..b.works.len() { flush_work(mut b, i) }
+        drop_greedy(mut b)
+    }
+}
+
+/// Whether children disappear at their end, or wait until somebody asks for it, as programs expect that start others.
+priv fn children_go(mut a: Area, go: bool) needs { Kernel, std.Unsafe } { let _ = ask(SIGACTION, 17, words(mut a, [if go { 1 } else { 0 }, 0, 0, 0]), 0, 8) }
+
+/// Which of these are ready for what, within so many milliseconds. An end counts as something to read.
+priv fn poll_some(mut a: Area, all: Vec<(i32, u64, u64)>, ms: u64) -> Vec<u64> needs { Kernel, std.Unsafe } {
+    let slots: Vec<u64> = [arg(x.0) & 0xFFFF_FFFF | x.1 << 32 for x in all]
+    let at = words(mut a, slots)
+    let _ = ask(73, at, all.len(), words(mut a, [ms / 1000, ms % 1000 * 1_000_000]), 0, 0)
+    [{ let got = word(at + 8 * i) >> 48; got & (READABLE | WRITABLE) | (if got & (FAILED | HUNG_UP) != 0 { READABLE } else { 0 }) } for i in 0..all.len()]
+}
+
+/// The engine does not need this process any more. What builds have read from the disk goes with it.
+priv fn leave_nothing(mut b: Builder) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    for p in b.peers { if p.fd >= 0 { let _ = Kernel.close(p.fd) } }
+    // More than there is, so that Linux takes back all it can.
+    let _ = tell(mut b.area, "$BUILD_GROUP/memory.reclaim", "64G")
+    Kernel.exit(0)
+}
+
+// ---- The engine
+
+/// False once it is gone, or does not need this process any more.
+priv fn hear_engine(mut b: Builder) -> bool needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    loop {
+        let note = receive_with(mut b.area, b.engine)
+        if note.over { return false }
+        if note.data.is_empty() { return true }
+        let rest: [u8] = note.data.view_of()[1..note.data.len()]
+        match note.data[0] {
+            'C' => {
+                b.taken += 1
+                b.tidy = false
+                b.idle = std.perf.now_ns()
+                let text = std.text.from_utf8_lossy(rest)
+                if text == "file" && note.fds.len() == 3 { text = read_whole(note.fds.pop() ?? -1) }
+                let early: Vec<u8> = if note.fds.len() > 1 { std.bytes.of_str("") } else { [] }
+                if note.fds.len() > 1 { early = read_raw(note.fds[1]) }
+                if note.fds.is_empty() { continue }
+                let h = std.json.decode<Handed>(text) catch { std.json.Bad { .. } => { let _ = Kernel.close(note.fds[0]); continue } }
+                take_client(mut b, note.fds[0], h, early)
+            },
+            'K' => {
+                let (i, call) = b.asking.remove(0) ?? (NONE, 0)
+                if i == NONE { b.clearing = false } else if i != GONE && b.works[i].used { queue_for(mut b.works[i], 'K', call, rest) }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// All of a file, which is closed after that.
+priv fn read_raw(file: i32) -> Vec<u8> needs { Kernel } {
+    let fd = file
+    let out = std.bytes.Bytes.new()
+    let piece = Vec.filled<u8>(65536, 0)
+    loop {
+        let n = Kernel.read(fd, mut piece.items.slice_mut(0, 65536), 65536) ?? 0
+        if n <= 0 { break }
+        out.push_bytes(piece.view_of()[0..n.to_u64()])
+    }
+    close(mut fd)
+    out.into_vec()
+}
+
+priv fn heads_of(h: Handed, name: str) -> Vec<str> { [p.1.clone() for p in in_pairs(h.heads) if p.0 == name] }
+priv fn head_named(h: Handed, name: str) -> str { let all = heads_of(h, name); if all.is_empty() { "" } else { all[0].clone() } }
+
+priv fn take_client(mut b: Builder, fd: i32, h: Handed, early: Vec<u8>) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let first = if h.path.is_empty() { "" } else { h.path[0].clone() }
+    if first == "build" {
+        if b.clearing { b.parked.push((fd, h.clone(), early.clone())); return }
+        let prune = h.path.len() > 1 && h.path[1] == "prune"
+        let query = Request { query: in_pairs(h.query) }
+        let w = Work { prunes: prune }
+        let begun = begin_work(mut b, w, fd) { mut l, mut a => if prune { prune_for_old(mut l, mut a, fd, query) } else { build_for_old(mut l, mut a, fd, h, early) } }
+        if !begun { answer_old(fd, 503, std.json.encode(Message { message: NO_CHILD.clone() })) }
+        let _ = Kernel.close(fd)
+        return
+    }
+    let _ = ask(FCNTL, arg(fd), 4, NONBLOCK | 2)
+    let session = first == "session"
+    let p = Peer {
+        fd, link: new_link(!session), first: if h.path.len() > 1 { "" } else { "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n" }, since: std.perf.now_ns(),
+        session: if session { head_named(h, "x-docker-expose-session-uuid") } else { "" }, shared: head_named(h, "x-docker-expose-session-sharedkey"), methods: heads_of(h, "x-docker-expose-session-grpc-method"),
+    }
+    let i = b.peers.find_index({ x => x.fd < 0 }) ?? b.peers.len()
+    if i == b.peers.len() { b.peers.push(p) } else { p.turn = b.peers[i].turn + 1; b.peers[i] = p }
+    let events = hear_link(mut b.peers[i].link, early)
+    for e in events { hear_event(mut b, i, e) }
+    flush_peer(mut b, i)
+}
+
+/// Control/Session: what /session is, but as a call. Clients use it for builds that need each other.
+priv fn open_tunnel(mut b: Builder, i: u64, id: u64, head: Vec<(str, str)>) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let at = words(mut b.area, [0])
+    // Two ends of a stream that never block.
+    if ask(SOCKETPAIR, 1, 1 | CLOEXEC | NONBLOCK, 0, at) < 0 { end_call(mut b.peers[i].link, id, 8, NO_CHILD); return }
+    let (mine, other) = ((word(at) & 0xFFFF_FFFF).to_i32(), (word(at) >> 32).to_i32())
+    accept_call(mut b.peers[i].link, id)
+    b.tunnels.push(Tunnel { peer: peer_ticket(b, i), stream: id, fd: mine })
+    take_client(mut b, other, Handed { path: ["session", "tunnel"], heads: in_a_row(head) }, [])
+}
+
+/// Bytes from the session to the client that has it.
+priv fn hear_tunnel(mut b: Builder, k: u64, mut piece: Vec<u8>) needs { Kernel, std.Unsafe } {
+    let n = Kernel.read(b.tunnels[k].fd, mut piece.items.slice_mut(0, 32_768), 32_768) catch { std.os.Errno { code } => { if code == 11 || code == 4 { return }; 0 } }
+    let (peer, stream) = (b.tunnels[k].peer, b.tunnels[k].stream)
+    if n > 0 {
+        let m = std.bytes.Bytes.new()
+        put_bytes(mut m, 1, piece.view_of()[0..n.to_u64()])
+        if peer_at(b, peer) is .Some(i) { say(mut b.peers[i].link, stream, m.view_of()) }
+        return
+    }
+    if peer_at(b, peer) is .Some(i) { end_call(mut b.peers[i].link, stream, 0) }
+    close(mut b.tunnels[k].fd)
+}
+
+priv fn flush_tunnel(mut b: Builder, k: u64) needs { Kernel, std.Unsafe } {
+    while b.tunnels[k].fd >= 0 {
+        let .Some(data) = b.tunnels[k].out.front() else { return }
+        let (at, size) = (b.tunnels[k].at, data.len())
+        let n = Kernel.write(b.tunnels[k].fd, data.view_of()[at..size], size - at) catch { std.os.Errno { code } => { if code == 11 { return }; if code == 4 { continue }; -1 } }
+        if n < 0 { close(mut b.tunnels[k].fd); return }
+        b.tunnels[k].at += n.to_u64()
+        if b.tunnels[k].at < size { continue }
+        b.tunnels[k].at = 0
+        let _ = b.tunnels[k].out.pop_front()
+        // Now the client may send as much again.
+        if peer_at(b, b.tunnels[k].peer) is .Some(i) { take_from(mut b.peers[i].link, b.tunnels[k].stream, size + 5) }
+    }
+}
+
+priv fn peer_ticket(b: Builder, i: u64) -> u64 { b.peers[i].turn << 32 | i }
+priv fn peer_at(b: Builder, ticket: u64) -> Option<u64> { let i = ticket & 0xFFFF_FFFF; if ticket != NONE && i < b.peers.len() && b.peers[i].fd >= 0 && b.peers[i].turn == ticket >> 32 { .Some(i) } else { .None } }
+
+// ---- Clients
+
+priv fn has_more(p: Peer) -> bool { !p.first.is_empty() || p.link.to.len() > p.sent }
+
+/// Clients that begin messages and do not end them could fill the memory together, each within what one may have.
+priv fn drop_greedy(mut b: Builder) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    let (total, most, at): (u64, u64, u64) = (0, 0, 0)
+    for i in 0..b.peers.len() {
+        if b.peers[i].fd < 0 { continue }
+        let n = held_by(b.peers[i].link)
+        for c in b.peers[i].calls { n += c.data.len() }
+        let me = peer_ticket(b, i)
+        for t in b.tunnels { if t.peer == me { for k in 0..t.out.len() { if t.out.get(k) is .Some(m) { n += m.len() } } } }
+        total += n
+        if n > most { most = n; at = i }
+    }
+    if total > MOST_HELD { log_line("a client is sent away, because too much of its messages waits here"); drop_peer(mut b, at) }
+}
+
+/// It does not read what it is told. Until it does, nobody listens to it: each question makes an answer.
+priv fn hears_nothing(p: Peer) -> bool { p.link.to.len() - p.sent > 4 * HELD }
+
+priv fn flush_peer(mut b: Builder, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    if b.peers[i].fd < 0 { return }
+    if !b.peers[i].first.is_empty() { let head = std.bytes.Bytes.new(); head.push_str(std.mem.take(mut b.peers[i].first)); head.push_bytes(b.peers[i].link.to.view_of()); b.peers[i].link.to = head }
+    while b.peers[i].link.to.len() > b.peers[i].sent {
+        let n = Kernel.write(b.peers[i].fd, b.peers[i].link.to.view_range(b.peers[i].sent, b.peers[i].link.to.len()), b.peers[i].link.to.len() - b.peers[i].sent) catch {
+            std.os.Errno { code } => { if code == 11 { break }; if code == 4 { continue }; drop_peer(mut b, i); return }
+        }
+        b.peers[i].sent += n.to_u64()
+    }
+    let sent = b.peers[i].sent
+    if sent > 0 && (sent == b.peers[i].link.to.len() || sent > 1_048_576) { b.peers[i].link.to.consume(sent); b.peers[i].sent = 0 }
+    // It has said something that cannot be. What was to be said before that is on its way.
+    if !b.peers[i].link.broken.is_empty() { drop_peer(mut b, i) }
+}
+
+priv fn hear_peer(mut b: Builder, i: u64, mut piece: Vec<u8>) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    for _ in 0..16 {
+        let n = Kernel.read(b.peers[i].fd, mut piece.items.slice_mut(0, LINE_PIECE), LINE_PIECE) catch { std.os.Errno { code } => { if code == 11 { return }; if code == 4 { continue }; 0 } }
+        if n <= 0 { drop_peer(mut b, i); return }
+        let turn = b.peers[i].turn
+        let events = hear_link(mut b.peers[i].link, piece.view_of()[0..n.to_u64()])
+        for e in events { if b.peers[i].fd >= 0 && b.peers[i].turn == turn { hear_event(mut b, i, e) } }
+        if b.peers[i].fd < 0 || b.peers[i].turn != turn || !b.peers[i].link.broken.is_empty() || hears_nothing(b.peers[i]) { return }
+    }
+}
+
+/// A client has left, or one of its connections has. Builds that only it wanted end.
+priv fn drop_peer(mut b: Builder, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let (me, session) = (peer_ticket(b, i), b.peers[i].session.clone())
+    close(mut b.peers[i].fd)
+    b.peers[i] = Peer { turn: b.peers[i].turn, link: new_link(true) }
+    for k in 0..b.tunnels.len() { if b.tunnels[k].peer == me { close(mut b.tunnels[k].fd) } }
+    for k in 0..b.solves.len() { b.solves[k].watchers.retain { w => w.0 != me } }
+    for w in 0..b.works.len() { if b.works[w].used && (b.works[w].peer == me || b.works[w].session == me) { end_work(mut b, w) } }
+    b.solves.retain { s => s.peer != me }
+    if session.is_empty() { return }
+    // The client may still wait for a build on another connection. One that has not begun can still get a new session.
+    while b.solves.find_index({ s => s.session == session && s.waiting is .None }) is .Some(s) { lose_solve(mut b, s) }
+}
+
+/// Without its session a build gets no more files and no secrets. Whoever waits for it hears that, and nothing of it stays.
+priv fn lose_solve(mut b: Builder, s: u64) {
+    let why = "the client has closed the session of this build"
+    let (name, peer, stream) = (b.solves[s].name.clone(), b.solves[s].peer, b.solves[s].stream)
+    // A frontend of the client asks on a stream of its own, see answer_bridge().
+    let asked: Vec<u64> = [w.stream for w in b.works if w.used && w.solve == name && w.stream != stream]
+    if peer_at(b, peer) is .Some(i) { for q in asked { end_call(mut b.peers[i].link, q, 14, why); b.peers[i].calls.retain { c => c.stream != q } } }
+    end_solve(mut b, s, 14, why, [])
+}
+
+priv fn tunnel_of(b: Builder, i: u64, stream: u64) -> Option<u64> { let me = peer_ticket(b, i); b.tunnels.find_index({ t => t.peer == me && t.stream == stream && t.fd >= 0 }) }
+
+priv fn hear_event(mut b: Builder, i: u64, e: Heard) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if !b.peers[i].session.is_empty() { hear_session(mut b, i, e); return }
+    let over = match e { .Over { id } => id, .Reset { id } => id, _ => 0 }
+    if tunnel_of(b, i, over) is .Some(k) {
+        // What it has said last goes on first.
+        flush_tunnel(mut b, k)
+        if b.tunnels[k].fd >= 0 { let _ = ask(210, arg(b.tunnels[k].fd), 1) } // shutdown
+        return
+    }
+    match e {
+        .Head { id, head, .. } => {
+            if field_of(head, ":path").ends_with("Control/Session") { open_tunnel(mut b, i, id, head); return }
+            if b.peers[i].calls.len() >= MOST_STREAMS { end_call(mut b.peers[i].link, id, 8, "too many calls"); return }
+            b.peers[i].calls.push(Asked { since: std.perf.now_ns(), stream: id, path: field_of(head, ":path"), build: field_of(head, "buildkit-controlapi-buildid") })
+        },
+        .Word { id, data } => {
+            let me = peer_ticket(b, i)
+            if b.tunnels.find_index({ t => t.peer == me && t.stream == id }) is .Some(k) {
+                let bytes: Vec<u8> = []
+                for f in fields(data) { if f.number == 1 { bytes = data.view_of()[f.from..f.to].to_vec() } }
+                // What stood around them is taken by now. They are once the other end has them.
+                take_from(mut b.peers[i].link, id, data.len() - bytes.len())
+                b.tunnels[k].out.push_back(bytes)
+                flush_tunnel(mut b, k)
+                return
+            }
+            take_from(mut b.peers[i].link, id, data.len() + 5)
+            let .Some(k) = b.peers[i].calls.find_index({ c => c.stream == id }) else { return }
+            // All calls that count here have one question.
+            if b.peers[i].calls[k].heard { return }
+            b.peers[i].calls[k].heard = true
+            b.peers[i].calls[k].data = data.clone()
+            answer_call(mut b, i, k)
+        },
+        .Over { id } => if b.peers[i].calls.find_index({ c => c.stream == id && !c.heard }) is .Some(k) { b.peers[i].calls[k].heard = true; answer_call(mut b, i, k) },
+        .Reset { id } => {
+            let me = peer_ticket(b, i)
+            b.peers[i].calls.retain { c => c.stream != id }
+            for k in 0..b.solves.len() { b.solves[k].watchers.retain { w => w != (me, id) } }
+            for w in 0..b.works.len() { if b.works[w].used && b.works[w].peer == me && b.works[w].stream == id { end_work(mut b, w) } }
+            if b.solves.find_index({ s => s.peer == me && s.stream == id }) is .Some(k) { let name = b.solves[k].name.clone(); for w in 0..b.works.len() { if b.works[w].used && b.works[w].solve == name { end_work(mut b, w) } }; end_solve(mut b, k, 1, "context canceled", []) }
+        },
+    }
+}
+
+/// Calls about builds that nobody has heard of, for example because an earlier builder had them. True if some still wait.
+priv fn refuse_parked(mut b: Builder, now: u64) -> bool {
+    let some = false
+    for i in 0..b.peers.len() {
+        if b.peers[i].fd < 0 || !b.peers[i].session.is_empty() { continue }
+        for c in b.peers[i].calls.clone() {
+            let name = if c.path.ends_with("Control/Status") { text_at(c.data, 1) } else { c.build.clone() }
+            if !c.heard || name.is_empty() || b.solves.any({ s => s.name == name }) { continue }
+            if now < c.since + EARLY_WAIT { some = true; continue }
+            end_call(mut b.peers[i].link, c.stream, 5, "no such job $name")
+            b.peers[i].calls.retain { x => x.stream != c.stream }
+        }
+    }
+    some
+}
+
+/// Answers a call as a whole.
+priv fn reply(mut b: Builder, i: u64, stream: u64, data: [u8]) { accept_call(mut b.peers[i].link, stream); say(mut b.peers[i].link, stream, data); end_call(mut b.peers[i].link, stream, 0); b.peers[i].calls.retain { c => c.stream != stream } }
+
+/// What this engine can do of all that BuildKit's gateway has.
+const ABLE: [str; 15] = [
+    "frontend.caps", "frontend.inputs", "gateway.solve.metadata", "gateway.evaluate", "gateway.solve.evaluate", "proto.refarray", "reference.output", "return", "returnmap", "solve.base", "solve.inlinereturn", "importcaches", "resolveimage", "resolveimage.resolvemode", "gateway.warnings",
+]
+const ABLE_STEPS: [str; 26] = [
+    "source.image", "source.image.resolvemode", "source.local", "source.local.sessionid", "source.local.includepatterns", "source.local.followpaths", "source.local.excludepatterns", "source.local.sharedkeyhint", "exec.meta.base", "exec.meta.network", "exec.meta.setsdefaultpath",
+    "exec.meta.proxyenv", "exec.mount.bind", "exec.mount.cache", "exec.mount.cache.sharing", "exec.mount.selector", "exec.mount.tmpfs", "exec.mount.tmpfs.size", "exec.mount.secret", "exec.mount.ssh", "exec.secretenv", "file.base", "constraints", "platform", "meta.ignorecache", "meta.description",
+]
+
+priv fn worker_record(mut a: Area) -> std.bytes.Bytes needs { Kernel, std.Unsafe } {
+    // What the client puts in for host-gateway: the Mac, as containers have it.
+    let mac = mac_in(routes_of(get_file(mut a, "/proc/net/route")))
+    let r = std.bytes.Bytes.new()
+    put_text(mut r, 1, "boxcrane")
+    // Without a snapshotter it counts as Docker's own builder, whose images are in the engine as soon as they are built.
+    for (k, v) in [("org.mobyproject.buildkit.worker.executor", "boxcrane"), ("org.mobyproject.buildkit.worker.moby.host-gateway-ip", if mac > 0 { ip_text(mac) } else { address(1) })] { put_pair(mut r, 2, k, v) }
+    let p = std.bytes.Bytes.new()
+    put_text(mut p, 1, "arm64")
+    put_text(mut p, 2, "linux")
+    put_bytes(mut r, 3, p.view_of())
+    r
+}
+
+priv fn answer_call(mut b: Builder, i: u64, k: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let c = b.peers[i].calls[k].clone()
+    let (id, me) = (c.stream, peer_ticket(b, i))
+    let data: [u8] = c.data
+    let out = std.bytes.Bytes.new()
+    match c.path {
+        "/moby.buildkit.v1.Control/ListWorkers" => { put_bytes(mut out, 1, worker_record(mut b.area).view_of()); reply(mut b, i, id, out.view_of()) },
+        "/moby.buildkit.v1.Control/Info" => {
+            let v = std.bytes.Bytes.new()
+            for (n, s) in [(1u64, "github.com/moby/buildkit"), (2, "v0.26.2+boxcrane")] { put_text(mut v, n, s) }
+            put_bytes(mut out, 1, v.view_of())
+            reply(mut b, i, id, out.view_of())
+        },
+        "/grpc.health.v1.Health/Check" => { put_number(mut out, 1, 1); reply(mut b, i, id, out.view_of()) },
+        "/opentelemetry.proto.collector.trace.v1.TraceService/Export" => reply(mut b, i, id, []),
+        "/moby.buildkit.v1.Control/Solve" => begin_solve(mut b, i, id, data),
+        "/moby.buildkit.v1.Control/Status" => {
+            accept_call(mut b.peers[i].link, id, [("buildkit-current-timestamp", stamp())])
+            watch_solve(mut b, i, id, text_at(data, 1))
+        },
+        "/moby.buildkit.v1.Control/Prune" | "/moby.buildkit.v1.Control/DiskUsage" => {
+            let (all, keep, most) = (number_at(data, 2) != 0, number_at(data, 3), number_at(data, 4))
+            let filters: Vec<str> = [text_in(data, f) for f in fields(data) if f.number == 1]
+            let looks = c.path.ends_with("DiskUsage")
+            accept_call(mut b.peers[i].link, id)
+            let w = Work { peer: me, stream: id, prunes: true }
+            let begun = begin_work(mut b, w, -1) { mut l, mut a => prune_for_kit(mut l, mut a, Prune { all: all || looks, older: keep, most, filters: filters.clone(), looks }) }
+            if !begun { end_call(mut b.peers[i].link, id, 8, NO_CHILD); b.peers[i].calls.retain { x => x.stream != id } }
+        },
+        path => {
+            if !path.starts_with("/moby.buildkit.v1.frontend.LLBBridge/") { end_call(mut b.peers[i].link, id, 12, "this engine does not know $path"); b.peers[i].calls.retain { x => x.stream != id }; return }
+            // These belong to a solve, which may arrive after them.
+            let .Some(s) = b.solves.find_index({ s => s.name == c.build }) else { return }
+            answer_bridge(mut b, i, c, s)
+        },
+    }
+}
+
+/// The part of the protocol in which a client leads a build step by step.
+priv fn answer_bridge(mut b: Builder, i: u64, c: Asked, s: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let id = c.stream
+    let data: [u8] = c.data
+    let out = std.bytes.Bytes.new()
+    match c.path[37..c.path.len()] {
+        "Ping" => {
+            for (n, all) in [(1u64, [a.clone() for a in ABLE]), (2, [a.clone() for a in ABLE_STEPS])] { for name in all { let p = std.bytes.Bytes.new(); put_text(mut p, 1, name); put_number(mut p, 2, 1); put_bytes(mut out, n, p.view_of()) } }
+            put_bytes(mut out, 3, worker_record(mut b.area).view_of())
+            reply(mut b, i, id, out.view_of())
+        },
+        "Solve" => {
+            let frontend = text_at(data, 2)
+            if frontend.is_empty() && fields(data).all({ f => f.number != 1 }) { put_bytes(mut out, 3, []); reply(mut b, i, id, out.view_of()); return }
+            if frontend != "dockerfile.v0" { end_call(mut b.peers[i].link, id, 12, "this engine only builds from Dockerfiles, not with the frontend \"$frontend\""); b.peers[i].calls.retain { x => x.stream != id }; return }
+            let asked = pairs_at(data, 3)
+            for p in results_in(data) { asked.push(p.clone()) }
+            b.solves[s].waiting = .Some((id, asked))
+            b.solves[s].since = std.perf.now_ns()
+            try_solve(mut b, s, b.solves[s].since)
+        },
+        "Return" => {
+            reply(mut b, i, id, [])
+            for f in fields(data) {
+                if f.number != 2 { continue }
+                // The client's own words about what went wrong. They have the form of the details already.
+                let e: [u8] = data[f.from..f.to]
+                end_solve(mut b, s, number_at(e, 1), text_at(e, 2), e.to_vec())
+                return
+            }
+            end_solve(mut b, s, 0, "", [])
+        },
+        // What a result has is there as soon as it has a name.
+        "Warn" | "Evaluate" => reply(mut b, i, id, []),
+        other => { end_call(mut b.peers[i].link, id, 12, "this engine does not know LLBBridge/$other"); b.peers[i].calls.retain { x => x.stream != id } },
+    }
+}
+
+priv fn begin_solve(mut b: Builder, i: u64, stream: u64, data: [u8]) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+
+    let s = Solve { name: text_at(data, 1), peer: peer_ticket(b, i), stream, session: text_at(data, 5) }
+    let why = ""
+    let exporters: Vec<(str, Vec<(str, str)>)> = []
+    for f in fields(data) {
+        if f.number == 9 { s.entitlements.push(text_in(data, f)) }
+        if f.number == 13 { let e: [u8] = data[f.from..f.to]; exporters.push((text_at(e, 1), pairs_at(e, 2))) }
+    }
+    // Clients from before 2024 only have one, in a place of its own.
+    if exporters.is_empty() && !text_at(data, 3).is_empty() { exporters.push((text_at(data, 3), pairs_at(data, 4))) }
+    for (kind, attrs) in exporters {
+        if !one_of(kind, ["moby", "docker", "image"]) { why = "this engine cannot export to \"$kind\" yet. Build an image, and copy the files out of a container"; break }
+        s.exports = true
+        for (k, v) in attrs {
+            if k == "name" { for n in v.split(",") { if !n.trim().is_empty() { s.names.push(n.trim().clone()) } } }
+            if k == "push" && v == "true" { why = "this engine cannot push while it builds yet. Use docker push after that" }
+        }
+    }
+    if b.solves.any({ x => x.name == s.name }) { why = "a build with this name runs already" }
+    if s.name.is_empty() { why = "a build without a name" }
+    if !why.is_empty() { end_call(mut b.peers[i].link, stream, 12, why); b.peers[i].calls.retain { c => c.stream != stream }; return }
+    let frontend = text_at(data, 6)
+    let name = s.name.clone()
+    // Without a frontend the client goes on by itself, see answer_bridge().
+    if frontend == "dockerfile.v0" { s.waiting = .Some((stream, pairs_at(data, 7))); s.since = std.perf.now_ns() }
+    b.solves.push(s)
+    // What has come too early.
+    for p in 0..b.peers.len() {
+        for c in b.peers[p].calls.clone() {
+            if !c.heard { continue }
+            if c.build == name { let .Some(at) = b.solves.find_index({ x => x.name == name }) else { return }; answer_bridge(mut b, p, c, at) } else if c.path.ends_with("Control/Status") && text_at(c.data, 1) == name { watch_solve(mut b, p, c.stream, name) }
+        }
+    }
+}
+
+/// Tells somebody all that has happened in a solve, and from now on what happens.
+priv fn watch_solve(mut b: Builder, i: u64, stream: u64, name: str) {
+    let me = peer_ticket(b, i)
+    let .Some(s) = b.solves.find_index({ s => s.name == name }) else {
+        for k in 0..b.past.len() {
+            let .Some(p) = b.past.get(k) else { continue }
+            if p.0 != name { continue }
+            for n in p.1 { say(mut b.peers[i].link, stream, n) }
+            end_call(mut b.peers[i].link, stream, 0)
+            b.peers[i].calls.retain { c => c.stream != stream }
+            return
+        }
+        // It comes in a moment.
+        return
+    }
+    if b.solves[s].watchers.contains((me, stream)) { return }
+    for n in b.solves[s].news { say(mut b.peers[i].link, stream, n) }
+    b.solves[s].watchers.push((me, stream))
+}
+
+/// The end of a solve, for the one who has asked for it and for all who watch.
+priv fn end_solve(mut b: Builder, s: u64, code: u64, why: str, details: Vec<u8>) {
+    let x = b.solves.remove(s) ?? Solve { name: "", peer: NONE, stream: 0, session: "" }
+    for (p, stream) in x.watchers { if peer_at(b, p) is .Some(i) { end_call(mut b.peers[i].link, stream, 0); b.peers[i].calls.retain { c => c.stream != stream } } }
+    b.past.push_back((x.name.clone(), x.news.clone()))
+    let much: u64 = 0
+    for k in 0..b.past.len() { if b.past.get(k) is .Some(p) { for n in p.1 { much += n.len() } } }
+    while b.past.len() > LAST_SOLVES || much > MOST_NEWS && b.past.len() > 1 { let old = b.past.pop_front() ?? ("", []); for n in old.1 { much -= n.len() } }
+    let .Some(i) = peer_at(b, x.peer) else { return }
+    if code != 0 { end_call(mut b.peers[i].link, x.stream, code, why, details); b.peers[i].calls.retain { c => c.stream != x.stream }; return }
+    let out = std.bytes.Bytes.new()
+    for (k, v) in x.answer { put_pair(mut out, 1, k, std.bytes.of_str(v)) }
+    reply(mut b, i, x.stream, out.view_of())
+}
+
+/// Begins a build once its session is there.
+priv fn try_solve(mut b: Builder, s: u64, now: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let .Some(q) = b.solves[s].waiting.clone() else { return }
+    if b.clearing { return }
+    let x = b.solves[s].clone()
+    let .Some(i) = b.peers.find_index({ p => p.fd >= 0 && !p.session.is_empty() && p.session == x.session }) else {
+        if now < x.since + SESSION_WAIT { return }
+        b.solves[s].waiting = .None
+        let why = "no active session for ${x.session}: the client has not opened it"
+        if peer_at(b, x.peer) is .Some(p) { if q.0 != x.stream { end_call(mut b.peers[p].link, q.0, 14, why); b.peers[p].calls.retain { c => c.stream != q.0 } } else { end_solve(mut b, s, 14, why, []) } }
+        return
+    }
+    b.solves[s].waiting = .None
+    let w = Work { solve: x.name.clone(), peer: x.peer, stream: q.0, session: peer_ticket(b, i) }
+    let shared = b.peers[i].shared.clone()
+    let begun = begin_work(mut b, w, -1) { mut l, mut a => build_for_kit(mut l, mut a, x, q.1, shared) }
+    if begun { return }
+    let Some(at) = b.solves.find_index({ y => y.name == x.name }) else { return }
+    if q.0 != x.stream { if peer_at(b, x.peer) is .Some(p) { end_call(mut b.peers[p].link, q.0, 8, NO_CHILD); b.peers[p].calls.retain { c => c.stream != q.0 } } } else { end_solve(mut b, at, 8, NO_CHILD, []) }
+}
+
+// ---- Children
+
+const NO_CHILD: str = "cannot make a process for this, because there are too many or no memory is left"
+
+/// Makes a child that does `what` and ends. False if there is none.
+priv fn begin_work(mut b: Builder, move w: Work, conn: i32, what: (mut Line, mut Area) -> ()) -> bool needs { Kernel, std.Unsafe } {
+    let ends = new_pair(mut b.area)
+    let process = words(mut b.area, [0])
+    let child = if ends.from < 0 { -24 } else { ask(220, 0x1000 | 17, 0, process) }
+    if child == 0 {
+        only_keep([ends.to, conn, -1, -1, -1, -1, -1])
+        call_it(mut b.area, "boxcrane-build")
+        let l = Line { fd: ends.to }
+        what(mut l, mut b.area)
+        Kernel.exit(0)
+    }
+    if ends.to >= 0 { let _ = Kernel.close(ends.to) }
+    if child < 0 { if ends.from >= 0 { let _ = Kernel.close(ends.from) }; return false }
+    let _ = ask(FCNTL, arg(ends.from), 4, NONBLOCK | 2)
+    let new = Work { used: true, process: (word(process) & 0xFFFF_FFFF).to_i32(), line: ends.from, ..w }
+    let i = b.works.find_index({ x => !x.used }) ?? b.works.len()
+    if i == b.works.len() { b.works.push(new) } else { b.works[i] = new }
+    true
+}
+
+/// Nobody wants it any more. Its sandboxes are cleared away once it is gone, see work_ended().
+priv fn end_work(mut b: Builder, w: u64) needs { Kernel } { end_process(b.works[w].process); b.works[w].answered = true }
+
+/// More news than its client has taken. Other clients do not count, see pass_news_on().
+priv fn is_flooded(b: Builder, w: u64) -> bool {
+    if peer_at(b, b.works[w].session) is .Some(i) {
+        if hears_nothing(b.peers[i]) { return true }
+        for (_, stream) in b.works[w].calls { if unsaid(b.peers[i].link, stream) > HELD { return true } }
+    }
+    let .Some(i) = peer_at(b, b.works[w].peer) else { return false }
+    if hears_nothing(b.peers[i]) || unsaid(b.peers[i].link, b.works[w].stream) > HELD { return true }
+    let me = b.works[w].peer
+    b.solves.any({ s => s.name == b.works[w].solve && s.watchers.any({ x => x.0 == me && unsaid(b.peers[i].link, x.1) > HELD }) })
+}
+
+priv fn only_prints(news: Vec<u8>) -> bool { fields(news).all({ f => f.number == 3 }) }
+
+/// Of what commands print only the last part is kept, once it is too much.
+priv fn keep_news(mut s: Solve, data: Vec<u8>) {
+    if only_prints(data) { s.printed += data.len() }
+    s.news.push(data.clone())
+    if s.printed <= MOST_NEWS { return }
+    let left: Vec<Vec<u8>> = []
+    for n in std.mem.take(mut s.news) { if s.printed > MOST_NEWS / 2 && only_prints(n) { s.printed -= n.len() } else { left.push(n.clone()) } }
+    s.news = left
+}
+
+/// Everybody who has asked hears how a build goes on. It waits for the client that wants it, but not for others: those
+/// have to read, or they hear no more.
+priv fn pass_news_on(mut b: Builder, s: u64, data: [u8]) {
+    for (p, stream) in b.solves[s].watchers.clone() {
+        let .Some(i) = peer_at(b, p) else { continue }
+        if p != b.solves[s].peer && (hears_nothing(b.peers[i]) || unsaid(b.peers[i].link, stream) > 4 * HELD) {
+            drop_stream(mut b.peers[i].link, stream)
+            b.solves[s].watchers.retain { w => w != (p, stream) }
+            b.peers[i].calls.retain { c => c.stream != stream }
+            continue
+        }
+        say(mut b.peers[i].link, stream, data)
+    }
+}
+
+priv fn queue_for(mut w: Work, kind: u8, call: u64, data: [u8], stream: u64 = 0) {
+    let at: u64 = 0
+    loop {
+        let n = std.num.min(data.len() - at, LINE_PIECE)
+        let last = at + n >= data.len()
+        let m = head_of(kind, !last, call)
+        m.push_bytes(data[at..at + n])
+        w.out.push_back((m.into_vec(), stream, if last && stream > 0 { data.len() + 5 } else { 0 }))
+        at += n
+        if last { return }
+    }
+}
+
+priv fn flush_work(mut b: Builder, w: u64) needs { Kernel } {
+    if !b.works[w].used || b.works[w].line < 0 { return }
+    loop {
+        let .Some(m) = b.works[w].out.front() else { return }
+        let r: i64 = Kernel.write(b.works[w].line, m.0, m.0.len()) catch { std.os.Errno { code } => { if code == 4 { continue }; if code == 11 { return }; -1 } }
+        let (stream, n) = (m.1, m.2)
+        let _ = b.works[w].out.pop_front()
+        if r < 0 { return }
+        // Now the client may send as much again.
+        if n > 0 && peer_at(b, b.works[w].session) is .Some(i) { take_from(mut b.peers[i].link, stream, n) }
+    }
+}
+
+priv fn hear_work(mut b: Builder, w: u64, mut piece: Vec<u8>) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    for _ in 0..64 {
+        if b.works[w].line < 0 { return }
+        let n = Kernel.read(b.works[w].line, mut piece.items.slice_mut(0, LINE_PIECE + 8), LINE_PIECE + 8) catch { std.os.Errno { code } => { if code == 11 { return }; if code == 4 { continue }; 0 } }
+        // Its process ends, which is heard of by another way.
+        if n < 8 { close(mut b.works[w].line); return }
+        let m: [u8] = piece.view_of()[0..n.to_u64()]
+        b.works[w].parts.push_bytes(m[8..m.len()])
+        if m[1] == 1 { continue }
+        let data = std.mem.take(mut b.works[w].parts).into_vec()
+        obey_work(mut b, w, m[0], std.bytes.load_u32_le(m, 4).to_u64(), data)
+        if is_flooded(b, w) { return }
+    }
+}
+
+priv fn obey_work(mut b: Builder, w: u64, kind: u8, call: u64, data: Vec<u8>) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    let session = peer_at(b, b.works[w].session)
+    let stream = if b.works[w].calls.find_index({ c => c.0 == call }) is .Some(k) { b.works[w].calls[k].1 } else { 0 }
+    match kind {
+        'O' => {
+            let path = text_at(data, 1)
+            let end = std.bytes.Bytes.new()
+            if session is .Some(i) && b.peers[i].methods.contains(path) { let s = open_stream(mut b.peers[i].link, path, pairs_at(data, 2)); b.works[w].calls.push((call, s)) } else { put_number(mut end, 1, 12); put_text(mut end, 2, "the client does not have $path"); queue_for(mut b.works[w], 'H', call, end.view_of()) }
+        },
+        'M' => if session is .Some(i) && stream > 0 { say(mut b.peers[i].link, stream, data) },
+        'E' => if session is .Some(i) && stream > 0 { say_no_more(mut b.peers[i].link, stream) },
+        'X' => { if session is .Some(i) && stream > 0 { drop_stream(mut b.peers[i].link, stream) }; b.works[w].calls.retain { c => c.0 != call } },
+        'S' => {
+            if b.works[w].prunes { if peer_at(b, b.works[w].peer) is .Some(i) { say(mut b.peers[i].link, b.works[w].stream, data) }; return }
+            let name = b.works[w].solve.clone()
+            let .Some(s) = b.solves.find_index({ s => s.name == name }) else { return }
+            pass_news_on(mut b, s, data)
+            keep_news(mut b.solves[s], data)
+        },
+        'I' => if send_to_engine(mut b, 'I', data) { b.asking.push((w, call)) } else { queue_for(mut b.works[w], 'K', call, b"the engine does not listen") },
+        'A' => {
+            let free: u32 = 0
+            for _ in BUILD_FIRST..=BUILD_LAST {
+                b.host = if b.host >= BUILD_LAST { BUILD_FIRST } else { b.host + 1 }
+                let h = b.host
+                if !b.works.any({ x => x.used && x.hosts.any({ y => y.1 == h }) }) { free = h; break }
+            }
+            if free > 0 { b.works[w].hosts.push((std.text.from_utf8_lossy(data), free)) }
+            queue_for(mut b.works[w], 'K', call, std.bytes.of_str("$free"))
+        },
+        'B' => b.works[w].boxes.push(std.text.from_utf8_lossy(data)),
+        'D' => { let id = std.text.from_utf8_lossy(data); b.works[w].boxes.retain { x => x != id }; b.works[w].hosts.retain { x => x.0 != id } },
+        'R' => work_done(mut b, w, data),
+        _ => {},
+    }
+}
+
+/// Long messages go in a file.
+priv fn send_to_engine(mut b: Builder, kind: u8, data: [u8]) -> bool needs { Kernel, std.Unsafe } {
+    let m = std.bytes.Bytes.new()
+    m.push_byte(kind)
+    if data.len() < LONGEST - 1024 { m.push_bytes(data); return send_long(mut b.area, b.engine, m.view_of(), []) }
+    let file = unnamed_bytes(mut b.area, data)
+    m.push_str("file")
+    let ok = send_long(mut b.area, b.engine, m.view_of(), [file])
+    close(mut file)
+    ok
+}
+
+priv fn send_long(mut a: Area, to: i32, data: [u8], fds: [i32]) -> bool needs { Kernel, std.Unsafe } { for _ in 0..1000 { if send_with(mut a, to, data, fds) { return true }; nap(mut a, 1_000_000) }; false }
+
+/// As unnamed_file(), for bytes that are no text.
+priv fn unnamed_bytes(mut a: Area, data: [u8]) -> i32 needs { Kernel, std.Unsafe } {
+    let fd = unnamed_file(mut a, "")
+    if fd >= 0 { let _ = write_whole(fd, data); let _ = ask(62, arg(fd), 0, 0) }
+    fd
+}
+
+/// A child has said how it went.
+priv fn work_done(mut b: Builder, w: u64, data: Vec<u8>) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    if b.works[w].answered { return }
+    b.works[w].answered = true
+    let (name, stream) = (b.works[w].solve.clone(), b.works[w].stream)
+    // What the cache has let go of is still on the disk.
+    if b.works[w].prunes && number_at(data, 5) != 0 { clear_now(mut b) }
+    let .Some(i) = peer_at(b, b.works[w].peer) else { return }
+    let code = number_at(data, 2)
+    if b.works[w].prunes {
+        let last: Vec<u8> = []
+        for f in fields(data) { if f.number == 6 { last = data.view_of()[f.from..f.to].to_vec() } }
+        if !last.is_empty() { say(mut b.peers[i].link, stream, last) }
+        end_call(mut b.peers[i].link, stream, code, text_at(data, 3))
+        b.peers[i].calls.retain { c => c.stream != stream }
+        return
+    }
+    let .Some(s) = b.solves.find_index({ s => s.name == name }) else { return }
+    let details: Vec<u8> = []
+    for f in fields(data) { if f.number == 4 { details = data.view_of()[f.from..f.to].to_vec() } }
+    let direct = b.solves[s].stream == stream
+    b.solves[s].answer = [p.clone() for p in pairs_at(data, 1) if p.0 != "config" && p.0 != "result"]
+    if direct { end_solve(mut b, s, code, text_at(data, 3), details); return }
+    if code != 0 { end_call(mut b.peers[i].link, stream, code, text_at(data, 3), details); b.peers[i].calls.retain { c => c.stream != stream }; return }
+    // The result has one name, and the configuration of the image.
+    let (result, one, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    put_text(mut one, 1, "result-$name")
+    for (k, v) in pairs_at(data, 1) { if k == "result" { put_bytes(mut one, 2, result_as_source(v).view_of()) } }
+    put_bytes(mut result, 3, one.view_of())
+    for (k, v) in pairs_at(data, 1) { if k == "config" { put_pair(mut result, 10, "containerimage.config", std.bytes.of_str(v)) } }
+    put_pair(mut result, 10, "refs.platforms", "{\"Platforms\":[{\"ID\":\"linux/arm64\",\"Platform\":{\"architecture\":\"arm64\",\"os\":\"linux\"}}]}")
+    put_bytes(mut out, 3, result.view_of())
+    reply(mut b, i, stream, out.view_of())
+}
+
+/// A build can begin with the result of another one: docker buildx bake, and `service:` in Compose. BuildKit would give the
+/// client the steps of the first build, which it hands over with the second. Here that is one step: a source whose name
+/// says which layers there are. The build looks at each of them, see result_named().
+const RESULT: str = "boxcrane-result://"
+
+priv fn sum_name(b: [u8]) -> str { "sha256:${std.enc.hex_32(std.crypto.sha256(b))}" }
+
+priv fn result_as_source(what: str) -> std.bytes.Bytes {
+    let (source, step, last, input, all) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    put_text(mut source, 1, "$RESULT$what")
+    put_bytes(mut step, 3, source.view_of())
+    let machine = std.bytes.Bytes.new()
+    put_text(mut machine, 1, "arm64")
+    put_text(mut machine, 2, "linux")
+    put_bytes(mut step, 10, machine.view_of())
+    put_bytes(mut step, 11, [])
+    // The last step only says which one is the result.
+    put_text(mut input, 1, sum_name(step.view_of()))
+    put_bytes(mut last, 1, input.view_of())
+    for part in [step.view_of().to_vec(), last.view_of().to_vec()] { put_bytes(mut all, 1, part) }
+    // Without something about each step the client takes all of it for nothing.
+    for part in [step.view_of().to_vec(), last.view_of().to_vec()] {
+        let (about, able) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        put_text(mut able, 1, "platform")
+        put_number(mut able, 2, 1)
+        put_bytes(mut about, 5, able.view_of())
+        put_pair(mut all, 2, sum_name(part), about.view_of())
+    }
+    all
+}
+
+/// Those results in a question, by the names that they have in it.
+priv fn results_in(data: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for f in fields(data) {
+        if f.to - f.from < RESULT.len() { continue }
+        let entry: [u8] = data[f.from..f.to]
+        for d in fields(entry) {
+            if d.number != 2 || d.to - d.from < RESULT.len() { continue }
+            let steps: [u8] = entry[d.from..d.to]
+            for s in fields(steps) {
+                if s.number != 1 || s.to - s.from < RESULT.len() { continue }
+                let step: [u8] = steps[s.from..s.to]
+                for x in fields(step) { if x.number == 3 { let name = text_at(step[x.from..x.to], 1); if name.starts_with(RESULT) { out.push(("input:${text_at(entry, 1)}", name[RESULT.len()..name.len()].clone())) } } }
+            }
+        }
+    }
+    out
+}
+
+/// Has the engine delete layers that neither an image nor the cache needs. Only while nobody builds, because a build may
+/// count on a layer that it has just seen.
+priv fn clear_now(mut b: Builder) needs { Kernel, std.Unsafe } {
+    if b.clearing || b.works.any({ w => w.used && !w.prunes }) { return }
+    if !send_to_engine(mut b, 'G', []) { return }
+    b.clearing = true
+    b.asking.push((NONE, 0))
+}
+
+/// The process of a child has ended.
+priv fn work_ended(mut b: Builder, w: u64, mut piece: Vec<u8>) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let .Some(status) = end_of(mut b.area, b.works[w].process) else { return }
+    // What it has said last.
+    hear_work(mut b, w, mut piece)
+    // One of the old way answers its client by itself.
+    let old = b.works[w].peer == NONE
+    if !b.works[w].answered && !(old && status == 0) {
+        log_line("a build has ended ${if status & 127 != 0 { "by signal ${status & 127}" } else { "with ${status >> 8 & 255}" }}")
+        let out = std.bytes.Bytes.new()
+        put_number(mut out, 2, 13)
+        put_text(mut out, 3, "the build has ended by itself, probably because there was no memory left")
+        work_done(mut b, w, out.into_vec())
+    }
+    // Whoever has forwarded something to it stops.
+    if peer_at(b, b.works[w].session) is .Some(i) { for (_, stream) in b.works[w].calls { drop_stream(mut b.peers[i].link, stream) } }
+    let boxes = b.works[w].boxes.clone()
+    let _ = Kernel.close(b.works[w].process)
+    if b.works[w].line >= 0 { let _ = Kernel.close(b.works[w].line) }
+    for k in 0..b.asking.len() { if b.asking[k].0 == w { b.asking[k].0 = GONE } }
+    b.works[w] = Work {}
+    // It was killed. Its sandboxes are in groups of their own, and what it has built until then is worth keeping.
+    if !boxes.is_empty() && ask(220, 17) == 0 {
+        only_keep([-1; 7])
+        for id in boxes { bury_box(mut b.area, id, -1) }
+        settle_cache(mut b.area)
+        Kernel.exit(0)
+    }
+    if !b.tidy { b.idle = std.perf.now_ns() }
+}
+
+/// What the client's side of a session says.
+priv fn hear_session(mut b: Builder, i: u64, e: Heard) {
+    let me = peer_ticket(b, i)
+    let id = match e { .Head { id, .. } => id, .Word { id, .. } => id, .Over { id } => id, .Reset { id } => id }
+    let .Some(w) = b.works.find_index({ x => x.used && x.session == me && x.calls.any({ c => c.1 == id }) }) else { if e is .Word { id, data } { take_from(mut b.peers[i].link, id, data.len() + 5) }; return }
+    let .Some(k) = b.works[w].calls.find_index({ c => c.1 == id }) else { return }
+    let call = b.works[w].calls[k].0
+    let end = std.bytes.Bytes.new()
+    match e {
+        .Word { data, .. } => { queue_for(mut b.works[w], 'M', call, data, id); return },
+        .Head { head, .. } => {
+            // The first head only says that it has begun.
+            let status = field_of(head, "grpc-status")
+            if status.is_empty() { return }
+            put_number(mut end, 1, std.num.parse_u64(status) ?? 2)
+            let why = ""
+            std.enc.push_percent_decode_lossy(mut why, field_of(head, "grpc-message"))
+            put_text(mut end, 2, why)
+        },
+        .Reset { .. } => { put_number(mut end, 1, 1); put_text(mut end, 2, "the client has ended the call") },
+        .Over { .. } => return,
+    }
+    let _ = b.works[w].calls.remove(k) ?? (0, 0)
+    queue_for(mut b.works[w], 'H', call, end.view_of())
+}

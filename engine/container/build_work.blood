@@ -1,0 +1,114 @@
+/// What a process does that builds for a client of BuildKit's protocol: it reads the wishes, has build.blood do the work,
+/// hands the image over and says how it went. The builder has started it, see begin_work() in builder.blood.
+namespace container
+
+/// The last words of a child.
+priv fn report(l: Line, code: u64, why: str, answer: Vec<(str, str)>, details: [u8]) needs { Kernel } {
+    let out = std.bytes.Bytes.new()
+    for (k, v) in answer { put_pair(mut out, 1, k, std.bytes.of_str(v)) }
+    put_number(mut out, 2, code)
+    put_text(mut out, 3, why)
+    if details.len() > 0 { put_bytes(mut out, 4, details) }
+    send_line(l, 'R', 0, out.view_of())
+}
+
+priv fn new_build(l: Line, mut a: Area, voice: Voice, attrs: Vec<(str, str)>, names: Vec<str>) -> Build needs { Kernel, std.Unsafe, std.sys.Fs } fails { Wrong } {
+    begin_bench(mut a)?
+    let place = Place { home: open_file(mut a, "/proc/self/ns/net", 0), route: open_netlink(0), bridge: index_of(mut a, BRIDGE), store: -1, kit: usual_kit() }
+    let full: Vec<str> = []
+    for n in names { let .Some(x) = name_of(n) else { fail Wrong { why: "invalid tag \"$n\": invalid reference format" } }; if !x.digest.is_empty() { fail Wrong { why: "invalid tag \"$n\": a tag cannot have a checksum" } }; full.push(x.full()) }
+    Build { line: Line { fd: l.fd }, voice: voice.clone(), area: a, place, attrs: attrs.clone(), names: full, images: load_images() ?? [], id: new_id(mut a) }
+}
+
+/// What a client may ask for that this engine knows. Everything else is refused, so that no wish is lost without a word.
+priv fn unknown_attr(attrs: Vec<(str, str)>) -> Option<str> {
+    for (k, v) in attrs {
+        if one_of(k, ["filename", "target", "no-cache", "platform", "image-resolve-mode", "force-network-mode", "add-hosts", "shm-size", "ulimit", "context", "source", "cmdline", "frontend.caps", "dockerfilekey", "contextkey", "multi-platform", "cache-from", "cache-imports", "build-arg", "contextsubdir"]) { continue }
+        if k.starts_with("build-arg:") || k.starts_with("label:") || k.starts_with("context:") || k.starts_with("input:") || k.starts_with("vcs:") || k.starts_with("local-sessionid:") || k.starts_with("input-metadata:") || k.starts_with("sharedkey:") { continue }
+        // Notes about how an image was made, which only registries keep.
+        if k.starts_with("attest:") || k == "cgroup-parent" && v.is_empty() || v.is_empty() || v == "false" { continue }
+        return .Some("this engine does not know $k for a build yet. BOXCRANE_DOCKER=moby starts the workspace with Docker's own engine")
+    }
+    .None
+}
+
+/// Builds for a client of BuildKit.
+priv fn build_for_kit(mut l: Line, mut a: Area, s: Solve, attrs: Vec<(str, str)>, shared: str) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let source = ""
+    let file = "Dockerfile"
+    try {
+        if unknown_attr(attrs) is .Some(why) { fail Wrong { why } }
+        let b = new_build(l, mut a, Voice { name: s.name.clone() }, attrs, s.names)?
+        b.shared = shared.clone()
+        b.entitlements = s.entitlements.clone()
+        let done = try build_all(mut b, s.exports)
+        source = b.source.clone()
+        file = b.file_name.clone()
+        keep_sums(b)
+        match done {
+            .Ok(m) => {
+                let answer: Vec<(str, str)> = [("containerimage.config.digest", m.id.clone()), ("containerimage.digest", m.id.clone()), ("config", m.config.clone()), ("result", std.json.encode(Carry { layers: m.layers.clone(), sums: sums_in(m.config), size: m.size, config: m.config.clone() }))]
+                if !b.names.is_empty() { answer.push(("image.name", std.text.join(b.names, ","))) }
+                report(b.line, 0, "", answer, [])
+            },
+            .Err(w) => { settle_cache(mut b.area); fail Wrong { why: w.why.clone(), from: w.from, to: w.to, code: w.code } },
+        }
+    } catch { Wrong { why, from, to, code } => report(l, 2, why, [], details_of(why, file, source, from, to, code)) }
+}
+
+priv fn build_all(mut b: Build, exports: bool) -> Image needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Wrong } {
+    if b.source.is_empty() { fetch_dockerfile(mut b)? }
+    let d = build_stages(mut b)?
+    store_image(mut b, d, exports)?
+}
+
+/// google.rpc.Status with what clients show of the Dockerfile: its text, and the lines that it is about.
+priv fn details_of(why: str, file: str, source: str, from: u64, to: u64, code: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_number(mut out, 1, 2)
+    put_text(mut out, 2, why)
+    let all: Vec<(str, str)> = []
+    if from > 0 && !source.is_empty() {
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_object("info") { mut w => w.field_str("filename", file); w.field_str("data", std.enc.base64_str(std.bytes.of_str(source), .Standard)) }
+        w.field_array("ranges") { mut w => w.object() { mut w =>
+            w.field_object("start") { mut w => w.field_u64("line", from) }
+            w.field_object("end") { mut w => w.field_u64("line", std.num.max(from, to)) }
+        } }
+        w.end_object()
+        all.push(("github.com/moby/buildkit/errdefs.Source+json", w.finish()))
+    }
+    if code != 0 { all.push(("github.com/moby/buildkit/gatewayapi.ExitMessage+json", "{\"Code\":$code}")) }
+    for (kind, text) in all { let p = std.bytes.Bytes.new(); put_text(mut p, 1, kind); put_text(mut p, 2, text); put_bytes(mut out, 3, p.view_of()) }
+    out.into_vec()
+}
+
+/// Makes an image of the result, under all its names.
+priv fn store_image(mut b: Build, d: Draft, exports: bool) -> Image needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    let s = d.clone()
+    for (k, v) in b.attrs { if k.starts_with("label:") { set_label(mut s.shape.labels, k[6..k.len()].clone(), v) } }
+    if s.created.is_empty() { s.created = stamp() }
+    let config = config_text(s)
+    // By their folders: those of a base image from an older version are not named by the checksum of what is in them.
+    let m = Image { names: b.names.clone(), layers: s.layers.clone(), size: s.size, ..image_of(std.bytes.of_str(config), []) }
+    let x = begin_vertex(mut b.voice, b.line, "exporting to image")
+    let since = clock_now()
+    // First the layers are safe on the disk, then everybody may rely on them.
+    settle_cache(mut b.area)
+    tell_progress(b.voice, b.line, x, "exporting layers", since, 0, 0, true)
+    if exports {
+        since = clock_now()
+        let id = open_box(mut b)?
+        let kept = try keep_config(mut b.area, std.bytes.of_str(config), "${folder_of(id)}/work")
+        close_box(mut b, id, -1)
+        if kept is .Err(r) { end_vertex(b.voice, b.line, x, r.why); fail Wrong { why: r.why.clone() } }
+        let why = ask_line(mut b.line, 'I', std.bytes.of_str(std.json.encode(m)))
+        if !why.is_empty() { end_vertex(b.voice, b.line, x, why); fail Wrong { why } }
+        tell_progress(b.voice, b.line, x, "writing image ${m.id}", since, 0, 0, true)
+        for n in b.names { tell_progress(b.voice, b.line, x, "naming to $n", since, 0, 0, true) }
+    }
+    end_vertex(b.voice, b.line, x)
+    m.config = config
+    m
+}

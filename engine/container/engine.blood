@@ -40,6 +40,8 @@ const KEEPER: u64 = 14
 const COURIER: u64 = 15
 const WRITTEN: u64 = 16
 const LOGGED: u64 = 17
+const BUILDER: u64 = 26
+const BUILDER_ENDED: u64 = 27
 
 priv fn tag(kind: u64, turn: u64, at: u64) -> u64 { kind << 56 | (turn & 0xFF_FFFF) << 32 | at }
 
@@ -235,6 +237,7 @@ pub struct Engine {
     returning: Vec<(u64, u64)> = []
     booting: bool = false
     net_limit: u64 = 0
+    door: Door = Door {}
     /// Connections that may hold another request, see come_back().
     next: Vec<u64> = []
     /// Connections that can take more of a log.
@@ -1577,6 +1580,8 @@ priv fn run_engine(doors: [i32; 2], me: i32, store: i32, alive: i32, turn: u32, 
     e.scribe = scribe(mut e.area, alive)
     e.logger = logger(mut e.area, alive)
     if e.porter < 0 || e.digger < 0 || e.maker < 0 || e.scribe < 0 || e.logger < 0 { return "cannot start the helpers of the engine" }
+    // What the builder of an earlier engine was at. Its folders go in load_containers().
+    end_builds(mut e)
     if load_images() is .Some(all) { e.images = all } else {
         // Whoever can repair it finds it there. Until then no layer is deleted, because some image may need it.
         log_line("the list of images cannot be read, see $INDEX.damaged")
@@ -1624,15 +1629,16 @@ priv fn run_engine(doors: [i32; 2], me: i32, store: i32, alive: i32, turn: u32, 
         let wait = look_at_clock(mut e)
         if !e.unnoted.is_empty() { note_new_ones(mut e) }
         send_papers(mut e)
+        answer_builder(mut e)
         if e.notes_size > e.notes_limit { begin_notes(mut e) }
         if !e.prints.waiting.is_empty() { wait = if wait < 0 { 1 } else { std.num.min(wait, 1) } }
         send_digger(mut e)
-        if !e.to_dig.is_empty() { wait = if wait < 0 { 10 } else { std.num.min(wait, 10) } }
+        if !e.to_dig.is_empty() || sweep_builds(mut e) { wait = if wait < 0 { 10 } else { std.num.min(wait, 10) } }
         // Come back for what had to wait.
         let now = std.perf.now_ns()
         if now < e.calm_at { let rest = ((e.calm_at - now) / 1_000_000 + 1).to_i64(); wait = if wait < 0 { rest } else { std.num.min(wait, rest) } }
         if !e.broken.is_empty() { return e.broken.clone() }
-        if e.leaving && !e.boxes.any({ b => b.used && (b.state == State.Running || b.burying || e.tasks[b.task].begun) }) && !e.errands.any({ x => x.fd >= 0 }) && !is_unsaved(e) && e.prints.waiting.is_empty() { send_surely(mut e.area, store, "X", []); return "" }
+        if e.leaving && e.door.process < 0 && e.door.ending.is_empty() && !e.boxes.any({ b => b.used && (b.state == State.Running || b.burying || e.tasks[b.task].begun) }) && !e.errands.any({ x => x.fd >= 0 }) && !is_unsaved(e) && e.prints.waiting.is_empty() { send_surely(mut e.area, store, "X", []); return "" }
         if now < e.look_until || !e.next.is_empty() || !e.next_logs.is_empty() || !e.next_words.is_empty() || !e.next_prints.is_empty() || !e.next_talks.is_empty() { wait = 0 }
         let n = ask(EPOLL_WAIT, arg(epoll), at, 64, wait.to_u64(), 0, 8)
         if n > 0 && (n > 1 || word(at + 8) >> 56 != NETWORK && word(at + 8) >> 56 != BURIED && word(at + 8) >> 56 != WRITTEN) { e.calm_at = std.perf.now_ns() + CALM }
@@ -1664,6 +1670,8 @@ priv fn run_engine(doors: [i32; 2], me: i32, store: i32, alive: i32, turn: u32, 
                 ASKED_ON => if i < e.asks.len() && e.asks[i].turn & 0xFF_FFFF == turn { hear_server(mut e, i) },
                 TALK_HERE => if i < e.talks.len() && e.talks[i].turn & 0xFF_FFFF == turn { hear_talk(mut e, i) },
                 TALK_THERE => if i < e.talks.len() && e.talks[i].turn & 0xFF_FFFF == turn { hear_talk_there(mut e, i) },
+                BUILDER => hear_builder(mut e),
+                BUILDER_ENDED => builder_ended(mut e),
                 kind => if i < e.tasks.len() && e.tasks[i].turn & 0xFF_FFFF == turn && is_made(e.tasks[i]) {
                     match kind {
                         ENDED => task_ended(mut e, i),
@@ -1688,6 +1696,8 @@ priv fn leave(mut e: Engine, told: i32) needs { Kernel, std.Unsafe, std.sys.Fs }
     call_back(mut e)
     // They may be in the files of containers, and the disk has to be free.
     for p in 0..e.errands.len() { if e.errands[p].fd >= 0 { stop_errand(e, p) } }
+    // Builds do not get any time: what they have done until now is in the cache.
+    if e.door.process >= 0 { let _ = tell(mut e.area, "$BUILD_GROUP/cgroup.kill", "1") }
     for t in 0..e.tasks.len() { undo(mut e, t) }
     for s in std.mem.take(mut e.spares) { discard(mut e, s) }
     // How long the containers may take, together with what comes after them.
