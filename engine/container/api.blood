@@ -114,8 +114,8 @@ priv fn about_container(mut e: Engine, i: u64, c: u64, r: Request, what: str) ne
         "start" => {
             if e.leaving { refuse(mut e, i, 503, "the workspace is stopping") }
             else if running { respond(mut e, i, 304, "") }
-            else if e.tasks[t].begun || e.boxes[c].start_after != NONE { refuse(mut e, i, 409, "container $name is starting already") }
-            else { start_container(mut e, c, me) }
+            else if is_starting(e, c) { refuse(mut e, i, 409, "container $name is starting already") }
+            else { start_container(mut e, c, [me]) }
         },
         "wait" => {
             let until = r.ask("condition")
@@ -124,7 +124,7 @@ priv fn about_container(mut e: Engine, i: u64, c: u64, r: Request, what: str) ne
             if (until.is_empty() || until == "not-running") && !running && !e.tasks[t].begun {
                 add_piece(mut e, i, "{\"StatusCode\":${e.boxes[c].code}}")
                 end_pieces(mut e, i)
-            } else { e.boxes[c].waiters.push(Waiter { conn: me, removed: until == "removed" }) }
+            } else { wait_for(mut e, i, c, Waiter { conn: me, removed: until == "removed" }) }
         },
         "attach" => {
             let typing = r.wants("stdin") && e.tasks[t].setup.open_input
@@ -138,14 +138,18 @@ priv fn about_container(mut e: Engine, i: u64, c: u64, r: Request, what: str) ne
             respond(mut e, i, 204, "")
         },
         "stop" => {
-            if !running { respond(mut e, i, 304, ""); return }
-            e.boxes[c].waiters.push(Waiter { conn: me, stop: true })
+            // Whoever asks for the end last is right, also if somebody waits for a restart.
+            let waiting = !e.boxes[c].start_after.is_empty()
+            cancel_start(mut e, c, "was stopped")
+            if !running { respond(mut e, i, if waiting { 204 } else { 304 }, ""); return }
+            wait_for(mut e, i, c, Waiter { conn: me, stop: true })
             end_as_asked(mut e, c, r)
         },
         "restart" => {
-            if !running { start_container(mut e, c, me); return }
+            if is_starting(e, c) && !running { refuse(mut e, i, 409, "container $name is starting already"); return }
+            if !running { start_container(mut e, c, [me]); return }
             e.boxes[c].again = true
-            e.boxes[c].start_after = me
+            e.boxes[c].start_after.push(me)
             end_as_asked(mut e, c, r)
         },
         "rename" => {
@@ -163,12 +167,24 @@ priv fn about_container(mut e: Engine, i: u64, c: u64, r: Request, what: str) ne
             forget_old_commands(mut e)
             let id = new_id(mut e.area)
             let made = new_task(mut e, move setup, c, id, true)
+            // Also one that nobody ever starts.
+            note_end(mut e, made)
             respond(mut e, i, 201, "{\"Id\":\"$id\"}")
             // As with a new container: nobody has to wait for this.
             if prepare(mut e, made) is .Some(_) { undo(mut e, made) }
         },
         other => refuse(mut e, i, 501, "$other: $OWN"),
     }
+}
+
+/// Whether its program is about to begin, or will as soon as the last run is cleared away.
+priv fn is_starting(e: Engine, c: u64) -> bool { e.tasks[e.boxes[c].task].begun || !e.boxes[c].start_after.is_empty() }
+
+/// The client is noted on both sides, so that it is forgotten if it leaves.
+priv fn wait_for(mut e: Engine, i: u64, c: u64, w: Waiter) {
+    e.conns[i].waits = c
+    e.conns[i].waits_turn = e.boxes[c].turn
+    e.boxes[c].waiters.push(w)
 }
 
 priv fn end_as_asked(mut e: Engine, c: u64, r: Request) needs { Kernel, std.Unsafe } {
@@ -181,8 +197,9 @@ priv fn end_as_asked(mut e: Engine, c: u64, r: Request) needs { Kernel, std.Unsa
 priv fn resize(mut e: Engine, i: u64, t: u64, r: Request) needs { Kernel, std.Unsafe } {
     let rows = std.num.parse_u64(r.ask("h")) ?? 0
     let columns = std.num.parse_u64(r.ask("w")) ?? 0
-    // TIOCSWINSZ
-    if e.tasks[t].setup.plan.tty && e.tasks[t].output >= 0 { let _ = ask(IOCTL, arg(e.tasks[t].output), 0x5414, words(mut e.area, [rows & 0xFFFF | (columns & 0xFFFF) << 16])) }
+    // TIOCSWINSZ. If there is no terminal yet, it begins like that.
+    e.tasks[t].window = rows & 0xFFFF | (columns & 0xFFFF) << 16
+    if e.tasks[t].setup.plan.tty && e.tasks[t].output >= 0 { let _ = ask(IOCTL, arg(e.tasks[t].output), 0x5414, words(mut e.area, [e.tasks[t].window])) }
     respond(mut e, i, 200, "")
 }
 
@@ -205,12 +222,18 @@ priv fn hijack(mut e: Engine, i: u64, t: u64, r: Request, typing: bool) needs { 
     flush(mut e, i)
 }
 
-/// A command stays known after its end, because clients ask for its exit code. Not for ever.
+/// A command stays known after its end, because clients ask for its exit code: for a minute, unless there are very many.
 priv fn forget_old_commands(mut e: Engine) {
-    let count: u64 = 0
-    for t in e.tasks { if t.used && t.command && !is_made(t) { count += 1 } }
-    if count < 512 { return }
-    for t in mut e.tasks { if t.used && t.command && !is_made(t) && t.viewers.is_empty() { t.used = false } }
+    let now = std.perf.now_ns()
+    while e.done.len() > 512 {
+        let .Some(first) = e.done.front() else { return }
+        let (t, turn, when) = (first.0, first.1, first.2)
+        if now - when < 60_000_000_000 && e.done.len() < 8192 { return }
+        let _ = e.done.pop_front()
+        // It may have begun since, or somebody else has its place.
+        if !e.tasks[t].used || !e.tasks[t].command || e.tasks[t].turn != turn || is_made(e.tasks[t]) { continue }
+        if e.tasks[t].viewers.is_empty() { e.tasks[t].used = false } else { e.done.push_back((t, turn, now)); return }
+    }
 }
 
 priv fn about_command(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
@@ -225,7 +248,7 @@ priv fn about_command(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Uns
     if e.tasks[t].started { refuse(mut e, i, 409, "exec command $wanted is already running or has run"); return }
     e.tasks[t].detached = flag(body_of(r), "Detach")
     if !e.tasks[t].detached { hijack(mut e, i, t, r, e.tasks[t].setup.open_input) }
-    begin_task(mut e, t, ticket(e, i))
+    begin_task(mut e, t, [ticket(e, i)])
 }
 
 priv fn inspect_command(e: Engine, t: u64) -> str {
@@ -254,16 +277,17 @@ priv fn inspect_command(e: Engine, t: u64) -> str {
 
 priv fn remove(mut e: Engine, i: u64, c: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let me = ticket(e, i)
-    if e.boxes[c].state != State.Running {
+    let (running, force) = (e.boxes[c].state == State.Running, r.wants("force"))
+    if !running && (force || !is_starting(e, c)) {
         remove_container(mut e, c)
         respond(mut e, i, 204, "")
         return
     }
-    if !r.wants("force") { refuse(mut e, i, 409, "cannot remove container \"/${e.boxes[c].name}\": container is running: stop the container before removing or force remove"); return }
+    if !force { refuse(mut e, i, 409, "cannot remove container \"/${e.boxes[c].name}\": container is running: stop the container before removing or force remove"); return }
     let t = e.boxes[c].task
     e.tasks[t].setup.remove = true
-    e.boxes[c].again = false
-    e.boxes[c].waiters.push(Waiter { conn: me, removed: true, stop: true })
+    cancel_start(mut e, c, "is being removed")
+    wait_for(mut e, i, c, Waiter { conn: me, removed: true, stop: true })
     let _ = ask(SIGNAL_OPEN, arg(e.tasks[t].fd), 9, 0, 0)
 }
 
@@ -356,12 +380,14 @@ priv fn list_containers(mut e: Engine, i: u64, r: Request) needs { Kernel, std.U
     let names = filter_words(filters, "name")
     let ids = filter_words(filters, "id")
     let states = filter_words(filters, "status")
+    if (names.len() + ids.len() + states.len()) * (e.boxes.len() + 1) > 1_000_000 { refuse(mut e, i, 400, "too many filters"); return }
+    let every = r.wants("all") || !states.is_empty()
     let w = std.json.Writer.new()
     w.begin_array()
     for k in 0..e.boxes.len() {
         let b: view Container = e.boxes[e.boxes.len() - 1 - k]
         if !b.used || b.gone { continue }
-        if !r.wants("all") && states.is_empty() && b.state != State.Running { continue }
+        if !every && b.state != State.Running { continue }
         if !names.is_empty() && !names.any({ x => b.name.contains(if x.starts_with("/") { x[1..x.len()] } else { x[0..x.len()] }) }) { continue }
         if !ids.is_empty() && !ids.any({ x => b.id.starts_with(x) }) { continue }
         if !states.is_empty() && !states.contains(state_word(b.state)) { continue }
@@ -407,7 +433,9 @@ priv fn logs(mut e: Engine, i: u64, c: u64, r: Request) needs { Kernel, std.Unsa
     e.conns[i].log = log
     e.conns[i].log_wants = [r.wants("stdout"), r.wants("stderr")]
     e.conns[i].log_tty = tty
-    e.conns[i].follows = if r.wants("follow") { t } else { NONE }
+    // The container and not its task: by the time all of the log is read, somebody else may have that.
+    e.conns[i].follows = if r.wants("follow") { c } else { NONE }
+    e.conns[i].follows_turn = e.boxes[c].turn
     let tail = r.ask("tail")
     if !tail.is_empty() && tail != "all" { e.conns[i].log_at = tail_of(log, std.num.parse_u64(tail) ?? 0) }
     flush(mut e, i)
@@ -439,7 +467,9 @@ priv fn tail_of(log: i32, lines: u64) -> u64 needs { Kernel } {
             let n = piece_length(part, at)
             if n == 0 { break }
             let ended = std.bytes.count_byte(part[at + 8..at + n], '\n')
-            last.push_back((from + at, ended))
+            // A piece that ends no line belongs to the one that follows it.
+            let open = if last.back() is .Some(b) { b.1 == 0 } else { false }
+            if open { let b = last.pop_back() ?? (0, 0); last.push_back((b.0, ended)) } else { last.push_back((from + at, ended)) }
             kept += ended
             at += n
             while last.front() is .Some(first) {
@@ -474,7 +504,8 @@ priv fn send_log(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, 
     e.conns[i].log_at += at
     if at == 0 {
         // That was all, or the last piece was only half written when the workspace ended.
-        let t = e.conns[i].follows
+        let c = e.conns[i].follows
+        let t = if c != NONE && e.boxes[c].turn == e.conns[i].follows_turn { e.boxes[c].task } else { NONE }
         close(mut e.conns[i].log)
         // Nothing can have come in between: this process writes the log itself.
         if t != NONE && e.tasks[t].used && e.tasks[t].running {
@@ -599,11 +630,11 @@ priv fn remove_image(mut e: Engine, i: u64, m: u64, name: str) needs { Kernel, s
         done.push("{\"Deleted\":\"$id\"}")
         // Spares have it mounted.
         if e.last.lower == lower_of(e.images[m]) { e.last = Guess {}; for s in std.mem.take(mut e.spares) { discard(mut e, s) } }
-        let old = e.images[m].layers.clone()
         let _ = e.images.remove(m) catch { std.NotFound => return }
-        for l in old { if !e.images.any({ o => o.layers.contains(l) }) { std.sys.Fs.remove_tree("$LAYERS/$l") ?? () } }
     }
+    // First, so that no image is ever there without all of its layers.
     save_images(e.images)
+    clear_layers(mut e)
     respond(mut e, i, 200, "[${std.text.join(done, ",")}]")
 }
 
@@ -614,6 +645,25 @@ priv struct Progress { status: str, @std.Json(omit_empty) id: str = "" }
 priv struct Problem { message: str }
 @derive(std.Json)
 priv struct Failed { @std.Json(rename: "errorDetail") detail: Problem, error: str }
+
+/// Deletes what no image needs. Not while something is downloaded, because that may count on a layer that it has seen.
+priv fn clear_layers(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    if e.keeps_layers || e.pulls.any({ p => p.fd >= 0 }) { return }
+    let needed = Set.new<str>()
+    for m in e.images { for l in m.layers { needed.insert(l.clone()) } }
+    for item in std.sys.Fs.list(LAYERS) ?? [] {
+        if needed.contains(item.name) { continue }
+        // Under another name first: half a layer must never look like a whole one.
+        let name = "trash-${new_id(mut e.area)}"
+        std.sys.Fs.rename("$LAYERS/${item.name}", "$STORE/$name") ?? ()
+        throw_away(mut e, name)
+    }
+    for item in std.sys.Fs.list(SUMS) ?? [] { if !needed.contains(item.name) { std.sys.Fs.remove("$SUMS/${item.name}") ?? () } }
+}
+
+/// Has the undertaker delete a folder of the store. That can take long, and what it does not get done, the next engine
+/// finds.
+priv fn throw_away(mut e: Engine, name: str) needs { Kernel, std.Unsafe } { let _ = send_with(mut e.area, e.digger, "-$name", []) }
 
 /// The download runs in a process of its own. It writes a line for each step, which goes to the client, and
 /// at the end the image, which begins with an equals sign.
@@ -666,9 +716,11 @@ priv fn download(name: Name, work: str, out: i32) needs { Kernel, std.Unsafe, st
         let image = pull(name, work) { what, id => write_line(out, std.json.encode(Progress { status: what.clone(), id: id.clone() })) }?
         write_line(out, std.json.encode(Progress { status: "Digest: ${image.digest}" }))
         "=${std.json.encode(image)}"
-    } catch { Refused { why } => std.json.encode(Failed { detail: Problem { message: why.clone() }, error: why.clone() }) }
+    } catch { Refused { why } => failed(why) }
     write_line(out, last)
 }
+
+priv fn failed(why: str) -> str { std.json.encode(Failed { detail: Problem { message: why.clone() }, error: why.clone() }) }
 
 priv fn write_line(fd: i32, line: str) needs { Kernel } { let all = "$line\n"; let _ = Kernel.write(fd, all, all.len()) ?? 0 }
 
@@ -687,17 +739,25 @@ priv fn hear_pull(mut e: Engine, p: u64, turn: u64) needs { Kernel, std.Unsafe, 
             let line = std.text.from_utf8_lossy(e.pulls[p].rest.view_range(0, end))
             e.pulls[p].rest.consume(end + 1)
             if line.starts_with("=") {
-                let image = std.json.decode<Image>("${line[1..line.len()]}") catch { std.json.Bad { .. } => continue }
+                e.pulls[p].said = true
+                let image = std.json.decode<Image>("${line[1..line.len()]}") catch { std.json.Bad { .. } => { if conn is .Some(i) { add_piece(mut e, i, "${failed("the image cannot be read")}\r\n") }; continue } }
                 let name = image.names[0].clone()
                 add_image(mut e.images, move image)
                 save_images(e.images)
                 line = std.json.encode(Progress { status: "Status: Downloaded newer image for ${short(name)}" })
             }
+            if line.starts_with("{\"errorDetail\"") { e.pulls[p].said = true }
             if conn is .Some(i) { add_piece(mut e, i, "$line\r\n"); flush(mut e, i) }
         }
         return
     }
     close(mut e.pulls[p].fd)
     close(mut e.pulls[p].process)
-    if place(e, e.pulls[p].conn) is .Some(i) { end_pieces(mut e, i) }
+    if place(e, e.pulls[p].conn) is .Some(i) {
+        // It has not said how it went, so it was ended.
+        if !e.pulls[p].said { add_piece(mut e, i, "${failed("the download has ended")}\r\n") }
+        end_pieces(mut e, i)
+    }
+    // Also what it had fetched for an image that does not come.
+    clear_layers(mut e)
 }

@@ -4,6 +4,7 @@
 
 Needs Docker Hub. All tests share one workspace, which is made in a HOME of its own. TEST_HOME keeps it for the next run."""
 import concurrent.futures
+import contextlib
 import hashlib
 import http.client
 import json
@@ -24,6 +25,9 @@ import unittest
 BOX = Path(__file__).resolve().parent / "out" / "boxcrane"
 DOCKER = os.environ.get("DOCKER") or shutil.which("docker")
 ALPINE, UBUNTU, NAME = "alpine:3.21", "ubuntu:24.04", "engine-test"
+# In a VM of Apple's, 24 clients can talk to Docker at once, and `docker run` is up to three of them.
+APPLE = os.environ.get("BOXCRANE_VM") == "vz"
+AT_ONCE = 7 if APPLE else 12
 
 # Tries what leads out of a container, with system calls and not with tools that may be missing.
 # One line for each: its name and what Linux said.
@@ -65,6 +69,46 @@ int main(void) {
 }
 """
 
+# A registry for images with oddities, below http://localhost:5998. Each has two files, /busybox and /name.
+REGISTRY = r"""
+import gzip, hashlib, http.server, io, json, tarfile, threading, time
+def digest(b): return "sha256:" + hashlib.sha256(b).hexdigest()
+blobs, manifests, contents = {}, {}, {}
+def layer(how=gzip.compress, **files):
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as t:
+        for name, data in files.items():
+            i = tarfile.TarInfo(name); i.size = len(data); i.mode = 0o755; t.addfile(i, io.BytesIO(data))
+    b = how(out.getvalue()); contents[b] = digest(out.getvalue()); return b
+def config_of(layers): return json.dumps({"architecture": "arm64", "os": "linux", "config": {"Env": ["A=1"]}, "rootfs": {"type": "layers", "diff_ids": [contents[b] for b in layers]}}, indent=2).encode() + b"\n"
+base, empty = layer(busybox=open("/opt/boxcrane/busybox", "rb").read()), layer()
+def image(name, layers, config=None, size=None):
+    if config is None: config = config_of(layers)
+    for b in [config, *layers]: blobs[digest(b)] = b
+    manifests[name] = json.dumps({"schemaVersion": 2, "config": {"digest": digest(config), "size": len(config)}, "layers": [{"digest": digest(b), "size": len(b) if size is None else size} for b in layers]}, indent=1).encode()
+image("twice", [base, empty, layer(name=b"twice"), empty, empty])
+image("plain", [base, layer(bytes, name=b"plain")])
+for k in range(4): image(f"shared{k}", [base, layer(name=b"shared%d" % k)])
+image("negative", [base, layer(name=b"negative")], size=-9223372036854775807)
+image("large", [base], config=b'{"config":{},"x":"' + b"a" * 6_000_000 + b'"}')
+image("nonsense", [base], config=b"this is no JSON\n")
+image("many", [layer(**{f"n{k}": b"x"}) for k in range(140)])
+# The configuration of another image, which is what an image is known by, with other layers, or with none that it names.
+image("impostor", [base, layer(name=b"impostor")], config=config_of([base, layer(name=b"shared3")]))
+image("nameless", [base], config=b'{"config":{}}')
+contents[b"x"] = "sha256:" + "0" * 64; image("lost", [base, b"x"]); del blobs[digest(b"x")]
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        part = self.path.split("/")
+        found = manifests.get(part[3]) if part[4:5] == ["manifests"] else blobs.get(part[-1])
+        # So that several downloads of one image are under way at once.
+        if found and len(found) > 100000: time.sleep(.3)
+        self.send_response(200 if found else 404); self.send_header("Content-Length", str(len(found or b""))); self.end_headers(); self.wfile.write(found or b"")
+    def log_message(self, *a): pass
+http.server.ThreadingHTTPServer.handle_error = lambda *a: None  # whoever hangs up may do so
+s = http.server.ThreadingHTTPServer(("127.0.0.1", 5998), Handler); print("ready", flush=True); s.serve_forever()
+"""
+
 # What a container with CAP_SYS_PTRACE can do to a command that is just being started in it. It stops every new
 # process and says what it has: its rights, its open files, where its program is, and which of the given words are in
 # its memory. With "forge" it also takes the sockets of the process and says things to the engine through them.
@@ -79,7 +123,6 @@ SPY = r"""
 #include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
-#include <sys/uio.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -90,28 +133,26 @@ static char *slurp(int pid, const char *what) {
     if (fd >= 0) { while ((r = read(fd, b + n, sizeof b - 1 - n)) > 0) n += r; close(fd); }
     b[n] = 0; return b;
 }
-static void say(int to, const void *data, size_t n, int *fds, int count) {
-    char room[CMSG_SPACE(64)] = {0}; struct iovec v = {(void *)data, n}; struct msghdr m = {.msg_iov = &v, .msg_iovlen = 1};
-    if (count) { m.msg_control = room; m.msg_controllen = CMSG_SPACE(4 * count); struct cmsghdr *c = CMSG_FIRSTHDR(&m); c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(4 * count); memcpy(CMSG_DATA(c), fds, 4 * count); }
-    sendmsg(to, &m, MSG_DONTWAIT | MSG_NOSIGNAL);
-}
 static void forge(int pid) {
-    int whom = syscall(SYS_pidfd_open, pid, 0), me = syscall(SYS_pidfd_open, getpid(), 0), ends[2], zero = open("/dev/zero", O_RDONLY), sockets = 0;
-    pipe(ends);
-    for (int i = 3; i < 16; i++) {
+    int whom = syscall(SYS_pidfd_open, pid, 0), sockets = 0, pipes = 0; static char junk[60000];
+    memset(junk, 'x', sizeof junk);
+    for (int i = 0; i < 32; i++) {
         int fd = syscall(SYS_pidfd_getfd, whom, i, 0), kind = 0; socklen_t size = 4;
         if (fd < 0) continue;
-        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &kind, &size) == 0 && kind == SOCK_SEQPACKET) {
-            int all[8] = {ends[0], zero, ends[0], zero, ends[0], zero, ends[0], zero}; sockets++;
-            say(fd, "T", 1, &ends[0], 1); say(fd, "T", 1, &zero, 1); say(fd, "P1", 2, &zero, 1); say(fd, "P1", 2, &me, 1); say(fd, "T", 1, &ends[0], 1);
-            for (int k = 0; k < 20; k++) { say(fd, "P1", 2, all, 8); say(fd, b, 60000, 0, 0); say(fd, b, 60000, all, 3); }
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &kind, &size) == 0) sockets++;
+        else if ((fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY) {
+            char line[64]; pipes++; fcntl(fd, F_SETFL, O_NONBLOCK);
+            // That this is another process, or a mistake, or so much that nobody can want to read it.
+            if (pid % 3 == 0) for (int k = 0; k < 64; k++) write(fd, line, sprintf(line, "P%d\n", k));
+            if (pid % 3 == 1) write(fd, "nonsense P1 \0 P-1\nP99999999999999999999\n", 41);
+            if (pid % 3 == 2) for (int k = 0; k < 20; k++) write(fd, junk, sizeof junk);
         }
         close(fd);
     }
-    printf(" sockets=%d", sockets); close(whom); close(me); close(ends[0]); close(ends[1]); close(zero);
+    printf(" sockets=%d pipes=%d", sockets, pipes); close(whom);
 }
 int main(int argc, char **argv) {
-    int last = getpid(); double end = now() + atof(argv[2]); puts("ready"); fflush(stdout);
+    int last = getpid(); double end = now() + atof(argv[2]); signal(SIGPIPE, SIG_IGN); puts("ready"); fflush(stdout);
     while (now() < end) {
         int pid = 0;
         for (int i = 1; i < 6; i++) if (kill(last + i, 0) == 0 || errno == EPERM) { pid = last + i; break; }
@@ -353,12 +394,14 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
                 open_files = {k: v for k, v in seen.items() if re.fullmatch(r"fd\d+", k)}
                 self.assertLessEqual(len(open_files), 9, line)
                 for v in open_files.values():
-                    self.assertRegex(v, r"^(socket:\[\d+\]|pipe:\[\d+\]|/dev/pts/\d+)$", line)
+                    # No socket: through that, somebody could send descriptors to the engine.
+                    self.assertRegex(v, r"^(pipe:\[\d+\]|/dev/pts/\d+)$", line)
                 self.assertEqual((seen["word0"], seen["word1"], seen["word2"]), ("0", "0", "0"), line)
                 self.assertNotIn(seen["stack"], engine, line)
             self.assertIn("word3=1", out.replace("word3=2", "word3=1").replace("word3=3", "word3=1"), "it reads no memory")
             self.assertGreater(caught, 5, out)
-        self.assertRegex(out, "sockets=[12]")
+        self.assertRegex(out, "sockets=0 pipes=[1-9]")
+        self.assertNotRegex(out, "sockets=[1-9]")
         self.assertEqual(self.processes(), before)
         self.docker("exec", other, "true")
         self.docker("rm", "-f", spied)
@@ -581,6 +624,86 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
         self.assertEqual(count(), 0)
         self.assertEqual(self.processes(), before)
 
+    @contextlib.contextmanager
+    def registry(self):
+        self.guest("cat > /tmp/registry.py", data=REGISTRY.encode())
+        p = subprocess.Popen([*self.machine_command("exec"), "--", "sudo", "python3", "/tmp/registry.py"], env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        try:
+            self.assertEqual(p.stdout.readline(), b"ready\n")
+            yield "localhost:5998/test/"
+        finally:
+            self.guest("pkill -f /tmp/[r]egistry.py || true")
+            p.wait()
+            p.stdout.close()
+
+    def stored(self):
+        return self.guest("cd /var/lib/boxcrane/docker; ls layers | wc -l; ls sums | wc -l; ls | grep -c -e ^trash- -e ^pull- || true").split()
+
+    def test_odd_images(self):
+        before = self.stored()
+        with self.registry() as at:
+            for name in ("twice", "negative", "plain"):
+                self.docker("pull", "-q", at + name)
+                self.assertEqual(self.docker("run", "--rm", at + name, "/busybox", "cat", "/name"), name)
+            for name, why in (("large", "Maximum file size"), ("nonsense", "configuration"), ("many", "max depth"), ("lost", "404"), ("nobody", "not found"),
+                              ("impostor", "don't match"), ("nameless", "don't match")):
+                p = self.run_docker("pull", at + name)
+                self.assertNotEqual(p.returncode, 0, name)
+                self.assertIn(why, p.stderr.decode() + p.stdout.decode())
+            # All of these need the same layer, and none has it.
+            with concurrent.futures.ThreadPoolExecutor(8) as pool:
+                for p in pool.map(lambda k: self.run_docker("pull", "-q", f"{at}shared{k % 4}"), range(8)):
+                    self.assertEqual(p.returncode, 0, p)
+            for k in range(4):
+                self.assertEqual(self.docker("run", "--rm", f"{at}shared{k}", "/busybox", "cat", "/name"), f"shared{k}")
+            names = [at + x for x in ("twice", "negative", "plain", "shared0", "shared1", "shared2", "shared3")]
+            # Whenever the engine ends, an image is whole or gone.
+            for name in names[3:]:
+                p = subprocess.Popen([DOCKER, "rmi", name], env=self.cli, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                self.guest("pkill -KILL -x boxcrane-docker; pkill -KILL -x boxcrane-digger; true")
+                p.wait(20)
+                self.answers()
+                if self.docker("images", "-q", name).strip():
+                    self.assertEqual(self.docker("run", "--rm", name, "/busybox", "cat", "/name"), name[-7:])
+            for name in names:
+                self.run_docker("rmi", name)
+        for _ in range(50):
+            if self.stored() == before:
+                return
+            time.sleep(.1)
+        self.assertEqual(self.stored(), before)
+
+    def answers(self):
+        for _ in range(200):
+            if self.run_docker("version").returncode == 0:
+                return
+            time.sleep(.05)
+        self.fail(self.guest("tail -n 5 /var/log/boxcrane-docker.log"))
+
+    def test_large_requests_on_a_connection_that_was_used(self):
+        for size in (60_000, 66_000, 70_000, 131_072, 200_000, 1_000_000, 4_000_000):
+            for chunked in (False, True):
+                with socket.socket(socket.AF_UNIX) as s:
+                    s.settimeout(5)
+                    s.connect(self.socket)
+                    s.sendall(b"GET /_ping HTTP/1.1\r\nHost: d\r\n\r\n")
+                    self.assertTrue(s.recv(1000).endswith(b"OK"))
+                    time.sleep(.02)  # the engine sleeps by now
+                    body = json.dumps({"Image": "nobody-has-this", "Labels": {"a": "b" * size}}).encode()
+                    if chunked:
+                        body = b"".join(b"%x\r\n%b\r\n" % (len(x), x) for x in [body[k:k + 5000] for k in range(0, len(body), 5000)]) + b"0\r\n\r\n"
+                    s.sendall(b"POST /containers/create HTTP/1.1\r\nHost: d\r\n" + (b"Transfer-Encoding: chunked\r\n\r\n" if chunked else b"Content-Length: %d\r\n\r\n" % len(body)) + body)
+                    self.assertIn(b"No such image", s.recv(1000), (size, chunked))
+
+    def test_many_fields(self):
+        """Work that grows with the square of what a client sends would hold up everybody for a minute."""
+        t = time.time()
+        more = {str(k): 0 for k in range(300_000)}
+        self.assertEqual(self.api("POST", "/containers/create", {"Image": ALPINE, "Cmd": ["true"], "Again": 1, **more})[0], 501)
+        self.assertEqual(self.api("POST", "/containers/create", {"Image": ALPINE, "Cmd": ["true"], "HostConfig": {**more, "Again": 1}})[0], 501)
+        self.assertEqual(self.api("POST", "/containers/create", {"Image": ALPINE, "Cmd": ["true"], "HostConfig": {"Tmpfs": {f"/{k}": "" for k in range(200_000)}, "Again": 1}})[0], 501)
+        self.assertLess(time.time() - t, 5)
+
     def test_numbers_that_are_too_large(self):
         for n in (30_000_000_000, 2**63 - 1, -5, -(2**62)):
             c = self.docker("run", "-d", "--stop-timeout", str(n) if abs(n) < 2**31 else "1", ALPINE, "sh", "-c", "trap 'exit 5' TERM; while :; do sleep .05; done").strip()
@@ -625,6 +748,94 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
         time.sleep(.5)
         self.assertEqual(self.guest(f"ls -d /sys/fs/cgroup/docker/{c} 2>/dev/null || echo gone"), "gone\n")
 
+    def test_restart_and_stop_and_remove_at_once(self):
+        """Whoever asks last is right, and everybody gets an answer."""
+        late = ("sh", "-c", "trap 'sleep 1; exit 0' TERM; echo up; while :; do sleep .05; done")
+
+        def begin(*args):
+            return subprocess.Popen([DOCKER, *args], env=self.cli, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        for what, code, status in ((("restart", "busy"), 0, "running"), (("stop", "busy"), 1, "exited"), (("rm", "-f", "busy"), 1, "")):
+            self.docker("run", "-d", "--name", "busy", ALPINE, *late)
+            self.addCleanup(self.run_docker, "rm", "-f", "busy")
+            time.sleep(.3)
+            first = begin("restart", "busy")
+            time.sleep(.3)
+            second = begin(*what)
+            for p, wanted in ((second, 0), (first, code)):
+                out = p.communicate(timeout=10)
+                self.assertEqual(p.returncode, wanted, (what, out))
+            time.sleep(.3)
+            self.assertEqual(self.run_docker("inspect", "-f", "{{.State.Status}}", "busy").stdout.decode().strip(), status, what)
+            self.run_docker("rm", "-f", "busy")
+        # While what the last run has left is cleared away
+        self.docker("run", "-d", "--name", "busy", ALPINE, "sleep", "99")
+        for _ in range(15):
+            self.docker("stop", "busy")
+            all = [begin("start", "busy"), begin("restart", "busy"), begin("start", "busy")]
+            for p in all:
+                p.communicate(timeout=10)
+            self.assertIn(0, [p.returncode for p in all])
+            self.assertEqual(self.docker("exec", "busy", "echo", "here"), "here\n")
+
+    def test_logs_of_a_container_that_is_gone(self):
+        """Another one gets its place in the engine, and a slow reader of its log must not get to see that."""
+        self.docker("run", "-d", "--name", "first", ALPINE, "sh", "-c", "yes first | head -c 30000000; sleep 99")
+        self.addCleanup(self.run_docker, "rm", "-f", "first")
+        for _ in range(100):
+            if int(self.guest("cat /var/lib/boxcrane/docker/containers/*/log | wc -c")) >= 30_000_000:
+                break
+            time.sleep(.05)
+        reader = subprocess.Popen([DOCKER, "logs", "-f", "first"], env=self.cli, stdout=subprocess.PIPE)
+        reader.stdout.read(1000)
+        self.docker("rm", "-f", "first")
+        self.container("--name", "second", command=("sh", "-c", "while :; do echo second; sleep .01; done"))
+        out = reader.stdout.read()
+        self.assertEqual(reader.wait(20), 0)
+        reader.stdout.close()
+        self.assertNotIn(b"second", out)
+
+    def test_a_terminal_from_the_first_moment(self):
+        """What is typed, and how large the window is, also counts if it comes before the terminal is there."""
+        c = self.container()
+        for k in range(40):
+            e = self.api("POST", f"/containers/{c}/exec", {"Cmd": ["sh"], "Tty": True, "AttachStdin": True, "AttachStdout": True})[1]["Id"]
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(10)
+                s.connect(self.socket)
+                self.assertEqual(self.api("POST", f"/exec/{e}/resize?h={k + 10}&w=77")[0], 200)
+                s.sendall(f"POST /exec/{e}/start HTTP/1.1\r\nHost: d\r\nContent-Length: 14\r\n\r\n{{\"Tty\": true}} stty size; echo typed-$((k+{k})); exit\n".encode())
+                out = b""
+                while piece := s.recv(4096):
+                    out += piece
+            self.assertIn(f"typed-{k}".encode(), out)
+            self.assertIn(f"{k + 10} 77".encode(), out)
+
+    def test_exit_codes_of_many_commands(self):
+        c = self.container()
+        all = []
+        for k in range(700):
+            e = self.api("POST", f"/containers/{c}/exec", {"Cmd": ["sh", "-c", f"exit {k % 7}"]})[1]["Id"]
+            self.api("POST", f"/exec/{e}/start", {"Detach": True})
+            all.append(e)
+        time.sleep(.5)
+        for k, e in enumerate(all):
+            status, found = self.api("GET", f"/exec/{e}/json")
+            self.assertEqual((status, found.get("ExitCode"), found.get("Running")), (200, k % 7, False), k)
+
+    def test_commands_that_find_no_memory(self):
+        """Linux ends them before they begin. The engine has to notice, also if nobody ever starts them."""
+        c = self.container("--memory", "8m")
+        time.sleep(1)
+        before = self.left()["files"]
+        for _ in range(4):
+            made = [self.api("POST", f"/containers/{c}/exec", {"Cmd": ["true"], "AttachStdout": True})[1]["Id"] for _ in range(100)]
+        for e in made[::10]:
+            # One that Linux has ended says why, and the others work.
+            self.assertIn(self.api("POST", f"/exec/{e}/start", {"Detach": False})[0], (200, 400, 409))
+        time.sleep(3)
+        self.assertLessEqual(self.left()["files"], before + 24)
+
     def test_a_command_runs_once(self):
         c = self.container()
         e = self.api("POST", f"/containers/{c}/exec", {"Cmd": ["sh", "-c", "echo x >> /count"], "AttachStdout": True})[1]["Id"]
@@ -662,7 +873,7 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
         time.sleep(1)
         before = self.left()
         for network in ("bridge", "none"):
-            with concurrent.futures.ThreadPoolExecutor(12) as pool:
+            with concurrent.futures.ThreadPoolExecutor(AT_ONCE) as pool:
                 for code in pool.map(lambda i: self.run_docker("run", "--rm", "--network", network, ALPINE, "sh", "-c", f"exit {i % 5}").returncode - i % 5, range(60)):
                     self.assertEqual(code, 0)
         for _ in range(100):
@@ -734,14 +945,14 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
     def test_whoever_no_longer_waits(self):
         c = self.container()
         before = self.left()["files"]
-        all = [subprocess.Popen([DOCKER, "wait", c], env=self.cli, stdout=subprocess.DEVNULL) for _ in range(30)]
+        all = [subprocess.Popen([DOCKER, "wait", c], env=self.cli, stdout=subprocess.DEVNULL) for _ in range(20)]
         time.sleep(1)
-        self.assertGreaterEqual(self.left()["files"], before + 25)
+        self.assertGreaterEqual(self.left()["files"], before + 16)
         for p in all:
             p.kill()
             p.wait()
         time.sleep(.5)
-        self.assertLessEqual(self.left()["files"], before + 12)
+        self.assertLessEqual(self.left()["files"], before + 8)
         # Whoever only sends no more still gets the answer.
         with socket.socket(socket.AF_UNIX) as s:
             s.settimeout(20)
@@ -765,6 +976,31 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
         self.assertEqual(len(p.stdout.read()), 60_000_005)
         self.assertEqual(p.wait(20), 0)
         p.stdout.close()
+
+    def test_a_reader_that_is_always_behind(self):
+        """What it has taken needs no memory any more, although there is always something left."""
+        engine = self.processes()["docker"]
+        p = subprocess.Popen([DOCKER, "run", "--rm", ALPINE, "sh", "-c", "yes | head -c 400000000"], env=self.cli, stdout=subprocess.PIPE)
+        most = n = 0
+        while piece := os.read(p.stdout.fileno(), 1 << 20):
+            n += len(piece)
+            if n // 40_000_000 != (n - len(piece)) // 40_000_000:
+                most = max(most, int(self.guest(f"grep VmRSS /proc/{engine}/status").split()[1]))
+        self.assertEqual((n, p.wait(20)), (400_000_000, 0))
+        p.stdout.close()
+        self.assertLess(most, 40000)
+
+    @unittest.skipUnless(APPLE, "only a VM of Apple's has so few places")
+    def test_more_clients_than_places(self):
+        """Some of them hear that there are too many, but nobody waits for ever."""
+        all = [subprocess.Popen([DOCKER, "run", "--rm", ALPINE, "sleep", "4"], env=self.cli, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) for _ in range(20)]
+        ends = [(p.communicate(timeout=60)[1], p.returncode) for p in all]
+        self.assertGreater(len([1 for _, code in ends if code == 0]), 4, ends)
+        for said, code in ends:
+            self.assertTrue(code == 0 or "talk to Docker in this workspace already" in said, said)
+        self.assertEqual(self.docker("run", "--rm", ALPINE, "echo", "fine"), "fine\n")
+        for c in self.docker("ps", "-aq", "--filter", "status=created").split():
+            self.docker("rm", "-f", c)
 
     def test_output_without_end_holds_up_nobody(self):
         for k in range(3):
@@ -848,6 +1084,22 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
             self.assertGreater(int(self.guest("pkill -c -KILL -x boxcrane-spare")), 0)
             for k in range(6):
                 self.assertEqual(self.docker("run", "--rm", ALPINE, "echo", "here"), "here\n")
+
+    def test_what_was_removed_stays_away(self):
+        """The answer comes before its files are gone, and then the engine and whoever deletes them end."""
+        for k in range(4):
+            self.docker("run", "--name", "removed", ALPINE, "sh", "-c", "mkdir /d; cd /d; for i in $(seq 3000); do echo $i >f$i; done")
+            c = self.docker("inspect", "-f", "{{.Id}}", "removed").strip()
+            self.docker("rm", "removed")
+            self.guest("pkill -KILL -x boxcrane-digger; pkill -KILL -x boxcrane-docker; true")
+            self.answers()
+            self.assertNotIn("removed", self.docker("ps", "-a", "--format", "{{.Names}}"))
+            for _ in range(100):
+                if not self.guest(f"ls -d /var/lib/boxcrane/docker/containers/{c} 2>/dev/null || true"):
+                    break
+                time.sleep(.05)
+            else:
+                self.fail("its folder is still there")
 
     def test_what_ends_while_there_is_no_engine(self):
         self.container("--name", "seven", command=("sh", "-c", "echo last words; sleep 1; echo really; exit 7"))

@@ -13,10 +13,10 @@ import sys
 import threading
 import time
 
-from containers_test import ALPINE, NAME, Containers
+from containers_test import ALPINE, AT_ONCE as USUAL, NAME, Containers
 
 COUNT = int(sys.argv[1]) if len(sys.argv) > 1 else 10_000
-AT_ONCE = int(sys.argv[2]) if len(sys.argv) > 2 else 12
+AT_ONCE = int(sys.argv[2]) if len(sys.argv) > 2 else USUAL
 ROUNDS = 5
 
 LOOK = r'''
@@ -52,19 +52,29 @@ print(json.dumps(r))
 '''
 
 
+class Socket(socket.socket):
+    head = b""
+
+
 class Client:
     """Just enough of HTTP, because http.client takes longer than the engine."""
 
     def send(self, method, path, body=None):
-        s = socket.socket(socket.AF_UNIX)
+        s = Socket(socket.AF_UNIX)
         s.settimeout(60)
         s.connect(Containers.socket)
         data = json.dumps(body).encode() if body is not None else b""
         s.sendall(f"{method} {path} HTTP/1.1\r\nHost: d\r\nConnection: close\r\nContent-Length: {len(data)}\r\n\r\n".encode() + data)
         return s
 
+    def wait(self, c):
+        """Once the engine has said that it listens. Or the container could be gone before that."""
+        s = self.send("POST", f"/containers/{c}/wait?condition=removed")
+        s.head = s.recv(4096)
+        return s
+
     def rest(self, s, want=(200, 201, 204)):
-        out = b""
+        out = s.head
         while piece := s.recv(65536):
             out += piece
         s.close()
@@ -81,7 +91,7 @@ class Client:
 
     def run(self, network, code, **more):
         c = self.create(network, ["true"] if code == 0 else ["sh", "-c", f"exit {code}"], **more)
-        end = self.send("POST", f"/containers/{c}/wait?condition=removed")
+        end = self.wait(c)
         self.ask("POST", f"/containers/{c}/start")
         got = re.search(rb'"StatusCode":(\d+)', self.rest(end))
         assert got and int(got[1]) == code, (c, code, got)
@@ -103,7 +113,7 @@ class Client:
             self.ask("POST", f"/containers/{c}/start")
             for n in range(3):
                 self.execute(c, n == 2)
-            end = self.send("POST", f"/containers/{c}/wait?condition=removed")
+            end = self.wait(c)
             self.ask("POST", f"/containers/{c}/kill")
             assert b'"StatusCode":137' in self.rest(end)
         elif kind == 8:

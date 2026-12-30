@@ -27,23 +27,74 @@ pub fn serve_docker(vm: Vm, dir: str) needs { std.Unsafe, Mac, hv.Own, objc.Bloc
 
 /// Clients at once in a VM of Apple's, see WORKERS in ../wire/relay.blood.
 const DOCKER_CLIENTS: u64 = 24
+/// One more waits for so long, in milliseconds, and is then sent away. Each `docker run` needs two places while its
+/// container runs, and a third one to start it. So if twelve began at once and nobody had to go, all would wait for ever.
+const PLACE_WAIT: i32 = 2000
+
+/// Who has a place: a second descriptor of the same socket, or -1, and the process at the other end.
+@derive(Copy)
+priv struct Guest { fd: i32 = -1, process: i32 = 0 }
 
 /// A VM of Apple's framework only answers calls one by one, and gives a descriptor for each. So each client
-/// takes a thread here, which passes its data on.
+/// takes a thread here, which passes its data on. This one only gives them their places.
 priv fn answer_docker(vm: Vm, listener: i32, qos: Obj) needs { std.Unsafe, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
-    let places: [i32; 2] = [0, 0]
-    if Mac.pipe(mut places) != 0 { return }
-    let (free, back) = (places[0], places[1])
-    for _ in 0..DOCKER_CLIENTS { let _ = Mac.write(back, [0], 1) }
-    let place: [u8; 1] = [0]
-    while Mac.read(free, mut place, 1) == 1 {
-        let client = Mac.accept(listener, .None, .None) catch { std.os.Errno { code } => { let _ = Mac.write(back, [0], 1); if code == std.os.EINTR || passing(code) { continue }; return } }
+    let ends: [i32; 2] = [0, 0]
+    if Mac.pipe(mut ends) != 0 { return }
+    // Each thread writes the number of its place there when it is done.
+    let (done, back) = (ends[0], ends[1])
+    let guests: [Guest; 24] = [Guest {}; 24]
+    loop {
+        let client = Mac.accept(listener, .None, .None) catch { std.os.Errno { code } => { if code == std.os.EINTR || passing(code) { continue }; return } }
+        while readable(done, 0) { forget_guest(done, mut guests) }
+        if free_seat(guests) is .None && readable(done, PLACE_WAIT) { forget_guest(done, mut guests) }
+        let process = process_at(client)
+        let .Some(i) = free_seat(guests) else {
+            // A `docker run` that cannot start its container would go on to wait for the end of that, with the two
+            // places that it has. A program with more connections than that knows what to do with one that fails.
+            let same: Vec<Guest> = [g for g in guests if g.fd >= 0 && g.process == process]
+            send_away(client)
+            if same.len() <= 2 { for g in same { let _ = Mac.shutdown(g.fd, 2) } }
+            continue
+        }
+        guests[i] = Guest { fd: Mac.dup(client), process }
         let queue = Mac.queue(c"boxcrane.docker", .Some(qos))
-        let work = Mac.once() { carry_docker(vm, client); let _ = Mac.write(back, [0], 1) }
+        let work = Mac.once() { carry_docker(vm, client); let _ = Mac.write(back, [i.to_u8()], 1) }
         Mac.submit(queue, work)
         objc.once_block_release(move work)
         Mac.release(queue)
     }
+}
+
+priv fn free_seat(guests: [Guest; 24]) -> Option<u64> { for i in 0..guests.len() { if guests[i].fd < 0 { return .Some(i) } }; .None }
+
+priv fn forget_guest(done: i32, mut guests: [Guest; 24]) needs { Mac } {
+    let number: [u8; 1] = [0]
+    if Mac.read(done, mut number, 1) != 1 { return }
+    let i = number[0].to_u64()
+    let _ = Mac.close(guests[i].fd)
+    guests[i] = Guest {}
+}
+
+/// The process at the other end of a Unix socket: SOL_LOCAL, LOCAL_PEERPID.
+priv fn process_at(fd: i32) -> i32 needs { Mac } {
+    let pid: [i32; 1] = [0]
+    let size: [u32; 1] = [4]
+    let _ = Mac.option_of(fd, 0, 2, mut pid, mut size)
+    pid[0]
+}
+
+priv fn readable(fd: i32, ms: i32) -> bool needs { Mac } { let fds: [u64; 1] = [fd.to_u64() | 1 << 32]; Mac.poll(mut fds, 1, ms) > 0 }
+
+priv fn send_away(client: i32) needs { Mac } {
+    let body = "{\"message\":\"$DOCKER_CLIENTS clients talk to Docker in this workspace already, and in a VM of Apple's no more can. BOXCRANE_VM=hv starts it in one of Boxcrane's own\"}"
+    let answer = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    let _ = Mac.option(client, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
+    let _ = Mac.write(client, std.bytes.of_str(answer).view_of(), answer.len())
+    let _ = Mac.shutdown(client, 1)
+    // Its question has to be taken, or it would hear of an error before it reads the answer.
+    let waste: [u8; 4096] = [0; 4096]
+    if readable(client, 100) { let _ = Mac.read(client, mut waste, 4096) }
+    let _ = Mac.close(client)
 }
 
 /// Never just copies: while one connection of such a VM is full, Apple's process serves none of the others. The
@@ -51,16 +102,20 @@ priv fn answer_docker(vm: Vm, listener: i32, qos: Obj) needs { std.Unsafe, Mac, 
 priv fn carry_docker(vm: Vm, client: i32) needs { std.Unsafe, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
     let user: [u32; 1] = [0]
     let group: [u32; 1] = [0]
-    if Mac.peer_user(client, mut user, mut group) != 0 || user[0] != Mac.my_user() { let _ = Mac.close(client); return }
+    if Mac.peer_user(client, mut user, mut group) != 0 || user[0] != Mac.my_user() { let _ = Mac.shutdown(client, 2); let _ = Mac.close(client); return }
     let _ = Mac.option(client, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
     let _ = Mac.option(client, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [524288], 4)
     let peer = open_peer(vm)
     if greet(peer, wire.DOCKER) != wire.DOCKER {
+        let _ = Mac.shutdown(client, 2)
         let _ = Mac.close(client)
         if peer >= 0 { let _ = Mac.close(peer) }
         return
     }
-    // Closes the client's descriptor.
-    let _ = wire.relay(client, peer, wire.DOCKER, -1, -1, true)
+    // Closes the descriptor that it gets.
+    let _ = wire.relay(Mac.dup(client), peer, wire.DOCKER, -1, -1, true)
     let _ = Mac.close(peer)
+    // Closing is not enough, because answer_docker() has another descriptor of it.
+    let _ = Mac.shutdown(client, 2)
+    let _ = Mac.close(client)
 }

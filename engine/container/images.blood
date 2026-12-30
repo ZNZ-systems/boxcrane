@@ -11,6 +11,8 @@ namespace container
 pub const STORE: str = "/var/lib/boxcrane/docker"
 const LAYERS: str = "/var/lib/boxcrane/docker/layers"
 const INDEX: str = "/var/lib/boxcrane/docker/index.json"
+/// For each layer a file with the checksum of what was in it, unpacked, as configurations have it.
+const SUMS: str = "/var/lib/boxcrane/docker/sums"
 
 @derive(std.Json)
 pub struct Image {
@@ -72,12 +74,19 @@ pub fn find_image(all: Vec<Image>, wanted: str) -> Option<u64> {
 /// For overlayfs, the highest first.
 pub fn lower_of(image: Image) -> str {
     let out: Vec<str> = []
-    for i in 0..image.layers.len() { out.push("$LAYERS/${image.layers[image.layers.len() - 1 - i]}") }
+    for i in 0..image.layers.len() {
+        let folder = "$LAYERS/${image.layers[image.layers.len() - 1 - i]}"
+        // A layer can be there twice, above all the empty one of steps that change nothing. Linux refuses that, and
+        // nothing of the lower one would show.
+        if !out.contains(folder) { out.push(folder) }
+    }
     std.text.join(out, ":")
 }
 
-pub fn load_images() -> Vec<Image> needs { std.sys.Fs } {
-    std.json.decode<Vec<Image>>(std.sys.Fs.read_text(INDEX) ?? "[]") catch { std.json.Bad { .. } => [] }
+/// None if there is a list that cannot be read.
+pub fn load_images() -> Option<Vec<Image>> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(INDEX) ?? true) { return .Some([]) }
+    match try std.json.decode<Vec<Image>>(std.sys.Fs.read_text(INDEX) ?? "") { .Ok(all) => .Some(all.clone()), .Err(_) => .None }
 }
 
 pub fn save_images(all: Vec<Image>) needs { std.sys.Fs } { std.sys.Fs.write_atomic(INDEX, std.bytes.of_str(std.json.encode(all))) ?? () }
@@ -204,19 +213,28 @@ pub fn pull(name: Name, work: str, tell: (str, str) -> ()) -> Image needs { Kern
     let file = "$work/config"
     let got = fetch(r, "${r.base}/v2/${r.path}/blobs/$id", "*/*", file)?
     if got.code != 200 || checksum(file) != id { fail Refused { why: "the configuration of the image is not what it should be" } }
-    let config = std.sys.Fs.read_text(file) ?? ""
+    // On one line, because that is how it gets to the engine.
+    let config = (std.json.Value.parse(std.sys.Fs.read_text(file) ?? "") catch { std.json.Bad { .. } => fail Refused { why: "the configuration of the image cannot be read" } }).encode()
     let image = Image { id, names: [name.full()], digest, config }
     let .Some(layers) = m.get_view("layers") else { fail Refused { why: "this image has no layers" } }
     if layers.len() > MOST_LAYERS { fail Refused { why: "max depth exceeded: this image has ${layers.len()} layers" } }
+    // The checksum of the configuration is what an image is known by. It names the contents of all layers, and only
+    // if these are right is this the image that it says it is.
+    let known = std.json.Value.parse(image.config) ?? std.json.Value.Null
+    let contents = if known.get_view("rootfs") is .Some(f) { texts(f, "diff_ids") } else { [] }
+    if contents.len() != layers.len() { fail Refused { why: "layers from manifest don't match image configuration" } }
+    std.sys.Fs.make_dir_all(SUMS) ?? ()
     for i in 0..layers.len() {
         let .Some(l) = layers.at_view(i) else { continue }
         let sum = txt(l, "digest")
         if !is_checksum(sum) { fail Refused { why: "a layer has no checksum" } }
         let folder = "${sum[7..31]}"
         image.layers.push(folder.clone())
-        image.size += num(l, "size").to_u64()
+        image.size = image.size.saturating_add(std.num.max(num(l, "size"), 0).to_u64())
         let short = "${sum[7..19]}"
-        if std.sys.Fs.exists("$LAYERS/$folder") ?? false { tell("Already exists", short); continue }
+        let seen = if std.sys.Fs.exists("$LAYERS/$folder") ?? false { std.sys.Fs.read_text("$SUMS/$folder") ?? "" } else { "" }
+        if !seen.is_empty() && seen != contents[i] { fail Refused { why: "layers from manifest don't match image configuration" } }
+        if !seen.is_empty() { tell("Already exists", short); continue }
         tell("Downloading", short)
         let blob = "$work/$folder"
         let got = fetch(r, "${r.base}/v2/${r.path}/blobs/$sum", "*/*", blob, true)?
@@ -225,16 +243,34 @@ pub fn pull(name: Name, work: str, tell: (str, str) -> ()) -> Image needs { Kern
         tell("Extracting", short)
         let fresh = "$work/$folder.files"
         std.sys.Fs.make_dir_all(fresh) ?? ()
-        let cmd = std.sys.command("/usr/bin/tar")
-        cmd.args = ["-xpf", blob.clone(), "-C", fresh.clone(), "--numeric-owner", "--xattrs", "--xattrs-include=*"]
-        let done = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail Refused { why: "cannot start tar" } }
-        if !(done.status is .Code { code: 0 }) { fail Refused { why: "cannot unpack layer $short: ${done.stderr.trim()}" } }
+        if unpack(blob, fresh, short)? != contents[i] { fail Refused { why: "layers from manifest don't match image configuration" } }
         mark_deleted(fresh, mut a)
-        std.sys.Fs.rename(fresh, "$LAYERS/$folder") catch { std.sys.IoError { .. } => fail Refused { why: "cannot store layer $short" } }
+        // First, so that no layer is ever there without it.
+        std.sys.write_text("$SUMS/$folder", contents[i]) catch { std.sys.IoError { .. } => fail Refused { why: "cannot store layer $short" } }
+        std.sys.Fs.rename(fresh, "$LAYERS/$folder") catch {
+            // Somebody else has fetched the same one meanwhile.
+            std.sys.IoError { .. } => if !(std.sys.Fs.exists("$LAYERS/$folder") ?? false) { fail Refused { why: "cannot store layer $short" } }
+        }
         std.sys.Fs.remove(blob) ?? ()
         tell("Pull complete", short)
     }
     image
+}
+
+/// $1 is how to unpack the layer $2 into the folder $3. Prints the checksum of what was in it. GNU tar reads to the end,
+/// also what comes after the last file.
+const UNPACK: str = "set -o pipefail; { $$1 <\"$$2\" | tee /dev/fd/9 | tar -xpf - -C \"$$3\" --numeric-owner --xattrs --xattrs-include='*' >/dev/null; } 9>&1 | sha256sum"
+
+priv fn unpack(blob: str, into: str, short: str) -> str needs { std.sys.Fs, std.sys.Process } fails { Refused } {
+    let start = std.bytes.Bytes.with_capacity(4)
+    if (try std.sys.Fs.open(blob, .Read)) is .Ok(fd) { let _ = std.sys.Fs.read_some(fd, mut start) ?? 0; std.sys.Fs.close_quiet(move fd) }
+    let first = start.view_of()
+    let how = if first.len() >= 2 && first[0] == 0x1F && first[1] == 0x8B { "gzip -dc" } else if first.len() >= 4 && first[0] == 0x28 && first[1] == 0xB5 && first[2] == 0x2F && first[3] == 0xFD { "zstd -dc" } else { "cat" }
+    let cmd = std.sys.command("/bin/bash")
+    cmd.args = ["-c", UNPACK.clone(), "unpack", how, blob.clone(), into.clone()]
+    let done = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => fail Refused { why: "cannot start tar" } }
+    if !(done.status is .Code { code: 0 }) { fail Refused { why: "cannot unpack layer $short: ${done.stderr.trim()}" } }
+    "sha256:${done.stdout.split(" ")[0]}"
 }
 
 /// A layer says what it deletes with files named .wh.NAME. For overlayfs that is a device 0:0, and a folder

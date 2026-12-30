@@ -16,12 +16,15 @@ import threading
 import time
 
 import containers_test
-from containers_test import ALPINE, Containers
+from containers_test import ALPINE, APPLE, Containers
 
 SECONDS = float(sys.argv[1]) if len(sys.argv) > 1 else 66
 SEED = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(1 << 32)
+ROUNDS = 3
 # A request that is not whole ends after 60 s, see SLOW in engine.blood.
 SLOW = 60
+# In a VM of Apple's, 24 clients can talk to Docker at once.
+SLOW_ONES, THREADS = (8, 4) if APPLE else (1500, 6)
 
 
 def request(method, path, body=None, *more):
@@ -98,6 +101,7 @@ class Fuzz:
         self.wrong = []
         self.longest = 0
         self.stop = time.time() + SECONDS
+        self.round = 0
 
     def connect(self):
         s = socket.socket(socket.AF_UNIX)
@@ -136,8 +140,8 @@ class Fuzz:
             self.wrong.append((work.__name__, repr(e)[-1500:]))
 
     def damaged(self, k):
-        r = random.Random(SEED * 100 + k)
-        while time.time() < self.stop:
+        r = random.Random(SEED * 100 + 10 * self.round + k)
+        while time.time() < min(self.stop, self.round_end):
             data = damage(r, r.choice(WHOLE))
             try:
                 out = self.ask(data, r)
@@ -166,7 +170,7 @@ class Fuzz:
         """Clients that send a byte now and then, and never a whole request. All of them have to go after a while, or
         earlier if there are too many clients, see crowd()."""
         all = []
-        for k in range(1500):
+        for k in range(SLOW_ONES):
             s = self.connect()
             s.setblocking(False)
             s.send((b"POST /containers/create HTTP/1.1\r\nContent-Length: 100\r\n\r\n{", b"GET /_ping HT", b"POST /exec/1/start HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n64\r\n")[k % 3])
@@ -224,14 +228,28 @@ time.sleep(1); print("fine")
                 out = self.ask(data)
                 if time.time() - t > 2 or out and not (out.startswith(b"HTTP/1.1 4") or out.startswith(b"HTTP/1.1 5") or b'"error"' in out):
                     self.wrong.append((name, time.time() - t, out[:200]))
-            threads = [threading.Thread(target=self.guard, args=(self.damaged, k)) for k in range(6)] + [threading.Thread(target=self.guard, args=(f,)) for f in (self.innocent, self.slow, self.crowd)]
-            for t in threads:
+            self.stop = time.time() + SECONDS
+            others = [threading.Thread(target=self.guard, args=(f,)) for f in (self.innocent, self.slow, self.crowd)]
+            for t in others:
                 t.start()
-            for t in threads:
+            # What the first round takes for its tables stays. It must not become more each time.
+            sizes, ids = [], 0
+            for self.round in range(ROUNDS):
+                self.round_end = time.time() + SECONDS / ROUNDS - 2
+                threads = [threading.Thread(target=self.guard, args=(self.damaged, k)) for k in range(THREADS)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                left = Containers.docker("ps", "-aq", "--no-trunc", "--filter", "status=created", "--filter", "status=exited").split()
+                ids += len(left)
+                for k in range(0, len(left), 50):
+                    Containers.run_docker("rm", "-f", *left[k:k + 50])
+                sizes.append(memory()["docker"])
+            for t in others:
                 t.join()
-            ids = [c for c in Containers.docker("ps", "-aq", "--filter", "status=created", "--filter", "status=exited").split()]
-            for k in range(0, len(ids), 50):
-                Containers.docker("rm", "-f", *ids[k:k + 50])
+            if sizes[-1] > sizes[0] * 1.3 + 4096:
+                self.wrong.append(("memory", sizes))
             Containers.docker("run", "--rm", ALPINE, "true")
             for _ in range(80):
                 after = test.left()
@@ -245,8 +263,8 @@ time.sleep(1); print("fine")
             said = Containers.guest("cat /var/log/boxcrane-docker.log")
             if said != log:
                 self.wrong.append(("log", said[-2000:]))
-            print(f"{self.sent} damaged requests: {self.answers} answers, {self.none} connections ended without one. {len(ids)} containers came of them.")
-            print(f"longest `docker run` of an innocent client {self.longest * 1000:.0f} ms. KB of memory before {rss}, after {memory()}. Left {before}, then {after}")
+            print(f"{self.sent} damaged requests: {self.answers} answers, {self.none} connections ended without one. {ids} containers came of them.")
+            print(f"longest `docker run` of an innocent client {self.longest * 1000:.0f} ms. KB of memory before {rss}, of the engine after each round {sizes}, after {memory()}. Left {before}, then {after}")
         finally:
             Containers.doClassCleanups()
         for w in self.wrong[:10]:

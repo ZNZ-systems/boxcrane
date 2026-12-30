@@ -10,9 +10,14 @@
 ///              makes the command. Nobody in the container can see the courier.
 ///     command  is born with the rights of the container and waits for the word to begin
 ///
-/// The courier sends the command's descriptor to the engine and ends. The engine sends one ahead into a container
-/// that has just had a command, because the next one often comes soon. A command that somebody in the container has
-/// taken over can say things to the engine, too, so that believes only what cannot harm it, see hear_task().
+/// The engine sends a courier ahead into a container that has just had a command, because the next one often comes
+/// soon.
+///
+/// Somebody in the container can take the command over before it begins, with all that it has open. So that is never
+/// a socket, only pipes: through a socket they could send descriptors to the engine, and some of these make it wait
+/// when it closes them. The courier has a socket, and closes it before there is a command. What it says after that
+/// goes through a pipe that the command has as well, so nobody has to believe it: the engine takes the descriptor of
+/// the command out of the courier by itself, see meet_command().
 namespace container
 
 /// How this program is started as the porter: with this word, and the descriptor from which it gets its work.
@@ -48,7 +53,7 @@ pub fn carry(from: i32) needs { Kernel, std.Unsafe } {
         if note.fds.len() == 3 {
             let w = Wires { go: note.fds[0], ready: note.fds[1], input: -1, output: -1, errors: -1, kit }
             let r = send_courier(mut a, w, note.fds[2], std.text.from_utf8_lossy(note.data))
-            if r < 0 { let why = "cannot make a process: ${error_name(-r)}"; let _ = Kernel.write(w.ready, why, why.len()) ?? 0 }
+            if r < 0 { let why = "cannot make a process: ${error_name(-r)}\n"; let _ = Kernel.write(w.ready, why, why.len()) ?? 0 }
         }
         for fd in note.fds { let _ = Kernel.close(fd) }
     }
@@ -97,12 +102,16 @@ priv fn become_courier(w: Wires, mut a: Area) needs { Kernel, std.Unsafe } {
         let usual = std.text.from_utf8_lossy(way.data) == "usual"
         if usual { narrow(USUAL_CAPS, true, [], w.kit, mut a)? }
         let (p, more) = take_orders(w, mut a)?
-        let stdio = if p.tty { open_terminal(p, w, mut a)? } else {
-            if more.len() < 2 { fail Trouble { what: "the order for the command is not whole" } }
-            Wires { output: more[0], errors: more[1], input: if more.len() > 2 { more[2] } else { -1 }, ..w }
-        }
-        let who = find_user(p, mut a)?
         if usual && !is_usual(p) { fail Trouble { what: "the order for the command asks for too much" } }
+        if more.len() < (if p.tty { 1 } else { 3 }) { fail Trouble { what: "the order for the command is not whole" } }
+        let pipes = if p.tty { Wires { go: more[0], ..w } } else { Wires { go: more[0], output: more[1], errors: more[2], input: if more.len() > 3 { more[3] } else { -1 }, ..w } }
+        let (stdio, boss) = if p.tty { open_terminal(p, pipes, mut a)? } else { (pipes, -1i32) }
+        let who = find_user(p, mut a)?
+        // While nobody else can have this socket: which process this is, and the other end of the terminal.
+        let me = must(ask(434, ask(172).to_u64(), 0), "cannot open itself")?.to_i32()
+        let known: Vec<i32> = [fd for fd in [me, boss] if fd >= 0]
+        if !send_with(mut a, w.go, b"C", known) { Kernel.exit(0) }
+        for fd in [me, boss, w.go] { if fd >= 0 { let _ = Kernel.close(fd) } }
         limit(p, who, stdio, usual, mut a)?
         // From here on this process has only the rights of the container, and so has its child.
         let process = words(mut a, [0])
@@ -113,8 +122,14 @@ priv fn become_courier(w: Wires, mut a: Area) needs { Kernel, std.Unsafe } {
             if p.tty { let _ = ask(IOCTL, arg(stdio.input), 0x540E, 0) } // TIOCSCTTY
             wait_and_start(p, who, stdio, mut a)?
         }
-        let fd = (word(process) & 0xFFFF_FFFF).to_i32()
-        if !send_with(mut a, w.ready, b"P", [fd]) { let _ = ask(SIGNAL_OPEN, arg(fd), 9, 0, 0) }
+        let fd = word(process) & 0xFFFF_FFFF
+        let line = "P$fd\n"
+        let _ = Kernel.write(w.ready, line, line.len()) ?? 0
+        // Nothing may stay open here for whose end anybody waits. The engine closes the pipe with the word to begin
+        // once it has taken the descriptor, or if it is gone.
+        only_keep([fd.to_i32(), stdio.go, -1, -1, -1, -1, -1])
+        for n in 0u64..3 { let _ = Kernel.close(n.to_i32()) }
+        let _ = ask(73, words(mut a, [arg(stdio.go)]), 1, 0, 0, 0) // ppoll() for nothing but its end
         Kernel.exit(0)
     } catch { Trouble { what, code } => give_up(w, what, code) }
 }

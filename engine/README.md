@@ -113,7 +113,7 @@ export DOCKER_HOST="unix://$HOME/Library/Application Support/boxcrane/machines/d
 docker run --rm alpine echo hello   # on the Mac
 ```
 
-- **No daemon on the Mac.** `docker.sock` is there as long as the workspace runs. The VM socket device answers it, so nothing lies between the `docker` command and the engine. In a VM of Apple's framework a relay does that, and at most 24 clients fit in at once.
+- **No daemon on the Mac.** `docker.sock` is there as long as the workspace runs. The VM socket device answers it, so nothing lies between the `docker` command and the engine. In a VM of Apple's framework a relay does that. At most 24 clients fit in there at once, and one `docker run` is up to three of them. Whoever finds no place within two seconds is told so.
 - **Containers do not depend on the engine.** If it crashes, `keeper.blood` starts the next one, which goes on with all containers that have run for more than 2 ms: their output, input, exit codes and logs. Commands of `docker exec` go on too, but nobody hears what they print from then on. What the engine writes about itself is in `/var/log/boxcrane-docker.log` in the workspace.
 - **Rights are those of Docker:** 14 capabilities, no devices of the workspace, and a filter for system calls. Programs with the setuid bit, such as `sudo`, work. `--security-opt no-new-privileges` prevents that.
 - **Works:** `run`, `create`, `start`, `stop`, `restart`, `kill`, `rm`, `exec`, `attach`, `logs`, `ps`, `inspect`, `wait`, `rename`, `pull` of public images, `images`, `rmi`. Networks `bridge`, `none` and `host`, folders of the workspace with `-v`, limits for memory, CPUs and processes, `--init`, `--privileged`.
