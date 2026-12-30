@@ -29,7 +29,32 @@ pub struct Setup {
     /// If not -1, it gets the three words of Ram.words() before Linux runs. For streams that go
     /// straight between RAM and a socket of the Mac.
     pub ram: i32 = -1
+    /// What head_start() has made already.
+    pub ahead: Option<HeadStart> = .None
 }
+
+/// A VM without RAM and without CPUs, but with its interrupt controller. The Mac needs a
+/// millisecond for that after a pause, and it does not depend on what the VM is for.
+@derive(Copy)
+pub struct HeadStart { priv gic: Gic }
+
+/// The sizes of the interrupt controller, and where the parts of the CPUs are.
+@derive(Copy)
+priv struct Gic { distributor: u64, redistributors: u64, redistributors_size: u64 }
+
+/// Call this while something else still has to be found out, then run() on the same thread or
+/// drop_it(). None if it did not work: then run() tries again and says why.
+pub fn head_start() -> Option<HeadStart> needs { Mac } {
+    let made = try {
+        ok(Mac.vm_create(0), "hv_vm_create")?
+        HeadStart { gic: make_gic()? }
+    }
+    if made is .Err(_) { let _ = Mac.vm_destroy() }
+    made.ok()
+}
+
+/// If nobody wants it after all.
+pub fn HeadStart.drop_it(h: HeadStart) needs { Mac } { let _ = Mac.vm_destroy() }
 
 @derive(Eq)
 pub enum Ending {
@@ -100,6 +125,8 @@ priv struct Machine {
     round: Atomic<u64>
     /// Counts the CPUs that do not exist yet. None may run before all do.
     missing: std.sync.Latch
+    /// Linux has written to its console.
+    spoke: Atomic<bool>
     ending: Mutex<Option<Ending>>
     over: Atomic<bool>
     /// A pipe that gets one byte at the end.
@@ -112,6 +139,16 @@ const LOOK: i32 = 5000
 /// The same while Ram.let_go() has stopped for some work and is not through. If there is always
 /// some, each look does one part, and all of 4 GB takes about a minute.
 const SOON: i32 = 100
+/// Until Linux says something, its first CPU has to come out for a moment this often, in
+/// milliseconds, and for so many times at most.
+///
+/// It needs 6 ms until then, or 15 if the Mac was idle. But 9 of about 700 starts took 0.03 to 2.2 s
+/// longer, in four spells of some seconds, and then none of 12000. Each time, the first CPU stayed in the
+/// guest all that while, between the first question to the firmware and debug_monitors_init(). Why
+/// is not known. In a normal start it does not sleep there, not even for a microsecond. If macOS is
+/// what holds it, this lets go of it. And the trace says where Linux was.
+const NUDGE: i32 = 10
+const NUDGES: u64 = 1000
 
 /// Runs a VM until it ends, and answers why. When this returns, no CPU of it runs any more,
 /// and its disks are closed.
@@ -214,6 +251,8 @@ priv fn Machine.hire(m: Machine) -> Vec<std.sys.Thread<()>> needs { Images, Mac,
                 .Ok(t) => threads.push_linear(move t),
                 .Err(e) => {
                     let std.sys.Thread.SpawnError { arg, error } = move e
+                    // That is the one that a CPU may wait for.
+                    if arg.thread == 0 { Shared.with(arg.block) { b => b.nobody_opens() } }
                     dismiss_clerk(move arg)
                     stop(m, .Failed("no thread for a disk"))
                 },
@@ -240,9 +279,7 @@ priv fn prepare(s: Setup) -> Machine needs { Mac, Memory } fails { Failed } {
     ok(Mac.most_cpus(mut most), "hv_vm_get_max_vcpu_count")?
     if s.cpus < 1 || s.cpus > most[0] { fail Failed { why: "a VM can have 1 to ${most[0]} CPUs, not ${s.cpus}" } }
     if s.memory < 64 * MIB || s.memory > 1 << 40 || s.memory % MIB != 0 { fail Failed { why: "a VM cannot have ${s.memory} bytes of RAM" } }
-    make_vm(s.memory)?
-    mark(s.trace, "vm_created")
-    let (distributor, redistributors, redistributors_size) = make_gic()?
+    let gic = make_vm(s)?
     mark(s.trace, "gic_created")
 
     let .Some(ram) = Ram.reserve(RAM, s.memory) else { fail Failed { why: "no room for ${s.memory / MIB} MiB of RAM" } }
@@ -273,7 +310,7 @@ priv fn prepare(s: Setup) -> Machine needs { Mac, Memory } fails { Failed } {
     let seed = Vec.filled<u8>(72, 0)
     Mac.random(mut seed.items.slice_mut(0, 72), 72)
     let tree = Board {
-        cpus: s.cpus, memory: s.memory, distributor, redistributors, redistributors_size, devices: models.len(),
+        cpus: s.cpus, memory: s.memory, distributor: gic.distributor, redistributors: gic.redistributors, redistributors_size: gic.redistributors_size, devices: models.len(),
         args: s.args.clone(), ramdisk: files.ramdisk, ramdisk_size: files.ramdisk_size, seed,
     }.tree()
     if tree.len() > TREE_ROOM { fail Failed { why: "the arguments for Linux are too long" } }
@@ -293,13 +330,13 @@ priv fn prepare(s: Setup) -> Machine needs { Mac, Memory } fails { Failed } {
     }
     Machine {
         ram, cpus, devices, blocks, reports: std.sync.Channel.new(1), tidy: Atomic.new(false), stirred: Atomic.new(false), least: Atomic.new(0), plain: files.cuts[4], console: s.console, trace: s.trace,
-        reach: Mutex.new(Reach { offset: Mac.ticks(), ids: Vec.filled(s.cpus, NONE) }), round: Atomic.new(0), missing: std.sync.Latch.new(s.cpus),
+        reach: Mutex.new(Reach { offset: Mac.ticks(), ids: Vec.filled(s.cpus, NONE) }), round: Atomic.new(0), missing: std.sync.Latch.new(s.cpus), spoke: Atomic.new(false),
         ending: Mutex.new(Option<Ending>.None), over: Atomic.new(false), ended,
     }
 }
 
 priv fn dismantle(move m: Machine) needs { Mac, Memory } {
-    let Machine { ram, cpus, devices, blocks, reports, tidy, stirred, least, plain, console, trace, reach, round, missing, ending, over, ended } = move m
+    let Machine { ram, cpus, devices, blocks, reports, tidy, stirred, least, plain, console, trace, reach, round, missing, spoke, ending, over, ended } = move m
     Vec.drain_with(move cpus) { move c =>
         let Cpu { on, inside, entries } = move c
         std.sync.Channel.release(move entries)
@@ -321,21 +358,30 @@ priv fn fits(addresses: u64, bits: u32) -> bool {
     bits >= 64 || addresses <= one << bits
 }
 
-/// The framework gives a VM 64 GiB of addresses, unless we ask for more.
-priv fn make_vm(memory: u64) needs { Mac } fails { Failed } {
+/// The framework gives a VM 64 GiB of addresses, unless we ask for more. Then what head_start()
+/// has made is of no use.
+priv fn make_vm(s: Setup) -> Gic needs { Mac } fails { Failed } {
     let bits: [u32; 1] = [0]
+    let memory = s.memory
     ok(Mac.default_address_bits(mut bits), "hv_vm_config_get_default_ipa_size")?
-    if fits(RAM + memory, bits[0]) { return ok(Mac.vm_create(0), "hv_vm_create")? }
+    if fits(RAM + memory, bits[0]) {
+        if s.ahead is .Some(ahead) { return ahead.gic }
+        ok(Mac.vm_create(0), "hv_vm_create")?
+        mark(s.trace, "vm_created")
+        return make_gic()?
+    }
+    if s.ahead is .Some(ahead) { ahead.drop_it() }
     ok(Mac.most_address_bits(mut bits), "hv_vm_config_get_max_ipa_size")?
     if !fits(RAM + memory, bits[0]) { fail Failed { why: "this Mac cannot give a VM ${memory / MIB} MiB of RAM" } }
     let config = Mac.vm_config()
     ok(Mac.set_address_bits(config, bits[0]), "hv_vm_config_set_ipa_size")?
     ok(Mac.vm_create(config), "hv_vm_create")?
+    mark(s.trace, "vm_created")
+    make_gic()?
 }
 
-/// The interrupt controller has to exist before the first CPU. Answers its sizes, and where
-/// the parts of the CPUs are.
-priv fn make_gic() -> (u64, u64, u64) needs { Mac } fails { Failed } {
+/// The interrupt controller has to exist before the first CPU.
+priv fn make_gic() -> Gic needs { Mac } fails { Failed } {
     let distributor: [u64; 1] = [0]
     let step: [u64; 1] = [0]
     let size: [u64; 1] = [0]
@@ -348,7 +394,7 @@ priv fn make_gic() -> (u64, u64, u64) needs { Mac } fails { Failed } {
     ok(Mac.set_distributor(config, GIC), "hv_gic_config_set_distributor_base")?
     ok(Mac.set_redistributors(config, at), "hv_gic_config_set_redistributor_base")?
     ok(Mac.gic_create(config), "hv_gic_create")?
-    (distributor[0], at, size[0])
+    Gic { distributor: distributor[0], redistributors: at, redistributors_size: size[0] }
 }
 
 priv struct Files {
@@ -416,11 +462,13 @@ priv fn stop(m: Machine, ending: Ending) needs { Mac } {
 
 /// Gets every CPU out of the guest. One that is just on its way in turns back at once.
 priv fn kick(r: Reach) needs { Mac } {
-    for id in r.ids {
-        if id == NONE { continue }
-        let one: [u64; 1] = [id]
-        let _ = Mac.cpu_stop(mut one, 1)
-    }
+    for id in r.ids { kick_one(id) }
+}
+
+priv fn kick_one(id: u64) needs { Mac } {
+    if id == NONE { return }
+    let one: [u64; 1] = [id]
+    let _ = Mac.cpu_stop(mut one, 1)
 }
 
 /// Waits for the end of the VM, or of the leash.
@@ -431,16 +479,14 @@ priv fn kick(r: Reach) needs { Mac } {
 priv fn Machine.watch(m: Machine, leash: i32) needs { Mac, Naps } {
     let known = Naps.total()
     let size: u64 = 0
+    let nudges: u64 = 0
+    while !is_set(m.spoke) && nudges < NUDGES {
+        if m.is_told(leash, NUDGE) { return }
+        nudges += 1
+        m.reach.with { mut r => kick_one(r.ids[0]) }
+    }
     loop {
-        // struct pollfd: the descriptor, POLLIN, and what poll() answers. It skips -1.
-        let readable: u64 = 1 << 32
-        let fds: [u64; 2] = [m.ended[0].to_u64() | readable, if leash < 0 { 0xFFFF_FFFF } else { leash.to_u64() | readable }]
-        let _ = Mac.poll(mut fds, 2, if is_set(m.tidy) { SOON } else { LOOK })
-        if (fds[0] >> 48) != 0 { return }
-        if (fds[1] >> 48) != 0 {
-            stop(m, .Told)
-            return
-        }
+        if m.is_told(leash, if is_set(m.tidy) { SOON } else { LOOK }) { return }
         let now = Naps.total()
         // The two clocks behind this are not read at the same moment, so ignore 10 ms.
         if now > known + 240_000 {
@@ -454,6 +500,20 @@ priv fn Machine.watch(m: Machine, leash: i32) needs { Mac, Naps } {
         if !is_set(m.tidy) && outgrown(last, least, size) { put(m.tidy, true) }
         if is_set(m.tidy) { let _ = m.reports.try_send(()) }
     }
+}
+
+/// Waits for so many milliseconds. True if the VM has ended, or shall and now does.
+priv fn Machine.is_told(m: Machine, leash: i32, ms: i32) -> bool needs { Mac } {
+    // struct pollfd: the descriptor, POLLIN, and what poll() answers. It skips -1.
+    let readable: u64 = 1 << 32
+    let fds: [u64; 2] = [m.ended[0].to_u64() | readable, if leash < 0 { 0xFFFF_FFFF } else { leash.to_u64() | readable }]
+    let _ = Mac.poll(mut fds, 2, ms)
+    if (fds[0] >> 48) != 0 { return true }
+    if (fds[1] >> 48) != 0 {
+        stop(m, .Told)
+        return true
+    }
+    false
 }
 
 /// Whether it is time for Ram.let_go(): we have grown, and are quiet since the last look. It
@@ -548,7 +608,10 @@ priv fn take_reports(move p: Post) needs { Mac, Memory, Stage, Lines, std.sys.St
 /// has at once and never waits for an interrupt, which is why there is none.
 priv fn Machine.uart(m: Machine, at: u64, write: bool, value: u64) -> u64 needs { Mac } {
     if write {
-        if at == 0 { let _ = Mac.write(m.console, [value.to_u8()], 1) }
+        if at == 0 {
+            let _ = Mac.write(m.console, [value.to_u8()], 1)
+            if !is_set(m.spoke) { put(m.spoke, true) }
+        }
         return 0
     }
     // Nothing to send (128), nothing received (16).

@@ -34,6 +34,8 @@ pub struct Own {
     /// The same while macOS is silent about the network interface, see lacks_network().
     priv mute: i32
     priv make_mute: i32
+    /// Holds what the VM has done so far, one line for each step, see Own.steps_so_far().
+    priv steps: i32
     pub network: bool
     /// No VM on the Mac had a network when this one asked for its own, see address.blood.
     pub first: bool
@@ -47,14 +49,14 @@ pub struct Own {
 }
 
 @derive(std.Json)
-priv struct Order { kernel: str, ramdisk: str, disk: str, save: bool, mac: str, cpus: u64, memory: u64 }
+priv struct Order { kernel: str, ramdisk: str, disk: str, save: bool, mac: str, cpus: u64, memory: u64, source: i32 = -1, changed: u64 = 0 }
 
 /// Linux ignores this word. engine/ubuntu/start and engine/guest/docker.blood look for it in
 /// /proc/cmdline. Only the VM that really starts has it, so it is right after a fallback too.
 const OWN_VM: str = "boxcrane.own"
 
-/// For Linux in either kind of VM. It starts with one CPU, and wake_cpus() or ubuntu/start
-/// adds the rest. Several steps of its boot stop all CPUs at once. With 12 on a busy Mac that
+/// For Linux in either kind of VM. It starts with one CPU, and init adds the rest while it sets
+/// up the disk, see wake_early(). Several steps of its boot stop all CPUs at once. With 12 on a busy Mac that
 /// took 80 ms.
 /// swiotlb: Linux keeps memory for devices that cannot reach all of RAM, 64 MB of it from
 /// 2.25 GB of RAM on, and fills it with zeros. Ours reach everything and never use it.
@@ -144,7 +146,7 @@ priv fn begin(network: bool, only: bool, watched: bool, workspace: bool, arrival
     // Clients are cut off once the reason is written down, see leave(). So the VM must not do it.
     let .Some(door) = hv.vsock.Door.open(false) else { return .None }
     let ends: Vec<i32> = []
-    for _ in 0..14 {
+    for _ in 0..15 {
         let pair: [i32; 2] = [0, 0]
         if Mac.pipe(mut pair) != 0 { return .None }
         for fd in pair {
@@ -169,12 +171,13 @@ priv fn begin(network: bool, only: bool, watched: bool, workspace: bool, arrival
     let (mine, make_mine) = (ends[22], ends[23])
     let (ram, tell_ram) = (ends[24], ends[25])
     let (mute, make_mute) = (ends[26], ends[27])
-    for fd in [console, turn, refused] { if !set_nonblock(fd) { return .None } }
+    let (steps, step) = (ends[28], ends[29])
+    for fd in [console, turn, refused, steps, step] { if !set_nonblock(fd) { return .None } }
     let _ = Mac.write(give_turn, [0], 1)
     // live() asks macOS for a network at once.
     let first = workspace && first_on_the_mac()
     let gate = open_gate(network)
-    let own = Own { leash, console, door, memory: .Own { ram, back: tell_ram }, ending, over, gone, told, tell, turn, mine, make_mine, refused, settled, young, make_young, mute, make_mute, network, first, workspace, gate, arrival, only }
+    let own = Own { leash, console, door, memory: .Own { ram, back: tell_ram }, ending, over, gone, told, tell, turn, mine, make_mine, refused, settled, young, make_young, mute, make_mute, steps, network, first, workspace, gate, arrival, only }
     if watched && !workspace {
         // For this thread and all that come after it. The only way that never loses one.
         let set = signals_to_catch()
@@ -188,14 +191,14 @@ priv fn begin(network: bool, only: bool, watched: bool, workspace: bool, arrival
         Mac.submit(Mac.queue(c"boxcrane.end", .None), watcher)
         objc.once_block_release(move watcher)
     }
-    let work = Mac.once() { live(orders, print, door, network, workspace, gate, last_word, is_over, is_gone, refuse, armed, settle, tell_ram) }
+    let work = Mac.once() { live(orders, print, door, network, workspace, gate, last_word, is_over, is_gone, refuse, armed, settle, tell_ram, step) }
     Mac.submit(Mac.queue(c"boxcrane.own", .Some(Mac.queue_attr_qos(.None, 0x21, 0))), work)
     objc.once_block_release(move work)
     .Some(own)
 }
 
 /// The whole life of the VM.
-priv fn live(orders: i32, print: i32, door: hv.vsock.Door, network: bool, workspace: bool, gate: hv.net.Gate, tell: i32, is_over: i32, is_gone: i32, refuse: i32, armed: i32, settle: i32, tell_ram: i32) needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+priv fn live(orders: i32, print: i32, door: hv.vsock.Door, network: bool, workspace: bool, gate: hv.net.Gate, tell: i32, is_over: i32, is_gone: i32, refuse: i32, armed: i32, settle: i32, tell_ram: i32, step: i32) needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let cable: Option<hv.net.Cable> = .None
     if network {
         // From here on a signal must not end this process on the spot, see leave().
@@ -205,7 +208,7 @@ priv fn live(orders: i32, print: i32, door: hv.vsock.Door, network: bool, worksp
         // Then macOS will never answer, and nobody may wait for that, see leave().
         if cable is .None { let _ = Mac.write(settle, "!", 1) }
     }
-    let ending = try { obey(orders, print, door, network, cable, tell_ram)? } catch { hv.Failed { why } => hv.Ending.Failed(why) }
+    let ending = try { obey(orders, print, door, network, cable, tell_ram, step)? } catch { hv.Failed { why } => hv.Ending.Failed(why) }
     let word = match ending {
         .PowerOff => "P",
         .Reset => "R",
@@ -219,12 +222,19 @@ priv fn live(orders: i32, print: i32, door: hv.vsock.Door, network: bool, worksp
     for fd in [refuse, is_gone] { let _ = Mac.close(fd) }
 }
 
-priv fn obey(orders: i32, print: i32, door: hv.vsock.Door, network: bool, cable: Option<hv.net.Cable>, tell_ram: i32) -> hv.Ending needs { Mac, hv.Own, std.sys.Stdio } fails { hv.Failed } {
+priv fn obey(orders: i32, print: i32, door: hv.vsock.Door, network: bool, cable: Option<hv.net.Cable>, tell_ram: i32, step: i32) -> hv.Ending needs { Mac, hv.Own, std.sys.Stdio } fails { hv.Failed } {
+    // The main thread clones the disk meanwhile.
+    let ahead = hv.head_start()
+    // hv.run() ends it, and nothing else does.
+    errdefer if ahead is .Some(h) { h.drop_it() }
     let text = try {
         let head = read_exactly(orders, 4)?
         read_exactly(orders, head[0].to_u64() | (head[1].to_u64() << 8) | (head[2].to_u64() << 16))?
-    } catch { Failure { .. } => return .Told }
-    if text.is_empty() { return .Told }
+    } catch { Failure { .. } => [] }
+    if text.is_empty() {
+        if ahead is .Some(h) { h.drop_it() }
+        return .Told
+    }
     let o = std.json.decode<Order>(std.sys.decode_utf8_lossy(text)) catch { std.json.Bad { .. } => fail hv.Failed { why: "no such order" } }
     let card: Option<hv.net.Card> = .None
     if network {
@@ -232,19 +242,22 @@ priv fn obey(orders: i32, print: i32, door: hv.vsock.Door, network: bool, cable:
         let .Some(mac) = hv.net.mac_from(o.mac) else { fail hv.Failed { why: "it has no network address" } }
         card = .Some(hv.net.Card { cable, mac })
     }
+    let disk = if o.source < 0 { hv.Disk.open(o.disk, o.save)? } else { hv.Disk.of_clone(o.disk, o.save, hv.Source { fd: o.source, changed: o.changed })? }
     hv.run(hv.Setup {
         kernel: o.kernel.clone(), ramdisk: o.ramdisk.clone(), args: "${arguments("ttyAMA0")} $OWN_VM", cpus: o.cpus, memory: o.memory,
-        disks: [hv.Disk.open(o.disk, o.save)?], sockets: .Some(door), network: card, console: print, leash: orders, ram: tell_ram,
+        disks: [disk], sockets: .Some(door), network: card, console: print, leash: orders, trace: step, ram: tell_ram, ahead,
     })
 }
 
 /// Starts the VM. Whether that worked, its console will tell.
 pub fn Own.start(o: Own, m: Machine) needs { Mac } {
-    let text = std.json.encode(Order { kernel: m.kernel.clone(), ramdisk: m.ramdisk.clone(), disk: m.disk.clone(), save: m.save, mac: m.mac.clone(), cpus: m.cpus, memory: m.memory })
-    let order = std.bytes.Bytes.new()
-    order.push_u32_le(text.len().to_u32())
-    order.push_str(text)
-    let _ = write_all(o.leash, order.view_of())
+    let order = Order { kernel: m.kernel.clone(), ramdisk: m.ramdisk.clone(), disk: m.disk.clone(), save: m.save, mac: m.mac.clone(), cpus: m.cpus, memory: m.memory }
+    if m.source is .Some(source) { order.source = source.fd; order.changed = source.changed }
+    let text = std.json.encode(order)
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le(text.len().to_u32())
+    bytes.push_str(text)
+    let _ = write_all(o.leash, bytes.view_of())
 }
 
 /// Why it has ended, in our words. `heard` is what Linux printed before. Waits for the end.
@@ -280,6 +293,37 @@ pub fn Own.end(o: Own) -> bool needs { Mac, std.sys.Clock } {
 pub fn Own.is_over(o: Own) -> bool needs { Mac } {
     let fds: [u64; 1] = [watch(o.over)]
     Mac.poll(mut fds, 1, 0) > 0
+}
+
+/// What the VM has done until now, and when, in microseconds since the first of it. Only once.
+pub fn Own.steps_so_far(o: Own) -> str needs { Mac } { since_first(std.text.from_utf8_lossy(all_there(o.steps).view_of())) }
+
+/// All that is in a pipe that never blocks. It has room for 64 KB.
+priv fn all_there(fd: i32) -> Vec<u8> needs { Mac } {
+    let all: Vec<u8> = []
+    let bytes = Vec.filled<u8>(16384, 0)
+    for _ in 0..8 {
+        let n = Mac.read(fd, mut bytes.items.slice_mut(0, 16384), 16384)
+        if n <= 0 { break }
+        all.append_cloned(bytes.view_of()[0..n.to_u64()].to_vec())
+    }
+    all
+}
+
+/// Each line is a name and a time in ticks, 24 of them in a microsecond. The first and the last ones
+/// say enough.
+priv fn since_first(text: str) -> str {
+    let out: Vec<str> = []
+    let first: u64 = 0
+    let lines = text.trim().split("\n")
+    for i in 0..lines.len() {
+        if i >= 8 && i + 4 < lines.len() { continue }
+        let at = std.text.rfind(lines[i], " ") catch { NotFound => continue }
+        let ticks = std.num.parse_u64(lines[i][at + 1..lines[i].len()]) ?? 0
+        if first == 0 { first = ticks }
+        out.push("${lines[i][0..at]} ${ticks.saturating_sub(first) / 24}")
+    }
+    std.text.join(out, ", ")
 }
 
 /// Waits up to `steps` tenths of a second for Linux to speak, or for macOS to say that there is
