@@ -61,8 +61,10 @@ pub struct Conn {
     last: bool = false
     /// A stream to and from this task.
     task: u64 = NONE
-    /// More has arrived than the task could take.
+    /// More has arrived than the task could take, or than was answered. The rest waits in the socket.
     full: bool = false
+    /// It is in Engine.next.
+    queued: bool = false
     /// It reads a log: the file, where it is in there, which streams it wants, and the task to follow at the end.
     log: i32 = -1
     log_at: u64 = 0
@@ -113,6 +115,10 @@ pub struct Task {
     ordered: bool = false
 }
 
+/// At this time a process that nobody has started is taken back, or one that shall stop is killed.
+@derive(Copy)
+priv struct Wait { at: u64, task: u64, turn: u64, kill: bool }
+
 pub struct Container {
     used: bool = false
     turn: u64 = 0
@@ -140,20 +146,20 @@ pub struct Container {
     start_after: u64 = NONE
     /// It is removed. Only its waiters still have to hear that.
     gone: bool = false
-    /// When to end it for good, or 0.
-    kill_at: u64 = 0
     again: bool = false
     start_time: u64 = 0
     /// It ran when somebody last noted down anything about it.
     lost: bool = false
 }
 
-pub struct Pull { fd: i32 = -1, turn: u64 = 0, conn: u64 = NONE, rest: std.bytes.Bytes = std.bytes.Bytes.new() }
+pub struct Pull { fd: i32 = -1, turn: u64 = 0, conn: u64 = NONE, process: i32 = -1, rest: std.bytes.Bytes = std.bytes.Bytes.new() }
 
 pub struct Engine {
     area: Area
     epoll: i32
     conns: Vec<Conn> = []
+    /// Places in there that nobody has.
+    free: Vec<u64> = []
     tasks: Vec<Task> = []
     boxes: Vec<Container> = []
     pulls: Vec<Pull> = []
@@ -198,6 +204,8 @@ pub struct Engine {
     notes: i32 = -1
     notes_size: u64 = 0
     notes_limit: u64 = std.u64.MAX
+    /// Tasks with their turn that do not start in time, or do not end, see look_at_clock().
+    waits: Vec<Wait> = []
     /// Containers that run only since then, as tasks with their turn, see keep_ends().
     young: Vec<(u64, u64, u64)> = []
     /// Throwaway containers that are not in there, with their turn, and since when.
@@ -231,20 +239,24 @@ const FAIR: u64 = 32
 /// More than any request takes with all that is around it.
 const LONGEST_REQUEST: u64 = HEAD_LIMIT + 2 * BODY_LIMIT
 
-/// Where the next client goes. If there are too many, in place of the one that has said nothing for the longest time.
+/// Where the next client goes. If there are too many, those have to go that have said nothing for the longest time.
 /// None if all are at work.
 priv fn free_place(mut e: Engine) -> Option<u64> needs { Kernel, std.Unsafe } {
-    if e.conns.find_index({ c => c.fd < 0 }) is .Some(i) { return .Some(i) }
-    if e.conns.len() < CALLERS { e.conns.push(Conn {}); return .Some(e.conns.len() - 1) }
-    let oldest: Option<u64> = .None
-    let when = std.u64.MAX
-    for i in 0..e.conns.len() {
-        let c: view Conn = e.conns[i]
-        if !c.busy && c.task == NONE && c.log < 0 && c.heard < when { oldest = .Some(i); when = c.heard }
+    if e.free.is_empty() && e.conns.len() >= CALLERS {
+        // Many at once, because each time all have to be looked at.
+        let idle: Vec<(u64, u64)> = []
+        for i in 0..e.conns.len() { let c: view Conn = e.conns[i]; if !c.busy && c.task == NONE && c.log < 0 { idle.push((c.heard, i)) } }
+        idle.sort_by({ x, y => x.0.cmp(y.0) })
+        for k in 0..std.num.min(idle.len(), CALLERS / 8) { drop_conn(mut e, idle[k].1) }
     }
-    if oldest is .Some(i) { drop_conn(mut e, i) }
-    oldest
+    let i = e.free.pop() ?? NONE
+    if i != NONE { return .Some(i) }
+    if e.conns.len() < CALLERS { e.conns.push(Conn {}); .Some(e.conns.len() - 1) } else { .None }
 }
+
+/// A client that only sends no more still waits for its answer. One that takes nothing any more is gone. A socket of
+/// the VM says that in no other way than to whoever sends, even if it is nothing.
+priv fn has_left(fd: i32) -> bool needs { Kernel } { let r = ask(206, arg(fd), 0, 0, 0x4040); r < 0 && r != EAGAIN && r != EINTR }
 
 /// Whether it has begun a request that is not whole.
 priv fn is_unfinished(c: Conn) -> bool { c.fd >= 0 && c.since > 0 && !c.busy && c.task == NONE && !c.from.is_empty() }
@@ -287,6 +299,10 @@ priv fn drop_conn(mut e: Engine, i: u64) needs { Kernel, std.Unsafe } {
     close(mut e.conns[i].fd)
     close(mut e.conns[i].log)
     e.conns[i] = Conn { turn: e.conns[i].turn }
+    e.free.push(i)
+    // Nobody waits for its download any more. SIGTERM for its whole group (PIDFD_SIGNAL_PROCESS_GROUP), which is not
+    // that of the engine, see start_pull().
+    for p in e.pulls { if p.fd >= 0 && p.conn == me { let _ = ask(SIGNAL_OPEN, arg(p.process), 15, 0, 4) } }
     if t == NONE { return }
     e.tasks[t].viewers.retain { v => v != me }
     if e.tasks[t].typist == me { e.tasks[t].typist = NONE; e.tasks[t].typed_all = true; type_in(mut e, t) }
@@ -308,7 +324,7 @@ priv fn flush(mut e: Engine, i: u64) needs { Kernel, std.Unsafe } {
     if e.conns[i].log >= 0 { e.next_logs.push(ticket(e, i)); return }
     let t = e.conns[i].task
     if e.conns[i].ending { drop_conn(mut e, i); return }
-    if t != NONE && e.tasks[t].held { read_task(mut e, t) }
+    if t != NONE { if e.tasks[t].held { read_task(mut e, t) } } else if !e.conns[i].busy { come_back(mut e, i) }
 }
 
 priv fn stay_awake(mut e: Engine) needs { Kernel, std.Unsafe } {
@@ -317,6 +333,15 @@ priv fn stay_awake(mut e: Engine) needs { Kernel, std.Unsafe } {
     if now > e.look_until + LOOK && get_file(mut e.area, "/sys/devices/system/cpu/online").trim() == "0" { return }
     e.look_until = now + LOOK
 }
+
+/// Requests of one client that wait, in bytes, before no more are read.
+const AHEAD: u64 = 65536
+
+/// Whether what has arrived may hold a whole request.
+priv fn has_next(c: Conn) -> bool { !c.from.is_empty() && c.from.len() >= c.need }
+
+/// A client that asks and asks, and does not take the answers.
+priv fn is_behind(c: Conn) -> bool { c.to.len() - c.sent > HELD }
 
 /// Reads all that is there, and does what it asks for.
 priv fn hear(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
@@ -329,7 +354,8 @@ priv fn hear(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.
         let t = e.conns[i].task
         // The program does not read. Come back when it does, see type_in().
         if t != NONE && e.tasks[t].typed.len() >= HELD { e.conns[i].full = true; return }
-        if t == NONE && e.conns[i].from.len() > (if e.conns[i].busy { BODY_LIMIT } else { LONGEST_REQUEST }) { drop_conn(mut e, i); return }
+        if t == NONE && e.conns[i].from.len() >= AHEAD && (e.conns[i].busy || has_next(e.conns[i])) { e.conns[i].full = true; break }
+        if t == NONE && e.conns[i].from.len() > LONGEST_REQUEST { drop_conn(mut e, i); return }
         let n = Kernel.read(e.conns[i].fd, mut piece, 32768) catch {
             std.os.Errno { code } => { if code == 11 { break }; if code == 4 { continue }; drop_conn(mut e, i); return }
         }
@@ -346,32 +372,40 @@ priv fn hear(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.
     }
     if e.conns[i].fd < 0 || !e.conns[i].mute { return }
     let t = e.conns[i].task
-    if t != NONE {
-        if e.tasks[t].typist == ticket(e, i) { e.tasks[t].typed_all = true; type_in(mut e, t) }
-    } else if !e.conns[i].busy {
-        if e.conns[i].to.is_empty() { drop_conn(mut e, i) } else { e.conns[i].ending = true }
-    }
+    if t != NONE { if e.tasks[t].typist == ticket(e, i) { e.tasks[t].typed_all = true; type_in(mut e, t) } } else { end_if_done(mut e, i) }
+}
+
+/// Nothing more comes from a client that is mute, so with the last answer the connection ends.
+priv fn end_if_done(mut e: Engine, i: u64) needs { Kernel, std.Unsafe } {
+    let c: view Conn = e.conns[i]
+    if c.fd < 0 || !c.mute || c.busy || c.ending || c.task != NONE || has_next(c) { return }
+    if c.to.is_empty() { drop_conn(mut e, i) } else { e.conns[i].ending = true }
 }
 
 /// The client may have sent its next request already. That is for later: an answer can be given in the middle of
-/// something, and the next request could take away what is being worked on.
-priv fn come_back(mut e: Engine, i: u64) { if !e.conns[i].from.is_empty() || e.conns[i].mute { e.next.push(ticket(e, i)) } }
+/// something, and the next request could take away what is being worked on. And others wait, too.
+priv fn come_back(mut e: Engine, i: u64) {
+    let c: view Conn = e.conns[i]
+    if c.queued || c.from.is_empty() && !c.mute { return }
+    e.conns[i].queued = true
+    e.next.push(ticket(e, i))
+}
 
 priv fn go_back(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     for t in std.mem.take(mut e.next) {
         let .Some(i) = place(e, t) else { continue }
-        if e.conns[i].busy || e.conns[i].task != NONE { continue }
+        e.conns[i].queued = false
         obey(mut e, i)
-        if e.conns[i].fd >= 0 && e.conns[i].mute && !e.conns[i].busy && e.conns[i].task == NONE { e.conns[i].ending = true; flush(mut e, i) }
+        if e.conns[i].fd >= 0 && e.conns[i].full && e.conns[i].from.len() < AHEAD { e.conns[i].full = false; e.next_words.push(ticket(e, i)) }
+        end_if_done(mut e, i)
     }
 }
 
-/// Answers the requests that have arrived, one after the other.
+/// Answers the next request, if all of it is there. Whoever does not take the answers gets no more of them.
 priv fn obey(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    while e.conns[i].fd >= 0 && !e.conns[i].busy && !e.conns[i].ending && e.conns[i].task == NONE && !e.conns[i].from.is_empty() {
-        if e.conns[i].from.len() < e.conns[i].need { return }
+    if e.conns[i].fd >= 0 && !e.conns[i].busy && !e.conns[i].ending && e.conns[i].task == NONE && has_next(e.conns[i]) && !is_behind(e.conns[i]) {
         match parse_request(e.conns[i].from.view_of()) {
-            .More { need } => { e.conns[i].need = need; return },
+            .More { need } => e.conns[i].need = need,
             .Bad { why } => { e.conns[i].last = true; refuse(mut e, i, 400, why) },
             .Whole { request, used } => {
                 e.conns[i].from.consume(used)
@@ -589,6 +623,7 @@ priv fn adopt(mut e: Engine, t: u64, s: Spare) needs { Kernel, std.Unsafe } {
         let _ = ask(FCNTL, arg(end), 4, NONBLOCK | (if kind == INPUT { 1 } else { 0 }))
         watch(mut e.area, e.epoll, end, (if kind == INPUT { WRITABLE } else { READABLE }) | ONCE, tag(kind, turn, t))
     }
+    e.waits.push(Wait { at: e.tasks[t].since + PATIENCE, task: t, turn, kill: false })
     // The process of a command comes later, see hear_task().
     if ends.fd >= 0 { watch(mut e.area, e.epoll, ends.fd, READABLE | ONCE, tag(ENDED, turn, t)) }
 }
@@ -957,7 +992,6 @@ priv fn container_ended(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.s
     if e.courier.id == e.boxes[c].id { call_back(mut e) }
     if ran { e.boxes[c].state = .Exited }
     e.boxes[c].finished = stamp()
-    e.boxes[c].kill_at = 0
     // Commands in it have ended with it.
     for t in 0..e.tasks.len() { if e.tasks[t].used && e.tasks[t].command && e.tasks[t].owner == c && e.tasks[t].fd >= 0 { task_ended(mut e, t) } }
     let gone = e.tasks[e.boxes[c].task].setup.remove && !e.boxes[c].again
@@ -1093,8 +1127,9 @@ pub fn stop_container(mut e: Engine, c: u64, seconds: i64, signal: u64) needs { 
     let t = e.boxes[c].task
     let deaf = signal != 9 && is_deaf(mut e.area, e.tasks[t].pid, signal)
     let _ = ask(SIGNAL_OPEN, arg(e.tasks[t].fd), if deaf { 9 } else { signal }, 0, 0)
-    // At most a year, so that no client can bring this number to its end.
-    e.boxes[c].kill_at = if seconds < 0 { 0 } else { std.perf.now_ns() + std.num.min(seconds, YEAR).to_u64() * 1_000_000_000 + 1 }
+    // The last one who asks counts. At most a year, so that no client can bring this number to its end.
+    e.waits.retain { w => w.task != t || !w.kill }
+    if seconds >= 0 { e.waits.push(Wait { at: std.perf.now_ns() + std.num.min(seconds, YEAR).to_u64() * 1_000_000_000, task: t, turn: e.tasks[t].turn, kill: true }) }
 }
 
 /// What has to happen by itself. Answers for how many milliseconds nothing will, or -1.
@@ -1103,9 +1138,14 @@ priv fn look_at_clock(mut e: Engine) -> i64 needs { Kernel, std.Unsafe, std.sys.
     let next = NONE
     keep_ends(mut e, now)
     if !e.young.is_empty() { next = e.young[0].2 + YOUNG }
-    for t in 0..e.tasks.len() {
-        if !e.tasks[t].used || !is_made(e.tasks[t]) || e.tasks[t].begun { continue }
-        if now - e.tasks[t].since >= PATIENCE { undo(mut e, t) } else { next = std.num.min(next, e.tasks[t].since + PATIENCE) }
+    let k: u64 = 0
+    while k < e.waits.len() {
+        let w = e.waits[k]
+        // The task has something else to do by now, or nothing.
+        let old = e.tasks[w.task].turn != w.turn || !w.kill && e.tasks[w.task].begun
+        if !old && now < w.at { next = std.num.min(next, w.at); k += 1; continue }
+        let _ = e.waits.swap_remove(k) catch { std.NotFound => break }
+        if !old { if w.kill { end_process(e.tasks[w.task].fd) } else { undo(mut e, w.task) } }
     }
     if e.sweep_at > 0 {
         if now >= e.sweep_at { sweep(mut e, now) }
@@ -1114,11 +1154,6 @@ priv fn look_at_clock(mut e: Engine) -> i64 needs { Kernel, std.Unsafe, std.sys.
     if e.courier.go >= 0 { if now >= e.courier.until { call_back(mut e) } else { next = std.num.min(next, e.courier.until) } }
     if e.rest_until > now { next = std.num.min(next, e.rest_until) }
     if e.spares.len() > 1 { next = std.num.min(next, std.num.max(e.used_at + RARE, now + 1_000_000)) }
-    for c in 0..e.boxes.len() {
-        let at = e.boxes[c].kill_at
-        if !e.boxes[c].used || at == 0 { continue }
-        if now >= at { e.boxes[c].kill_at = 0; let _ = ask(SIGNAL_OPEN, arg(e.tasks[e.boxes[c].task].fd), 9, 0, 0) } else { next = std.num.min(next, at) }
-    }
     if next == NONE { -1 } else { ((next - now) / 1_000_000 + 1).to_i64() }
 }
 
@@ -1208,6 +1243,7 @@ priv fn run_engine(doors: [i32; 2], me: i32, store: i32, alive: i32, turn: u32, 
                 CONN => if i < e.conns.len() && e.conns[i].turn & 0xFF_FFFF == turn && e.conns[i].fd >= 0 {
                     if how & WRITABLE != 0 { flush(mut e, i) }
                     if e.conns[i].fd >= 0 && how & (READABLE | FAILED | HUNG_UP | HALF_CLOSED) != 0 { hear(mut e, i) }
+                    if how & (FAILED | HUNG_UP | HALF_CLOSED) != 0 && e.conns[i].fd >= 0 && e.conns[i].turn & 0xFF_FFFF == turn && has_left(e.conns[i].fd) { drop_conn(mut e, i) }
                 },
                 PORTER => e.broken = "the porter has ended",
                 KEEPER => e.broken = KEEPER_GONE,

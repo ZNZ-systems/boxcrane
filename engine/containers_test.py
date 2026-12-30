@@ -17,6 +17,7 @@ import signal
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
@@ -159,6 +160,10 @@ class Containers(unittest.TestCase):
         for image in (ALPINE, UBUNTU):
             if not cls.docker("images", "-q", image).strip():
                 cls.docker("pull", "-q", image)
+
+    @classmethod
+    def machine_command(cls, verb):
+        return [BOX, "machine", verb, NAME]
 
     @classmethod
     def machine(cls, verb, *args, check=True, data=None, **kw):
@@ -554,6 +559,28 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
         self.assertEqual(self.raw(f"POST /containers/{c}/start", f"POST /containers/{c}/wait", f"DELETE /containers/{c}", "GET /_ping"), [b"204", b"200", b"204", b"200"])
         self.docker("inspect", c, code=1)
 
+    def test_a_download_that_nobody_waits_for(self):
+        """It ends with its client, and leaves nothing behind. Here from a registry that never answers."""
+        silent = subprocess.Popen([*self.machine_command("exec"), "--", "python3", "-c", "import socket,time; s=socket.create_server(('127.0.0.1',5999)); print('ready',flush=True); a=s.accept(); time.sleep(99)"], env=self.env, stdout=subprocess.PIPE)
+        self.addCleanup(lambda: (silent.kill(), silent.wait(), silent.stdout.close()))
+        self.assertEqual(silent.stdout.readline(), b"ready\n")
+        before = self.processes()
+        count = lambda: int(self.guest("ls -d /var/lib/boxcrane/docker/pull-* 2>/dev/null | wc -l; true")) + int(self.guest("pgrep -c -x 'boxcrane-pull|curl' || true"))
+        p = subprocess.Popen([DOCKER, "pull", "127.0.0.1:5999/some/thing"], env=self.cli, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(50):
+            if count() >= 3:
+                break
+            time.sleep(.05)
+        self.assertGreaterEqual(count(), 3)
+        p.kill()
+        p.wait()
+        for _ in range(50):
+            if count() == 0:
+                break
+            time.sleep(.05)
+        self.assertEqual(count(), 0)
+        self.assertEqual(self.processes(), before)
+
     def test_numbers_that_are_too_large(self):
         for n in (30_000_000_000, 2**63 - 1, -5, -(2**62)):
             c = self.docker("run", "-d", "--stop-timeout", str(n) if abs(n) < 2**31 else "1", ALPINE, "sh", "-c", "trap 'exit 5' TERM; while :; do sleep .05; done").strip()
@@ -668,6 +695,65 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
             self.fail(self.docker("ps", "-a"))
         time.sleep(1)
         self.assertLessEqual(self.left()["files"], before["files"] + 24)
+
+    def test_requests_without_a_pause(self):
+        """Many requests on one connection are all answered, in order, also if the client says at once that this was all.
+        Whoever sends without end and reads nothing holds up nobody."""
+        ask = b"".join(f"GET /containers/x{k}/json HTTP/1.1\r\n\r\n".encode() for k in range(5000))
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(20)
+            s.connect(self.socket)
+            sender = threading.Thread(target=lambda: (s.sendall(ask), s.shutdown(socket.SHUT_WR)))
+            sender.start()
+            out = b""
+            while piece := s.recv(1 << 20):
+                out += piece
+            sender.join()
+        self.assertEqual([int(x) for x in re.findall(rb"No such container: x(\d+)", out)], list(range(5000)))
+        ask = b"GET /info HTTP/1.1\r\n\r\n"
+        deaf = {}
+        for _ in range(20):
+            s = socket.socket(socket.AF_UNIX)
+            self.addCleanup(s.close)
+            s.connect(self.socket)
+            s.setblocking(False)
+            deaf[s] = 0
+        engine = self.processes()["docker"]
+        for _ in range(30):
+            for s, sent in deaf.items():
+                try:
+                    # It goes on where it had to stop.
+                    deaf[s] = sent + s.send((ask * 20001)[sent % len(ask):])
+                except BlockingIOError:
+                    pass
+            t = time.time()
+            self.docker("version")
+            self.assertLess(time.time() - t, .5)
+        self.assertLess(int(self.guest(f"grep VmRSS /proc/{engine}/status").split()[1]), 60000)
+
+    def test_whoever_no_longer_waits(self):
+        c = self.container()
+        before = self.left()["files"]
+        all = [subprocess.Popen([DOCKER, "wait", c], env=self.cli, stdout=subprocess.DEVNULL) for _ in range(30)]
+        time.sleep(1)
+        self.assertGreaterEqual(self.left()["files"], before + 25)
+        for p in all:
+            p.kill()
+            p.wait()
+        time.sleep(.5)
+        self.assertLessEqual(self.left()["files"], before + 12)
+        # Whoever only sends no more still gets the answer.
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(20)
+            s.connect(self.socket)
+            s.sendall(f"POST /containers/{c}/wait HTTP/1.1\r\nHost: d\r\n\r\n".encode())
+            s.shutdown(socket.SHUT_WR)
+            time.sleep(.5)
+            self.docker("kill", c)
+            out = b""
+            while piece := s.recv(4096):
+                out += piece
+        self.assertIn(b'{"StatusCode":137}', out)
 
     def test_a_slow_reader_holds_up_nobody(self):
         p = subprocess.Popen([DOCKER, "run", "--rm", "--name", "loud", ALPINE, "sh", "-c", "yes | head -c 60000000; echo done"], env=self.cli, stdout=subprocess.PIPE)

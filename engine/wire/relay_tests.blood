@@ -1,0 +1,45 @@
+/// The other side of a stream is hostile here: a guest that sends whatever it likes to the Mac.
+namespace wire
+
+/// One frame of a stream, or something that only looks like one.
+priv fn add_frame(mut to: std.bytes.Bytes, mut r: std.rand.Rng) {
+    let short = r.below(300)
+    let head: u64 = short + 1
+    let n: u64 = short + 1
+    match r.below(10) {
+        0 => { head = 0; n = 0 },
+        1 => { head = r.next() & 0xFFFF_FFFF; n = r.below(64) },
+        2 => { head = HDR_CREDIT.to_u64() | r.below(2_000_000); n = 0 },
+        3 => { head = HDR_CREDIT.to_u64(); n = 0 },
+        4 => { head = HDR_EOF_ACK.to_u64() | r.below(3) * 524_288; n = 0 },
+        5 => { head = HDR_RING.to_u64() | (r.next() & 0xFFFF); n = 0 },
+        6 => { head = 262_144 + r.below(2) },
+        // It says more than comes.
+        7 => { head = n + r.below(100) },
+        _ => {},
+    }
+    to.push_u32_le(head.to_u32())
+    for _ in 0..n { to.push_byte((r.next() & 255).to_u8()) }
+}
+
+/// The relay has to end by itself, whatever has come, once the other side is gone.
+test "a stream from a hostile guest ends, and nothing else happens" (seed: u64) {
+    provide { std.Unsafe, Sockets, Test, std.sys.Host } {
+        let r = std.rand.seeded(seed)
+        for turn in 0u64..60 {
+            let (client, guest) = (pair(), pair())
+            let frames = std.bytes.Bytes.new()
+            // What fits into a socket of macOS at once.
+            while frames.len() < 6000 && r.below(12) != 0 { add_frame(mut frames, mut r) }
+            let n = std.num.min(frames.len(), 7000)
+            assert Sockets.write(guest[1], frames.view_of(), n) == n.to_i64()
+            if r.below(2) == 0 { let _ = Sockets.write(client[1], frames.view_of(), n / 2) }
+            // The guest is gone, or only says no more. Then the client leaves.
+            if r.below(2) == 0 { let _ = Sockets.close(guest[1]) } else { let _ = Sockets.shutdown(guest[1], 1) }
+            let _ = Sockets.shutdown(client[1], 1)
+            let size = [PLAIN, WIDE, DOCKER][turn % 3]
+            let _ = relay(client[0], guest[0], size)
+            for fd in [client[1], guest[0], guest[1]] { let _ = Sockets.close(fd) }
+        }
+    }
+}

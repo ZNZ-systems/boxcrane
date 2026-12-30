@@ -193,6 +193,8 @@ priv fn hijack(mut e: Engine, i: u64, t: u64, r: Request, typing: bool) needs { 
     let me = ticket(e, i)
     e.conns[i].task = t
     e.tasks[t].viewers.push(me)
+    // From now on what waits in the socket is for the program.
+    if e.conns[i].full { e.conns[i].full = false; e.next_words.push(me) }
     if typing {
         e.tasks[t].typist = me
         e.tasks[t].typed_all = false
@@ -622,32 +624,49 @@ priv fn start_pull(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe
     let .Some(name) = name_of(if label.is_empty() { wanted } else if label.starts_with("sha256:") { "$wanted@$label" } else { "$wanted:$label" }) else { refuse(mut e, i, 400, "invalid reference format"); return }
     let line = new_pipe(mut e.area)
     if line.from < 0 { refuse(mut e, i, 500, "too many open files"); return }
-    let child = ask(220, 17)
+    let work = "$STORE/pull-${new_id(mut e.area)}"
+    let process = words(mut e.area, [0])
+    // CLONE_PIDFD, whose place is the third argument
+    let child = ask(220, 0x1000 | 17, 0, process)
     if child == 0 {
-        // Others may not hang on what the engine has open, and curl shall see usual signals.
+        // Others may not hang on what the engine has open.
         only_keep([line.to, -1, -1, -1, -1, -1, -1])
+        call_it(mut e.area, "boxcrane-pull")
+        let _ = tell(mut e.area, "/proc/self/oom_score_adj", "0")
+        // The download, and curl and tar, which it starts, are one group and end with SIGTERM. This process holds
+        // that signal back and clears up after them, however they end.
         usual_signals(mut e.area)
-        download(name, line.to)
+        let _ = ask(SIGPROCMASK, 2, words(mut e.area, [1 << 14]), 0, 8)
+        let worker = ask(220, 17)
+        if worker == 0 {
+            usual_signals(mut e.area)
+            download(name, work, line.to)
+            Kernel.exit(0)
+        }
+        close(mut line.to)
+        let _ = ask(WAIT, worker.to_u64(), 0, 0, 0)
+        std.sys.Fs.remove_tree(work) ?? ()
         Kernel.exit(0)
     }
     let _ = Kernel.close(line.to)
+    // By its parent, so that it is done before anybody can send a signal.
+    if child > 0 { let _ = ask(154, child.to_u64(), 0) } // setpgid
+    if child < 0 { let _ = Kernel.close(line.from); refuse(mut e, i, 500, "cannot start a download: ${error_name(-child)}"); return }
     promise(mut e, i)
     let p = e.pulls.find_index({ x => x.fd < 0 }) ?? e.pulls.len()
     if p == e.pulls.len() { e.pulls.push(Pull {}) }
     let turn = e.pulls[p].turn + 1
-    e.pulls[p] = Pull { fd: line.from, turn, conn: ticket(e, i) }
+    e.pulls[p] = Pull { fd: line.from, turn, conn: ticket(e, i), process: (word(process) & 0xFFFF_FFFF).to_i32() }
     let _ = ask(FCNTL, arg(line.from), 4, NONBLOCK)
     watch(mut e.area, e.epoll, line.from, READABLE, tag(PULLED, turn, p))
 }
 
-priv fn download(name: Name, out: i32) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Process } {
-    let work = "$STORE/pull-${std.sys.Process.pid()}"
+priv fn download(name: Name, work: str, out: i32) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Process } {
     let last = try {
         let image = pull(name, work) { what, id => write_line(out, std.json.encode(Progress { status: what.clone(), id: id.clone() })) }?
         write_line(out, std.json.encode(Progress { status: "Digest: ${image.digest}" }))
         "=${std.json.encode(image)}"
     } catch { Refused { why } => std.json.encode(Failed { detail: Problem { message: why.clone() }, error: why.clone() }) }
-    std.sys.Fs.remove_tree(work) ?? ()
     write_line(out, last)
 }
 
@@ -677,5 +696,6 @@ priv fn hear_pull(mut e: Engine, p: u64, turn: u64) needs { Kernel, std.Unsafe, 
         return
     }
     close(mut e.pulls[p].fd)
+    close(mut e.pulls[p].process)
     if place(e, e.pulls[p].conn) is .Some(i) { end_pieces(mut e, i) }
 }
