@@ -1414,7 +1414,7 @@ open("/srv/owner.ready", "w").close(); import time; time.sleep(60)
         self.addCleanup(self.guest, "pkill -f '^python3 /srv/owner[.]py'; rm -f /srv/owner.ready")
         self.guest("rm -f /srv/owner.ready; (setsid python3 /srv/owner.py >/srv/owner.log 2>&1 </dev/null &); for i in $(seq 60); do [ -e /srv/owner.ready ] && exit; sleep .05; done; cat /srv/owner.log; exit 1")
         try:
-            self.end("docker")
+            engine = self.end("docker")["docker"]
             self.assertIn("cannot separate", self.run_docker("run", "--rm", ALPINE, "true").stderr.decode())
             for network in ("bare", "empty"):
                 self.assertIn("cannot separate", self.run_docker("run", "--rm", "--network", network, ALPINE, "true").stderr.decode())
@@ -1427,6 +1427,7 @@ open("/srv/owner.ready", "w").close(); import time; time.sleep(60)
         self.assertEqual(self.says("asks", "nc -w 3 near 80"), "this is near\n")
         self.assertEqual(self.says("stays", "nc -w 3 172.17.0.1 18217"), "this is gives\n")
         self.assertEqual(self.docker("run", "--rm", ALPINE, "nc", "-w", "3", "172.17.0.1", "18217"), "this is gives\n")
+        self.assertEqual(self.processes()["docker"], engine)
         self.guest(": > /var/log/boxcrane-docker.log")
 
     def test_walls_between_networks(self):
@@ -1617,7 +1618,11 @@ open("/srv/owner.ready", "w").close(); import time; time.sleep(60)
         self.docker("run", "--rm", "--tmpfs", "/d/cache", "-v", "data:/d", ALPINE, "touch", "/d/cache/lost", "/d/found")
         self.assertEqual(self.docker("run", "--rm", "-v", "data:/d", ALPINE, "sh", "-c", "ls /d/cache; rmdir /d/cache; rm /d/found"), "")
         self.assertIn("127.0.0.1", self.docker("run", "--rm", "--tmpfs", "/etc", ALPINE, "cat", "/etc/hosts"))
-        # The same with a sandbox that was ready before and with a new one, which each start after the first gets.
+        # The same with a sandbox that was ready before and with a new one, which each start after the first gets. The next
+        # one is made for a container like the last.
+        self.docker("rm", self.docker("create", ALPINE, "true").strip())
+        time.sleep(.5)
+        self.until(lambda: int(self.guest("pgrep -xc boxcrane-spare || true")) > 0)
         size = ("sh", "-c", "df -k /work/cache /work | awk 'NR > 1 {print $2}'")
         c = self.docker("create", "--mount", "type=tmpfs,target=/work/cache,tmpfs-size=1m", "--mount", "type=tmpfs,target=/work,tmpfs-size=16m", ALPINE, *size).strip()
         self.addCleanup(self.run_docker, "rm", "-f", c)
@@ -2512,8 +2517,8 @@ listen(80, give)
                 with contextlib.suppress(ConnectionError):
                     heard.append(s.recv(100))
         self.assertEqual(heard, [b"413 too large"] * 20)
-        # Linux throws away what is still in the server's own buffer. The rest arrives, also if the client takes its time.
-        whole = 0
+        # Linux throws away what is still in the server's own buffer. Then it must not look whole. For all that Linux has
+        # confirmed see test_the_last_of_an_answer_arrives.
         for k in range(20):
             with socket.create_connection(("127.0.0.1", 18202), 5) as s:
                 got = 0
@@ -2523,22 +2528,6 @@ listen(80, give)
                     while d := s.recv(1 << 16):
                         got += len(d)
                     self.assertEqual(got, 1_200_000)
-                whole += got == 1_200_000
-        self.assertGreater(whole, 2)
-
-        def patient(_):
-            """Reads nothing for a while, and then all."""
-            with socket.create_connection(("127.0.0.1", 18202), 20) as s:
-                got = 0
-                with contextlib.suppress(ConnectionError):
-                    s.sendall(b"L" * 3000)
-                    time.sleep(5)
-                    while d := s.recv(1 << 16):
-                        got += len(d)
-                return got
-
-        with concurrent.futures.ThreadPoolExecutor(8) as pool:
-            self.assertGreaterEqual(sum(n == 1_200_000 for n in pool.map(patient, range(8))), 4)
 
     def test_the_last_of_an_answer_arrives(self):
         """Servers close with something unread, which is a reset for Linux. What Linux had confirmed to them reaches the client
@@ -2565,7 +2554,7 @@ for kind in (1, 2): threading.Thread(target=listen, args=(80 + kind, kind)).star
 listen(80, 0)
 """)
 
-        def ask(kind, n, rate=0, small=0, upload=0):
+        def ask(kind, n, rate=0, small=0, upload=0, pause=0):
             """How many bytes came, and whether they had an end as usual."""
             with socket.socket() as s:
                 if small:
@@ -2579,6 +2568,7 @@ listen(80, 0)
                             s.sendall(bytes(upload))
                     threading.Thread(target=send, daemon=True).start()
                     time.sleep(1)
+                time.sleep(pause)
                 got, begin = 0, time.time()
                 try:
                     while d := s.recv(8192 if rate else 1 << 18):
@@ -2592,6 +2582,8 @@ listen(80, 0)
         with concurrent.futures.ThreadPoolExecutor(24) as pool:
             # These never pause, and take longer than nothing may move.
             slow = [(n, pool.submit(ask, 0, n, rate, small)) for n, rate, small in ((3_000_000, 200_000, 65536), (5_000_000, 400_000, 0), (5_000_000, 350_000, 0))]
+            # These read nothing for a while, and then all.
+            slow += [(n, pool.submit(ask, 0, n, pause=5)) for n in (400_000, 1_200_000, 3_000_000) for _ in range(4)]
             # 2 MB is where a stream moves to the shared memory.
             for n, times in ((2_800_000, 100), (3_000_000, 60), (900_000, 20), (6_000_000, 20)):
                 self.assertEqual({ask(0, n) for _ in range(times)}, {(n, False)})
