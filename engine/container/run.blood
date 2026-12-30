@@ -6,8 +6,9 @@
 /// that a link in the image leads to a place in the image. What comes from outside is opened before.
 namespace container
 
+/// `fill`: it is a volume, and gets what the image has there if it is empty.
 @derive(std.Json)
-pub struct Bind { from: str, to: str, read_only: bool = false }
+pub struct Bind { from: str, to: str, read_only: bool = false, fill: bool = false }
 
 /// All that is decided about a container, or a command in one. A sandbox that was there before gets it as text.
 @derive(std.Json)
@@ -236,6 +237,9 @@ priv fn surround(network: i32, privileged: bool, mut a: Area) -> Around needs { 
     Around { folders, files, pens }
 }
 
+/// Whether the files that every container gets lie in this folder.
+priv fn is_below(to: str) -> bool { FILES[0].starts_with("${plain_path(to)}/") }
+
 /// Makes the image the root, with all of that in it. The workspace's files are out of reach from here on.
 priv fn enter(g: Guess, around: Around, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
     // volatile: the end of a mount otherwise waits until the disk has everything, 2 ms and more. After a
@@ -243,7 +247,8 @@ priv fn enter(g: Guess, around: Around, mut a: Area) needs { Kernel, std.Unsafe 
     let options = "lowerdir=${g.lower},upperdir=${g.dir}/upper,workdir=${g.dir}/work,index=off,metacopy=off,redirect_dir=off${if g.throwaway { ",volatile" } else { "" }}"
     let _ = must(mount(mut a, "overlay", ROOT, "overlay", 0, options), "cannot mount the image")?
     let own: Vec<i32> = []
-    for b in g.binds { own.push(open_tree(mut a, b.from, b.read_only)?) }
+    let halves: Vec<i32> = []
+    for b in g.binds { own.push(open_tree(mut a, b.from, b.read_only && !b.fill)?); halves.push(if b.fill { open_half(mut a, b.from) } else { -1 }) }
     let _ = must(ask(CHDIR, text(mut a, ROOT)), "cannot enter the root")?
     // The new root over the old one, and then away with what is below.
     let here = text(mut a, ".")
@@ -256,9 +261,20 @@ priv fn enter(g: Guess, around: Around, mut a: Area) needs { Kernel, std.Unsafe 
         let _ = must(ask(429, arg(around.folders[i]), text(mut a, ""), HERE, text(mut a, FOLDERS[i]), 4), "cannot mount ${FOLDERS[i]}")?
         let _ = Kernel.close(around.folders[i])
     }
-    for i in 0..3 { attach(mut a, around.files[i], FILES[i])? }
-    // Last, so that a user can put something else in place of any of these.
-    for i in 0..own.len() { attach(mut a, own[i], g.binds[i].to)? }
+    // While nothing but the image is there.
+    for i in 0..own.len() {
+        if !g.binds[i].fill { continue }
+        fill(mut a, own[i], halves[i], g.binds[i].to)?
+        if halves[i] >= 0 { let _ = Kernel.close(halves[i]) }
+        if g.binds[i].read_only { lock_tree(mut a, own[i], g.binds[i].from)? }
+    }
+    // Something in place of all of /etc comes below these files. Then it is a user's folder and not the image's, so
+    // nothing in it is taken away for them.
+    let theirs = false
+    for i in 0..own.len() { if is_below(g.binds[i].to) { attach(mut a, own[i], g.binds[i].to)?; theirs = true } }
+    for i in 0..3 { attach(mut a, around.files[i], FILES[i], theirs)? }
+    // The others last, so that a user can put something else in place of any of these.
+    for i in 0..own.len() { if !is_below(g.binds[i].to) { attach(mut a, own[i], g.binds[i].to)? } }
 }
 
 /// What only this container has.
@@ -272,7 +288,9 @@ priv fn furnish(p: Plan, around: Around, mut a: Area) needs { Kernel, std.Unsafe
     if p.shm != USUAL_SHM { let _ = must(mount(mut a, "", "/dev/shm", "", REMOUNT | QUIET, "size=${p.shm}"), "cannot give /dev/shm its size")? }
     for t in p.tmpfs {
         make_path(mut a, t.to)
-        let _ = must(mount(mut a, "tmpfs", t.to, "tmpfs", NO_SUID | NO_DEVICES, t.from), "cannot mount ${t.to}")?
+        // Some of its options are flags for Linux.
+        let words = t.from.split(",")
+        let _ = must(mount(mut a, "tmpfs", t.to, "tmpfs", NO_SUID | NO_DEVICES | (if t.read_only { READ_ONLY } else { 0 }) | (if words.contains("noexec") { NO_PROGRAMS } else { 0 }), std.text.join([w.clone() for w in words if w.contains("=")], ",")), "cannot mount ${t.to}")?
     }
     if !p.cwd.is_empty() { make_path(mut a, p.cwd) }
     if p.read_only { let _ = must(mount(mut a, "", "/", "", REMOUNT | BIND_MOUNT | READ_ONLY), "cannot make the root read-only")? }
@@ -282,16 +300,19 @@ priv fn furnish(p: Plan, around: Around, mut a: Area) needs { Kernel, std.Unsafe
 /// open_tree() with a copy of the mount, and all below it.
 priv fn open_tree(mut a: Area, from: str, read_only: bool) -> i32 needs { Kernel, std.Unsafe } fails { Trouble } {
     let fd = must(ask(428, HERE, text(mut a, from), 1 | CLOEXEC | 0x8000), "cannot open $from")?.to_i32()
-    if read_only {
-        // mount_setattr() with MOUNT_ATTR_RDONLY
-        let how = words(mut a, [1, 0, 0, 0])
-        let _ = must(ask(442, arg(fd), text(mut a, ""), 0x9000, how, 32), "cannot make $from read-only")?
-    }
+    if read_only { lock_tree(mut a, fd, from)? }
     fd
 }
 
-/// Puts such a copy at a place in the container, which gets a file or folder there if it has none.
-priv fn attach(mut a: Area, tree: i32, to: str) needs { Kernel, std.Unsafe } fails { Trouble } {
+priv fn lock_tree(mut a: Area, fd: i32, from: str) needs { Kernel, std.Unsafe } fails { Trouble } {
+    // mount_setattr() with MOUNT_ATTR_RDONLY
+    let how = words(mut a, [1, 0, 0, 0])
+    let _ = must(ask(442, arg(fd), text(mut a, ""), 0x9000, how, 32), "cannot make $from read-only")?
+}
+
+/// Puts such a copy at a place in the container, which gets a file or folder there if it has none. `gentle`: only if
+/// that place can be had without taking anything away.
+priv fn attach(mut a: Area, tree: i32, to: str, gentle: bool = false) needs { Kernel, std.Unsafe } fails { Trouble } {
     let folder = is_folder(tree, mut a)
     if folder { make_path(mut a, to) } else {
         make_path(mut a, std.path.parent(to) ?? "/")
@@ -300,6 +321,7 @@ priv fn attach(mut a: Area, tree: i32, to: str) needs { Kernel, std.Unsafe } fai
     }
     // move_mount() from an open file, following links at the target
     let r = ask(429, arg(tree), text(mut a, ""), HERE, text(mut a, to), 4 | 0x10)
+    if r < 0 && gentle { let _ = Kernel.close(tree); return }
     if r == -2 && !folder {
         // A link to a file that the image does not have, as resolv.conf often is.
         let _ = ask(UNLINKAT, HERE, text(mut a, to), 0)

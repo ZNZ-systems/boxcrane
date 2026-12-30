@@ -7,6 +7,7 @@ import concurrent.futures
 import contextlib
 import hashlib
 import http.client
+import http.server
 import json
 import os
 from pathlib import Path
@@ -183,6 +184,38 @@ int main(int argc, char **argv) {
     return 0;
 }
 """
+
+
+# A server of names: 7.7.7.7 for everything, 200 addresses for long.test, which only TCP can carry, and for lies.test
+# three false answers before the right one.
+NAMES = r"""
+import socket, struct, sys, threading
+def answer(q, all, number=None, name=None):
+    end = q.index(b"\0", 12) + 5; head = q[12:end] if name is None else name + q[end - 4:end]
+    return (number or q[:2]) + struct.pack(">HHHHH", 0x8180, 1, len(all), 0, 0) + head + b"".join(b"\xc0\x0c" + struct.pack(">HHIH", 1, 1, 1, 4) + bytes(a) for a in all)
+def records(q): return [(8, 8, i // 250, i % 250 + 1) for i in range(200)] if b"\4long" in q and q[q.index(b"\0", 12) + 2] == 1 else [(7, 7, 7, 7)] if q[q.index(b"\0", 12) + 2] == 1 else []
+u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.bind((sys.argv[1], 53)); t = socket.create_server((sys.argv[1], 53))
+def tcp():
+    while True:
+        c, _ = t.accept(); n = struct.unpack(">H", c.recv(2))[0]; q = c.recv(n); a = answer(q, records(q)); c.sendall(struct.pack(">H", len(a)) + a); c.close()
+threading.Thread(target=tcp, daemon=True).start()
+while True:
+    q, who = u.recvfrom(4096); all = records(q)
+    if b"\4lies" in q:
+        for false in (answer(q, [(6, 6, 6, 6)], number=bytes([q[0] ^ 1, q[1]])), answer(q, [(6, 6, 6, 6)], name=b"\5other\4test\0"), b"nonsense"): u.sendto(false, who)
+    if len(all) > 20: a = bytearray(answer(q, [])); a[2] |= 2; u.sendto(a, who)
+    else: u.sendto(answer(q, all), who)
+"""
+
+
+class HelloFromTheMac(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"the Mac says hello")
+
+    def log_message(self, *a):
+        pass
 
 
 class Containers(unittest.TestCase):
@@ -516,6 +549,12 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
         self.assertIn(b"Read-only", self.run_docker("run", "--rm", "--read-only", ALPINE, "touch", "/no").stderr)
         self.docker("run", "--rm", "--read-only", "--tmpfs", "/scratch", ALPINE, "touch", "/scratch/yes")
         self.assertEqual(self.docker("run", "--rm", "-w", "/new/place", ALPINE, "pwd"), "/new/place\n")
+        # A folder in place of /etc: the container's own files come on top, and nothing in there is taken away for them.
+        self.guest("rm -rf /srv/etc && mkdir -p /srv/etc/sub && ln -s ../run/nowhere/resolv.conf /srv/etc/resolv.conf && echo mine > /srv/etc/sub/file")
+        for mode in ("ro", "rw"):
+            self.assertEqual(self.docker("run", "--rm", "-v", f"/srv/etc:/etc:{mode}", ALPINE, "cat", "/etc/sub/file"), "mine\n")
+        self.assertIn("localhost", self.docker("run", "--rm", "-v", "/srv/etc:/etc", ALPINE, "cat", "/etc/hosts"))
+        self.assertEqual(self.guest("readlink /srv/etc/resolv.conf; cat /srv/etc/hosts"), "../run/nowhere/resolv.conf\n")
 
     def test_limits(self):
         self.docker("run", "--rm", "--memory", "32m", "--memory-swap", "32m", ALPINE, "sh", "-c", "tail /dev/zero", code=137)
@@ -559,7 +598,7 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
         self.docker("inspect", "other", code=1)
 
     def test_what_is_missing_says_so(self):
-        for args in (["-p", "80:80"], ["--restart", "always"], ["-v", "name:/data"], ["--pid", "host"]):
+        for args in (["-p", "80:80/sctp"], ["--restart", "always"], ["--volume-driver", "nfs", "-v", "name:/data"], ["--pid", "host"]):
             p = self.run_docker("run", *args, ALPINE, "true")
             self.assertNotEqual(p.returncode, 0, args)
             self.assertRegex(p.stderr.decode(), "yet|does not know|not have", args)
@@ -1234,6 +1273,491 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
             if how == "engine":
                 self.assertEqual(self.docker("exec", "writes", "cat", "/end"), "end\n")
             self.docker("rm", "-f", "writes")
+
+    # ---- Networks of users
+
+    def network(self, name, *args):
+        self.run_docker("network", "rm", name)
+        self.docker("network", "create", *args, name)
+        self.addCleanup(self.run_docker, "network", "rm", name)
+        return name
+
+    def server(self, name, *args, says=None, port="80"):
+        return self.container("--name", name, *args, command=("nc", "-lk", "-p", port, "-e", "echo", says or f"this is {name}"))
+
+    def address(self, name, network):
+        return self.docker("inspect", "-f", '{{(index .NetworkSettings.Networks "%s").IPAddress}}' % network, name).strip()
+
+    def says(self, name, script, *args):
+        """What a shell in a container prints, also if it fails."""
+        return self.run_docker("exec", *args, name, "sh", "-c", script).stdout.decode(errors="replace")
+
+    def test_networks(self):
+        self.assertEqual(sorted(self.docker("network", "ls", "--format", "{{.Name}} {{.Driver}}").splitlines()), ["bridge bridge", "host host", "none null"])
+        self.network("shop", "--label", "team=a")
+        self.network("fixed", "--subnet", "10.81.0.0/24", "--gateway", "10.81.0.254", "--ip-range", "10.81.0.64/26")
+        for args, why in ((["shop"], "already exists"), (["--subnet", "10.81.0.128/25", "other"], "overlaps"), (["--subnet", "172.17.0.0/24", "other"], "overlaps"), (["-d", "macvlan", "other"], "does not know"), (["--ipv6", "other"], "IPv6"), (["../x"], "invalid"), (["bridge"], "already exists")):
+            p = self.run_docker("network", "create", *args)
+            self.assertNotEqual(p.returncode, 0, args)
+            self.assertIn(why, p.stderr.decode(), args)
+        self.server("web", "--network", "shop", "--network-alias", "www", "--hostname", "front")
+        self.server("db", "--network", "fixed", "--ip", "10.81.0.9")
+        self.server("both", "--network", "shop")
+        self.docker("network", "connect", "--alias", "bridgehead", "fixed", "both")
+        self.assertEqual((self.address("db", "fixed"), self.address("both", "fixed")), ("10.81.0.9", "10.81.0.64"))
+        one = json.loads(self.docker("network", "inspect", "fixed"))[0]
+        self.assertEqual(one["IPAM"]["Config"], [{"Subnet": "10.81.0.0/24", "Gateway": "10.81.0.254"}])
+        self.assertEqual(sorted((c["Name"], c["IPv4Address"]) for c in one["Containers"].values()), [("both", "10.81.0.64/24"), ("db", "10.81.0.9/24")])
+        # Both directions, by every name, and the short number.
+        short = self.docker("inspect", "-f", "{{.Id}}", "web")[:12]
+        for name in ("web", "www", "front", short, "WEB", "web.shop"):
+            self.assertEqual(self.says("both", f"nc -w 3 {name} 80"), "this is web\n", name)
+        self.assertEqual(self.says("both", "nc -w 3 db 80"), "this is db\n")
+        self.assertEqual(self.says("db", "nc -w 3 bridgehead 80; nc -w 3 both 80"), "this is both\n" * 2)
+        self.assertIn("web.shop", self.says("both", f"nslookup {self.address('web', 'shop')}"))
+        # Everybody may ping, and use low ports.
+        self.assertIn(" 0% packet loss", self.says("both", "ping -c1 -W2 db", "-u", "1000"))
+        self.docker("run", "--rm", "--network", "shop", "-u", "1000", ALPINE, "sh", "-c", "nc -l -p 80 & sleep .2; echo | nc -w 2 127.0.0.1 80")
+        # Who leaves is gone, there and in the names, and has its other network.
+        self.docker("network", "disconnect", "fixed", "both")
+        self.assertEqual(self.says("both", "ls /sys/class/net | tr '\\n' ' '"), "eth0 lo ")
+        self.assertEqual(self.says("db", "nc -w 2 both 80; echo end"), "end\n")
+        self.docker("network", "connect", "--ip", "10.81.0.70", "fixed", "both")
+        self.assertEqual(self.says("db", "nc -w 3 both 80"), "this is both\n")
+        # The first one goes, and the second leads out.
+        self.docker("network", "disconnect", "shop", "both")
+        self.assertIn("default via 10.81.0.254", self.says("both", "ip route"))
+        # From the usual network to others and back.
+        self.server("plain")
+        self.docker("network", "connect", "shop", "plain")
+        self.assertEqual(self.says("plain", "nc -w 3 web 80"), "this is web\n")
+        self.docker("network", "disconnect", "bridge", "plain")
+        self.assertEqual(self.says("web", "nc -w 3 plain 80"), "this is plain\n")
+        self.assertIn("<", self.says("plain", "wget -qO- -T 10 http://example.com"))
+        for args, why in ((["rm", "shop"], "active endpoints"), (["rm", "bridge"], "pre-defined"), (["connect", "shop", "web"], "already exists"), (["disconnect", "fixed", "web"], "not connected"), (["connect", "nowhere", "web"], "not found"), (["connect", "host", "web"], "cannot be connected"), (["connect", "--ip", "10.81.0.9", "fixed", "web"], "in use"), (["connect", "--ip", "10.82.0.9", "fixed", "web"], "no configured subnet")):
+            p = self.run_docker("network", *args)
+            self.assertNotEqual(p.returncode, 0, args)
+            self.assertIn(why, p.stderr.decode(), args)
+        self.assertEqual(self.docker("network", "ls", "-q", "--filter", "label=team=a", "--filter", "name=sho").count("\n"), 1)
+        self.docker("rm", "-f", "web", "db", "both", "plain")
+        self.assertEqual(sorted(self.docker("network", "prune", "-f").split()[-2:]), ["fixed", "shop"])
+        self.assertEqual(self.guest("ls /sys/class/net | grep -c ^br- || true").strip(), "0")
+
+    def test_container_starts_again_on_its_networks(self):
+        self.network("again", "--subnet", "10.83.0.0/24")
+        self.network("more")
+        self.server("stays", "--network", "again", "--ip", "10.83.0.50")
+        self.docker("network", "connect", "more", "stays")
+        self.server("looks", "--network", "more")
+        for _ in range(3):
+            self.docker("restart", "-t", "0", "stays")
+            self.assertEqual(self.address("stays", "again"), "10.83.0.50")
+            self.assertEqual(self.says("looks", "nc -w 3 stays 80"), "this is stays\n")
+        # Its address is kept for it while it does not run.
+        self.docker("stop", "-t", "0", "stays")
+        self.assertIn("in use", self.run_docker("run", "--rm", "--network", "again", "--ip", "10.83.0.50", ALPINE, "true").stderr.decode())
+        self.assertEqual(self.says("looks", "nc -w 2 stays 80; echo end"), "end\n")
+        # A network goes although a container that does not run was on it. Then that cannot start.
+        self.docker("network", "rm", "again")
+        self.assertIn("not found", self.run_docker("start", "stays").stderr.decode())
+
+    def test_the_network_of_another_container(self):
+        self.network("shared")
+        self.server("owner", "--network", "shared", "--hostname", "theirs")
+        self.assertEqual(self.docker("run", "--rm", "--network", "container:owner", ALPINE, "sh", "-c", "hostname; nc -w 2 127.0.0.1 80; nc -w 2 owner 80"), "theirs\n" + "this is owner\n" * 2)
+        self.assertIn("conflicting", self.run_docker("run", "--rm", "--network", "container:owner", "-p", "80", ALPINE, "true").stderr.decode())
+        self.assertIn("No such container", self.run_docker("run", "--rm", "--network", "container:nobody", ALPINE, "true").stderr.decode())
+        self.docker("stop", "-t", "0", "owner")
+        self.assertIn("non running", self.run_docker("run", "--rm", "--network", "container:owner", ALPINE, "true").stderr.decode())
+
+    def test_walls_between_networks(self):
+        """Somebody in one network tries to reach another one, with all rights that a container can have over its own."""
+        self.network("red", "--subnet", "10.91.0.0/24")
+        self.network("blue", "--subnet", "10.92.0.0/24")
+        self.network("inner", "--internal", "--subnet", "10.93.0.0/24")
+        self.server("victim", "--network", "blue", "--ip", "10.92.0.10", "-p", "127.0.0.1:18091:80")
+        self.server("hidden", "--network", "inner", "--ip", "10.93.0.10")
+        self.server("usual")
+        usual = self.address("usual", "bridge")
+        targets = ["10.92.0.10", "10.93.0.10", usual]
+        attack = ("--privileged", "--network", "red", "--ip", "10.91.0.66")
+        self.server("evil", *attack)
+        self.server("friend", "--network", "red", "--ip", "10.91.0.10")
+        self.server("eviluser")  # On the usual network, against those of users.
+        self.assertEqual(self.says("evil", "nc -w 2 10.91.0.10 80"), "this is friend\n")
+        check = "".join(f"nc -w 1 {t} 80 && echo REACHED {t}; ping -c1 -W1 {t} >/dev/null && echo PINGED {t}; " for t in targets)
+        self.assertEqual(self.says("evil", check), "")
+        self.assertEqual(self.says("eviluser", check.replace(usual, "10.91.0.10")), "")
+        for name in ("victim", "hidden", "usual", "victim.blue"):
+            self.assertEqual(self.says("evil", f"nslookup {name} >/dev/null 2>&1 && echo KNOWN"), "", name)
+        for t in targets[:2]:
+            self.assertNotIn("name =", self.says("evil", f"nslookup {t}"))
+        # Ways of its own: a route for the other range, the other gateway as a neighbour, and a false sender from there.
+        for way in ("ip route add 10.92.0.0/24 via 10.91.0.1", "ip addr add 10.92.0.77/24 dev eth0", "ip route add 10.92.0.1 dev eth0; ip route replace 10.92.0.0/24 via 10.92.0.1 dev eth0", "ip route replace default via 10.91.0.1; ip addr add 10.92.0.10/32 dev lo"):
+            self.assertEqual(self.says("evil", f"({way}) >/dev/null 2>&1; nc -w 1 10.92.0.10 80 | grep victim; ip route flush 10.92.0.0/24; ip addr del 10.92.0.77/24 dev eth0 2>/dev/null; ip addr del 10.92.0.10/32 dev lo 2>/dev/null; true"), "", way)
+        # Nothing of it arrives there, either: neither calls nor answers. The counter of the victim's cable says so.
+        count = lambda: int(self.docker("exec", "victim", "cat", "/sys/class/net/eth0/statistics/rx_packets"))
+        before = count()
+        self.says("evil", "ip route add 10.92.0.0/24 via 10.91.0.1; for i in 1 2 3 4 5 6 7 8 9; do ping -c1 -W1 -w1 10.92.0.10 >/dev/null; done")
+        self.assertLess(count() - before, 5)
+        # What the workspace has at 127.0.0.1, SSH for example, although a port is published there (CVE-2020-8558).
+        for port in (22, 18091):
+            self.assertEqual(self.says("evil", f"echo 1 >/proc/sys/net/ipv4/conf/all/route_localnet; ip addr del 127.0.0.1/8 dev lo; ip route add 127.0.0.1/32 via 10.91.0.1 dev eth0; nc -w 1 127.0.0.1 {port} </dev/null; ip route del 127.0.0.1/32; ip addr add 127.0.0.1/8 dev lo"), "", port)
+        # An internal network: not the world, not by name, not with a route of its own, and not from outside.
+        self.server("prisoner", "--privileged", "--network", "inner")
+        self.assertEqual(self.says("prisoner", "nc -w 2 hidden 80"), "this is hidden\n")
+        self.assertEqual(self.says("prisoner", "nslookup example.com >/dev/null 2>&1 && echo KNOWN; nslookup host.docker.internal >/dev/null 2>&1 && echo KNOWN; ip route add default via 10.93.0.1; nc -w 2 1.1.1.1 80 </dev/null && echo OUT; ping -c1 -W1 1.1.1.1 >/dev/null && echo PINGED"), "")
+        self.assertIn("<", self.says("friend", "wget -qO- -T 10 http://example.com"))
+        # Who is in both can still not be used as a way through.
+        self.docker("network", "connect", "red", "victim")
+        self.assertEqual(self.says("evil", "nc -w 2 victim 80"), "this is victim\n")
+        self.assertEqual(self.says("evil", "nc -w 1 10.92.0.10 80; true"), "")
+
+    def test_walls_after_a_new_engine(self):
+        self.network("left", "--subnet", "10.94.0.0/24")
+        self.network("right", "--subnet", "10.95.0.0/24")
+        self.server("aa", "--network", "left")
+        self.server("bb", "--network", "right", "--ip", "10.95.0.10", "-p", "127.0.0.1:18092:80")
+        self.server("cc", "--network", "left")
+        self.assertEqual(self.ask(18092), b"this is bb\n")
+        self.end("docker")
+        self.assertEqual(self.says("aa", "nc -w 1 10.95.0.10 80; nc -w 2 cc 80"), "this is cc\n")
+        self.assertEqual(self.says("bb", "nslookup aa >/dev/null 2>&1 || echo unknown"), "unknown\n")
+        self.assertEqual(self.ask(18092), b"this is bb\n")
+        self.assertEqual(self.guest("/opt/boxcrane/busybox nc -w 2 127.0.0.1 18092 </dev/null"), "this is bb\n")
+        self.docker("rm", "-f", "bb")
+        self.assertIsNone(self.ask(18092))
+
+    # ---- Names
+
+    def test_names(self):
+        self.network("names")
+        # At 0.0.0.0 of the Mac a test could open it to others. The Mac has this address only towards its VMs.
+        mac = self.guest("/opt/boxcrane/busybox ip route show default").split()[2]
+        self.assertIn("Address: " + mac, self.docker("run", "--rm", "--network", "names", ALPINE, "nslookup", "host.docker.internal"))
+        with http.server.ThreadingHTTPServer((mac, 0), HelloFromTheMac) as s:
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+            for args in ((), ("--network", "names"), ("--network", "host"), ("--network", "names", "--add-host", "mymac:host-gateway")):
+                name = "mymac" if "--add-host" in args else "host.docker.internal"
+                self.assertEqual(self.docker("run", "--rm", *args, ALPINE, "wget", "-qO-", "-T", "5", f"http://{name}:{s.server_port}/"), "the Mac says hello", args)
+            s.shutdown()
+        out = self.docker("run", "--rm", "--network", "names", "--add-host", "there:1.2.3.4", "--add-host", "six:[::2]", ALPINE, "cat", "/etc/hosts", "/etc/resolv.conf")
+        for line in ("1.2.3.4\tthere", "::2\tsix", "nameserver 127.0.0.11"):
+            self.assertIn(line, out)
+        # Many of one name share it, and nothing is lost among many questions at once.
+        for i in range(3):
+            self.server(f"twin{i}", "--network", "names", "--network-alias", "twins")
+        seen = {self.docker("run", "--rm", "--network", "names", ALPINE, "sh", "-c", "nc -w 2 twins 80") for _ in range(20)}
+        self.assertGreater(len(seen), 1)
+        script = "for i in $(seq 40); do (nslookup twin1 >/dev/null 2>&1 && nslookup -type=a example.com >/dev/null 2>&1 && echo ok) & done; wait"
+        self.assertEqual(self.docker("run", "--rm", "--network", "names", ALPINE, "sh", "-c", script).split().count("ok"), 40)
+        # A server of names of one's own, over UDP and, for what is too long, TCP. It is in the container that asks.
+        self.guest(f"cat > /srv/names.py && chmod 644 /srv/names.py", data=NAMES.encode())
+        answer = self.guest("""docker network inspect names -f '{{(index .IPAM.Config 0).Gateway}}'""").strip()
+        self.guest(f"(setsid python3 /srv/names.py {answer} >/dev/null 2>&1 </dev/null &)")
+        self.addCleanup(self.guest, "pkill -f [/]srv/names.py || true")
+        time.sleep(.5)
+        self.assertIn("7.7.7.7", self.docker("run", "--rm", "--network", "names", "--dns", answer, ALPINE, "nslookup", "-type=a", "anything.test"))
+        self.container("--name", "asker", "--network", "names", "--dns", answer, image=UBUNTU)
+        self.assertEqual(self.docker("exec", "asker", "bash", "-c", "getent ahostsv4 long.test | grep -c STREAM"), "200\n")
+        self.assertEqual(self.docker("exec", "asker", "bash", "-c", "getent hosts twin1 | wc -l"), "1\n")
+        # Answers that nobody has asked for, for another name, or with another number do not count.
+        self.assertIn("7.7.7.7", self.docker("run", "--rm", "--network", "names", "--dns", answer, ALPINE, "nslookup", "-type=a", "lies.test"))
+
+    def test_nonsense_for_the_names(self):
+        """Whatever a container sends to the server of its names, that goes on."""
+        self.network("noise")
+        self.container("--name", "noisy", "--network", "noise")
+        self.server("quiet", "--network", "noise")
+        engine = self.processes()["docker"]
+        self.says("noisy", "for i in $(seq 200); do head -c $((i * 7)) /dev/urandom | nc -u -w 1 127.0.0.11 53 & done; for i in $(seq 40); do head -c $((i * 3000)) /dev/urandom | nc -w 1 127.0.0.11 53 >/dev/null & done; wait")
+        # Those that say nothing hold up nobody.
+        self.says("noisy", "for i in $(seq 30); do (sleep 5 | nc 127.0.0.11 53 >/dev/null) & done; sleep .3")
+        self.assertEqual(self.says("noisy", "nc -w 3 quiet 80"), "this is quiet\n")
+        self.assertEqual(self.processes()["docker"], engine)
+        self.docker("run", "--rm", ALPINE, "true")
+
+    # ---- Volumes
+
+    def volume(self, *args):
+        name = self.docker("volume", "create", *args).strip()
+        self.addCleanup(self.run_docker, "volume", "rm", "-f", name)
+        return name
+
+    def test_volumes(self):
+        self.docker("volume", "prune", "-af")
+        self.volume("data")
+        self.volume("--label", "team=a", "tagged")
+        self.docker("run", "--rm", "-v", "data:/d", ALPINE, "sh", "-c", "echo kept > /d/file")
+        self.assertEqual(self.docker("run", "--rm", "--mount", "type=volume,source=data,target=/d", ALPINE, "cat", "/d/file"), "kept\n")
+        self.assertIn(b"Read-only", self.run_docker("run", "--rm", "-v", "data:/d:ro", ALPINE, "touch", "/d/no").stderr)
+        self.assertIn(b"Read-only", self.run_docker("run", "--rm", "--mount", "type=volume,source=data,target=/d,readonly", ALPINE, "rm", "/d/file").stderr)
+        one = json.loads(self.docker("volume", "inspect", "data"))[0]
+        self.assertEqual(self.guest(f"cat {one['Mountpoint']}/file"), "kept\n")
+        # An empty one gets what the image has, with owners, rights and links. One with something in it does not.
+        before = self.docker("run", "--rm", ALPINE, "sh", "-c", "cd /etc && find . -exec stat -c '%n %a %u %g %s %F' {} + | grep -v -e '^. ' -e hosts -e hostname -e resolv.conf -e mtab | sort")
+        for args in (("-v", "copy:/etc2"), ("-v", "copy:/etc")):
+            self.docker("run", "--rm", *args, ALPINE, "true")
+        self.addCleanup(self.run_docker, "volume", "rm", "copy")
+        after = self.docker("run", "--rm", "-v", "copy:/v", ALPINE, "sh", "-c", "cd /v && find . -exec stat -c '%n %a %u %g %s %F' {} + | grep -v -e '^. ' -e hosts -e hostname -e resolv.conf -e mtab | sort")
+        self.assertEqual(after, before)
+        # Also the folder itself.
+        self.assertEqual(self.docker("run", "--rm", "-v", "sticky:/tmp", ALPINE, "stat", "-c", "%a", "/tmp"), "1777\n")
+        self.addCleanup(self.run_docker, "volume", "rm", "sticky")
+        self.docker("run", "--rm", "-v", "data:/etc", ALPINE, "true")
+        self.assertEqual(self.docker("run", "--rm", "-v", "data:/v", ALPINE, "ls", "/v"), "file\nhostname\nhosts\nresolv.conf\n")
+        self.docker("run", "--rm", "-v", "bare:/etc:nocopy", ALPINE, "true")
+        self.addCleanup(self.run_docker, "volume", "rm", "bare")
+        self.assertNotIn("passwd", self.docker("run", "--rm", "-v", "bare:/v", ALPINE, "ls", "/v"))
+        # Without a name: it goes with a throwaway container, or with `rm -v`, and else stays.
+        count = lambda: len(self.docker("volume", "ls", "-q").split())
+        known = count()
+        self.docker("run", "--rm", "-v", "/x", ALPINE, "touch", "/x/y")
+        self.assertEqual(count(), known)
+        for flags, more in ((("-f",), 1), (("-fv",), 0)):
+            c = self.container("-v", "/x", "-v", "data:/d")
+            self.assertEqual(sorted(m["Type"] + m["Destination"] for m in json.loads(self.docker("inspect", c))[0]["Mounts"]), ["volume/d", "volume/x"])
+            self.assertIn("in use", self.run_docker("volume", "rm", "data").stderr.decode())
+            self.docker("rm", *flags, c)
+            self.assertEqual(count(), known + more)
+            self.docker("volume", "prune", "-f")
+            self.assertEqual(count(), known)
+        self.assertEqual(self.docker("volume", "ls", "-q", "--filter", "label=team=a"), "tagged\n")
+        # A tmpfs, and a folder that is not there: -v makes it, --mount does not.
+        self.assertIn("size=1024k", self.docker("run", "--rm", "--mount", "type=tmpfs,target=/t,tmpfs-size=1m", ALPINE, "grep", " /t ", "/proc/mounts"))
+        self.guest("rm -rf /srv/new /srv/missing")
+        self.docker("run", "--rm", "-v", "/srv/new/dir:/n", ALPINE, "touch", "/n/f")
+        self.guest("test -f /srv/new/dir/f")
+        self.assertNotEqual(self.run_docker("run", "--rm", "--mount", "type=bind,source=/srv/missing,target=/m", ALPINE, "true").returncode, 0)
+
+    def test_volumes_that_lead_elsewhere(self):
+        self.guest("mkdir -p /srv/secret && echo secret > /srv/secret/file; ls /var/lib/boxcrane/docker | sort > /tmp/before")
+        for name in ("../x", "..", ".", "a/b", "../../../../srv/secret", "/etc", ".hidden", "a\nb", "-x"):
+            status, _ = self.api("POST", "/v1.44/volumes/create", {"Name": name})
+            self.assertEqual(status, 400, name)
+            status, _ = self.api("POST", "/v1.44/containers/create", {"Image": ALPINE, "HostConfig": {"Mounts": [{"Type": "volume", "Source": name, "Target": "/v"}]}})
+            self.assertEqual(status, 400, name)
+        for path in ("..", "%2e%2e", "%2e%2e%2fcontainers", "..%2f..%2f..%2f..%2fsrv%2fsecret", "a%00b"):
+            for method in ("GET", "DELETE"):
+                self.assertEqual(self.api(method, f"/v1.44/volumes/{path}")[0], 404, path)
+        # A link in a volume where another container expects a folder, and one in an image that leads out of the volume.
+        self.volume("trap")
+        self.docker("run", "--rm", "-v", "trap:/v", ALPINE, "sh", "-c", "ln -s /srv/secret /v/x509; ln -s /srv/secret /v/ssl; mkfifo /v/pipe")
+        self.docker("run", "--rm", "-v", "trap:/etc/ssl", ALPINE, "true", timeout=20)
+        self.assertEqual(self.guest("ls /srv/secret; cat /srv/secret/file; ls /var/lib/boxcrane/docker | sort | diff /tmp/before - && echo same"), "file\nsecret\nsame\n")
+
+    # ---- Ports of the Mac
+
+    def ask(self, port, host="127.0.0.1", data=b"", udp=False):
+        """What a server says. None if nobody listens."""
+        with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM if udp else socket.SOCK_STREAM) as s:
+            s.settimeout(5)
+            try:
+                s.connect((host, port))
+                s.sendall(data)
+                return s.recv(65536)
+            except ConnectionRefusedError:
+                return None
+
+    def vm_files(self):
+        """Open sockets and pipes of the process that owns the VM, and the ports on which it listens."""
+        pid = subprocess.run(["pgrep", "-f", f"^{BOX.parent}/boxcrane-vm --serve start {NAME}"], capture_output=True, text=True).stdout.split()[0]
+        lines = subprocess.run(["lsof", "-nP", "-a", "-p", pid], capture_output=True, text=True).stdout.splitlines()
+        return len(lines), sorted(set(re.findall(r"[*\]\d]:(\d+) \(LISTEN\)", "\n".join(lines))))
+
+    def test_ports(self):
+        self.server("web", "-p", "127.0.0.1:18080:80", "-p", "18081:80", "-p", "80", "--expose", "9999")
+        said = self.docker("port", "web").splitlines()
+        self.assertIn("80/tcp -> 127.0.0.1:18080", said)
+        self.assertIn("80/tcp -> 0.0.0.0:18081", said)
+        ports = json.loads(self.docker("inspect", "web"))[0]["NetworkSettings"]["Ports"]
+        self.assertIsNone(ports["9999/tcp"])
+        chosen = next(int(p["HostPort"]) for p in ports["80/tcp"] if p["HostPort"] not in ("18080", "18081"))
+        for port, host in ((18080, "127.0.0.1"), (18081, "127.0.0.1"), (18081, "::1"), (chosen, "127.0.0.1")):
+            self.assertEqual(self.ask(port, host), b"this is web\n", (port, host))
+        self.assertIn("127.0.0.1:18080->80/tcp", self.docker("ps", "--format", "{{.Ports}}"))
+        # Programs in the workspace, and in containers by the workspace's address.
+        for at in ("127.0.0.1 18080", "127.0.0.1 18081", "172.17.0.1 18081"):
+            self.assertEqual(self.guest(f"/opt/boxcrane/busybox nc -w 2 {at} </dev/null"), "this is web\n", at)
+        self.assertEqual(self.docker("run", "--rm", ALPINE, "nc", "-w", "2", "172.17.0.1", "18081"), "this is web\n")
+        self.assertIn("in use", self.guest("python3 -c 'import socket; socket.socket().bind((\"127.0.0.1\", 18080))' 2>&1 || true"))
+        # What cannot be had says so, and leaves nothing behind.
+        with socket.socket() as taken:
+            taken.bind(("127.0.0.1", 0))
+            taken.listen()
+            theirs = taken.getsockname()[1]
+            for publish, why in ((f"127.0.0.1:{theirs}:80", "already allocated"), (f"{theirs}:80", "already allocated"), ("127.0.0.1:18080:80", "already allocated"), ("18080:80", "already allocated"), ("192.0.2.1:18089:80", "cannot assign"), ("127.0.0.1:443:80", "permission denied")):
+                for more in ((), ("-p", "18088:80")):
+                    p = self.run_docker("run", "--name", "refused", *more, "-p", publish, ALPINE, "true")
+                    self.assertIn(why, p.stderr.decode(), publish)
+                    # The docker command makes 126 of every "permission denied".
+                    self.assertEqual(p.returncode, 126 if "permission" in why else 125, publish)
+                    self.docker("rm", "refused")
+            self.assertIsNone(self.ask(18088))
+            taken.settimeout(.2)
+            self.assertRaises(OSError, taken.accept)
+        # Free on the Mac, but a program in the workspace has it.
+        self.guest("(setsid python3 -m http.server 18089 --bind 127.0.0.1 >/dev/null 2>&1 </dev/null &); sleep .4")
+        self.assertIn("by a program in the workspace", self.run_docker("run", "--rm", "-p", "127.0.0.1:18089:80", ALPINE, "true").stderr.decode())
+        self.guest("pkill -f 'http.server 18089'")
+        self.assertIsNone(self.ask(18089))
+        # A range: the first that is free.
+        self.server("range", "-p", "127.0.0.1:18080-18085:80")
+        self.assertEqual(self.docker("port", "range"), "80/tcp -> 127.0.0.1:18082\n")
+        self.server("workspace", "--network", "host", "-p", "127.0.0.1:18086:8086", port="8086")
+        self.assertEqual(self.ask(18086), b"this is workspace\n")
+        self.network("ports")
+        self.server("user", "--network", "ports", "-p", "127.0.0.1:18087:80")
+        self.assertEqual(self.ask(18087), b"this is user\n")
+        self.assertEqual(self.guest("/opt/boxcrane/busybox nc -w 2 127.0.0.1 18087 </dev/null"), "this is user\n")
+        # It moves on with its container to another network.
+        self.docker("network", "connect", "bridge", "user")
+        self.docker("network", "disconnect", "ports", "user")
+        self.assertEqual(self.ask(18087), b"this is user\n")
+
+    def test_ports_are_free_at_once(self):
+        # Ports that were open before this are others' affair.
+        self.docker("run", "--rm", "-p", "18100:80", ALPINE, "true")
+        time.sleep(.5)
+        files, before = self.vm_files()
+        for turn in range(4):
+            for how in (("stop", "-t", "0"), ("kill",), ("rm", "-f"), ("restart", "-t", "0")):
+                self.server("short", "-p", "127.0.0.1:18100:80", "-p", "18101:80", "-p", "18102:53/udp")
+                self.assertEqual(self.ask(18100), b"this is short\n")
+                held = socket.create_connection(("127.0.0.1", 18101))
+                self.docker(*how, "short")
+                if how[0] == "restart":
+                    self.assertEqual(self.ask(18100), b"this is short\n")
+                    self.docker("rm", "-f", "short")
+                if how[0] == "kill":
+                    self.docker("wait", "short")
+                self.assertIsNone(self.ask(18100), how)
+                for kind, port in ((socket.SOCK_STREAM, 18100), (socket.SOCK_STREAM, 18101), (socket.SOCK_DGRAM, 18102)):
+                    with socket.socket(socket.AF_INET, kind) as s:
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        s.bind(("0.0.0.0", port))
+                held.close()
+                self.run_docker("rm", "-f", "short")
+        # One that ends by itself.
+        self.docker("run", "--rm", "-p", "127.0.0.1:18100:80", ALPINE, "true")
+        self.assertIsNone(self.ask(18100))
+        # The engine ends, and meanwhile a container with ports as well.
+        self.server("lives", "-p", "127.0.0.1:18103:80")
+        self.server("dies", "-p", "127.0.0.1:18104:80")
+        pid = self.docker("inspect", "-f", "{{.State.Pid}}", "dies").strip()
+        self.end("docker", f" {pid}")
+        self.assertEqual(self.ask(18103), b"this is lives\n")
+        for _ in range(100):
+            if self.ask(18104) is None:
+                break
+            time.sleep(.05)
+        self.assertIsNone(self.ask(18104))
+        self.assertEqual(self.docker("port", "lives"), "80/tcp -> 127.0.0.1:18103\n")
+        self.docker("rm", "-f", "lives", "dies")
+        self.end("keeper")
+        for _ in range(60):
+            now, listens = self.vm_files()
+            if now <= files + 20 and listens == before:
+                break
+            time.sleep(.1)
+        self.assertEqual(listens, before)
+        self.assertLessEqual(now, files + 20)
+
+    def test_streams_through_ports(self):
+        """Long ones go through memory that the VM lends to the Mac. Every byte has to be right, in both directions and at once."""
+        size = 300_000_000
+        self.container("--name", "big", "-p", "127.0.0.1::80", "-p", "127.0.0.1::81", command=("sh", "-c", f"head -c {size} /dev/urandom > /f; nc -lk -p 81 -e sha256sum & exec nc -lk -p 80 -e cat /f"))
+        for _ in range(100):
+            if self.says("big", f"stat -c %s /f; grep -c ':0050 ' /proc/net/tcp*").startswith(f"{size}\n"):
+                break
+            time.sleep(.1)
+        down, up = (int(self.docker("port", "big", p).split(":")[1]) for p in ("80", "81"))
+        want = self.docker("exec", "big", "sha256sum", "/f").split()[0]
+
+        def fetch(_):
+            h = hashlib.sha256()
+            with socket.create_connection(("127.0.0.1", down), 20) as s:
+                while data := s.recv(1 << 20):
+                    h.update(data)
+            return h.hexdigest()
+
+        def send(i):
+            data = os.urandom(1 << 20) * (size >> 20) + b"x" * i
+            with socket.create_connection(("127.0.0.1", up), 20) as s:
+                s.sendall(data)
+                s.shutdown(socket.SHUT_WR)
+                return s.recv(1000).split()[0].decode() == hashlib.sha256(data).hexdigest()
+
+        time.sleep(.3)
+        self.assertEqual(fetch(0), want)
+        self.assertTrue(send(1))
+        if not APPLE:
+            self.assertNotEqual(self.guest("cat /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages").strip(), "0")
+        with concurrent.futures.ThreadPoolExecutor(8) as pool:
+            self.assertEqual(set(pool.map(fetch, range(4))), {want})
+            self.assertTrue(all(pool.map(send, range(4))))
+        # Many short ones at once, more than there are places. Not to nc, which lets hardly anybody wait.
+        self.container("--name", "small", "-p", "127.0.0.1::80")
+        port = int(self.docker("port", "small", "80").split(":")[1])
+        self.guest("cat > /srv/small.py", data=b"import socket\ns = socket.create_server(('', 80), backlog=1024)\nwhile True: c, _ = s.accept(); c.sendall(b'this is small\\n'); c.close()\n")
+        pid = self.docker("inspect", "-f", "{{.State.Pid}}", "small").strip()
+        self.guest(f"(setsid nsenter -t {pid} -n python3 /srv/small.py >/dev/null 2>&1 </dev/null &); sleep .4")
+        with concurrent.futures.ThreadPoolExecutor(64) as pool:
+            self.assertEqual(set(pool.map(lambda _: self.ask(port), range(600))), {b"this is small\n"})
+
+    def test_datagrams_through_ports(self):
+        self.container("--name", "echo", "-p", "127.0.0.1:18110:53/udp", "-p", "18111:53/udp", "-v", "/srv/udp:/s", image=UBUNTU)
+        self.guest("cat > /srv/udp/echo.py", data=b"""
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("0.0.0.0", 53)); seen = {}
+while True:
+    d, a = s.recvfrom(65535); seen.setdefault(a, len(seen)); s.sendto(b"%d:" % seen[a] + d, a)
+""")
+        pid = self.docker("inspect", "-f", "{{.State.Pid}}", "echo").strip()
+        self.guest(f"(setsid nsenter -t {pid} -n python3 /srv/udp/echo.py >/dev/null 2>&1 </dev/null &)")
+        time.sleep(.4)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as a, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as b, socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as c:
+            for s, to in ((a, ("127.0.0.1", 18110)), (b, ("127.0.0.1", 18110)), (c, ("::1", 18111))):
+                s.settimeout(5)
+                s.connect(to)
+            numbers = set()
+            for s in (a, b, c):
+                for data in (b"x", b"", os.urandom(1400), os.urandom(9000)):
+                    s.send(data)
+                    number, _, back = s.recv(65535).partition(b":")
+                    self.assertEqual(back, data)
+                numbers.add(number)
+            # The server can tell them apart.
+            self.assertEqual(len(numbers), 3)
+        self.docker("rm", "-f", "echo")
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(("127.0.0.1", 18110))
+
+    def test_only_the_mac_opens_ports(self):
+        """The line on which ports are opened belongs to the Mac, not to whoever has Docker's socket in the workspace."""
+        said = self.guest("""python3 -c '
+import socket
+s = socket.socket(socket.AF_UNIX); s.connect("/run/docker.sock"); s.sendall(b"POST /boxcrane/ports HTTP/1.1\\r\\nContent-Length: 0\\r\\n\\r\\n"); print(s.recv(100).decode().split("\\r\\n")[0])'""")
+        self.assertIn(" 403 ", said)
+        self.server("still", "-p", "127.0.0.1:18120:80")
+        self.assertEqual(self.ask(18120), b"this is still\n")
+
+    def test_networks_volumes_and_ports_after_a_restart(self):
+        self.network("lasting", "--subnet", "10.96.0.0/24")
+        self.volume("treasure")
+        self.docker("run", "--rm", "-v", "treasure:/t", ALPINE, "sh", "-c", "echo gold > /t/chest")
+        self.container("--name", "comes", "--network", "lasting", "--network-alias", "back", "--ip", "10.96.0.40", "-v", "treasure:/t", "-v", "/own", "-p", "127.0.0.1:18130:80", command=("sh", "-c", "date +%N >> /own/runs; exec nc -lk -p 80 -e cat /t/chest /own/runs"))
+        first = self.ask(18130)
+        self.machine("stop")
+        self.assertIsNone(self.ask(18130))
+        self.start()
+        self.assertIn("lasting", self.docker("network", "ls", "--format", "{{.Name}}").split())
+        self.docker("start", "comes")
+        time.sleep(.2)
+        again = self.ask(18130)
+        self.assertTrue(first.startswith(b"gold\n") and again.startswith(first) and len(again) > len(first), (first, again))
+        self.assertEqual(self.address("comes", "lasting"), "10.96.0.40")
+        self.assertEqual(self.docker("run", "--rm", "--network", "lasting", ALPINE, "sh", "-c", "nc -w 2 back 80").splitlines()[0], "gold")
 
     def test_workspace_restart(self):
         self.docker("run", "--name", "kept", ALPINE, "sh", "-c", "echo data > /file")

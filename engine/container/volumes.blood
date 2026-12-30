@@ -1,0 +1,548 @@
+/// Volumes: folders of the store that outlive containers. Each is VOLUMES/NAME with the files in _data, and what is
+/// known about it in volume.json.
+///
+/// A volume that is empty gets what the image has at that place, with owners and rights, as with Docker. That happens
+/// in the sandbox of the container, see fill(), before its program begins. The image is hostile, and another container
+/// may have the same volume at that moment and change it. So nothing there is ever opened by more than one name at a
+/// time, and links are not followed.
+namespace container
+
+const VOLUMES: str = "/var/lib/boxcrane/docker/volumes"
+
+/// So many volumes can be there at once.
+const MOST_VOLUMES: u64 = 65536
+
+@derive(std.Json)
+pub struct Volume {
+    pub name: str
+    pub created: str = ""
+    @std.Json(raw)
+    pub labels: str = "{}"
+    /// Nobody has given it a name, so it goes with its container, or with `docker volume prune`.
+    pub anonymous: bool = false
+}
+
+/// A volume that a request wants somewhere. Without a name it gets one of its own.
+@derive(std.Json, Eq)
+pub struct VolumeWish {
+    pub to: str
+    pub name: str = ""
+    pub read_only: bool = false
+    /// It stays empty, whatever the image has there.
+    pub no_copy: bool = false
+    pub labels: str = "{}"
+}
+
+/// Which volume a container has at a place. It stays the same from one start to the next.
+@derive(std.Json, Eq)
+pub struct Kept { pub to: str, pub name: str, pub anonymous: bool = false }
+
+// ---- What a client wants
+
+pub struct Places { binds: Vec<Bind> = [], tmpfs: Vec<Bind> = [], volumes: Vec<VolumeWish> = [], make: Vec<str> = [] }
+
+/// /a//b/./c/ is /a/b/c. The same place must not count as two.
+pub fn plain_path(path: str) -> str { "/${std.text.join([p.clone() for p in path.split("/") if !p.is_empty() && p != "."], "/")}" }
+
+/// NAME:/to or NAME:/to:ro,nocopy. None if the first part is no name but a folder.
+pub fn volume_bind(s: str) -> Option<Result<VolumeWish, str>> {
+    let parts = s.split(":")
+    if parts.len() < 2 || parts[0].starts_with("/") || parts[0].is_empty() { return .None }
+    if parts.len() > 3 || !is_absolute(parts[1]) || plain_path(parts[1]) == "/" { return .Some(.Err("invalid volume specification: '$s'")) }
+    if !is_name(parts[0]) { return .Some(.Err(bad_volume_name(parts[0]))) }
+    let w = VolumeWish { to: plain_path(parts[1]), name: parts[0].clone() }
+    if parts.len() == 3 {
+        for word in parts[2].split(",") {
+            match word.clone() {
+                "ro" => w.read_only = true,
+                "nocopy" => w.no_copy = true,
+                other => if !one_of(other, ["rw", "z", "Z", "copy"]) { return .Some(.Err("invalid mode: ${parts[2]}")) },
+            }
+        }
+    }
+    .Some(.Ok(w))
+}
+
+/// What a client sees for a name with which a path could leave the folder of all volumes.
+pub fn bad_volume_name(name: str) -> str { "create ${name.replace("\n", " ")}: \"${name.replace("\n", " ")}\" includes invalid characters for a local volume name, only \"[a-zA-Z0-9][a-zA-Z0-9_.-]\" are allowed. If you intended to pass a host directory, use absolute path" }
+
+/// What --tmpfs says goes to mount(), see furnish(), so only words that are known there. It never has devices or
+/// setuid programs, so who asks for these is refused.
+priv fn tmpfs_options(s: str) -> Option<str> {
+    for word in s.split(",") {
+        let at = word.find("=") ?? word.len()
+        let key = "${word[0..at]}"
+        if !one_of(key, ["", "rw", "ro", "size", "mode", "uid", "gid", "nr_inodes", "nr_blocks", "noexec", "exec", "nosuid", "nodev"]) { return .None }
+    }
+    .Some(s.clone())
+}
+
+/// All that a container shall have at places of its own: from -v, --mount, --tmpfs, and VOLUME in its image.
+pub fn places_wanted(body: std.json.Value, host: std.json.Value, image: std.json.Value) -> Result<Places, str> {
+    let p = Places {}
+    if !one_of(txt(host, "VolumeDriver"), ["", "local"]) { return .Err(not_known("the volume driver ${txt(host, "VolumeDriver")}")) }
+    for s in texts(host, "Binds") {
+        if volume_bind(s) is .Some(r) { match r { .Ok(v) => p.volumes.push(v.clone()), .Err(why) => return .Err(why.clone()) }; continue }
+        match bind_of(s) { .Ok(b) => { p.make.push(b.from.clone()); p.binds.push(b.clone()) }, .Err(why) => return .Err(why.clone()) }
+    }
+    if host.get_view("Tmpfs") is .Some(t) { if t is std.json.Value.Object { keys, values } { for i in 0..keys.len() {
+        let to = keys.get(i).clone()
+        let how = if values.get(i) is .Str { value } { value.clone() } else { "" }
+        if !is_absolute(to) || plain_path(to) == "/" { return .Err("invalid tmpfs: $to") }
+        let .Some(options) = tmpfs_options(how) else { return .Err("invalid tmpfs options: $how") }
+        p.tmpfs.push(Bind { from: options, to, read_only: how.split(",").contains("ro") })
+    } } }
+    if host.get_view("Mounts") is .Some(all) {
+        for i in 0..all.len() {
+            let .Some(m) = all.at_view(i) else { continue }
+            let (to, source, read_only) = (txt(m, "Target"), txt(m, "Source"), flag(m, "ReadOnly"))
+            if !is_absolute(to) || plain_path(to) == "/" { return .Err("invalid mount target: $to") }
+            let kind = txt(m, "Type")
+            let own = match kind.clone() { "bind" => "BindOptions", "volume" => "VolumeOptions", "tmpfs" => "TmpfsOptions", _ => return .Err("this engine does not know mounts of the type $kind yet") }
+            if unknown_wish(m, ["Type", "Target", "Source", "ReadOnly", "Consistency", own.clone()]) is .Some(key) { return .Err(not_known("$key of a mount of the type $kind")) }
+            let nothing = std.json.Value.Null
+            let more: view std.json.Value = if m.get_view(own) is .Some(x) { x } else { nothing }
+            match kind.clone() {
+                "bind" => {
+                    if !is_absolute(source) { return .Err("invalid mount path: '$source' mount path must be absolute") }
+                    if unknown_wish(more, ["Propagation", "CreateMountpoint"]) is .Some(key) { return .Err(not_known("BindOptions.$key")) }
+                    if !one_of(txt(more, "Propagation"), ["", "private", "rprivate"]) { return .Err(not_known("the propagation ${txt(more, "Propagation")}")) }
+                    if flag(more, "CreateMountpoint") { p.make.push(source.clone()) }
+                    p.binds.push(Bind { from: source, to, read_only })
+                },
+                "tmpfs" => {
+                    if !source.is_empty() { return .Err("invalid mount config for type \"tmpfs\": field Source must not be specified") }
+                    if unknown_wish(more, ["SizeBytes", "Mode"]) is .Some(key) { return .Err(not_known("TmpfsOptions.$key")) }
+                    let (size, mode) = (num(more, "SizeBytes"), num(more, "Mode"))
+                    if size < 0 || mode < 0 || mode > 0o7777 { return .Err("invalid tmpfs options for $to") }
+                    let how: Vec<str> = []
+                    if size > 0 { how.push("size=$size") }
+                    if mode > 0 { let m = mode.to_u64(); how.push("mode=${m >> 9 & 7}${m >> 6 & 7}${m >> 3 & 7}${m & 7}") }
+                    p.tmpfs.push(Bind { from: std.text.join(how, ","), to, read_only })
+                },
+                _ => {
+                    if !source.is_empty() && !is_name(source) { return .Err(bad_volume_name(source)) }
+                    if unknown_wish(more, ["NoCopy", "Labels", "DriverConfig"]) is .Some(key) { return .Err(not_known("VolumeOptions.$key")) }
+                    if more.get_view("DriverConfig") is .Some(d) { if !one_of(txt(d, "Name"), ["", "local"]) || asks_for(d, "Options") { return .Err(not_known("volumes with a driver or options")) } }
+                    p.volumes.push(VolumeWish { to: plain_path(to), name: source, read_only, no_copy: flag(more, "NoCopy"), labels: if more.get_view("Labels") is .Some(l) && l.is_object() { l.encode() } else { "{}" } })
+                },
+            }
+        }
+    }
+    // -v /place, and what the image declares. Something else at the same place comes first.
+    for k in 0..2 {
+        let from: view std.json.Value = if k == 0 { body } else { image }
+        if from.get_view("Volumes") is .Some(v) { if v is std.json.Value.Object { keys, .. } { for i in 0..keys.len() {
+            if !is_absolute(keys.get(i)) || plain_path(keys.get(i)) == "/" { return .Err("invalid volume: ${keys.get(i)}") }
+            let to = plain_path(keys.get(i))
+            if !takes_place(p, to) { p.volumes.push(VolumeWish { to }) }
+        } } }
+    }
+    let seen = Set.new<str>()
+    for to in both(both([b.to.clone() for b in p.binds], [t.to.clone() for t in p.tmpfs]), [v.to.clone() for v in p.volumes]) { if !seen.insert(plain_path(to)) { return .Err("Duplicate mount point: $to") } }
+    if seen.len() > 512 { return .Err("too many mounts") }
+    .Ok(p)
+}
+
+priv fn takes_place(p: Places, to: str) -> bool { p.binds.any({ b => plain_path(b.to) == to }) || p.tmpfs.any({ t => plain_path(t.to) == to }) || p.volumes.any({ v => v.to == to }) }
+
+// ---- The engine's volumes
+
+priv fn load_volumes(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    let _ = make_dir(mut e.area, VOLUMES, 0o711)
+    for item in std.sys.Fs.list(VOLUMES) ?? [] {
+        if item.kind != .Dir || !is_name(item.name) { continue }
+        let text = std.sys.Fs.read_text("$VOLUMES/${item.name}/volume.json") ?? ""
+        // Its files are what counts. If only the rest is lost, it is still a volume.
+        let v = std.json.decode<Volume>(text) catch { std.json.Bad { .. } => Volume { name: "" } }
+        v.name = item.name.clone()
+        if v.created.is_empty() { v.created = stamp() }
+        e.volumes.insert(v.name.clone(), v)
+    }
+}
+
+pub fn volume_folder(name: str) -> str { "$VOLUMES/$name/_data" }
+
+/// Makes a volume, unless there is one with this name.
+priv fn make_volume(mut e: Engine, name: str, labels: str, anonymous: bool) -> Option<str> needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    // Whoever gets here has checked it. This is the last place before it becomes a path.
+    if !is_name(name) { return .Some(bad_volume_name(name)) }
+    if e.volumes.contains(name) { return .None }
+    if e.volumes.len() >= MOST_VOLUMES { return .Some("there are $MOST_VOLUMES volumes already") }
+    let v = Volume { name: name.clone(), created: stamp(), labels: labels.clone(), anonymous }
+    let dir = "$VOLUMES/$name"
+    let made = make_dir(mut e.area, dir, 0o711)
+    if made < 0 && made != -17 { return .Some("cannot make the volume $name: ${error_name(-made)}") }
+    // What it is before what is in it: without the second it is no volume yet.
+    if put_file(mut e.area, "$dir/volume.json", std.json.encode(v), 0o600) != 0 || !one_of("${make_dir(mut e.area, "$dir/_data")}", ["0", "-17"]) { return .Some("cannot make the volume $name, is the disk full?") }
+    e.volumes.insert(name.clone(), v)
+    .None
+}
+
+/// Gives a container its volumes: those from before, or new ones. They become folders like any other from here on.
+priv fn settle_volumes(mut e: Engine, mut setup: Setup, mut kept: Vec<Kept>) -> Option<str> needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    for w in setup.volumes.clone() {
+        let name = w.name.clone()
+        if kept.find_index({ k => k.to == w.to }) is .Some(i) { name = kept[i].name.clone() } else {
+            if name.is_empty() { name = new_id(mut e.area) }
+            kept.push(Kept { to: w.to.clone(), name: name.clone(), anonymous: w.name.is_empty() })
+        }
+        if make_volume(mut e, name, w.labels, w.name.is_empty()) is .Some(why) { return .Some(why) }
+        setup.plan.binds.push(Bind { from: volume_folder(name), to: w.to.clone(), read_only: w.read_only, fill: !w.no_copy })
+    }
+    // Those that lie in others come after them.
+    setup.plan.binds.sort_by({ x, y => plain_path(x.to).split("/").len().cmp(plain_path(y.to).split("/").len()) })
+    .None
+}
+
+/// Docker makes a folder that is not there for -v, but not for --mount.
+priv fn make_sources(setup: Setup) needs { std.sys.Fs } { for path in setup.make { if !(std.sys.Fs.exists(path) ?? true) { std.sys.Fs.make_dir_all(path) ?? () } } }
+
+priv fn users_of(e: Engine, name: str) -> Vec<str> { [b.id.clone() for b in e.boxes if b.used && b.extra.kept.any({ k => k.name == name })] }
+
+/// Its files go later, by the undertaker. Under another name first, so that a new volume can have its name at once.
+priv fn drop_volume(mut e: Engine, name: str) -> bool needs { Kernel, std.Unsafe, std.sys.Fs } {
+    if !is_name(name) { return false }
+    let trash = "trash-${new_id(mut e.area)}"
+    std.sys.Fs.rename("$VOLUMES/$name", "$STORE/$trash") catch { std.sys.IoError { .. } => return false }
+    let _ = e.volumes.shift_remove(name)
+    throw_away(mut e, trash)
+    true
+}
+
+/// The volumes without a name go with their container, if it was a throwaway one or somebody asks for that.
+priv fn drop_volumes_of(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    if !e.boxes[c].sweeps { return }
+    let id = e.boxes[c].id.clone()
+    for k in e.boxes[c].extra.kept.clone() { if k.anonymous && !users_of(e, k.name).any({ u => u != id }) { let _ = drop_volume(mut e, k.name) } }
+}
+
+// ---- Docker's API
+
+priv fn about_volumes(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    let n = r.path.len()
+    let get = r.method == "GET" || r.method == "HEAD"
+    if n == 1 && get { list_volumes(mut e, i, r); return }
+    if n == 2 && r.method == "POST" && r.path[1] == "create" { create_volume(mut e, i, r); return }
+    if n == 2 && r.method == "POST" && r.path[1] == "prune" { prune_volumes(mut e, i, r); return }
+    if n < 2 || !get && r.method != "DELETE" { refuse(mut e, i, 501, "${r.method} /${std.text.join(r.path, "/")}: $OWN"); return }
+    // A name with %2F in it is one part of the path here, and more parts are none.
+    let name = std.text.join(r.path.slice(1, n), "/")
+    if !e.volumes.contains(name) { refuse(mut e, i, 404, "get $name: no such volume"); return }
+    if get { let w = std.json.Writer.new(); describe_volume(e, name, mut w); respond(mut e, i, 200, w.finish()); return }
+    let users = users_of(e, name)
+    if !users.is_empty() { refuse(mut e, i, 409, "remove $name: volume is in use - [${std.text.join(users, ", ")}]"); return }
+    if !drop_volume(mut e, name) { refuse(mut e, i, 500, "remove $name: the disk does not take it"); return }
+    respond(mut e, i, 204, "")
+}
+
+priv fn create_volume(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    let body = body_of(r)
+    if !body.is_object() { refuse(mut e, i, 400, "invalid JSON"); return }
+    if has_zero(body) { refuse(mut e, i, 400, ZERO); return }
+    if !one_of(txt(body, "Driver"), ["", "local"]) { refuse(mut e, i, 404, "error looking up volume plugin ${txt(body, "Driver")}: plugin \"${txt(body, "Driver")}\" not found"); return }
+    if unknown_wish(body, ["Name", "Driver", "Labels"]) is .Some(key) { refuse(mut e, i, 501, not_known("$key of a volume")); return }
+    let labels = "{}"
+    if body.get_view("Labels") is .Some(l) { if l.is_object() { labels = l.encode() } else if !l.is_null() { refuse(mut e, i, 400, "Labels must be an object"); return } }
+    let name = txt(body, "Name")
+    let anonymous = name.is_empty()
+    if anonymous { name = new_id(mut e.area) } else if !is_name(name) { refuse(mut e, i, 400, bad_volume_name(name)); return }
+    if make_volume(mut e, name, labels, anonymous) is .Some(why) { refuse(mut e, i, 500, why); return }
+    let w = std.json.Writer.new()
+    describe_volume(e, name, mut w)
+    respond(mut e, i, 201, w.finish())
+}
+
+priv fn describe_volume(e: Engine, name: str, mut w: std.json.Writer) {
+    let .Some(v) = e.volumes.get_view(name) else { return }
+    w.object() { mut w =>
+        w.field_str("CreatedAt", v.created)
+        w.field_str("Driver", "local")
+        w.field_raw("Labels", v.labels) ?? ()
+        w.field_str("Mountpoint", volume_folder(v.name))
+        w.field_str("Name", v.name)
+        w.field_null("Options")
+        w.field_str("Scope", "local")
+    }
+}
+
+priv fn is_yes(word: str) -> bool { one_of(word, ["true", "1", "True", "TRUE", "t", "T"]) }
+
+priv fn list_volumes(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe } {
+    let f = match filters_of(r, ["name", "label", "driver", "dangling"]) { .Ok(v) => v.clone(), .Err(x) => { let (code, why) = (x.code, x.why.clone()); refuse(mut e, i, code, why); return } }
+    let (names, labels, drivers, lonely) = (filter_words(f, "name"), filter_words(f, "label"), filter_words(f, "driver"), filter_words(f, "dangling"))
+    let used = Set.new<str>()
+    if !lonely.is_empty() { for b in e.boxes { if b.used { for k in b.extra.kept { used.insert(k.name.clone()) } } } }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_array("Volumes") { mut w =>
+        for name in e.volumes.keys_view() {
+            let .Some(v) = e.volumes.get_view(name) else { continue }
+            if !names.is_empty() && !names.any({ x => name.contains(x) }) || !has_labels(v.labels, labels) || !drivers.is_empty() && !drivers.contains("local") { continue }
+            if !lonely.is_empty() && is_yes(lonely[0]) == used.contains(name) { continue }
+            describe_volume(e, name, mut w)
+        }
+    }
+    w.field_null("Warnings")
+    w.end_object()
+    respond(mut e, i, 200, w.finish())
+}
+
+/// Bytes on the disk below a folder. Stops after so many files, so that nobody waits long for it.
+priv fn size_of(dir: str, mut left: u64) -> u64 needs { std.sys.Fs } {
+    let sum: u64 = 0
+    for item in std.sys.Fs.list(dir) ?? [] {
+        if left == 0 { return sum }
+        left -= 1
+        if item.kind == .Dir { sum += size_of("$dir/${item.name}", mut left) } else if item.kind == .File { if (try std.sys.Fs.stat("$dir/${item.name}")) is .Ok(s) { sum += s.len } }
+    }
+    sum
+}
+
+/// Only volumes without a name, unless all=true is asked for. That is how Docker has it since 23.
+priv fn prune_volumes(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let f = match filters_of(r, ["label", "label!", "all"]) { .Ok(v) => v.clone(), .Err(x) => { let (code, why) = (x.code, x.why.clone()); refuse(mut e, i, code, why); return } }
+    let (wanted, not, every) = (filter_words(f, "label"), filter_words(f, "label!"), filter_words(f, "all").any({ x => is_yes(x) }))
+    let used = Set.new<str>()
+    for b in e.boxes { if b.used { for k in b.extra.kept { used.insert(k.name.clone()) } } }
+    let old: Vec<str> = []
+    for name in e.volumes.keys_view() {
+        let .Some(v) = e.volumes.get_view(name) else { continue }
+        if used.contains(name) || !v.anonymous && !every || !has_labels(v.labels, wanted) || not.any({ x => has_labels(v.labels, [x.clone()]) }) { continue }
+        old.push(name.clone())
+    }
+    let left: u64 = 20_000
+    let freed: u64 = 0
+    let gone: Vec<str> = []
+    for name in old {
+        let size = size_of(volume_folder(name), mut left)
+        if drop_volume(mut e, name) { gone.push(name.clone()); freed += size }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("VolumesDeleted", gone)
+    w.field_u64("SpaceReclaimed", freed)
+    w.end_object()
+    respond(mut e, i, 200, w.finish())
+}
+
+/// The part Mounts of inspect.
+priv fn describe_mounts(e: Engine, c: u64, mut w: std.json.Writer) {
+    let b: view Container = e.boxes[c]
+    for m in e.tasks[b.task].setup.plan.binds {
+        let volume = b.extra.kept.find_index({ k => k.to == m.to && volume_folder(k.name) == m.from })
+        w.object() { mut w =>
+            w.field_str("Type", if volume is .Some(_) { "volume" } else { "bind" })
+            if volume is .Some(k) { w.field_str("Name", b.extra.kept[k].name) }
+            w.field_str("Source", m.from)
+            w.field_str("Destination", m.to)
+            if volume is .Some(_) { w.field_str("Driver", "local") }
+            w.field_str("Mode", if m.read_only { "ro" } else { "" })
+            w.field_bool("RW", !m.read_only)
+            w.field_str("Propagation", if volume is .Some(_) { "" } else { "rprivate" })
+        }
+    }
+    for t in e.tasks[b.task].setup.plan.tmpfs {
+        w.object() { mut w => w.field_str("Type", "tmpfs"); w.field_str("Source", ""); w.field_str("Destination", t.to); w.field_str("Mode", ""); w.field_bool("RW", !t.read_only); w.field_str("Propagation", "") }
+    }
+}
+
+// ---- In the sandbox
+
+const NOFOLLOW: u64 = 0x8000
+const FOLDER_ONLY: u64 = 0x4000
+/// The marker beside _data that says that a volume was not filled to the end.
+const HALF: str = "filling"
+/// Folders in folders in folders. More than any path that Linux takes at once.
+const DEEPEST: u64 = 128
+
+/// What fill() needs for a volume, opened while the workspace's files are still there: the folder that has the marker.
+priv fn open_half(mut a: Area, from: str) -> i32 needs { Kernel, std.Unsafe } { open_file(mut a, std.path.parent(from) ?? "/", 0x20_0000 | FOLDER_ONLY) }
+
+/// The names in a folder that is open, each with a 0 at its end. They are bytes, not always text. None if it cannot be read.
+priv fn entries(mut a: Area, fd: i32) -> Option<Vec<Vec<u8>>> needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let at = room(mut a, 32768)
+    let all: Vec<Vec<u8>> = []
+    let _ = ask(62, arg(fd), 0, 0)
+    loop {
+        let n = ask(61, arg(fd), at, 32768) // getdents64
+        if n < 0 { a.used = before; return .None }
+        if n == 0 { break }
+        let data = copy_out(at, n.to_u64())
+        let k: u64 = 0
+        // struct linux_dirent64: two numbers, its length at 16, the kind, and the name from 19 with a 0 at the end.
+        while k + 19 < data.len() {
+            let len = std.bytes.load_u16_le(data.view_of(), k + 16).to_u64()
+            let end = k + 19
+            while end < data.len() && data[end] != 0 { end += 1 }
+            let name = data.view_of()[k + 19..end].to_vec()
+            let dots = name.len() <= 2 && name.all({ b => b == '.' })
+            if !dots { name.push(0); all.push(name) }
+            if len == 0 { break }
+            k += len
+        }
+    }
+    a.used = before
+    .Some(all)
+}
+
+/// struct stat: device, mode, owner, group.
+@derive(Copy)
+priv struct Facts { device: u64, mode: u64, user: u64, group: u64, times: [u64; 4] }
+
+priv fn facts_of(mut a: Area, fd: i32) -> Option<Facts> needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let at = room(mut a, 144)
+    let r = ask(80, arg(fd), at)
+    let f = Facts { device: word(at), mode: word(at + 16) & 0xFFFF_FFFF, user: word(at + 24) & 0xFFFF_FFFF, group: word(at + 24) >> 32, times: [word(at + 72), word(at + 80), word(at + 88), word(at + 96)] }
+    a.used = before
+    if r == 0 { .Some(f) } else { .None }
+}
+
+/// Owner, rights and times. The owner first, because Linux takes the setuid bit away with that.
+priv fn dress(mut a: Area, fd: i32, f: Facts) needs { Kernel, std.Unsafe } {
+    let _ = ask(FCHOWN, arg(fd), f.user, f.group)
+    let _ = ask(52, arg(fd), f.mode & 0o7777) // fchmod
+    let before = a.used
+    let _ = ask(88, arg(fd), 0, words(mut a, f.times), 0) // utimensat
+    a.used = before
+}
+
+/// Gives an empty volume what the image has at this place. `tree` is the mount of it, `half` the folder around it, and
+/// `to` a path in the container's root, which is in place already.
+priv fn fill(mut a: Area, tree: i32, half: i32, to: str) needs { Kernel, std.Unsafe } fails { Trouble } {
+    if half < 0 { return }
+    // The mount is only a place (O_PATH). Nobody can read or change a folder by that.
+    let volume = must(ask(OPENAT, arg(tree), text(mut a, "."), FOLDER_ONLY | CLOEXEC), "cannot open the volume for $to")?.to_i32()
+    defer { let _ = Kernel.close(volume) }
+    let marker = text(mut a, HALF)
+    let .Some(found) = entries(mut a, volume) else { fail Trouble { what: "cannot read the volume for $to" } }
+    // 0x200 would be for a folder. Without it, this only asks whether the marker is there.
+    let unfinished = ask(48, arg(half), marker, 0) == 0 // faccessat
+    if !found.is_empty() && !unfinished { return }
+    // What Linux makes up is no part of the image.
+    let place = plain_path(to)
+    if place == "/" || FOLDERS.any({ f => place == f || place.starts_with("$f/") }) { return }
+    let root = open_file(mut a, "/", FOLDER_ONLY)
+    let from = open_file(mut a, to, FOLDER_ONLY)
+    defer { for fd in [root, from] { if fd >= 0 { let _ = Kernel.close(fd) } } }
+    if from < 0 { return }
+    let .Some(r) = facts_of(mut a, root) else { return }
+    let .Some(f) = facts_of(mut a, from) else { return }
+    // A link can lead into one of those as well.
+    if f.device != r.device { return }
+    if !(entries(mut a, from) ?? []).is_empty() {
+        let mark = ask(OPENAT, arg(half), marker, 0x41 | CLOEXEC, 0o600)
+        let _ = must(mark, "cannot mark the volume for $to")?
+        let _ = Kernel.close(mark.to_i32())
+        copy_folder(mut a, from, volume, Copying { device: r.device, again: unfinished }, 0, to)?
+        dress(mut a, volume, f)
+        let _ = ask(UNLINKAT, arg(half), marker, 0)
+    } else { dress(mut a, volume, f) }
+}
+
+/// `again`: an earlier start was broken off in the middle of it, so what is there may still lack its owner and rights.
+@derive(Copy)
+priv struct Copying { device: u64, again: bool }
+
+/// Copies all that is in one folder into another one. What is there already stays: it is from a time before this was
+/// broken off, or from another container.
+priv fn copy_folder(mut a: Area, from: i32, into: i32, how: Copying, depth: u64, place: str) needs { Kernel, std.Unsafe } fails { Trouble } {
+    if depth > DEEPEST { fail Trouble { what: "the image has too many folders in each other at $place" } }
+    let .Some(all) = entries(mut a, from) else { fail Trouble { what: "cannot read what the image has at $place" } }
+    for name in all {
+        let before = a.used
+        let at = bytes(mut a, name.view_of())
+        // O_PATH: this opens nothing yet, so neither a device nor a pipe can make it wait.
+        let look = ask(OPENAT, arg(from), at, 0x20_0000 | NOFOLLOW | CLOEXEC).to_i32()
+        let facts = if look < 0 { Option<Facts>.None } else { facts_of(mut a, look) }
+        if facts is .Some(f) { copy_one(mut a, from, into, at, f, how, depth, place)? }
+        if look >= 0 { let _ = Kernel.close(look) }
+        a.used = before
+    }
+}
+
+priv fn copy_one(mut a: Area, from: i32, into: i32, at: u64, f: Facts, how: Copying, depth: u64, place: str) needs { Kernel, std.Unsafe } fails { Trouble } {
+    match f.mode & 0o170000 {
+        0o040000 => {
+            // Something else is mounted there.
+            if f.device != how.device { return }
+            let made = ask(MKDIRAT, arg(into), at, 0o700)
+            if made < 0 && made != -17 { let _ = must(made, "cannot copy into the volume for $place")? }
+            let source = ask(OPENAT, arg(from), at, FOLDER_ONLY | NOFOLLOW | CLOEXEC).to_i32()
+            let target = ask(OPENAT, arg(into), at, FOLDER_ONLY | NOFOLLOW | CLOEXEC).to_i32()
+            // Another container may have put something else there by now. Then it is that.
+            let result: Result<(), Trouble> = if source >= 0 && target >= 0 { try copy_folder(mut a, source, target, how, depth + 1, place) } else { .Ok(()) }
+            if result is .Ok(_) && target >= 0 && (made == 0 || how.again) { dress(mut a, target, f) }
+            for fd in [source, target] { if fd >= 0 { let _ = Kernel.close(fd) } }
+            if result is .Err(t) { fail Trouble { what: t.what.clone() } }
+        },
+        0o100000 => copy_file(mut a, from, into, at, f, place)?,
+        0o120000 => {
+            let link = room(mut a, 4100)
+            let n = ask(78, arg(from), at, link, 4096) // readlinkat
+            if n <= 0 { return }
+            std.ffi.MutPtr.from_raw<u8>(link).write_at(n.to_u64(), 0)
+            if ask(SYMLINKAT, link, arg(into), at) == 0 { let _ = ask(54, arg(into), at, f.user, f.group, 0x100) } // fchownat, the link itself
+        },
+        0o010000 => if ask(MKNODAT, arg(into), at, f.mode, 0) == 0 { let _ = ask(54, arg(into), at, f.user, f.group, 0x100) },
+        // Devices and sockets mean nothing in a volume.
+        _ => {},
+    }
+}
+
+/// A file gets its name only once all of it is there (O_TMPFILE), so none is ever half.
+priv fn copy_file(mut a: Area, from: i32, into: i32, at: u64, f: Facts, place: str) needs { Kernel, std.Unsafe } fails { Trouble } {
+    let source = ask(OPENAT, arg(from), at, NOFOLLOW | NONBLOCK | CLOEXEC).to_i32()
+    if source < 0 { fail Trouble { what: "cannot read a file of the image at $place: ${error_name(-source.to_i64())}" } }
+    let target = ask(OPENAT, arg(into), text(mut a, "."), 0x40_4000 | 1 | CLOEXEC, 0o600).to_i32()
+    let r: i64 = target.to_i64()
+    while r >= 0 {
+        r = ask(285, arg(source), 0, arg(target), 0, 1 << 30, 0) // copy_file_range
+        // Not between these two. Then piece by piece.
+        if r == -18 || r == -22 || r == -95 { r = copy_pieces(source, target); break }
+        if r == 0 { break }
+    }
+    if r >= 0 {
+        copy_marks(mut a, source, target)
+        dress(mut a, target, f)
+        // By its number here, as /proc is in place already (AT_SYMLINK_FOLLOW).
+        r = ask(37, HERE, text(mut a, "/proc/self/fd/$target"), arg(into), at, 0x400) // linkat
+        if r == -17 { r = 0 }
+    }
+    for fd in [source, target] { if fd >= 0 { let _ = Kernel.close(fd) } }
+    let _ = must(r, "cannot copy into the volume for $place")?
+}
+
+priv fn copy_pieces(source: i32, target: i32) -> i64 needs { Kernel } {
+    let piece = Vec.filled<u8>(131072, 0)
+    loop {
+        let n = Kernel.read(source, mut piece.items.slice_mut(0, 131072), 131072) catch { std.os.Errno { code } => return -code.to_i64() }
+        if n == 0 { return 0 }
+        let done: u64 = 0
+        while done < n.to_u64() { done += (Kernel.write(target, piece.view_of()[done..n.to_u64()], n.to_u64() - done) catch { std.os.Errno { code } => return -code.to_i64() }).to_u64() }
+    }
+}
+
+/// Extended attributes, such as the capabilities of a program. Best effort, as with Docker.
+priv fn copy_marks(mut a: Area, source: i32, target: i32) needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let names = room(mut a, 65536)
+    let n = ask(13, arg(source), names, 65536) // flistxattr
+    if n > 0 {
+        let value = room(mut a, 65536)
+        let start: u64 = 0
+        let all = copy_out(names, n.to_u64())
+        for i in 0..all.len() {
+            if all[i] != 0 { continue }
+            let name = std.text.from_utf8_lossy(all.view_of()[start..i])
+            if !name.starts_with("trusted.") {
+                let size = ask(10, arg(source), names + start, value, 65536) // fgetxattr
+                if size >= 0 { let _ = ask(7, arg(target), names + start, value, size.to_u64(), 0) } // fsetxattr
+            }
+            start = i + 1
+        }
+    }
+    a.used = before
+}

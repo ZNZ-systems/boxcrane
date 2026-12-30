@@ -1,0 +1,76 @@
+/// The Mac's end of published UDP ports, see ../wire/datagrams.blood. Each port has a thread and one stream to the guest.
+namespace engine
+
+const SENDERS: u64 = 1024
+/// A client that is silent for so long is forgotten, in nanoseconds.
+const SILENT: u64 = 180_000_000_000
+
+/// Who has sent something: its number, at which of the two sockets, and its address.
+@derive(Copy)
+priv struct Sender { number: u32, six: bool, address: [u8; 28], heard: u64 }
+
+/// Passes datagrams on until `stop` ends, and closes the sockets then.
+priv fn pass_datagrams(vm: Vm, ends: [i32; 2], ip: u32, port: u16, stop: i32) needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+    let senders: Vec<Sender> = []
+    let numbers: u32 = 0
+    let peer: i32 = -1
+    let from = std.bytes.Bytes.new()
+    let to = std.bytes.Bytes.new()
+    let piece = Vec.filled<u8>(262_144, 0)
+    loop {
+        let fds: [u64; 4] = [watch(stop), if ends[0] < 0 { 0xFFFF_FFFF } else { watch(ends[0]) }, if ends[1] < 0 { 0xFFFF_FFFF } else { watch(ends[1]) }, if peer < 0 { 0xFFFF_FFFF } else { watch(peer, if to.is_empty() { 1 } else { 5 }) }]
+        let n = Mac.poll(mut fds, 4, 60_000)
+        if n < 0 { continue }
+        if fds[0] >> 48 != 0 { break }
+        let now = std.sys.Clock.now()
+        for k in 0u64..2 {
+            if fds[k + 1] >> 48 == 0 { continue }
+            for _ in 0..64 {
+                let address: [u8; 28] = [0; 28]
+                let size: [u32; 1] = [28]
+                let got = Mac.receive_from(ends[k], mut piece.items.slice_mut(0, 65536), 65536, 0, mut address, mut size) catch { std.os.Errno { .. } => break }
+                // The guest is called only once somebody has something to say.
+                if peer < 0 {
+                    peer = open_peer(vm)
+                    if greet(peer, wire.DATAGRAMS, port, stop, ip) != wire.DATAGRAMS || !set_nonblock(peer) { if peer >= 0 { let _ = Mac.close(peer) }; peer = -1; break }
+                    from.clear()
+                    to.clear()
+                }
+                let _ = wire.add_datagram(mut to, number_for(mut senders, mut numbers, k == 1, address, now), piece.view_of()[0..got.to_u64()])
+            }
+        }
+        if peer < 0 { continue }
+        if fds[3] >> 48 & 0x19 != 0 {
+            let got = Mac.read(peer, mut piece.items.slice_mut(0, 262_144), 262_144)
+            if got <= 0 { let _ = Mac.close(peer); peer = -1; continue }
+            from.push_bytes(piece.view_of()[0..got.to_u64()])
+            while wire.first_datagram(from) is .Some(d) {
+                if senders.find_index({ s => s.number == d.0 }) is .Some(i) {
+                    let s = senders[i]
+                    senders[i].heard = now
+                    let _ = try Mac.send_to(ends[if s.six { 1u64 } else { 0 }], from.view_range(6, d.1), d.1 - 6, 0, s.address, if s.six { 28 } else { 16 })
+                }
+                from.consume(d.1)
+            }
+        }
+        while !to.is_empty() {
+            let sent = Mac.write_try(peer, to.view_of(), to.len()) catch { std.os.Errno { code } => { if code != std.os.EAGAIN && code != std.os.EINTR { let _ = Mac.close(peer); peer = -1 }; break } }
+            to.consume(sent.to_u64())
+        }
+        senders.retain { s => now - s.heard <= SILENT }
+    }
+    for fd in [ends[0], ends[1], peer] { if fd >= 0 { let _ = Mac.close(fd) } }
+}
+
+/// The number of a client. A new one gets one that nobody had before, so that no answer goes to the wrong one.
+priv fn number_for(mut senders: Vec<Sender>, mut numbers: u32, six: bool, address: [u8; 28], now: u64) -> u32 {
+    if senders.find_index({ s => s.six == six && s.address == address }) is .Some(i) { senders[i].heard = now; return senders[i].number }
+    if senders.len() >= SENDERS {
+        let oldest: u64 = 0
+        for i in 1..senders.len() { if senders[i].heard < senders[oldest].heard { oldest = i } }
+        let _ = senders.swap_remove(oldest) catch { std.NotFound => return 0 }
+    }
+    numbers = if numbers == std.u32.MAX { 1 } else { numbers + 1 }
+    senders.push(Sender { number: numbers, six, address, heard: now })
+    numbers
+}

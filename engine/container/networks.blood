@@ -1,0 +1,785 @@
+/// Networks that users make: a bridge each, with a range of addresses of its own, and what Docker's API says about
+/// them. How packets are kept apart is in walls.blood, how names are answered in dns.blood.
+///
+/// A container on such a network begins as one without any (Net.Alone), from the same sandboxes, and then gets a cable
+/// for each of its networks. So the usual network keeps its short way, see spare.blood, and a container that runs can
+/// be connected with another network by the same means.
+namespace container
+
+const NETWORKS: str = "/var/lib/boxcrane/docker/networks.json"
+
+/// So many networks can be there at once. Linux takes 1024 cables at one bridge, too.
+const MOST_NETWORKS: u64 = 256
+
+@derive(std.Json)
+pub struct Network {
+    pub id: str
+    pub name: str
+    pub created: str = ""
+    /// bridge, host or null.
+    pub driver: str = "bridge"
+    pub internal: bool = false
+    pub attachable: bool = false
+    /// Its range, and the address of the workspace in it.
+    pub base: u32 = 0
+    pub bits: u32 = 0
+    pub gateway: u32 = 0
+    /// The first and the last address for containers.
+    pub first: u32 = 0
+    pub last: u32 = 0
+    /// Somebody has chosen the range. Only then containers can choose their addresses, as with Docker.
+    pub chosen: bool = false
+    pub bridge: str = ""
+    @std.Json(raw)
+    pub labels: str = "{}"
+    @std.Json(raw)
+    pub options: str = "{}"
+    /// The number of its bridge while that is there. It means nothing to the next engine.
+    pub index: u32 = 0
+    /// The address that was given out last.
+    pub given: u32 = 0
+}
+
+/// A container in a network. What it wishes stays, the rest is only there while it runs.
+@derive(std.Json, Eq)
+pub struct Link {
+    /// The number of the network. In a request it can also be its name.
+    pub network: str
+    pub aliases: Vec<str> = []
+    /// The address and the hardware address that it wants, or 0 and "".
+    pub wanted: u32 = 0
+    pub mac: str = ""
+    pub ip: u32 = 0
+    pub cable: str = ""
+    pub device: str = ""
+    pub endpoint: str = ""
+}
+
+// ---- Addresses
+
+pub fn parse_ip(s: str) -> Option<u32> {
+    let parts = s.split(".")
+    if parts.len() != 4 { return .None }
+    let ip: u32 = 0
+    for p in parts {
+        if p.is_empty() || p.len() > 3 || p.len() > 1 && p.starts_with("0") || !is_number(p) { return .None }
+        let n = std.num.parse_u64(p) ?? 256
+        if n > 255 { return .None }
+        ip = ip << 8 | n.to_u32()
+    }
+    .Some(ip)
+}
+
+/// 172.20.0.0/16
+pub fn parse_range(s: str) -> Option<(u32, u32)> {
+    let parts = s.split("/")
+    if parts.len() != 2 || parts[1].len() > 2 || !is_number(parts[1]) { return .None }
+    let bits = std.num.parse_u64(parts[1]) ?? 33
+    if parse_ip(parts[0]) is .Some(ip) && bits <= 32 { .Some((ip, bits.to_u32())) } else { .None }
+}
+
+/// Whether two ranges have an address in common.
+pub fn overlap(a: u32, a_bits: u32, b: u32, b_bits: u32) -> bool { let m = mask_of(std.num.min(a_bits, b_bits)); a & m == b & m }
+
+/// A line of /proc/net/route: where to, how many bits of it count, by which way, on which interface.
+pub struct Route { pub base: u32, pub bits: u32, pub gateway: u32, pub device: str }
+
+/// Eight digits, the last byte of the address first.
+priv fn turned(s: str) -> u32 {
+    let n: u32 = 0
+    let data: [u8] = s
+    for i in 0..std.num.min(data.len(), 8) { n = n << 4 | (hex_value(data[i]) & 15).to_u32() }
+    n >> 24 | (n >> 8 & 0xFF00) | (n & 0xFF00) << 8 | (n & 0xFF) << 24
+}
+
+pub fn routes_of(text: str) -> Vec<Route> {
+    let all: Vec<Route> = []
+    for line in text.split("\n") {
+        let f = line.split("\t")
+        if f.len() < 8 || f[0].starts_with("Iface") { continue }
+        let mask = turned(f[7])
+        let bits: u32 = 0
+        while bits < 32 && mask & (0x8000_0000u32 >> bits) != 0 { bits += 1 }
+        all.push(Route { base: turned(f[1]), bits, gateway: turned(f[2]), device: f[0].trim().clone() })
+    }
+    all
+}
+
+/// The Mac, as the workspace sees it: whoever is asked for everything that is nowhere else. 0 without a network.
+pub fn mac_in(routes: Vec<Route>) -> u32 { for r in routes { if r.bits == 0 && r.gateway != 0 { return r.gateway } }; 0 }
+
+priv fn is_free(taken: Vec<(u32, u32)>, base: u32, bits: u32) -> bool { !taken.any({ t => overlap(t.0, t.1, base, bits) }) }
+
+/// A range that nobody has, in the order of Docker: 172.18 to 172.31, then parts of 192.168.
+priv fn free_range(taken: Vec<(u32, u32)>) -> Option<(u32, u32)> {
+    for k in 18u32..32 { let base = 0xAC00_0000 | k << 16; if is_free(taken, base, 16) { return .Some((base, 16)) } }
+    for k in 0u32..256 { let base = 0xC0A8_0000 | k << 8; if is_free(taken, base, 24) { return .Some((base, 24)) } }
+    for k in 0u32..256 { let base = 0x0AC8_0000 | k << 8; if is_free(taken, base, 24) { return .Some((base, 24)) } }
+    .None
+}
+
+// ---- What a client wants
+
+pub struct Refusal { code: u64, why: str }
+
+const NO_IPV6: str = "networks with IPv6"
+
+/// The body of POST /networks/create. `taken`: the ranges that are in use, of other networks and of the workspace.
+pub fn network_from(body: std.json.Value, taken: Vec<(u32, u32)>) -> Result<Network, Refusal> {
+    if has_zero(body) { return .Err(Refusal { code: 400, why: ZERO }) }
+    let name = txt(body, "Name")
+    if name.is_empty() || name.len() > 1 && !is_name(name) || name.len() == 1 && !is_name("$name$name") { return .Err(Refusal { code: 400, why: "invalid network name: \"$name\", only [a-zA-Z0-9][a-zA-Z0-9_.-]* is allowed" }) }
+    let driver = txt(body, "Driver")
+    if !one_of(driver, ["", "default", "bridge"]) { return .Err(Refusal { code: if one_of(driver, ["host", "null", "none"]) { 403 } else { 501 }, why: if one_of(driver, ["host", "null", "none"]) { "only one instance of \"$driver\" network is allowed" } else { not_known("the network driver $driver") } }) }
+    if unknown_wish(body, ["Name", "CheckDuplicate", "Driver", "Internal", "Attachable", "IPAM", "Options", "Labels", "EnableIPv4"]) is .Some(key) {
+        if key != "Scope" || txt(body, "Scope") != "local" { return .Err(Refusal { code: 501, why: not_known(if key == "EnableIPv6" { NO_IPV6 } else { "$key of a network" }) }) }
+    }
+    let n = Network { id: "", name, internal: flag(body, "Internal"), attachable: flag(body, "Attachable") }
+    if body.get_view("Labels") is .Some(l) { if l.is_object() { n.labels = l.encode() } else if !l.is_null() { return .Err(Refusal { code: 400, why: "Labels must be an object" }) } }
+    if body.get_view("Options") is .Some(o) {
+        if o is std.json.Value.Object { keys, values } {
+            for i in 0..keys.len() {
+                let value = if values.get(i) is .Str { value } { value.clone() } else { "" }
+                match keys.get(i).clone() {
+                    "com.docker.network.bridge.name" => { if !is_device(value) { return .Err(Refusal { code: 400, why: "invalid name for a bridge: $value" }) }; n.bridge = value },
+                    // The only way in which this engine does it.
+                    "com.docker.network.bridge.enable_icc" => if value != "true" { return .Err(Refusal { code: 501, why: not_known("enable_icc=$value") }) },
+                    "com.docker.network.bridge.enable_ip_masquerade" => if value != "true" { return .Err(Refusal { code: 501, why: not_known("enable_ip_masquerade=$value") }) },
+                    other => return .Err(Refusal { code: 501, why: not_known("the option $other of a network") }),
+                }
+            }
+            n.options = o.encode()
+        }
+    }
+    let range = ""
+    let part = ""
+    let gateway = ""
+    if body.get_view("IPAM") is .Some(m) {
+        if !one_of(txt(m, "Driver"), ["", "default"]) || asks_for(m, "Options") { return .Err(Refusal { code: 501, why: not_known("another way to give out addresses") }) }
+        if m.get_view("Config") is .Some(all) {
+            let used: u64 = 0
+            for i in 0..all.len() {
+                let .Some(c) = all.at_view(i) else { continue }
+                if !is_wish(c) { continue }
+                used += 1
+                if used > 1 || txt(c, "Subnet").contains(":") { return .Err(Refusal { code: 501, why: not_known(if used > 1 { "networks with several ranges" } else { NO_IPV6 }) }) }
+                if unknown_wish(c, ["Subnet", "IPRange", "Gateway"]) is .Some(key) { return .Err(Refusal { code: 501, why: not_known("$key of a network") }) }
+                range = txt(c, "Subnet")
+                part = txt(c, "IPRange")
+                gateway = txt(c, "Gateway")
+            }
+        }
+    }
+    if range.is_empty() {
+        if !part.is_empty() || !gateway.is_empty() { return .Err(Refusal { code: 400, why: "invalid network config: a gateway or an IP range needs a subnet" }) }
+        let .Some((base, bits)) = free_range(taken) else { return .Err(Refusal { code: 400, why: "could not find an available, non-overlapping IPv4 address pool among the defaults to assign to the network" }) }
+        n.base = base
+        n.bits = bits
+    } else {
+        let .Some((base, bits)) = parse_range(range) else { return .Err(Refusal { code: 400, why: "invalid network config: invalid subnet $range: invalid CIDR address" }) }
+        if base & ~mask_of(bits) != 0 { return .Err(Refusal { code: 400, why: "invalid network config: invalid subnet $range: it should be ${ip_text(base & mask_of(bits))}/$bits" }) }
+        // Room for the workspace and a container, and nothing that means something else to Linux.
+        if bits < 8 || bits > 29 || base >> 24 == 0 || base >> 24 == 127 || base >> 24 >= 224 || overlap(base, bits, 0xA9FE_0000, 16) { return .Err(Refusal { code: 400, why: "invalid network config: the subnet $range cannot be used" }) }
+        if taken.any({ t => overlap(t.0, t.1, base, bits) }) { return .Err(Refusal { code: 403, why: "invalid pool request: Pool overlaps with other one on this address space" }) }
+        n.base = base
+        n.bits = bits
+        n.chosen = true
+    }
+    let top = n.base | ~mask_of(n.bits)
+    n.gateway = n.base + 1
+    if !gateway.is_empty() {
+        let .Some(g) = parse_ip(gateway) else { return .Err(Refusal { code: 400, why: "invalid network config: invalid gateway address: $gateway" }) }
+        if !overlap(g, 32, n.base, n.bits) || g == n.base || g == top { return .Err(Refusal { code: 400, why: "invalid network config: no matching subnet for gateway $gateway" }) }
+        n.gateway = g
+    }
+    n.first = n.base + 1
+    n.last = top - 1
+    if !part.is_empty() {
+        let .Some((from, bits)) = parse_range(part) else { return .Err(Refusal { code: 400, why: "invalid network config: invalid ip-range $part" }) }
+        if bits < n.bits || !overlap(from, bits, n.base, n.bits) { return .Err(Refusal { code: 400, why: "invalid network config: no matching subnet for range $part" }) }
+        n.first = std.num.max(from & mask_of(bits), n.first)
+        n.last = std.num.min(from | ~mask_of(bits), n.last)
+    }
+    .Ok(n)
+}
+
+/// The name of an interface goes into paths of /proc and has at most 15 letters.
+pub fn is_device(s: str) -> bool { s.len() <= 15 && is_name(s) && !one_of(s, ["lo", "eth0", "all", "default", BRIDGE]) && !s.starts_with("veth") }
+
+pub fn mac_of(s: str) -> Option<[u8; 6]> {
+    let parts = s.split(":")
+    if parts.len() != 6 { return .None }
+    let mac: [u8; 6] = [0; 6]
+    for i in 0..6 {
+        let p = std.bytes.of_str(parts[i])
+        if p.len() != 2 || hex_value(p[0]) > 15 || hex_value(p[1]) > 15 { return .None }
+        mac[i] = (hex_value(p[0]) * 16 + hex_value(p[1])).to_u8()
+    }
+    // Not that of a group, and not none.
+    if mac[0] & 1 != 0 || (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) == 0 { .None } else { .Some(mac) }
+}
+
+/// What NetworkingConfig, or POST /networks/ID/connect, says about one network. `usual`: it is the default one, where
+/// Docker allows no names and no addresses of one's own.
+pub fn link_from(network: str, c: std.json.Value, usual: bool) -> Result<Link, str> {
+    let l = Link { network: network.clone() }
+    // Clients send back what inspect has said about it. These are results and no wishes.
+    if unknown_wish(c, ["IPAMConfig", "Aliases", "MacAddress", "NetworkID", "EndpointID", "Gateway", "IPAddress", "IPPrefixLen", "IPv6Gateway", "GlobalIPv6Address", "GlobalIPv6PrefixLen", "DNSNames"]) is .Some(key) { return .Err(not_known("$key of a network")) }
+    if has_other_than_text(c, ["Aliases"]) is .Some(why) { return .Err(why) }
+    for a in texts(c, "Aliases") {
+        if !is_label(a) { return .Err("invalid alias for a network: \"$a\"") }
+        if !l.aliases.contains(a) { l.aliases.push(a.clone()) }
+    }
+    if l.aliases.len() > 256 { return .Err("too many aliases for a network") }
+    if c.get_view("IPAMConfig") is .Some(m) {
+        if unknown_wish(m, ["IPv4Address"]) is .Some(key) { return .Err(not_known("$key of a network")) }
+        let ip = txt(m, "IPv4Address")
+        if !ip.is_empty() { let .Some(x) = parse_ip(ip) else { return .Err("invalid IPv4 address: $ip") }; l.wanted = x }
+    }
+    let mac = txt(c, "MacAddress")
+    if !mac.is_empty() { let .Some(m) = mac_of(mac) else { return .Err("invalid MAC address: $mac") }; l.mac = mac_text(m) }
+    if usual {
+        if !l.aliases.is_empty() { return .Err("network-scoped alias is supported only for containers in user defined networks") }
+        if l.wanted != 0 { return .Err("user specified IP address is supported on user defined networks only") }
+        if !l.mac.is_empty() { return .Err(not_known("MacAddress of the default network")) }
+    }
+    .Ok(l)
+}
+
+/// What can be asked for as a name: letters, digits, - _ and dots in between.
+pub fn is_label(s: str) -> bool {
+    let data: [u8] = s
+    for i in 0..data.len() {
+        let b = data[i]
+        if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_' || b == '.' && i > 0 && data[i - 1] != '.') { return false }
+    }
+    data.len() > 0 && data.len() <= 253 && !s.split(".").any({ p => p.len() > 63 })
+}
+
+priv fn is_usual_name(s: str) -> bool { s == "" || s == "default" || s == "bridge" }
+
+pub struct Wishes { net: Net = .Bridge, links: Vec<Link> = [], joins: str = "" }
+
+/// The networks that a request for a container names, still by the names in there.
+pub fn networks_wanted(body: std.json.Value, host: std.json.Value) -> Result<Wishes, str> {
+    let mode = txt(host, "NetworkMode")
+    let w = Wishes { net: match mode.clone() { "none" => Net.Alone, "host" => Net.Host, m => if is_usual_name(m) { Net.Bridge } else { Net.Alone } } }
+    if mode.starts_with("container:") {
+        w.joins = "${mode[10..mode.len()]}"
+        w.net = .Joined
+        if w.joins.is_empty() { return .Err("invalid container format container:<name|id>") }
+    } else if w.net == Net.Alone && mode != "none" { w.links.push(Link { network: mode.clone() }) }
+    let nothing = std.json.Value.Null
+    let n: view std.json.Value = if body.get_view("NetworkingConfig") is .Some(x) { x } else { nothing }
+    let all: view std.json.Value = if n.get_view("EndpointsConfig") is .Some(x) { x } else { nothing }
+    let std.json.Value.Object { keys, values } = all else { return .Ok(w) }
+    for i in 0..keys.len() {
+        let name = keys.get(i).clone()
+        let l = match link_from(name, values.get(i), is_usual_name(name)) { .Ok(x) => x.clone(), .Err(why) => return .Err(why.clone()) }
+        if is_usual_name(name) && w.net == Net.Bridge || name == mode { if !w.links.is_empty() && name == mode { w.links[0] = l }; continue }
+        if w.net == Net.Joined || w.net == Net.Host || mode == "none" { return .Err("conflicting options: a container with the network mode $mode cannot have other networks") }
+        w.links.push(l)
+    }
+    .Ok(w)
+}
+
+// ---- The engine's networks
+
+/// The networks that are always there have these names, and numbers that stay.
+priv fn load_networks(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    let text = std.sys.Fs.read_text(NETWORKS) ?? ""
+    let all: Vec<Network> = []
+    if !text.is_empty() {
+        all = std.json.decode<Vec<Network>>(text) catch { std.json.Bad { .. } => {
+            log_line("the list of networks cannot be read, see $NETWORKS.damaged")
+            std.sys.Fs.rename(NETWORKS, "$NETWORKS.damaged") ?? ()
+            []
+        } }
+    }
+    let known = all.len()
+    for (name, driver) in [("none", "null"), ("host", "host"), ("bridge", "bridge")] {
+        if all.any({ n => n.name == name }) { continue }
+        let n = Network { id: new_id(mut e.area), name: name.clone(), driver: driver.clone(), created: stamp() }
+        if name == "bridge" { n.base = RANGE; n.bits = 16; n.gateway = GATEWAY; n.first = RANGE | FIRST; n.last = RANGE | LAST; n.bridge = BRIDGE.clone() }
+        all.push(n)
+    }
+    for n in mut all { n.index = 0 }
+    e.nets = all
+    if e.nets.len() != known { let _ = save_networks(e) }
+    if usual_network(e) is .Some(u) { e.nets[u].index = e.at.bridge }
+}
+
+priv fn save_networks(e: Engine) -> bool needs { std.sys.Fs } {
+    try { std.sys.write_text("$NETWORKS.new", std.json.encode(e.nets))?; std.sys.Fs.rename("$NETWORKS.new", NETWORKS)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn usual_network(e: Engine) -> Option<u64> { e.nets.find_index({ n => n.name == "bridge" }) }
+
+/// By name, by number, or by the beginning of its number if only one begins like that.
+pub fn find_network(e: Engine, wanted: str) -> Option<u64> {
+    if wanted.is_empty() { return .None }
+    let name: view str = if wanted == "default" { "bridge" } else { wanted }
+    if e.nets.find_index({ n => n.name == name || n.id == name }) is .Some(i) { return .Some(i) }
+    let found: Option<u64> = .None
+    for i in 0..e.nets.len() { if e.nets[i].id.starts_with(name) { if found is .Some(_) { return .None }; found = .Some(i) } }
+    found
+}
+
+/// Ranges that a new network must not have: those of others, and those to which the workspace knows a way.
+priv fn taken_ranges(mut e: Engine) -> Vec<(u32, u32)> needs { Kernel, std.Unsafe } {
+    let all: Vec<(u32, u32)> = [(RANGE, 16)]
+    for n in e.nets { if n.bits > 0 { all.push((n.base, n.bits)) } }
+    for r in routes_of(get_file(mut e.area, "/proc/net/route")) { if r.bits > 0 { all.push((r.base, r.bits)) } }
+    all
+}
+
+/// The walls for the networks and ports that are there now. 0, or the error.
+priv fn renew_walls(mut e: Engine) -> i64 needs { Kernel, std.Unsafe } {
+    let all: Vec<Wall> = []
+    for n in e.nets { if n.index > 0 { all.push(Wall { index: n.index, base: n.base, bits: n.bits, internal: n.internal }) } }
+    raise_walls(mut e.area, all, gates_of(e))
+}
+
+/// Makes the bridge of a network, unless it is there. That happens with its first container, so networks that nobody
+/// uses cost nothing at the start of the workspace.
+priv fn raise_network(mut e: Engine, n: u64) -> Option<str> needs { Kernel, std.Unsafe } {
+    if e.nets[n].index > 0 { return .None }
+    if e.nets[n].name == "bridge" { return .Some(e.no_bridge.clone()) }
+    let (name, gateway, bits, internal) = (e.nets[n].bridge.clone(), e.nets[n].gateway, e.nets[n].bits, e.nets[n].internal)
+    match raise_bridge(mut e.area, name, gateway, bits, if internal { INTERNAL_GROUP } else { GROUP }) { .Ok(index) => e.nets[n].index = index, .Err(why) => return .Some(why.clone()) }
+    // Nothing runs in it as long as its walls are not up.
+    let r = renew_walls(mut e)
+    if r == 0 { return .None }
+    e.nets[n].index = 0
+    unplug(e.at.route, name)
+    .Some("cannot separate the network from others: ${error_name(-r)}")
+}
+
+/// Whether a container has this address in a network, or a claim to it.
+priv fn is_given(e: Engine, n: u64, ip: u32) -> bool {
+    let usual = e.nets[n].name == "bridge"
+    if usual && (e.boxes.any({ b => b.used && b.host > 0 && RANGE | b.host == ip }) || e.spares.any({ s => s.host > 0 && RANGE | s.host == ip })) { return true }
+    e.boxes.any({ b => b.used && b.extra.links.any({ l => (l.ip == ip || l.wanted == ip) && l.network == e.nets[n].id }) })
+}
+
+/// The next address, in turn, so that each rests for long before it is used again.
+priv fn next_ip(mut e: Engine, n: u64) -> Option<u32> {
+    let (first, last) = (e.nets[n].first, e.nets[n].last)
+    if first > last { return .None }
+    let used = Set.new<u32>()
+    for b in e.boxes { for l in b.extra.links { if l.network == e.nets[n].id { for ip in [l.ip, l.wanted] { if ip > 0 { used.insert(ip) } } } } }
+    let usual = e.nets[n].name == "bridge"
+    let ip = e.nets[n].given
+    // There are at most so many in use, and the workspace's own.
+    for _ in 0..used.len() + e.boxes.len() + e.spares.len() + 16 {
+        ip = if ip < first || ip >= last { first } else { ip + 1 }
+        if ip == e.nets[n].gateway || used.contains(ip) || usual && is_given(e, n, ip) { continue }
+        e.nets[n].given = ip
+        return .Some(ip)
+    }
+    .None
+}
+
+/// Turns the names of networks in a request into their numbers. Each network counts once.
+priv fn find_links(e: Engine, links: Vec<Link>) -> Result<Vec<Link>, Refusal> {
+    let all: Vec<Link> = []
+    for l in links {
+        let .Some(n) = find_network(e, l.network) else { return .Err(Refusal { code: 404, why: "network ${l.network} not found" }) }
+        if e.nets[n].driver != "bridge" { return .Err(Refusal { code: 400, why: "conflicting options: a container cannot have the network ${e.nets[n].name} beside others" }) }
+        if all.any({ x => x.network == e.nets[n].id }) { return .Err(Refusal { code: 400, why: "the network ${l.network} is named twice" }) }
+        if check_ip(e, n, l) is .Some(why) { return .Err(Refusal { code: 400, why }) }
+        all.push(Link { network: e.nets[n].id.clone(), ..l.clone() })
+    }
+    .Ok(all)
+}
+
+/// What is wrong with the address that a container wants there.
+priv fn check_ip(e: Engine, n: u64, l: Link) -> Option<str> {
+    let net: view Network = e.nets[n]
+    if net.name == "bridge" && !l.aliases.is_empty() { return .Some("network-scoped alias is supported only for containers in user defined networks") }
+    if l.wanted == 0 { return .None }
+    if !net.chosen { return .Some("user specified IP address is supported only when connecting to networks with user configured subnets") }
+    let top = net.base | ~mask_of(net.bits)
+    if !overlap(l.wanted, 32, net.base, net.bits) || l.wanted == net.base || l.wanted == top { return .Some("no configured subnet contains IP address ${ip_text(l.wanted)}") }
+    if l.wanted == net.gateway || is_given(e, n, l.wanted) { .Some("Address already in use") } else { .None }
+}
+
+/// The way out of the container `c`: that of its first network that leads out. 0 if none does.
+priv fn way_out(e: Engine, c: u64) -> u32 {
+    if e.boxes[c].host > 0 { return GATEWAY }
+    for l in e.boxes[c].extra.links { if l.ip == 0 { continue }; if find_network(e, l.network) is .Some(n) { if !e.nets[n].internal { return e.nets[n].gateway } } }
+    0
+}
+
+/// Connects a sandbox or a container that runs with the network of its link `k`.
+priv fn plug_link(mut e: Engine, c: u64, k: u64, net: i32) -> Option<str> needs { Kernel, std.Unsafe } {
+    let wish = e.boxes[c].extra.links[k].clone()
+    let .Some(n) = find_network(e, wish.network) else { return .Some("network ${wish.network} not found") }
+    if raise_network(mut e, n) is .Some(why) { return .Some(why) }
+    let ip = wish.wanted
+    // Its own claim counts as given, so look at those who really have it.
+    if ip > 0 && e.boxes.any({ b => b.used && b.extra.links.any({ l => l.ip == ip && l.network == wish.network }) }) { return .Some("Address already in use") }
+    if ip == 0 { let .Some(x) = next_ip(mut e, n) else { return .Some("no available IPv4 addresses on this network's address pools: ${e.nets[n].name}") }; ip = x }
+    // eth0 for the first one. Those that come later take the next name that is free.
+    let device = ""
+    for i in 0..e.boxes[c].extra.links.len() + 2 {
+        let name = "eth$i"
+        if i == 0 && e.boxes[c].host > 0 || e.boxes[c].extra.links.any({ l => l.device == name }) { continue }
+        device = name
+        break
+    }
+    e.cables += 1
+    let name = cable(e.turn, e.cables)
+    let gateway = if e.nets[n].internal || way_out(e, c) != 0 { 0 } else { e.nets[n].gateway }
+    // Numbers of our own, high enough that no other interface has them, here or in there.
+    let outer = 0x1000_0000 | (e.turn & 0xFF) << 20 | e.cables & 0xF_FFFF
+    let inside = if device == "eth0" { INSIDE } else { outer }
+    let r = plug_in(e.at.home, e.at.route, net, name, device, Plug { bridge: e.nets[n].index, outer, inside, mac: mac_of(wish.mac) ?? hardware_of(ip), ip, bits: e.nets[n].bits, gateway })
+    if r < 0 { return .Some("cannot connect the container with the network ${e.nets[n].name}: ${error_name(-r)}") }
+    let endpoint = new_id(mut e.area)
+    e.boxes[c].extra.links[k] = Link { ip, cable: name, device, endpoint, ..wish }
+    .None
+}
+
+/// What make_network() does for the usual network: no IPv6, and everybody in there may ping and use ports below 1024.
+/// /proc/sys/net shows the network in which this process is.
+priv fn ready_network(mut e: Engine, net: i32) needs { Kernel, std.Unsafe } {
+    if ask(SETNS, arg(net), NEW_NETWORK) < 0 { return }
+    let _ = tell(mut e.area, "/proc/sys/net/ipv6/conf/default/disable_ipv6", "1")
+    let _ = tell(mut e.area, "/proc/sys/net/ipv4/ping_group_range", "0 2147483647")
+    let _ = tell(mut e.area, "/proc/sys/net/ipv4/ip_unprivileged_port_start", "0")
+    assert ask(SETNS, arg(e.at.home), NEW_NETWORK) == 0
+}
+
+/// Connects a new sandbox with all networks of its container, before the program in it begins.
+priv fn plug_all(mut e: Engine, c: u64) -> Option<str> needs { Kernel, std.Unsafe } {
+    if e.boxes[c].extra.links.is_empty() { return .None }
+    let net = network_of(e.tasks[e.boxes[c].task].fd)
+    if net < 0 { return .Some("the sandbox of the container has ended") }
+    defer { let _ = Kernel.close(net) }
+    ready_network(mut e, net)
+    for k in 0..e.boxes[c].extra.links.len() { if plug_link(mut e, c, k, net) is .Some(why) { return .Some(why) } }
+    open_ears(mut e, c, net)
+}
+
+/// After the end of a container, or of a sandbox that was made for it. Linux takes its cables away with its network, but
+/// only after a while. And whoever gets the address next must not find an old one.
+priv fn unplug_all(mut e: Engine, c: u64) needs { Kernel, std.Unsafe } {
+    close_ears(mut e, c)
+    for k in 0..e.boxes[c].extra.links.len() {
+        if e.boxes[c].extra.links[k].ip == 0 { continue }
+        let wish = e.boxes[c].extra.links[k].clone()
+        unplug(e.at.route, wish.cable)
+        e.boxes[c].extra.links[k] = Link { ip: 0, cable: "", device: "", endpoint: "", ..wish }
+    }
+}
+
+/// The lines of /etc/hosts for a container's own name, one for each of its addresses.
+priv fn own_hosts(e: Engine, c: u64, hostname: str) -> str {
+    let out = ""
+    for l in e.boxes[c].extra.links { if l.ip > 0 { out.push("${ip_text(l.ip)}\t$hostname\n") } }
+    out
+}
+
+// ---- Docker's API
+
+priv fn about_networks(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let n = r.path.len()
+    let get = r.method == "GET" || r.method == "HEAD"
+    if n == 1 && get { list_networks(mut e, i, r); return }
+    if n == 2 && r.method == "POST" && r.path[1] == "create" { create_network(mut e, i, r); return }
+    if n == 2 && r.method == "POST" && r.path[1] == "prune" { prune_networks(mut e, i, r); return }
+    if n < 2 || n > 3 { refuse(mut e, i, 501, "${r.method} /${std.text.join(r.path, "/")}: $OWN"); return }
+    let .Some(k) = find_network(e, r.path[1]) else { refuse(mut e, i, 404, "network ${r.path[1]} not found"); return }
+    if n == 2 && get { let w = std.json.Writer.new(); describe_network(e, k, mut w, true); respond(mut e, i, 200, w.finish()); return }
+    if n == 2 && r.method == "DELETE" { remove_network(mut e, i, k); return }
+    if n == 3 && r.method == "POST" && r.path[2] == "connect" { connect_to(mut e, i, k, r); return }
+    if n == 3 && r.method == "POST" && r.path[2] == "disconnect" { disconnect_from(mut e, i, k, r); return }
+    refuse(mut e, i, 501, "${r.method} /${std.text.join(r.path, "/")}: $OWN")
+}
+
+priv fn create_network(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } {
+    let body = body_of(r)
+    if !body.is_object() { refuse(mut e, i, 400, "invalid JSON"); return }
+    let taken = taken_ranges(mut e)
+    let n = match network_from(body, taken) { .Ok(x) => x.clone(), .Err(x) => { let (code, why) = (x.code, x.why.clone()); refuse(mut e, i, code, why); return } }
+    if e.nets.any({ x => x.name == n.name }) || n.name == "default" { refuse(mut e, i, 409, "network with name ${n.name} already exists"); return }
+    if e.nets.len() >= MOST_NETWORKS { refuse(mut e, i, 403, "there are $MOST_NETWORKS networks already"); return }
+    n.id = new_id(mut e.area)
+    n.created = stamp()
+    if n.bridge.is_empty() { n.bridge = "br-${n.id[0..12]}" }
+    // Somebody else's interface must not become a bridge of ours.
+    if e.nets.any({ x => x.bridge == n.bridge }) || index_of(mut e.area, n.bridge) != 0 { refuse(mut e, i, 409, "there is an interface with the name ${n.bridge} already"); return }
+    let id = n.id.clone()
+    e.nets.push(n)
+    if !save_networks(e) { let _ = e.nets.pop() catch { std.NotFound => return }; refuse(mut e, i, 500, "cannot write the list of networks, is the disk full?"); return }
+    respond(mut e, i, 201, "{\"Id\":\"$id\",\"Warning\":\"\"}")
+}
+
+/// Containers that are in a network now.
+priv fn members(e: Engine, n: u64) -> Vec<u64> {
+    let usual = e.nets[n].name == "bridge"
+    [c for c in 0..e.boxes.len() if e.boxes[c].used && !e.boxes[c].gone && e.boxes[c].state == State.Running && (usual && e.boxes[c].host > 0 || e.boxes[c].extra.links.any({ l => l.ip > 0 && l.network == e.nets[n].id }))]
+}
+
+/// Whether anybody needs it: who runs in it, and who is just being started there.
+priv fn is_in_use(e: Engine, n: u64) -> bool { e.boxes.any({ b => b.used && b.extra.links.any({ l => l.ip > 0 && l.network == e.nets[n].id }) }) }
+
+priv fn is_predefined(n: Network) -> bool { one_of(n.name, ["bridge", "host", "none"]) }
+
+/// Takes it off the list, and its bridge away. False if the disk is full. Then it stays.
+priv fn drop_network(mut e: Engine, n: u64) -> bool needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let old = e.nets.remove(n) catch { std.NotFound => return false }
+    if !save_networks(e) { e.nets.push(old); return false }
+    if old.index > 0 { unplug(e.at.route, old.bridge); let _ = renew_walls(mut e) }
+    true
+}
+
+priv fn remove_network(mut e: Engine, i: u64, n: u64) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let name = e.nets[n].name.clone()
+    if is_predefined(e.nets[n]) { refuse(mut e, i, 403, "$name is a pre-defined network and cannot be removed"); return }
+    // One that was only made ready ahead of its start is no obstacle. It is made again when the start comes.
+    let id = e.nets[n].id.clone()
+    for c in 0..e.boxes.len() { if e.boxes[c].used && e.boxes[c].state != State.Running && !is_starting(e, c) && e.boxes[c].extra.links.any({ l => l.ip > 0 && l.network == id }) { undo(mut e, e.boxes[c].task) } }
+    if is_in_use(e, n) {
+        let who = std.text.join([("name:\"${e.boxes[c].name}\" id:\"${e.boxes[c].id[0..12]}\"") for c in members(e, n)], ", ")
+        refuse(mut e, i, 403, "error while removing network: network $name has active endpoints ($who)")
+        return
+    }
+    if !drop_network(mut e, n) { refuse(mut e, i, 500, "cannot write the list of networks, is the disk full?"); return }
+    respond(mut e, i, 204, "")
+}
+
+/// {"label":{"a=b":true}}. The filters that are asked for must be among `known`.
+priv fn filters_of(r: Request, known: Vec<str>) -> Result<std.json.Value, Refusal> {
+    let v = std.json.Value.parse(if r.ask("filters").is_empty() { "{}" } else { r.ask("filters") }) catch { std.json.Bad { .. } => return .Err(Refusal { code: 400, why: "invalid filters" }) }
+    if v is std.json.Value.Object { keys, .. } { for k in 0..keys.len() { if !known.contains(keys.get(k)) { return .Err(Refusal { code: if keys.get(k) == "until" { 501 } else { 400 }, why: "invalid filter '${keys.get(k)}'" }) } } }
+    let words: u64 = 0
+    for k in known { words += filter_words(v, k).len() }
+    if words > 256 { .Err(Refusal { code: 400, why: "too many filters" }) } else { .Ok(v) }
+}
+
+/// Whether labels, as JSON, have all of these: "a", or "a=b". With `not`, none of them.
+pub fn has_labels(labels: str, wanted: Vec<str>) -> bool {
+    if wanted.is_empty() { return true }
+    let v = std.json.Value.parse(labels) catch { std.json.Bad { .. } => return false }
+    for w in wanted {
+        let at = w.find("=") ?? w.len()
+        let key = "${w[0..at]}"
+        let .Some(x) = v.get_view(key) else { return false }
+        if at < w.len() && (x.as_str() ?? "") != w[at + 1..w.len()] { return false }
+    }
+    true
+}
+
+priv fn prune_networks(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let f = match filters_of(r, ["label", "label!"]) { .Ok(v) => v.clone(), .Err(x) => { let (code, why) = (x.code, x.why.clone()); refuse(mut e, i, code, why); return } }
+    let (wanted, not) = (filter_words(f, "label"), filter_words(f, "label!"))
+    let done: Vec<str> = []
+    for n in 0..e.nets.len() {
+        let k = e.nets.len() - 1 - n
+        // Also not those of containers that do not run, because these could not start any more.
+        let id = e.nets[k].id.clone()
+        if is_predefined(e.nets[k]) || e.boxes.any({ b => b.used && b.extra.links.any({ l => l.network == id }) }) { continue }
+        if !has_labels(e.nets[k].labels, wanted) || not.any({ w => has_labels(e.nets[k].labels, [w.clone()]) }) { continue }
+        done.push(e.nets[k].name.clone())
+    }
+    let gone: Vec<str> = []
+    for name in done { if find_network(e, name) is .Some(k) { if drop_network(mut e, k) { gone.push(name.clone()) } } }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field("NetworksDeleted", gone)
+    w.end_object()
+    respond(mut e, i, 200, w.finish())
+}
+
+priv fn list_networks(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe } {
+    let f = match filters_of(r, ["name", "id", "driver", "type", "label", "scope", "dangling"]) { .Ok(v) => v.clone(), .Err(x) => { let (code, why) = (x.code, x.why.clone()); refuse(mut e, i, code, why); return } }
+    let (names, ids, drivers, kinds, labels, scopes, lonely) = (filter_words(f, "name"), filter_words(f, "id"), filter_words(f, "driver"), filter_words(f, "type"), filter_words(f, "label"), filter_words(f, "scope"), filter_words(f, "dangling"))
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for k in 0..e.nets.len() {
+        let n: view Network = e.nets[k]
+        let fixed = is_predefined(n)
+        if !names.is_empty() && !names.any({ x => n.name.contains(x) }) || !ids.is_empty() && !ids.any({ x => n.id.starts_with(x) }) || !drivers.is_empty() && !drivers.contains(n.driver) { continue }
+        if !kinds.is_empty() && !kinds.contains(if fixed { "builtin" } else { "custom" }) || !scopes.is_empty() && !scopes.contains("local") || !has_labels(n.labels, labels) { continue }
+        if !lonely.is_empty() { let free = !fixed && members(e, k).is_empty(); if !lonely.contains(if free { "true" } else { "false" }) && !lonely.contains(if free { "1" } else { "0" }) { continue } }
+        describe_network(e, k, mut w, false)
+    }
+    w.end_array()
+    respond(mut e, i, 200, w.finish())
+}
+
+/// `whole`: with the containers in it, as inspect has it.
+priv fn describe_network(e: Engine, k: u64, mut w: std.json.Writer, whole: bool) {
+    let n: view Network = e.nets[k]
+    w.object() { mut w =>
+        w.field_str("Name", n.name)
+        w.field_str("Id", n.id)
+        w.field_str("Created", if n.created.is_empty() { NEVER } else { n.created })
+        w.field_str("Scope", "local")
+        w.field_str("Driver", n.driver)
+        w.field_bool("EnableIPv4", true)
+        w.field_bool("EnableIPv6", false)
+        w.field_object("IPAM") { mut w =>
+            w.field_str("Driver", "default")
+            w.field_null("Options")
+            w.field_array("Config") { mut w =>
+                if n.bits > 0 { w.object() { mut w => w.field_str("Subnet", "${ip_text(n.base)}/${n.bits}"); w.field_str("Gateway", ip_text(n.gateway)) } }
+            }
+        }
+        w.field_bool("Internal", n.internal)
+        w.field_bool("Attachable", n.attachable)
+        w.field_bool("Ingress", false)
+        w.field_object("ConfigFrom") { mut w => w.field_str("Network", "") }
+        w.field_bool("ConfigOnly", false)
+        w.field_object("Containers") { mut w =>
+            if whole {
+                for c in members(e, k) {
+                    let b: view Container = e.boxes[c]
+                    for l in all_links(e, c) {
+                        if l.network != n.id || l.ip == 0 { continue }
+                        w.field_object(b.id) { mut w =>
+                            w.field_str("Name", b.name)
+                            w.field_str("EndpointID", l.endpoint)
+                            w.field_str("MacAddress", l.mac)
+                            w.field_str("IPv4Address", "${ip_text(l.ip)}/${n.bits}")
+                            w.field_str("IPv6Address", "")
+                        }
+                    }
+                }
+            }
+        }
+        w.field_raw("Options", n.options) ?? ()
+        w.field_raw("Labels", n.labels) ?? ()
+    }
+}
+
+/// All networks of a container, also the usual one, with its hardware addresses as they are.
+priv fn all_links(e: Engine, c: u64) -> Vec<Link> {
+    let b: view Container = e.boxes[c]
+    let all: Vec<Link> = []
+    if e.tasks[b.task].setup.net == Net.Bridge && !b.extra.left && usual_network(e) is .Some(u) {
+        // The number of an endpoint has to be one of its own, and to stay. Nobody asks for more.
+        all.push(Link { network: e.nets[u].id.clone(), ip: if b.host > 0 { RANGE | b.host } else { 0 }, device: "eth0", endpoint: if b.host > 0 { "${b.id[32..64]}${b.id[0..32]}" } else { "" } })
+    }
+    for l in b.extra.links { all.push(l.clone()) }
+    for l in mut all { if l.ip > 0 && l.mac.is_empty() { l.mac = mac_text(hardware_of(l.ip)) } }
+    all
+}
+
+/// The part Networks of inspect and of the list of containers.
+priv fn describe_links(e: Engine, c: u64, mut w: std.json.Writer) {
+    let b: view Container = e.boxes[c]
+    let running = b.state == State.Running
+    let kind = e.tasks[b.task].setup.net
+    if kind == Net.Joined { return }
+    if kind == Net.Host || kind == Net.Alone && b.extra.links.is_empty() && !b.extra.left {
+        let name = if kind == Net.Host { "host" } else { "none" }
+        let id = if find_network(e, name) is .Some(n) { e.nets[n].id.clone() } else { "" }
+        w.field_object(name) { mut w => w.field_str("NetworkID", id); w.field_str("IPAddress", ""); w.field_i64("IPPrefixLen", 0); w.field_str("Gateway", ""); w.field_str("MacAddress", "") }
+        return
+    }
+    for l in all_links(e, c) {
+        let known = find_network(e, l.network)
+        let here = running && l.ip > 0
+        // Somebody may have removed it since.
+        w.field_object(if known is .Some(n) { e.nets[n].name.clone() } else { l.network.clone() }) { mut w =>
+            w.field_object("IPAMConfig") { mut w => if l.wanted > 0 { w.field_str("IPv4Address", ip_text(l.wanted)) } }
+            w.field("Aliases", l.aliases)
+            w.field_str("NetworkID", l.network)
+            w.field_str("EndpointID", if here { l.endpoint } else { "" })
+            w.field_str("Gateway", if known is .Some(n) && here && !e.nets[n].internal { ip_text(e.nets[n].gateway) } else { "" })
+            w.field_str("IPAddress", if here { ip_text(l.ip) } else { "" })
+            w.field_i64("IPPrefixLen", if known is .Some(n) && here { e.nets[n].bits.to_i64() } else { 0 })
+            w.field_str("IPv6Gateway", "")
+            w.field_str("GlobalIPv6Address", "")
+            w.field_i64("GlobalIPv6PrefixLen", 0)
+            w.field_str("MacAddress", if here { l.mac } else { "" })
+            w.field("DNSNames", if known is .Some(n) && e.nets[n].name != "bridge" { names_in(e, c, l) } else { [] })
+        }
+    }
+}
+
+/// Whether the network of a container can change: not if it has that of the workspace or of another one, or none.
+priv fn keeps_apart(e: Engine, c: u64) -> bool {
+    let kind = e.tasks[e.boxes[c].task].setup.net
+    kind == Net.Host || kind == Net.Joined || kind == Net.Alone && e.boxes[c].extra.links.is_empty() && !e.boxes[c].extra.left
+}
+
+priv fn connect_to(mut e: Engine, i: u64, n: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let body = body_of(r)
+    if has_zero(body) { refuse(mut e, i, 400, ZERO); return }
+    let wanted = txt(body, "Container")
+    let .Some(c) = find_container(e, wanted) else { refuse(mut e, i, 404, "No such container: $wanted"); return }
+    let name = e.nets[n].name.clone()
+    if e.nets[n].driver != "bridge" { refuse(mut e, i, 403, "container cannot be connected to the network $name"); return }
+    if keeps_apart(e, c) { refuse(mut e, i, 403, "container sharing network namespace with another container or host, or without a network, cannot be connected to any other network"); return }
+    let nothing = std.json.Value.Null
+    let config: view std.json.Value = if body.get_view("EndpointConfig") is .Some(x) { x } else { nothing }
+    let l = match link_from(e.nets[n].id, config, false) { .Ok(x) => x.clone(), .Err(why) => { refuse(mut e, i, if why.contains("BOXCRANE_DOCKER") { 501 } else { 400 }, why); return } }
+    if is_starting(e, c) && e.boxes[c].state != State.Running { refuse(mut e, i, 409, "container ${e.boxes[c].id} is being started"); return }
+    let id = e.nets[n].id.clone()
+    if all_links(e, c).any({ x => x.network == id }) { refuse(mut e, i, 403, "endpoint with name ${e.boxes[c].name} already exists in network $name"); return }
+    if check_ip(e, n, l) is .Some(why) { refuse(mut e, i, 400, why); return }
+    e.boxes[c].extra.links.push(l)
+    let main = e.boxes[c].task
+    if e.boxes[c].state == State.Running {
+        let net = network_of(e.tasks[main].fd)
+        let trouble = if net < 0 { Option<str>.Some("the container has ended") } else { plug_link(mut e, c, e.boxes[c].extra.links.len() - 1, net) }
+        // On the usual network it has asked the names of the workspace until now, and its file for that stays as it is.
+        if trouble is .None && e.boxes[c].ears.asks < 0 { trouble = open_ears(mut e, c, net) }
+        if net >= 0 { let _ = Kernel.close(net) }
+        if trouble is .Some(why) {
+            let last = e.boxes[c].extra.links.pop() ?? Link { network: "" }
+            if !last.cable.is_empty() { unplug(e.at.route, last.cable) }
+            refuse(mut e, i, 500, why)
+            return
+        }
+    } else { undo(mut e, main) }
+    remember(mut e, c)
+    respond(mut e, i, 200, "")
+}
+
+priv fn disconnect_from(mut e: Engine, i: u64, n: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let body = body_of(r)
+    let wanted = txt(body, "Container")
+    let .Some(c) = find_container(e, wanted) else { refuse(mut e, i, 404, "No such container: $wanted"); return }
+    let (id, name, usual) = (e.nets[n].id.clone(), e.nets[n].name.clone(), e.nets[n].name == "bridge")
+    if e.nets[n].driver != "bridge" { refuse(mut e, i, 403, "container cannot be disconnected from the network $name"); return }
+    let k = e.boxes[c].extra.links.find_index({ l => l.network == id })
+    let main = e.boxes[c].task
+    let was_usual = usual && e.tasks[main].setup.net == Net.Bridge && !e.boxes[c].extra.left
+    if k is .None && !was_usual { refuse(mut e, i, 403, "container ${e.boxes[c].id} is not connected to network $name"); return }
+    let running = e.boxes[c].state == State.Running
+    if !running && is_starting(e, c) { refuse(mut e, i, 409, "container ${e.boxes[c].id} is being started"); return }
+    if !running { undo(mut e, main) }
+    let before = way_out(e, c)
+    if k is .Some(at) {
+        let old = e.boxes[c].extra.links.remove(at) catch { std.NotFound => return }
+        if running && !old.cable.is_empty() { unplug(e.at.route, old.cable) }
+    } else {
+        if running { drop_first_cable(mut e, c) }
+        e.boxes[c].host = 0
+        // From now on as if it had begun without a network.
+        e.boxes[c].extra.left = true
+        e.tasks[main].setup.net = .Alone
+    }
+    if running {
+        let now = way_out(e, c)
+        if now != before && now != 0 { let net = network_of(e.tasks[main].fd); if net >= 0 { turn_to(e.at.home, net, now); let _ = Kernel.close(net) } }
+        move_ports(mut e, c)
+    }
+    remember(mut e, c)
+    respond(mut e, i, 200, "")
+}
+
+/// Takes the cable to the usual network away. The engine does not know its name, so it goes from its other end, and
+/// by its number: the container may be allowed to give it another name.
+priv fn drop_first_cable(mut e: Engine, c: u64) needs { Kernel, std.Unsafe } {
+    let net = network_of(e.tasks[e.boxes[c].task].fd)
+    if net < 0 { return }
+    let inside = open_there(e.at.home, net) { open_netlink(0) }
+    if inside >= 0 { let _ = talk(inside, removal_message("", INSIDE)); let _ = Kernel.close(inside) }
+    let _ = Kernel.close(net)
+}
