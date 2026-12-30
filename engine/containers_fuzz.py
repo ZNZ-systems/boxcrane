@@ -16,7 +16,8 @@ import threading
 import time
 
 import containers_test
-from containers_test import ALPINE, APPLE, Containers
+from containers_test import ALPINE, APPLE, Containers, UBUNTU
+from containers_test_more import archive_of, tar_of, zstd_of
 
 SECONDS = float(sys.argv[1]) if len(sys.argv) > 1 else 66
 SEED = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(1 << 32)
@@ -39,6 +40,7 @@ BODY = {"Image": ALPINE, "Cmd": ["true"], "Env": ["A=1"], "Tty": False, "OpenStd
         "HostConfig": {"AutoRemove": True, "NetworkMode": "none", "Binds": ["/tmp:/data:ro"], "CapAdd": ["NET_ADMIN"], "CapDrop": ["ALL"], "Memory": 67108864, "MemorySwap": -1, "NanoCpus": 1500000000, "CpuShares": 512, "PidsLimit": 100,
                        "ShmSize": 1048576, "Tmpfs": {"/run": "size=1m"}, "SecurityOpt": ["no-new-privileges"], "Mounts": [{"Type": "tmpfs", "Target": "/c"}], "ExtraHosts": ["a:1.2.3.4"], "GroupAdd": ["6"]}}
 # `there` is a container that runs all the time.
+FILES = tar_of(("f", b"x" * 700), ("d", None), ("d/g", b"y"))
 WHOLE = [
     request("GET", "/_ping"), request("HEAD", "/_ping"), request("GET", "/v1.47/version"), request("GET", "/info"),
     request("GET", '/v1.47/containers/json?all=1&filters={"name":{"there":true}}'), request("GET", "/containers/there/json"),
@@ -52,6 +54,16 @@ WHOLE = [
     # No download, because a damaged address would be that of somebody else.
     request("POST", "/containers/create", b'1a;x=y\r\n{"Image":"a","Cmd":["b","c"\r\n2\r\n]}\r\n0\r\n\r\n', "Transfer-Encoding: chunked"),
     request("POST", "/build?t=x", b"no tar at all"), request("GET", "/events"), request("GET", "/networks"), request("PUT", "/containers/there/archive?path=/", b"\0" * 600),
+    request("GET", '/events?since=1700000000.5&until=1&filters={"type":["container"],"label":{"a=b":true}}'), request("GET", "/containers/there/stats?stream=0&one-shot=1"), request("GET", "/containers/there/top?ps_args=-o%20pid,comm"),
+    request("GET", "/containers/there/logs?stdout=1&timestamps=1&since=1&until=1700000000&tail=3"), request("GET", "/containers/there/stats"),
+    request("HEAD", "/containers/there/archive?path=/etc/hosts"), request("GET", "/containers/there/archive?path=/etc/."), request("PUT", "/containers/there/archive?path=/tmp&noOverwriteDirNonDir=1&copyUIDGID=1", FILES),
+    request("PUT", "/containers/there/archive?path=/tmp", b"%x\r\n%b\r\n0\r\n\r\n" % (len(FILES), FILES), "Transfer-Encoding: chunked"), request("POST", "/images/load", archive_of(["fuzz:1"], [FILES])), request("POST", "/images/load?quiet=1", zstd_of(FILES)),
+    # No import and no push either, for the same reason as above: both can name a computer.
+    request("GET", "/images/get?names=fuzz:1&names=fuzz:2"), request("GET", "/images/fuzz:1/history"), request("POST", "/images/fuzz:1/tag?repo=fuzz&tag=3"),
+    request("GET", '/images/json?filters={"reference":["f*:?"],"dangling":["false"],"before":["fuzz:1"]}'), request("POST", '/images/prune?filters={"dangling":["true"],"until":["1700000000"]}'), request("POST", "/commit?container=there&repo=fuzz&tag=4&pause=1&comment=c", {"Env": ["B=2"]}),
+    request("POST", "/containers/there/update", {"Memory": 67108864, "NanoCpus": 0, "PidsLimit": 200, "RestartPolicy": {"Name": "no"}}), request("POST", "/containers/nobody/pause"), request("POST", "/containers/nobody/unpause"),
+    # Not `containers/prune`: with a damaged filter it rightly removes what an innocent client has just created.
+    request("GET", '/containers/json?all=1&filters={"label":["nobody"],"status":["exited"],"until":["10m"]}'),
 ]
 PIECES = [b"\0", b"%00", b"\r\n", b"\r\n\r\n", b"\n", b"../", b"/../../../etc/passwd", b"..%2f..%2f", b"%", b"%zz", b"?", b"&", b"=", b" ", b"HTTP/1.1", b"HTTP/9.9", b"Content-Length: 99999999999999999999\r\n",
           b"Content-Length: -1\r\n", b"Content-Length: 4194305\r\n", b"Content-Length: 1\r\nContent-Length: 2\r\n", b"Transfer-Encoding: chunked\r\n", b"ffffffffffffffff\r\n", b"0\r\n\r\n", b"-1", b"9223372036854775808",
@@ -160,7 +172,7 @@ class Fuzz:
         """Somebody who only wants to work."""
         while time.time() < self.stop:
             t = time.time()
-            out = Containers.docker("run", "--rm", ALPINE, "echo", "hello", timeout=20)
+            out = Containers.docker("run", "--rm", "--label", "innocent", ALPINE, "echo", "hello", timeout=20)
             self.longest = max(self.longest, time.time() - t)
             if out != "hello\n":
                 self.wrong.append(("run", out))
@@ -217,10 +229,12 @@ time.sleep(1); print("fine")
         Containers.setUpClass()
         try:
             Containers.docker("run", "-d", "--name", "there", "--memory", "64m", ALPINE, "sleep", "9999")
+            # A damaged request can become one that deletes all images which nobody uses.
+            Containers.docker("create", "--name", "needs-it", UBUNTU, "true")
             Containers.docker("run", "--rm", ALPINE, "true")
             time.sleep(1.5)
             test = Containers()
-            before, processes, log = test.left(), test.processes(), Containers.guest("cat /var/log/boxcrane-docker.log")
+            before, store, processes, log = test.left(), test.at_rest(), test.processes(), Containers.guest("cat /var/log/boxcrane-docker.log")
             memory = lambda: {k: int(Containers.guest(f"grep VmRSS /proc/{p}/status").split()[1]) for k, p in test.processes().items() if p}
             rss = memory()
             for name, data in KNOWN.items():
@@ -233,7 +247,7 @@ time.sleep(1); print("fine")
             for t in others:
                 t.start()
             # What the first round takes for its tables stays. It must not become more each time.
-            sizes, ids = [], 0
+            sizes, ids, pictures = [], 0, 0
             for self.round in range(ROUNDS):
                 self.round_end = time.time() + SECONDS / ROUNDS - 2
                 threads = [threading.Thread(target=self.guard, args=(self.damaged, k)) for k in range(THREADS)]
@@ -241,10 +255,17 @@ time.sleep(1); print("fine")
                     t.start()
                 for t in threads:
                     t.join()
-                left = Containers.docker("ps", "-aq", "--no-trunc", "--filter", "status=created", "--filter", "status=exited").split()
+                # Not that of somebody who is just about to start it.
+                left = [x.split()[0] for x in Containers.docker("ps", "-a", "--no-trunc", "--filter", "status=created", "--filter", "status=exited", "--format", "{{.ID}} {{.Names}} {{.Labels}}").splitlines() if "innocent" not in x and " needs-it " not in x + " "]
                 ids += len(left)
                 for k in range(0, len(left), 50):
                     Containers.run_docker("rm", "-f", *left[k:k + 50])
+                # And what images came of it.
+                keep = {Containers.docker("inspect", "-f", "{{.Id}}", x).strip() for x in (ALPINE, UBUNTU)}
+                made = {x for x in Containers.docker("images", "-aq", "--no-trunc").split()} - keep
+                pictures += len(made)
+                for k in range(0, len(made), 50):
+                    Containers.run_docker("rmi", "-f", *sorted(made)[k:k + 50])
                 sizes.append(memory()["docker"])
             for t in others:
                 t.join()
@@ -253,17 +274,17 @@ time.sleep(1); print("fine")
             Containers.docker("run", "--rm", ALPINE, "true")
             for _ in range(80):
                 after = test.left()
-                if all(after[k] <= before[k] + (12 if k == "files" else 2) for k in before):
+                if all(after[k] <= before[k] + (12 if k == "files" else 2) for k in before) and test.stored() == store:
                     break
                 time.sleep(.1)
             else:
-                self.wrong.append(("left behind", before, after))
+                self.wrong.append(("left behind", before, after, store, test.stored()))
             if test.processes() != processes:
                 self.wrong.append(("processes", processes, test.processes()))
             said = Containers.guest("cat /var/log/boxcrane-docker.log")
             if said != log:
                 self.wrong.append(("log", said[-2000:]))
-            print(f"{self.sent} damaged requests: {self.answers} answers, {self.none} connections ended without one. {ids} containers came of them.")
+            print(f"{self.sent} damaged requests: {self.answers} answers, {self.none} connections ended without one. {ids} containers and {pictures} images came of them.")
             print(f"longest `docker run` of an innocent client {self.longest * 1000:.0f} ms. KB of memory before {rss}, of the engine after each round {sizes}, after {memory()}. Left {before}, then {after}")
         finally:
             Containers.doClassCleanups()

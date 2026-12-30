@@ -22,6 +22,8 @@ import threading
 import time
 import unittest
 
+from containers_test_more import More
+
 BOX = Path(__file__).resolve().parent / "out" / "boxcrane"
 DOCKER = os.environ.get("DOCKER") or shutil.which("docker")
 ALPINE, UBUNTU, NAME = "alpine:3.21", "ubuntu:24.04", "engine-test"
@@ -185,7 +187,9 @@ int main(int argc, char **argv) {
 """
 
 
-class Containers(unittest.TestCase):
+class Containers(More, unittest.TestCase):
+    DOCKER, NAME, APPLE = DOCKER, NAME, APPLE
+
     @classmethod
     def setUpClass(cls):
         kept = os.environ.get("TEST_HOME")
@@ -205,6 +209,9 @@ class Containers(unittest.TestCase):
         for image in (ALPINE, UBUNTU):
             if not cls.docker("images", "-q", image).strip():
                 cls.docker("pull", "-q", image)
+        # In the end there are only these two again, whatever the tests have made. Runs before the stop, see above.
+        cls.docker("image", "prune", "-f")
+        cls.addClassCleanup(lambda: print("images left behind:", [x for x in cls.run_docker("images", "--format", "{{.Repository}}:{{.Tag}} {{.ID}}").stdout.decode().splitlines() if x.split()[0] not in (ALPINE, UBUNTU)], file=__import__("sys").stderr))
 
     @classmethod
     def machine_command(cls, verb):
@@ -359,7 +366,7 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
         found = {}
         for line in self.guest("cd /proc; for p in [0-9]*; do read -r n <$p/comm && [[ $n == boxcrane-* && $(<$p/stat) != *') Z '* ]] && echo $n $p; done 2>/dev/null; true").splitlines():
             found[line.split()[0].removeprefix("boxcrane-")] = int(line.split()[1])
-        return {k: found.get(k, 0) for k in ("keeper", "docker", "maker", "digger", "porter")}
+        return {k: found.get(k, 0) for k in ("keeper", "docker", "maker", "digger", "porter", "scribe", "logger")}
 
     def test_a_spy_at_the_start_of_a_command(self):
         """A container that may trace sees a command before that begins. It must have the rights of the container and
@@ -560,7 +567,7 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
         self.docker("inspect", "other", code=1)
 
     def test_what_is_missing_says_so(self):
-        for args in (["-p", "80:80"], ["--restart", "always"], ["-v", "name:/data"], ["--pid", "host"]):
+        for args in (["-p", "80:80"], ["-v", "name:/data"], ["--pid", "host"]):
             p = self.run_docker("run", *args, ALPINE, "true")
             self.assertNotEqual(p.returncode, 0, args)
             self.assertRegex(p.stderr.decode(), "yet|does not know|not have", args)
@@ -621,7 +628,7 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
         self.addCleanup(lambda: (silent.kill(), silent.wait(), silent.stdout.close()))
         self.assertEqual(silent.stdout.readline(), b"ready\n")
         before = self.processes()
-        count = lambda: int(self.guest("ls -d /var/lib/boxcrane/docker/pull-* 2>/dev/null | wc -l; true")) + int(self.guest("pgrep -c -x 'boxcrane-pull|curl' || true"))
+        count = lambda: int(self.guest("ls -d /var/lib/boxcrane/docker/pull-* 2>/dev/null | wc -l; true")) + int(self.guest("pgrep -c -x 'boxcrane-errand|curl' || true"))
         p = subprocess.Popen([DOCKER, "pull", "127.0.0.1:5999/some/thing"], env=self.cli, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(50):
             if count() >= 3:
@@ -895,7 +902,7 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
         """What a container could leave: cgroups, folders, cables, processes and open files of the engine."""
         return json.loads(self.guest("""python3 -c '
 import glob, json, os
-own = [p[:-5] for p in glob.glob("/proc/[0-9]*/comm") if open(p).read().strip() in ["boxcrane-" + n for n in ("keeper", "docker", "maker", "digger", "porter")] and ") Z " not in open(p[:-4] + "stat").read()]
+own = [p[:-5] for p in glob.glob("/proc/[0-9]*/comm") if open(p).read().strip() in ["boxcrane-" + n for n in ("keeper", "docker", "maker", "digger", "porter", "scribe", "logger")] and ") Z " not in open(p[:-4] + "stat").read()]
 print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders": len(os.listdir("/var/lib/boxcrane/docker/containers")), "cables": len(glob.glob("/sys/class/net/veth*")), "files": sum(len(os.listdir(p + "/fd")) for p in own), "processes": len(own), "mounts": open("/proc/self/mountinfo").read().count(chr(10))}))'"""))
 
     def test_nothing_is_left(self):
@@ -1087,7 +1094,7 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
         self.addCleanup(self.run_docker, "rm", "-f", "waits")
         look = ("inspect", "-f", "{{.Id}} {{.State.Pid}} {{.State.StartedAt}} {{.NetworkSettings.Networks.bridge.IPAddress}}", "counts", "echoes", "terminal", "goes")
         before = self.docker(*look)
-        for name in ("docker", "maker", "digger", "porter", "docker"):
+        for name in ("docker", "maker", "digger", "porter", "scribe", "logger", "docker"):
             self.end(name)
             # The same processes, not new ones.
             self.assertEqual(self.docker(*look), before, name)
@@ -1180,7 +1187,7 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
             kills = 0
             while time.time() < stop - 1:
                 time.sleep(.35 + kills % 7 * .06)
-                self.guest("pkill -KILL -x " + ("boxcrane-docker", "boxcrane-docker", "boxcrane-digger", "boxcrane-maker", "boxcrane-porter")[kills % 5] + " || true")
+                self.guest("pkill -KILL -x " + ("boxcrane-docker", "boxcrane-docker", "boxcrane-digger", "boxcrane-maker", "boxcrane-porter", "boxcrane-scribe")[kills % 6] + " || true")
                 kills += 1
             for j in jobs:
                 j.result()
