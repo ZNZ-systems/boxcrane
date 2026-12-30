@@ -404,10 +404,11 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
                 self.assertEqual(int(seen["CapInh"], 16) | int(seen["CapAmb"], 16), 0, line)
                 self.assertEqual(seen["Seccomp"], "2", line)
                 open_files = {k: v for k, v in seen.items() if re.fullmatch(r"fd\d+", k)}
-                self.assertLessEqual(len(open_files), 9, line)
+                self.assertLessEqual(len(open_files), 10, line)
                 for v in open_files.values():
-                    # No socket: through that, somebody could send descriptors to the engine.
-                    self.assertRegex(v, r"^(pipe:\[\d+\]|/dev/pts/\d+)$", line)
+                    # No socket: through that, somebody could send descriptors to the engine. A command without input opens
+                    # the /dev/null of its container just before it begins. That of the workspace would have another name.
+                    self.assertRegex(v, r"^(pipe:\[\d+\]|/dev/pts/\d+|/dev/null)$", line)
                 self.assertEqual((seen["word0"], seen["word1"], seen["word2"]), ("0", "0", "0"), line)
                 self.assertNotIn(seen["stack"], engine, line)
             self.assertIn("word3=1", out.replace("word3=2", "word3=1").replace("word3=3", "word3=1"), "it reads no memory")
