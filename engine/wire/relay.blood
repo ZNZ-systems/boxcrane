@@ -113,7 +113,8 @@ pub struct Stream {
     mark: u64
     /// All that the server has taken from the VM socket so far, as the guest says.
     credited: u64
-    /// The server has closed the connection, so what comes for it is thrown away, see pass_rest().
+    /// See pass_rest(). In the guest: the server has closed the connection, so what comes for it is thrown away. On the
+    /// Mac: the guest has left.
     deaf: bool
     /// When the other side last heard how much was taken.
     told_at: u64
@@ -271,6 +272,11 @@ priv fn deliver_down(mut d: DownBuf, tcp: i32, data: [u8], window: u64, mut cred
 const SOON: u64 = 1_000_000_000
 
 priv fn maybe_credit(mut st: Stream) -> bool needs { std.Unsafe, Sockets, std.sys.Clock } {
+    // The guest has left, but what it has said is still being read. Nobody hears of credit any more.
+    if st.deaf && !(std.os.target() is .Linux) {
+        if st.down_eof_recv && st.down.len == 0 && !st.down_eof_acked && ring_empty(st) { let _ = Sockets.shutdown(st.tcp, std.os.SHUT_WR); st.down_eof_acked = true }
+        return true
+    }
     if st.down_eof_recv && st.down.len == 0 && !st.down_eof_acked && ring_empty(st) {
         // If the client has finished, macOS forgets the connection with this. Later nobody could tell that from a reset.
         if st.patience > 0 && !st.up_eof_sent && !st.finished { st.finished = is_end(state_of(st.tcp)) }
@@ -554,7 +560,12 @@ priv fn pass_rest(mut st: Stream) needs { std.Unsafe, Sockets, std.sys.Clock } {
     }
     // The guest has said that, and has left.
     st.took_at = begin
-    for _ in 0..8 { if !read_peer(mut st) { break } }
+    st.deaf = true
+    // Not without end, if it is the port that was shut. The guest may go on then.
+    let stopped = st.stop >= 0 && is_ready(st.stop)
+    for _ in 0..if stopped { 8u64 } else { 256 } {
+        if is_closed(st.tcp) || !read_peer(mut st) || !stopped && !is_ready(st.peer, 500) { break }
+    }
     loop {
         let (left, done, before) = (st.down.len, st.slot.rx.done, on_its_way(st.tcp))
         // Only this ring, and not turn(): after a reset, the next read from the client would look like its end.
@@ -570,6 +581,8 @@ priv fn pass_rest(mut st: Stream) needs { std.Unsafe, Sockets, std.sys.Clock } {
         if st.down.len != left || st.slot.rx.done != done || on_its_way(st.tcp) < before { since = now; st.took_at = now }
     }
 }
+
+priv fn is_ready(fd: i32, wait: i32 = 0) -> bool needs { Sockets } { let fds: [u64; 1] = [watch(fd, true, false)]; (try Sockets.poll_mac(mut fds, 1, wait)) is .Ok(n) && n > 0 }
 
 /// Since when the client of a stream that has broken off takes nothing. 0 if nobody has looked.
 pub fn idle_since(st: Stream) -> u64 { st.took_at }
