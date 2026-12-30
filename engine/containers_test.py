@@ -1581,6 +1581,12 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
         self.docker("run", "--rm", "--tmpfs", "/d/cache", "-v", "data:/d", ALPINE, "touch", "/d/cache/lost", "/d/found")
         self.assertEqual(self.docker("run", "--rm", "-v", "data:/d", ALPINE, "sh", "-c", "ls /d/cache; rmdir /d/cache; rm /d/found"), "")
         self.assertIn("127.0.0.1", self.docker("run", "--rm", "--tmpfs", "/etc", ALPINE, "cat", "/etc/hosts"))
+        # The same with a sandbox that was ready before and with a new one, which each start after the first gets.
+        size = ("sh", "-c", "df -k /work/cache /work | awk 'NR > 1 {print $2}'")
+        c = self.docker("create", "--mount", "type=tmpfs,target=/work/cache,tmpfs-size=1m", "--mount", "type=tmpfs,target=/work,tmpfs-size=16m", ALPINE, *size).strip()
+        self.addCleanup(self.run_docker, "rm", "-f", c)
+        for _ in range(3):
+            self.assertEqual(self.docker("start", "-a", c), "1024\n16384\n")
         self.guest("rm -rf /srv/new /srv/missing")
         self.docker("run", "--rm", "-v", "/srv/new/dir:/n", ALPINE, "touch", "/n/f")
         self.guest("test -f /srv/new/dir/f")
@@ -1897,29 +1903,34 @@ while True:
 
     def test_a_container_from_an_engine_before(self):
         """That took something without a word which this one refuses. The container stays, and its start says what it is."""
-        for name in ("older", "other"):
+        names = "older", "other", "third"
+        for name in names:
             self.container("--name", name, "--label", "team=a", "--restart", "always", command=("sleep", "77"))
             self.docker("stop", "-t", "0", name)
         ids = self.docker("ps", "-aq", "--no-trunc", "--filter", "label=team=a").split()
+        image = self.docker("commit", "--change", "VOLUME data", "other").strip()
+        self.addCleanup(self.run_docker, "rmi", "-f", image)
         self.guest("python3 -", data=f"""
 import json
-for id, wish in zip({[self.docker("inspect", "-f", "{{.Id}}", n).strip() for n in ("older", "other")]!r}, ("mount", "sctp")):
+for id, wish in zip({[self.docker("inspect", "-f", "{{.Id}}", n).strip() for n in names]!r}, ("mount", "sctp", "image")):
     path = "/var/lib/boxcrane/docker/containers/" + id + "/state.json"; v = json.load(open(path)); r = json.loads(v["request"])
     if wish == "mount": r["HostConfig"]["Mounts"] = [dict(Type="bind", Source="/srv", Target="/data", BindOptions=dict(Propagation="rslave"))]
-    else: r["ExposedPorts"] = {{"5060/sctp": {{}}}}
+    elif wish == "sctp": r["ExposedPorts"] = {{"5060/sctp": {{}}}}
+    else: v["image_id"] = "{image}"
     v["request"] = json.dumps(r); json.dump(v, open(path, "w"))
 """.encode())
         self.machine("stop")
         self.start()
         for _ in range(2):
             self.assertEqual(sorted(self.docker("ps", "-aq", "--no-trunc", "--filter", "label=team=a").split()), sorted(ids))
-            for name in ("older", "other"):
+            for name in names:
                 self.assertEqual(self.docker("inspect", "-f", "{{.Path}} {{.Args}} {{.Config.Labels.team}} {{.HostConfig.RestartPolicy.Name}}", name), "sleep [77] a always\n")
             self.assertIn("rslave", self.docker("inspect", "older"))
             self.assertIn("propagation rslave", self.run_docker("start", "older").stderr.decode())
+            self.assertIn("invalid volume: data", self.run_docker("start", "third").stderr.decode())
             self.end("docker")
         self.docker("start", "other")
-        self.docker("rm", "-f", "older", "other")
+        self.docker("rm", "-f", *names)
 
     def test_an_address_rests_no_longer_than_it_has_to(self):
         """One of two ports for the same server is taken on the Mac. The other one has been open for a moment."""
