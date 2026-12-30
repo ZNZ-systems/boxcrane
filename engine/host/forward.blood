@@ -40,6 +40,33 @@ const DESCRIPTORS: u64 = 4096
 @derive(Copy)
 priv struct Shared { free: i32, back: i32, calls: i32, done: i32, news: i32, idle_r: i32, idle_w: i32, cap_r: i32, cap_w: i32, left: i32, leaving: i32, asked: i32, ask: i32, slots: Slots }
 
+/// The ports of 127.0.0.1 that containers of any workspace have. macOS lets a server for 127.0.0.1 take the place of one for
+/// all addresses, without a word to either. So whoever has a port for containers locks the byte with its number in this
+/// file, and a forward asks for that first. The file is empty, and a lock ends with its process.
+///
+/// Not for servers of others, on purpose: macOS itself listens on some ports, 5000 for example, and `bx forward` has
+/// always been able to take 127.0.0.1 from it.
+const CLAIMS: str = "published"
+
+/// F_OFD_SETLK: a lock belongs to whoever has opened the file and not to the process, so one can meet another one of
+/// ours. struct flock: where, how much, and in one word the process, what (1 to read, 2 to let go, 3 to write) and from where.
+priv fn lock_port(book: i32, port: u16, what: u64) -> bool needs { Mac } { book < 0 || Mac.lock_range(book, 90, [port.to_u64(), 1, what << 32]) == 0 }
+
+/// Opens the file. -1 if there is none, for example because no workspace was ever started. Then nobody has a claim.
+priv fn open_claims(path: str) -> i32 needs { Mac } { provide { std.mem.Arena } { Mac.open(std.ffi.CStr.from_str(path) ?? c"", 2 | 0x100_0000) } }
+
+/// From the folder of a workspace, where its process is.
+const CLAIMS_NEAR: str = "../../published"
+
+/// No container can take 127.0.0.1:PORT of the Mac until this is closed. After that it finds out whoever listens there.
+/// None if a container has it, and -1 if there is nothing to close.
+pub fn claim_port(folder: str, port: u16) -> Option<i32> needs { Mac } {
+    let book = open_claims("$folder/$CLAIMS")
+    if lock_port(book, port, 3) { return .Some(book) }
+    let _ = Mac.close(book)
+    .None
+}
+
 /// The folder of a machine is private to its user. Its path can be too long for a
 /// socket address, so both sides go there and use the bare name.
 priv fn door(dir: str) -> std.bytes.Bytes needs { Mac } {
@@ -52,7 +79,7 @@ priv fn door(dir: str) -> std.bytes.Bytes needs { Mac } {
 }
 
 /// Best effort: without it `bx forward` uses SSH.
-pub fn serve_forwards(vm: Vm, dir: str, slots: Slots) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Sockets, std.sys.Threads } {
+pub fn serve_forwards(vm: Vm, dir: str, slots: Slots, containers: bool = false) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Sockets, std.sys.Threads } {
     let limits: [u64; 2] = [0, 0]
     if Mac.limits(RLIMIT_NOFILE, mut limits) != 0 { return }
     if limits[0] < DESCRIPTORS {
@@ -74,6 +101,11 @@ pub fn serve_forwards(vm: Vm, dir: str, slots: Slots) needs { std.Unsafe, Mac, o
     for _ in 0..CALLS { let _ = Mac.write(calls[1], [0], 1) }
     for _ in 0..POOL_LIMIT { let _ = Mac.write(cap[1], [0], 1) }
     let shared = Shared { free: lines[0], back: lines[1], calls: calls[0], done: calls[1], news: news[1], idle_r: idle[0], idle_w: idle[1], cap_r: cap[0], cap_w: cap[1], left: leaving[0], leaving: leaving[1], asked: asked[0], ask: asked[1], slots }
+    if containers {
+        // O_APPEND makes it if need be. All others only open it.
+        if (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/$CLAIMS_NEAR"), .Append, 0o600)) is .Ok(fd) { std.sys.Fs.close_quiet(move fd) }
+        serve_containers(vm, shared, open_claims("$dir/$CLAIMS_NEAR"))
+    }
     let addr = door(dir)
     let _ = Mac.unlink(c"forward.sock")
     let listener = Mac.socket(1, 1, 0)
@@ -264,8 +296,11 @@ priv fn forward(vm: Vm, caller: i32, ports: [u8; 4], qos: Obj, shared: Shared) n
     let _ = Mac.option(listener, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, [1], 4)
     let slots: [i32; 2] = [-1, -1]
     let stop: [i32; 2] = [-1, -1]
-    let ok = listener >= 0 && Mac.bind(listener, addr, 16) == 0 && Mac.listen(listener, 128) == 0 && set_nonblock(listener)
+    // While this has the lock, no container can get the port.
+    let book = open_claims(CLAIMS_NEAR)
+    let ok = lock_port(book, ports[0].to_u16() | ports[1].to_u16() << 8, 3) && listener >= 0 && Mac.bind(listener, addr, 16) == 0 && Mac.listen(listener, 128) == 0 && set_nonblock(listener)
         && Mac.pipe(mut slots) == 0 && Mac.pipe(mut stop) == 0
+    if book >= 0 { let _ = Mac.close(book) }
     let slots_r = slots[0]
     let slots_w = slots[1]
     let ended = stop[0]

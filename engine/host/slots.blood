@@ -183,9 +183,43 @@ priv fn run_block(block: u64) needs { Mac } {
 }
 
 /// wire.relay(), with a slot for a stream that is worth it.
-priv fn carry(client: i32, peer: i32, size: u8, stop: i32, slots: Slots) -> bool needs { std.Unsafe, Mac, objc.BlockRuntime, wire.Sockets, std.sys.Clock, std.sys.Threads } {
+///
+/// `patient`: it also ends once the client is gone for good, although the server does not care, see wire.be_patient().
+/// macOS says so after about a minute. Otherwise such a client would keep its place for as long as the container runs.
+priv fn carry(client: i32, peer: i32, size: u8, stop: i32, slots: Slots, patient: bool = false) -> bool needs { std.Unsafe, Mac, objc.BlockRuntime, wire.Sockets, std.sys.Clock, std.sys.Threads } {
     let .Some(stream) = wire.open(client, peer, size, stop, -1, true) else { return false }
+    if patient { wire.be_patient(mut stream) }
     pass_on(move stream, .None, client, slots)
+}
+
+/// How long all of that may take, in nanoseconds.
+const LAST_MINUTE: u64 = 60_000_000_000
+
+/// A client of a container hears that its download was cut off, for example because the server has reset it, and not an
+/// end as usual. SO_LINGER without any time is a reset.
+///
+/// First all that macOS has taken for it arrives. A reset that comes while data is on its way gets lost: half of the
+/// clients that read as fast as they could never heard of it, and none of 300 with this. If it has left itself, macOS goes
+/// on saying that there is something.
+///
+/// The same if it has got all, but goes on sending: with the next that comes from it, macOS drops what it still has for it.
+priv fn end_stream(mut st: wire.Stream, client: i32, broken: bool) needs { Mac, wire.Sockets, std.sys.Clock } {
+    if broken && wire.is_patient(st) {
+        let left = wire.on_its_way(client)
+        let begin = std.sys.Clock.now()
+        // It may have taken nothing for a while already.
+        let since = if wire.idle_since(st) == 0 { begin } else { std.num.min(begin, wire.idle_since(st)) }
+        let pause: i32 = 1
+        while left > 0 && !wire.is_closed(client) && std.sys.Clock.now() - since < wire.LAST_BYTES && std.sys.Clock.now() - begin < LAST_MINUTE {
+            let none: [u64; 1] = [0]
+            let _ = Mac.poll(mut none, 0, pause)
+            pause = std.num.min(2 * pause, 64)
+            let now = wire.on_its_way(client)
+            if now < left { left = now; since = std.sys.Clock.now() }
+        }
+        if wire.is_cut(st) { let _ = Mac.option(client, std.os.SOL_SOCKET, 0x80, [1, 0], 8) }
+    }
+    wire.close(mut st)
 }
 
 /// The stream until its end, with the slot that it has.
@@ -211,15 +245,15 @@ priv fn pass_on(move stream: wire.Stream, had: Option<u64>, client: i32, slots: 
                 true
             },
             .Ended(drained) => {
-                wire.close(mut stream)
                 if mine is .Some(slot) { put_free(slots, slot) }
+                end_stream(mut stream, client, !drained)
                 return drained
             },
             _ => false,
         }
         if !fine {
-            wire.close(mut stream)
             if mine is .Some(slot) { put_free(slots, slot) }
+            end_stream(mut stream, client, true)
             return false
         }
     }

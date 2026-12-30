@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 
-from containers_test import ALPINE, AT_ONCE as USUAL, NAME, Containers
+from containers_test import ALPINE, AT_ONCE as USUAL, BOX, NAME, Containers
 
 COUNT = int(sys.argv[1]) if len(sys.argv) > 1 else 10_000
 AT_ONCE = int(sys.argv[2]) if len(sys.argv) > 2 else USUAL
@@ -37,6 +37,8 @@ r["dying groups"] = int(read("/sys/fs/cgroup/cgroup.stat").split("nr_dying_desce
 r["mounts"] = read("/proc/self/mountinfo").count("\n")
 r["cables"] = len(glob.glob("/sys/class/net/veth*"))
 r["folders"] = len(os.listdir("/var/lib/boxcrane/docker/containers"))
+r["volumes"] = len(os.listdir("/var/lib/boxcrane/docker/volumes"))
+r["trash"] = len([n for n in os.listdir("/var/lib/boxcrane/docker") if n.startswith("trash-")])
 # Also those that belong to nobody any more.
 for n in ("net_namespace", "mnt_cache", "pid_namespace", "task_struct", "sock_inode_cache"):
     if objects := read(f"/sys/kernel/slab/{n}/objects"): r["kernel " + n] = int(objects.split()[0])
@@ -86,8 +88,8 @@ class Client:
     def ask(self, *args, **kw):
         return self.rest(self.send(*args), **kw)
 
-    def create(self, network, command, **more):
-        return json.loads(self.ask("POST", "/containers/create", {"Image": ALPINE, "Cmd": command, "HostConfig": {"AutoRemove": True, "NetworkMode": network}, **more}))["Id"]
+    def create(self, network, command, host={}, **more):
+        return json.loads(self.ask("POST", "/containers/create", {"Image": ALPINE, "Cmd": command, "HostConfig": {"AutoRemove": True, "NetworkMode": network, **host}, **more}))["Id"]
 
     def run(self, network, code, **more):
         c = self.create(network, ["true"] if code == 0 else ["sh", "-c", f"exit {code}"], **more)
@@ -104,8 +106,11 @@ class Client:
     def one(self, k):
         network = ("none", "bridge")[k % 2]
         kind = k // 2 % 10
-        if kind < 6:
+        if kind < 5:
             self.run(network, k % 3)
+        elif kind == 5:
+            # A network of a user, a port of the Mac, and a volume that nobody has given a name.
+            self.run("stress", 0, host={"PortBindings": {"80/tcp": [{"HostIp": "127.0.0.1", "HostPort": ""}]}}, Volumes={"/v": {}})
         elif kind == 6:
             self.run(network, 0, Tty=True)
         elif kind == 7:
@@ -142,7 +147,8 @@ def look():
             break
         before = same
     sizes = []
-    for vm in subprocess.run(["pgrep", "-f", f"boxcrane-vm --serve start {NAME}( |$)"], capture_output=True, text=True).stdout.split():
+    for vm in subprocess.run(["pgrep", "-f", f"^{BOX.parent}/boxcrane-vm --serve start {NAME}( |$)"], capture_output=True, text=True).stdout.split():
+        now["files on the Mac"] = len(subprocess.run(["lsof", "-nP", "-a", "-p", vm], capture_output=True, text=True).stdout.splitlines())
         said = subprocess.run(["footprint", "-p", vm], capture_output=True, text=True).stdout
         if found := re.search(r"phys_footprint: ([\d.]+) (\w+)", said):
             sizes.append(float(found[1]) * {"KB": 1 / 1024, "MB": 1, "GB": 1024}[found[2]])
@@ -171,6 +177,7 @@ def main():
                     mistakes.append((k, repr(e)[:600]))
 
         work.done = 0
+        Containers.run_docker("network", "create", "stress")
         first = look()
         print("at first", json.dumps(first), flush=True)
         all = [first]
@@ -190,13 +197,16 @@ def main():
         print("without what Linux keeps of files:", json.dumps(all[-1]), flush=True)
         # What the first round has brought stays: memory for tables, and code that was read.
         one, last = all[1], all[-1]
-        for key in ("files", "processes", "others", "zombies", "groups", "mounts", "cables", "folders"):
+        for key in ("files", "processes", "others", "zombies", "groups", "mounts", "cables", "folders", "volumes", "trash"):
             if last[key] > first[key]:
                 mistakes.append((key, [x[key] for x in all]))
         for key in [k for k in last if k.startswith("kernel ")] + ["dying groups"]:
             # Linux clears some of it away late, so what counts is that it does not grow with each round.
             if last[key] > max(x[key] for x in all[1:-1]) * 1.2 + 200:
                 mistakes.append((key, [x.get(key) for x in all]))
+        # Idle connections to the guest stay for the next clients, at most 16.
+        if last["files on the Mac"] > first["files on the Mac"] + 20:
+            mistakes.append(("files on the Mac", [x["files on the Mac"] for x in all]))
         for name, size in last["memory KB"].items():
             if size > one["memory KB"][name] * 1.1 + 512:
                 mistakes.append(("memory", name, [x["memory KB"][name] for x in all]))
@@ -209,7 +219,10 @@ def main():
         if said:
             mistakes.append(("log", said[-1000:]))
     finally:
-        Containers.doClassCleanups()
+        try:
+            Containers.run_docker("network", "rm", "stress")
+        finally:
+            Containers.doClassCleanups()
     for m in mistakes[:10]:
         print("WRONG", m)
     print("ok" if not mistakes else f"{len(mistakes)} mistakes")

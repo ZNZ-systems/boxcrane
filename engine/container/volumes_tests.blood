@@ -1,0 +1,50 @@
+namespace container
+
+priv fn places(host: str, image: str = "{}", body: str = "{}") -> Result<Places, str> {
+    places_wanted(std.json.Value.parse(body) ?? std.json.Value.Null, std.json.Value.parse(host) ?? std.json.Value.Null, std.json.Value.parse(image) ?? std.json.Value.Null)
+}
+
+test "names with which a path could leave the folder" {
+    for bad in ["..", "../x", "a/../b", "a/b", ".a", "-a", "a b", "a\nb", "%2e%2e"] {
+        assert volume_bind("$bad:/data") is .Some(r) && r is .Err(_)
+        assert places("{\"Mounts\":[{\"Type\":\"volume\",\"Source\":${std.json.encode(bad)},\"Target\":\"/data\"}]}") is .Err(_)
+    }
+    assert volume_bind("/srv:/data") is .None
+    assert volume_bind("data:/data:ro,nocopy") is .Some(r) && r is .Ok(w) && w.name == "data" && w.to == "/data" && w.read_only && w.no_copy
+    for bad in ["data:/", "data:/a/../..", "data:data", "data:/data:rx", "data:/a:ro:x"] { assert volume_bind(bad) is .Some(r) && r is .Err(_) }
+}
+
+test "volumes that the image declares, unless something else is there" {
+    let image = "{\"Volumes\":{\"/data\":{},\"/var/lib//db/\":{}}}"
+    assert places("{}", image) is .Ok(p) && p.volumes.len() == 2 && p.volumes[1].to == "/var/lib/db" && p.volumes[0].name == ""
+    assert places("{\"Binds\":[\"/srv:/data/\"],\"Tmpfs\":{\"/var/lib/db\":\"size=1m\"}}", image) is .Ok(p) && p.volumes.is_empty() && p.binds.len() == 1 && p.tmpfs.len() == 1
+    assert places("{\"Binds\":[\"db:/data\"]}", image) is .Ok(p) && p.volumes.len() == 2 && p.volumes[0].name == "db"
+    assert places("{}", "{}", "{\"Volumes\":{\"/a\":{}}}") is .Ok(p) && p.volumes.len() == 1
+    assert places("{}", "{\"Volumes\":{\"/\":{}}}") is .Err(_) && places("{}", "{\"Volumes\":{\"../a\":{}}}") is .Err(_)
+}
+
+test "one place, one mount" {
+    assert places("{\"Binds\":[\"/a:/x\",\"bb:/x/\"]}") is .Err(why) && why.contains("Duplicate")
+    assert places("{\"Mounts\":[{\"Type\":\"tmpfs\",\"Target\":\"/x\"},{\"Type\":\"volume\",\"Target\":\"//x\"}]}") is .Err(why) && why.contains("Duplicate")
+}
+
+test "a folder in memory comes before those in it" {
+    assert places("{\"Mounts\":[{\"Type\":\"tmpfs\",\"Target\":\"/work/a/b\"},{\"Type\":\"tmpfs\",\"Target\":\"/work//a/\"},{\"Type\":\"tmpfs\",\"Target\":\"/work\"}]}") is .Ok(p)
+        && [plain_path(t.to) for t in p.tmpfs] == ["/work", "/work/a", "/work/a/b"]
+}
+
+test "very many volumes are refused soon" {
+    let since = std.perf.now_ns()
+    let all: Vec<str> = [("\"/v$i\":{}") for i in 0..100_000]
+    assert places("{}", "{\"Volumes\":{${std.text.join(all, ",")}}}") is .Err(why) && why.contains("too many")
+    assert std.perf.now_ns() - since < 2_000_000_000
+}
+
+test "mounts say what they are" {
+    assert places("{\"Mounts\":[{\"Type\":\"tmpfs\",\"Target\":\"/x\",\"TmpfsOptions\":{\"SizeBytes\":1048576,\"Mode\":448}}]}") is .Ok(p) && p.tmpfs[0].from == "size=1048576,mode=0700"
+    assert places("{\"Tmpfs\":{\"/x\":\"rw,noexec,size=64m\"}}") is .Ok(p) && p.tmpfs[0].from == "rw,noexec,size=64m"
+    for bad in ["{\"Tmpfs\":{\"/x\":\"dev\"}}", "{\"Tmpfs\":{\"/x\":\"suid\"}}", "{\"Tmpfs\":{\"/x\":\"huge=always\"}}", "{\"Mounts\":[{\"Type\":\"npipe\",\"Target\":\"/x\"}]}", "{\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"x\",\"Target\":\"/x\"}]}",
+        "{\"Mounts\":[{\"Type\":\"volume\",\"Target\":\"/x\",\"VolumeOptions\":{\"DriverConfig\":{\"Name\":\"nfs\"}}}]}", "{\"VolumeDriver\":\"nfs\"}"] { assert places(bad) is .Err(_) }
+    // -v makes a folder that is not there, --mount does not.
+    assert places("{\"Binds\":[\"/a:/b\"],\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"/c\",\"Target\":\"/d\"}]}") is .Ok(p) && p.binds[0].make && !p.binds[1].make && p.binds.len() == 2
+}

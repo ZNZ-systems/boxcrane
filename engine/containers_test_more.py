@@ -1716,6 +1716,7 @@ P""")
         self.image("mine", ("name", b"mine"))
         with self.private_registry() as at:
             self.docker("login", "-u", "me", "--password-stdin", "localhost:5997", data=b'p@ss"word')
+            self.addCleanup(self.run_docker, "logout", "localhost:5997")
             for name in ("app", "token/app", "config/app"):
                 begin = time.monotonic()
                 p = self.run_docker("pull", at + "busy/" + name)

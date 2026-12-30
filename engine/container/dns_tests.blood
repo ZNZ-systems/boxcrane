@@ -1,0 +1,67 @@
+namespace container
+
+/// A question for this name, of the kind A unless told otherwise.
+priv fn query(name: str, kind: u16 = 1) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+    b.push_bytes(name_bytes(name).view_of())
+    b.push_u16_be(kind)
+    b.push_u16_be(1)
+    b
+}
+
+test "questions and answers" {
+    let m = query("Web.Shop")
+    let .Some(q) = question_of(m.view_of()) else { assert false; return }
+    assert q.name == "web.shop" && q.kind == 1 && q.class == 1 && q.end == m.len() && !q.odd
+    let a = reply_to(m.view_of(), q, 0, [[10, 0, 0, 1], [10, 0, 0, 2]])
+    let b: [u8] = a.view_of()
+    assert b[0] == 0x12 && b[1] == 0x34 && b[2] == 0x81 && b[3] == 0x80 && b[7] == 2 && a.len() == q.end + 32
+    assert is_answer(b, m.view_of(), q.end)
+    let none = reply_to(m.view_of(), q, 3, [])
+    assert none.byte(3) == 0x83 && none.len() == q.end
+}
+
+test "answers that belong to another question are none" {
+    let m = query("example.com")
+    let end = m.len()
+    let a = m.clone()
+    a.set(2, 0x81)
+    assert is_answer(a.view_of(), m.view_of(), end)
+    // The case of letters may differ, nothing else.
+    let c = a.clone()
+    c.set(13, 'E')
+    assert is_answer(c.view_of(), m.view_of(), end)
+    for at in [0u64, 1, 2, 5, 14, 12, end - 1] { let x = a.clone(); x.set(at, x.byte(at) ^ 0x81); assert !is_answer(x.view_of(), m.view_of(), end) }
+    assert !is_answer(a.view_range(0, end - 1), m.view_of(), end) && !is_answer([], m.view_of(), end)
+}
+
+test "messages that are none, at every length and with every byte changed" {
+    let m = query("a-name.of.some.length")
+    for n in 0..m.len() { assert question_of(m.view_range(0, n)) is .None }
+    for at in 0..m.len() { for v in [0u8, 1, 63, 64, 192, 255] {
+        let x = m.clone()
+        x.set(at, v)
+        if question_of(x.view_of()) is .Some(q) { assert q.end <= x.len() && q.name.len() <= 253; let _ = reply_to(x.view_of(), q, 0, []) }
+    } }
+    // A name that leads back to itself.
+    assert question_of([0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 192, 12, 0, 1, 0, 1]) is .None
+    // One that hides a dot in a part, so that it looks like another one.
+    assert question_of([0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 3, 'a', '.', 'b', 0, 0, 1, 0, 1]) is .Some(q) && q.odd
+}
+
+test "names of addresses" {
+    assert address_asked("2.0.18.172.in-addr.arpa") == .Some(0xAC12_0002)
+    assert address_asked("0.18.172.in-addr.arpa") is .None && address_asked("in-addr.arpa") is .None && address_asked("x.0.18.172.in-addr.arpa") is .None
+}
+
+test "resolv.conf" {
+    let w = "nameserver 192.168.64.1\nsearch home\n"
+    assert servers_of("$w# nameserver 1.1.1.1\nnameserver\t9.9.9.9\nnameserver fd00::1\n") == [0xC0A8_4001u32, 0x0909_0909]
+    assert names_text(w, NameWish {}, false) == w
+    assert names_text(w, NameWish {}, true) == "nameserver 127.0.0.11\nsearch home\noptions ndots:0\n"
+    assert names_text(w, NameWish { servers: ["1.1.1.1"], search: ["x.y"], options: ["ndots:2"] }, true) == "nameserver 127.0.0.11\nsearch x.y\noptions ndots:2\n"
+    assert names_text(w, NameWish { servers: ["1.1.1.1"] }, false) == "nameserver 1.1.1.1\nsearch home\n"
+    // Nothing of it can begin another line.
+    for bad in ["{\"Dns\":[\"1.1.1.1\\nx\"]}", "{\"DnsSearch\":[\"a\\nnameserver 6.6.6.6\"]}", "{\"DnsOptions\":[\"a\\nb\"]}"] { assert names_wanted(std.json.Value.parse(bad) ?? std.json.Value.Null) is .Err(_) }
+}

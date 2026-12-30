@@ -13,6 +13,7 @@ pub fn texts(v: std.json.Value, key: str) -> Vec<str> {
     out
 }
 priv fn one_of(word: str, all: Vec<str>) -> bool { all.contains(word) }
+priv fn both(a: Vec<str>, b: Vec<str>) -> Vec<str> { let all = a.clone(); for x in b { all.push(x.clone()) }; all }
 
 /// Something is there that is not empty.
 priv fn asks_for(v: std.json.Value, key: str) -> bool { if v.get_view(key) is .Some(x) { is_wish(x) } else { false } }
@@ -33,7 +34,7 @@ const PATH: str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:
 
 /// Files for the cgroup of the container, and what goes into them.
 @derive(Copy, Eq)
-pub enum Net { Bridge, Alone, Host }
+pub enum Net { Bridge, Alone, Host, Joined }
 
 pub struct Setup {
     pub plan: Plan
@@ -45,6 +46,17 @@ pub struct Setup {
     pub stop_signal: u64 = 15
     pub stop_seconds: i64 = 10
     pub hosts: Vec<str> = []
+    /// Its networks besides that, or the container whose network it shares, see networks.blood.
+    pub links: Vec<Link> = []
+    pub joins: str = ""
+    pub names: NameWish = NameWish {}
+    /// See volumes.blood.
+    pub volumes: Vec<VolumeWish> = []
+    /// They could not be made the last time. Without them it must not start.
+    pub unsettled: bool = false
+    /// Ports of the Mac, and those that are only known, see publish.blood.
+    pub ports: Vec<Publish> = []
+    pub exposed: Vec<str> = []
     /// Those of the image, and over them those of the client.
     pub labels: Vec<(str, str)> = []
     /// When it starts again by itself, and how often at most, or 0. See restart.blood.
@@ -56,6 +68,8 @@ pub struct Setup {
     /// Both halves of what the client has sent, for docker inspect.
     pub config: str = "{}"
     pub host_config: str = "{}"
+    /// Why it cannot start, see setup_despite().
+    pub refused: str = ""
 }
 
 /// Up to and with the equals sign.
@@ -103,7 +117,6 @@ priv fn is_absolute(path: str) -> bool { path.starts_with("/") && !path.contains
 priv fn bind_of(s: str) -> Result<Bind, str> {
     let parts = s.split(":")
     if parts.len() < 2 || parts.len() > 3 { return .Err("invalid volume specification: '$s'") }
-    if !parts[0].starts_with("/") { return .Err("volume \"${parts[0]}\": this engine has no named volumes yet") }
     if !is_absolute(parts[0]) || !is_absolute(parts[1]) || parts[1] == "/" { return .Err("invalid volume specification: '$s'") }
     let read_only = false
     if parts.len() == 3 {
@@ -117,14 +130,14 @@ priv fn bind_of(s: str) -> Result<Bind, str> {
 /// What this engine does with a container, by the fields of the request and of its HostConfig, and what means
 /// nothing here: sizes of windows, notes of the client. Everything else that is not empty is refused. So a wish
 /// that nobody here has heard of is never dropped without a word.
-const KNOWN: [str; 20] = [
+const KNOWN: [str; 21] = [
     "Hostname", "User", "AttachStdin", "AttachStdout", "AttachStderr", "Tty", "OpenStdin", "StdinOnce", "Env", "Cmd", "Image", "WorkingDir",
-    "Entrypoint", "Labels", "StopSignal", "StopTimeout", "HostConfig", "NetworkingConfig", "ExposedPorts", "ArgsEscaped",
+    "Entrypoint", "Labels", "StopSignal", "StopTimeout", "HostConfig", "NetworkingConfig", "ExposedPorts", "ArgsEscaped", "Volumes",
 ]
-const KNOWN_HOST: [str; 27] = [
+const KNOWN_HOST: [str; 33] = [
     "Binds", "Mounts", "Tmpfs", "NetworkMode", "RestartPolicy", "AutoRemove", "CapAdd", "CapDrop", "GroupAdd", "IpcMode", "Privileged", "ReadonlyRootfs",
     "SecurityOpt", "ShmSize", "Init", "Memory", "MemorySwap", "MemoryReservation", "NanoCpus", "CpuQuota", "CpuPeriod", "CpuShares", "PidsLimit", "ExtraHosts",
-    "LogConfig", "ConsoleSize", "ContainerIDFile",
+    "LogConfig", "ConsoleSize", "ContainerIDFile", "PortBindings", "PublishAllPorts", "Dns", "DnsSearch", "DnsOptions", "VolumeDriver",
 ]
 
 /// The first field that this engine does not know and that asks for something. Goes through all of them once.
@@ -159,16 +172,12 @@ pub fn log_limits(size: str, files: str) -> Result<(u64, u64), str> {
     .Ok((n * unit, most))
 }
 
-/// Wishes about a network, and about the log, are one level deeper.
-priv fn deeper_wish(body: std.json.Value, host: std.json.Value) -> Option<str> {
+/// Wishes about the log are one level deeper.
+priv fn deeper_wish(host: std.json.Value) -> Option<str> {
     if host.get_view("LogConfig") is .Some(l) {
         if !one_of(txt(l, "Type"), ["", "json-file", "local"]) { return .Some("other logs than the usual ones") }
         if l.get_view("Config") is .Some(o) { if unknown_wish(o, ["max-size", "max-file"]) is .Some(key) { return .Some("--log-opt $key") } }
     }
-    let .Some(n) = body.get_view("NetworkingConfig") else { return .None }
-    let .Some(all) = n.get_view("EndpointsConfig") else { return .None }
-    let std.json.Value.Object { keys, values } = all else { return .None }
-    for i in 0..keys.len() { if unknown_wish(values.get(i), []) is .Some(key) { return .Some("$key of a network") } }
     .None
 }
 
@@ -183,6 +192,13 @@ priv fn has_other_than_text(v: std.json.Value, keys: Vec<str>) -> Option<str> {
     .None
 }
 
+/// Something of another kind would count as empty, and the container would lack what was asked for.
+priv fn of_another_kind(v: std.json.Value, objects: Vec<str>, lists: Vec<str>) -> Option<str> {
+    for key in objects { if v.get_view(key) is .Some(x) { if !x.is_null() && !x.is_object() { return .Some("$key must be an object") } } }
+    for key in lists { if v.get_view(key) is .Some(x) { if !x.is_null() && !x.is_array() { return .Some("$key must be a list") } } }
+    .None
+}
+
 /// Linux ends a text at its first 0, so with one in it a name would mean different things in different places.
 priv fn has_zero(v: std.json.Value) -> bool {
     match v {
@@ -194,6 +210,15 @@ priv fn has_zero(v: std.json.Value) -> bool {
 }
 
 const ZERO: str = "invalid argument: a text with a 0 in it"
+
+/// NAME:ADDRESS. The address can be host-gateway, or IPv6, also in brackets. It becomes a line of a file.
+priv fn is_extra_host(s: str) -> bool {
+    let at = s.find(":") catch { NotFound => return false }
+    let (name, to) = ("${s[0..at]}", "${s[at + 1..s.len()]}")
+    is_label(name) && (to == "host-gateway" || is_address(plain_address(to)))
+}
+
+priv fn plain_address(s: str) -> str { if s.starts_with("[") && s.ends_with("]") { "${s[1..s.len() - 1]}" } else { s.clone() } }
 
 /// Both have to fit into an Area.
 priv fn is_too_much(args: Vec<str>, env: Vec<str>) -> Option<str> {
@@ -212,7 +237,9 @@ pub fn setup_of(body: std.json.Value, image: str) -> Result<Setup, str> {
 
     if has_zero(body) || has_zero(from) { return .Err(ZERO) }
     if has_other_than_text(body, ["Cmd", "Entrypoint", "Env"]) is .Some(why) { return .Err(why) }
-    if has_other_than_text(host, ["CapAdd", "CapDrop", "SecurityOpt", "Binds", "GroupAdd", "ExtraHosts"]) is .Some(why) { return .Err(why) }
+    if has_other_than_text(host, ["CapAdd", "CapDrop", "SecurityOpt", "Binds", "GroupAdd", "ExtraHosts", "Dns", "DnsSearch", "DnsOptions"]) is .Some(why) { return .Err(why) }
+    if of_another_kind(body, ["HostConfig", "NetworkingConfig", "Volumes", "ExposedPorts", "Labels"], []) is .Some(why) { return .Err(why) }
+    if of_another_kind(host, ["PortBindings", "Tmpfs", "RestartPolicy", "LogConfig"], ["Mounts"]) is .Some(why) { return .Err(why) }
     let first = texts(body, "Entrypoint")
     let rest = texts(body, "Cmd")
     if first.is_empty() { first = texts(from, "Entrypoint"); if rest.is_empty() { rest = texts(from, "Cmd") } }
@@ -231,7 +258,7 @@ pub fn setup_of(body: std.json.Value, image: str) -> Result<Setup, str> {
 
     if unknown_wish(body, KNOWN) is .Some(key) { return .Err(not_known(key)) }
     if unknown_wish(host, KNOWN_HOST) is .Some(key) { return .Err(not_known("HostConfig.$key")) }
-    if deeper_wish(body, host) is .Some(what) { return .Err(not_known(what)) }
+    if deeper_wish(host) is .Some(what) { return .Err(not_known(what)) }
     let (restart, restart_most) = if host.get_view("RestartPolicy") is .Some(r) { (txt(r, "Name"), num(r, "MaximumRetryCount")) } else { ("", 0i64) }
     if restart.is_empty() { restart = "no" }
     if !one_of(restart, ["no", "always", "unless-stopped", "on-failure"]) { return .Err("invalid restart policy: unknown policy '$restart'; use one of 'no', 'always', 'on-failure', or 'unless-stopped'") }
@@ -244,14 +271,13 @@ pub fn setup_of(body: std.json.Value, image: str) -> Result<Setup, str> {
     let ipc = txt(host, "IpcMode")
     if !one_of(ipc, ["", "private", "shareable"]) { return .Err("this engine does not know --ipc $ipc yet") }
 
-    let net = match txt(host, "NetworkMode") {
-        "" => Net.Bridge,
-        "default" => Net.Bridge,
-        "bridge" => Net.Bridge,
-        "none" => Net.Alone,
-        "host" => Net.Host,
-        other => return .Err("network $other not found"),
-    }
+    let networks = match networks_wanted(body, host) { .Ok(w) => w.clone(), .Err(why) => return .Err(why.clone()) }
+    let names = match names_wanted(host) { .Ok(w) => w.clone(), .Err(why) => return .Err(why.clone()) }
+    let ports = match ports_wanted(body, host, from) { .Ok(w) => w.clone(), .Err(why) => return .Err(why.clone()) }
+    let places = match places_wanted(body, host, from) { .Ok(w) => w.clone(), .Err(why) => return .Err(why.clone()) }
+    if networks.net == Net.Joined && !ports.ports.is_empty() { return .Err("conflicting options: port publishing and the container type network mode") }
+    if networks.net == Net.Joined && !txt(body, "Hostname").is_empty() { return .Err("conflicting options: hostname and the network mode") }
+    for h in texts(host, "ExtraHosts") { if !is_extra_host(h) { return .Err("bad format for add-host: \"$h\"") } }
     let privileged = flag(host, "Privileged")
     let caps = match caps_of(texts(host, "CapAdd"), texts(host, "CapDrop")) {
         .Ok(c) => if privileged { ALL_CAPS } else { c },
@@ -266,29 +292,6 @@ pub fn setup_of(body: std.json.Value, image: str) -> Result<Setup, str> {
         // Both need something in the kernel that ours does not have, so there is nothing to switch off.
         else if o.starts_with("apparmor") || o.starts_with("label") {}
         else { return .Err("this engine does not know --security-opt $o yet") }
-    }
-
-    let binds: Vec<Bind> = []
-    for s in texts(host, "Binds") {
-        match bind_of(s) { .Ok(b) => binds.push(b.clone()), .Err(why) => return .Err(why.clone()) }
-    }
-    let tmpfs: Vec<Bind> = []
-    if host.get_view("Tmpfs") is .Some(t) { if t is std.json.Value.Object { keys, values } { for i in 0..keys.len() { let k = keys.get(i).clone(); if !is_absolute(k) { return .Err("invalid tmpfs: $k") }; tmpfs.push(Bind { from: if values.get(i) is .Str { value } { value.clone() } else { "" }, to: k.clone() }) } } }
-    if host.get_view("Mounts") is .Some(all) {
-        for i in 0..all.len() {
-            let .Some(m) = all.at_view(i) else { continue }
-            let to = txt(m, "Target")
-            if !is_absolute(to) || to == "/" { return .Err("invalid mount target: $to") }
-            match txt(m, "Type") {
-                "bind" => {
-                    let source = txt(m, "Source")
-                    if !is_absolute(source) { return .Err("invalid mount path: '$source' mount path must be absolute") }
-                    binds.push(Bind { from: source, to, read_only: flag(m, "ReadOnly") })
-                },
-                "tmpfs" => tmpfs.push(Bind { from: "", to }),
-                kind => return .Err("this engine does not know mounts of the type $kind yet"),
-            }
-        }
     }
 
     let limits: Vec<(str, str)> = []
@@ -323,12 +326,41 @@ pub fn setup_of(body: std.json.Value, image: str) -> Result<Setup, str> {
             throwaway: flag(host, "AutoRemove"), hostname: txt(body, "Hostname"), args, env, cwd,
             user: if txt(body, "User").is_empty() { txt(from, "User") } else { txt(body, "User") }, groups: texts(host, "GroupAdd"),
             caps, no_new_rights, filtered, privileged, read_only: flag(host, "ReadonlyRootfs"), tty: flag(body, "Tty"), init: flag(host, "Init"),
-            binds, tmpfs, shm: if shm > 0 { shm.to_u64() } else { USUAL_SHM }, has_input: flag(body, "OpenStdin"),
+            binds: places.binds.clone(), tmpfs: places.tmpfs.clone(), shm: if shm > 0 { shm.to_u64() } else { USUAL_SHM }, has_input: flag(body, "OpenStdin"),
         },
-        net, limits, open_input: flag(body, "OpenStdin"), input_once: flag(body, "StdinOnce"), remove: flag(host, "AutoRemove"), stop_signal,
+        net: networks.net, links: networks.links.clone(), joins: networks.joins.clone(), names, volumes: places.volumes.clone(), ports: ports.ports.clone(), exposed: ports.exposed.clone(), limits, open_input: flag(body, "OpenStdin"), input_once: flag(body, "StdinOnce"), remove: flag(host, "AutoRemove"), stop_signal,
         stop_seconds: if asks_for(body, "StopTimeout") { num(body, "StopTimeout") } else { 10 }, hosts: texts(host, "ExtraHosts"),
         labels, restart, restart_most: restart_most.to_u64(), log_size, log_files, config: without_host(body), host_config: shown_host(host),
     })
+}
+
+const WHAT_IT_IS: [str; 12] = ["Cmd", "Entrypoint", "Env", "Labels", "WorkingDir", "User", "Hostname", "Tty", "OpenStdin", "StdinOnce", "StopSignal", "StopTimeout"]
+
+/// These fields of an object and no others, as text.
+priv fn only(v: std.json.Value, keys: [str]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for key in keys { if v.get_view(key) is .Some(x) { w.key(key); w.value(x) } }
+    w.end_object()
+    w.finish()
+}
+
+/// For a container that an engine before this one has made, if this one does not take its request any more. It stays in
+/// all lists, with what it was made with, and its start says why it cannot.
+pub fn setup_despite(body: std.json.Value, image: str, why: str) -> Setup {
+    let nothing = std.json.Value.Null
+    let host: view std.json.Value = if body.get_view("HostConfig") is .Some(h) { h } else { nothing }
+    let whole = std.json.Value.parse(image) ?? std.json.Value.Null
+    let from: view std.json.Value = if whole.get_view("config") is .Some(c) { c } else { nothing }
+    // The reason can be in either of the two, so both only say here what the container is.
+    let plain = "{\"config\":${only(from, WHAT_IT_IS)}}"
+    let own = only(body, WHAT_IT_IS)
+    let wish = std.json.Value.parse("{\"HostConfig\":${only(host, ["AutoRemove", "RestartPolicy", "LogConfig"])}${if own == "{}" { own[1..2] } else { ",${own[1..own.len()]}" }}") ?? std.json.Value.Null
+    let s = match setup_of(wish, plain) { .Ok(s) => s.clone(), .Err(_) => Setup { plan: Plan { args: both(texts(body, "Entrypoint"), texts(body, "Cmd")) }, remove: flag(host, "AutoRemove") } }
+    s.refused = why.clone()
+    s.config = without_host(body)
+    s.host_config = shown_host(host)
+    s
 }
 
 /// The HostConfig as inspect shows it. Clients count on these two, and not all of them send them.

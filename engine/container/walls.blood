@@ -1,0 +1,276 @@
+/// What may pass between the networks of containers, the workspace and the world: the rules of nftables.
+///
+/// Every bridge of ours is in one of two groups of interfaces, and the walls go by these and not by addresses. So a
+/// container that sends packets under a false address gets no further than any other:
+///
+///     between two of our bridges                     nothing
+///     from or to a network that is internal          nothing but what the workspace itself sends
+///     from the others out into the world             with the address of the workspace
+///     from a bridge to 127.0.0.0/8 of the workspace  only answers, see below
+///
+/// A port that a container publishes is opened on the Mac, see publish.blood, and that way does not come through here.
+/// The rules for ports are for programs in the workspace, and in containers, that call 127.0.0.1 or one of its other
+/// addresses. For 127.0.0.1 Linux has to let packets for it pass on a bridge (route_localnet). A container could then
+/// reach what listens only there, SSH for example (that was CVE-2020-8558 in Kubernetes), hence the last wall.
+///
+/// All of it is one table. It is made anew for each change, in one step: Linux takes all of a message or nothing.
+namespace container
+
+/// The groups of our bridges: IFLA_GROUP. They differ in the last bit only.
+pub const GROUP: u32 = 0xB0C4
+pub const INTERNAL_GROUP: u32 = 0xB0C5
+
+const TABLE: str = "boxcrane"
+
+/// A bridge that is there.
+@derive(Copy)
+pub struct Wall { pub index: u32, pub base: u32, pub bits: u32, pub internal: bool = false }
+
+/// A port of the workspace that leads to a container. `at`: the address where it counts, or 0 for all.
+@derive(Copy, Eq)
+pub struct Gate { pub udp: bool, pub at: u32, pub port: u16, pub ip: u32, pub guest: u16 }
+
+// The hooks of the kernel and what comes first there.
+const ARRIVE: u32 = 0
+const INPUT_HOOK: u32 = 1
+const FORWARD_HOOK: u32 = 2
+const OUTPUT_HOOK: u32 = 3
+const LEAVE: u32 = 4
+
+/// One step of a rule: its name, and what `fill` puts into it.
+priv fn expression(mut b: std.bytes.Bytes, name: str, fill: (mut std.bytes.Bytes) -> ()) {
+    let e = open_nest(mut b, 1 | NESTED)
+    attr_text(mut b, 1, name)
+    let d = open_nest(mut b, 2 | NESTED)
+    fill(mut b)
+    close_nest(mut b, d)
+    close_nest(mut b, e)
+}
+
+const SAME: u32 = 0
+const OTHER: u32 = 1
+
+/// Goes on only if the register is like this, or not like this.
+priv fn compare(mut b: std.bytes.Bytes, op: u32, value: [u8]) {
+    expression(mut b, "cmp") { mut b =>
+        attr_net(mut b, 1, 1)
+        attr_net(mut b, 2, op)
+        let v = open_nest(mut b, 3 | NESTED)
+        attr(mut b, 1, value)
+        close_nest(mut b, v)
+    }
+}
+
+/// A number as this machine has it in memory, and as a network sends it.
+priv fn here(x: u32) -> [u8; 4] { [(x & 255).to_u8(), (x >> 8 & 255).to_u8(), (x >> 16 & 255).to_u8(), (x >> 24).to_u8()] }
+priv fn sent(x: u32) -> [u8; 4] { [(x >> 24).to_u8(), (x >> 16 & 255).to_u8(), (x >> 8 & 255).to_u8(), (x & 255).to_u8()] }
+
+/// Keeps only these bits of the register.
+priv fn only_bits(mut b: std.bytes.Bytes, mask: [u8; 4]) {
+    expression(mut b, "bitwise") { mut b =>
+        attr_net(mut b, 1, 1)
+        attr_net(mut b, 2, 1)
+        attr_net(mut b, 3, 4)
+        let m = open_nest(mut b, 4 | NESTED)
+        attr(mut b, 1, mask)
+        close_nest(mut b, m)
+        let x = open_nest(mut b, 5 | NESTED)
+        attr(mut b, 1, [0, 0, 0, 0])
+        close_nest(mut b, x)
+    }
+}
+
+// What is known of a packet besides its bytes.
+const FROM_INDEX: u32 = 4
+const TO_INDEX: u32 = 5
+const PROTOCOL: u32 = 16
+const FROM_GROUP: u32 = 21
+const TO_GROUP: u32 = 22
+
+priv fn load(mut b: std.bytes.Bytes, what: u32) { expression(mut b, "meta") { mut b => attr_net(mut b, 2, what); attr_net(mut b, 1, 1) } }
+
+/// Bytes of the packet: 1 is its IP header, 2 that of TCP or UDP.
+priv fn load_bytes(mut b: std.bytes.Bytes, header: u32, at: u32, n: u32) {
+    expression(mut b, "payload") { mut b => attr_net(mut b, 1, 1); attr_net(mut b, 2, header); attr_net(mut b, 3, at); attr_net(mut b, 4, n) }
+}
+
+const SENDER: u32 = 12
+const RECEIVER: u32 = 16
+
+priv fn is_in(mut b: std.bytes.Bytes, who: u32, base: u32, bits: u32) {
+    load_bytes(mut b, 1, who, 4)
+    if bits < 32 { only_bits(mut b, sent(mask_of(bits))) }
+    compare(mut b, SAME, sent(base))
+}
+
+/// Whether the interface is one of our bridges.
+priv fn is_ours(mut b: std.bytes.Bytes, which: u32) { load(mut b, which); only_bits(mut b, here(0xFFFF_FFFE)); compare(mut b, SAME, here(GROUP)) }
+
+/// What Linux remembers of the connection: 0 is its state, 2 what was done to it. Goes on if none, or some, of `bits` are set.
+priv fn remembers(mut b: std.bytes.Bytes, what: u32, bits: u32, op: u32) {
+    expression(mut b, "ct") { mut b => attr_net(mut b, 1, 1); attr_net(mut b, 2, what) }
+    only_bits(mut b, here(bits))
+    compare(mut b, op, [0, 0, 0, 0])
+}
+
+/// The end of a rule: 0 drops the packet, 1 lets it pass.
+priv fn end_with(mut b: std.bytes.Bytes, code: u32) {
+    expression(mut b, "immediate") { mut b =>
+        attr_net(mut b, 1, 0)
+        let d = open_nest(mut b, 2 | NESTED)
+        let v = open_nest(mut b, 2 | NESTED)
+        attr_net(mut b, 1, code)
+        close_nest(mut b, v)
+        close_nest(mut b, d)
+    }
+}
+
+priv fn masquerade(mut b: std.bytes.Bytes) { expression(mut b, "masq") { mut b => pad(mut b) } }
+
+/// Sends the packet to somebody else instead.
+priv fn lead_to(mut b: std.bytes.Bytes, ip: u32, port: u16) {
+    for (register, value) in [(1u32, sent(ip)), (2, [(port >> 8).to_u8(), (port & 255).to_u8(), 0, 0])] {
+        expression(mut b, "immediate") { mut b =>
+            attr_net(mut b, 1, register)
+            let d = open_nest(mut b, 2 | NESTED)
+            attr(mut b, 1, value[0..if register == 1 { 4u64 } else { 2 }])
+            close_nest(mut b, d)
+        }
+    }
+    expression(mut b, "nat") { mut b =>
+        attr_net(mut b, 1, 1) // the receiver
+        attr_net(mut b, 2, 2) // IPv4
+        attr_net(mut b, 3, 1)
+        attr_net(mut b, 5, 2)
+    }
+}
+
+/// Goes on for this protocol and this port of the receiver.
+priv fn is_for(mut b: std.bytes.Bytes, udp: bool, port: u16) {
+    load(mut b, PROTOCOL)
+    compare(mut b, SAME, [if udp { 17 } else { 6 }])
+    load_bytes(mut b, 2, 2, 2)
+    compare(mut b, SAME, [(port >> 8).to_u8(), (port & 255).to_u8()])
+}
+
+const IPV4: [u8; 4] = [2, 0, 0, 0]
+
+priv fn add_chain(mut b: std.bytes.Bytes, name: str, kind: str, hook: u32, order: i32) {
+    let chain = begin(mut b, 0xA03, CREATE)
+    b.push_bytes(IPV4)
+    attr_text(mut b, 1, TABLE)
+    attr_text(mut b, 3, name)
+    let h = open_nest(mut b, 4 | NESTED)
+    attr_net(mut b, 1, hook)
+    attr_net(mut b, 2, order.to_u32())
+    close_nest(mut b, h)
+    attr_text(mut b, 7, kind)
+    done(mut b, chain)
+}
+
+priv fn add_rule(mut b: std.bytes.Bytes, chain: str, steps: (mut std.bytes.Bytes) -> ()) {
+    let rule = begin(mut b, 0xA06, CREATE | APPEND)
+    b.push_bytes(IPV4)
+    attr_text(mut b, 1, TABLE)
+    attr_text(mut b, 2, chain)
+    let all = open_nest(mut b, 4 | NESTED)
+    steps(mut b)
+    close_nest(mut b, all)
+    done(mut b, rule)
+}
+
+/// The table, empty, between the two messages that make all in between one step. Only the last one before the end asks
+/// for an answer: errors come for all.
+priv fn in_one_step(fill: (mut std.bytes.Bytes) -> ()) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let first = begin(mut b, 16, 0)
+    b.push_bytes([0, 0, 0, 10])
+    done(mut b, first)
+    // Made, removed and made: so it is new, whether there was one or not.
+    for kind in [0xA00u16, 0xA02, 0xA00] {
+        let table = begin(mut b, kind, if kind == 0xA02 { 0 } else { CREATE })
+        b.push_bytes(IPV4)
+        attr_text(mut b, 1, TABLE)
+        done(mut b, table)
+    }
+    fill(mut b)
+    let word = begin(mut b, 0xA00, CREATE | ACK)
+    b.push_bytes(IPV4)
+    attr_text(mut b, 1, TABLE)
+    done(mut b, word)
+    let last = begin(mut b, 17, 0)
+    b.push_bytes([0, 0, 0, 10])
+    done(mut b, last)
+    b
+}
+
+const ACCEPT_IT: u32 = 1
+const DROP_IT: u32 = 0
+
+pub fn walls_message(all: Vec<Wall>, gates: Vec<Gate>) -> std.bytes.Bytes {
+    in_one_step() { mut b =>
+        add_chain(mut b, "between", "filter", FORWARD_HOOK, 0)
+        add_chain(mut b, "inside", "filter", INPUT_HOOK, 0)
+        add_chain(mut b, "leave", "nat", LEAVE, 100)
+        add_chain(mut b, "arrive", "nat", ARRIVE, -100)
+        add_chain(mut b, "own", "nat", OUTPUT_HOOK, -100)
+        // Within one network. Such packets only come by here if Linux shows bridges to its rules.
+        for w in all { add_rule(mut b, "between") { mut b => load(mut b, FROM_INDEX); compare(mut b, SAME, here(w.index)); load(mut b, TO_INDEX); compare(mut b, SAME, here(w.index)); end_with(mut b, ACCEPT_IT) } }
+        add_rule(mut b, "between") { mut b => is_ours(mut b, FROM_GROUP); is_ours(mut b, TO_GROUP); end_with(mut b, DROP_IT) }
+        for way in [FROM_GROUP, TO_GROUP] { add_rule(mut b, "between") { mut b => load(mut b, way); compare(mut b, SAME, here(INTERNAL_GROUP)); end_with(mut b, DROP_IT) } }
+        // Established (2) or related (4) are the answers to what the workspace has asked.
+        add_rule(mut b, "inside") { mut b => is_ours(mut b, FROM_GROUP); is_in(mut b, RECEIVER, 0x7F00_0000, 8); remembers(mut b, 0, 6, SAME); end_with(mut b, DROP_IT) }
+        for w in all {
+            if !w.internal { add_rule(mut b, "leave") { mut b => is_in(mut b, SENDER, w.base, w.bits); load(mut b, TO_INDEX); compare(mut b, OTHER, here(w.index)); masquerade(mut b) } }
+            // Whoever was led to a neighbour (32) hears from there, and not from whom it has called. So the answer has to come back here.
+            add_rule(mut b, "leave") { mut b => is_in(mut b, SENDER, w.base, w.bits); load(mut b, TO_INDEX); compare(mut b, SAME, here(w.index)); remembers(mut b, 2, 32, OTHER); masquerade(mut b) }
+        }
+        add_rule(mut b, "leave") { mut b => is_in(mut b, SENDER, 0x7F00_0000, 8); is_ours(mut b, TO_GROUP); masquerade(mut b) }
+        for g in gates {
+            // Those on 127.0.0.1 count only for programs of the workspace.
+            for chain in ["own", "arrive"] {
+                if chain == "arrive" && g.at >> 24 == 127 { continue }
+                add_rule(mut b, chain) { mut b =>
+                    if g.at != 0 { is_in(mut b, RECEIVER, g.at, 32) } else {
+                        // The receiver (2) is the workspace itself, whatever address that has: RTN_LOCAL.
+                        expression(mut b, "fib") { mut b => attr_net(mut b, 1, 1); attr_net(mut b, 2, 3); attr_net(mut b, 3, 2) }
+                        compare(mut b, SAME, here(2))
+                    }
+                    is_for(mut b, g.udp, g.port)
+                    lead_to(mut b, g.ip, g.guest)
+                }
+            }
+        }
+    }
+}
+
+/// Puts the walls up as they shall be. 0, or the error: then those from before are still there.
+pub fn raise_walls(mut a: Area, all: Vec<Wall>, gates: Vec<Gate>) -> i64 needs { Kernel, std.Unsafe } {
+    let filter = open_netlink(12)
+    // Room for all of it in one message (SO_SNDBUFFORCE), also with hundreds of ports.
+    let before = a.used
+    let _ = ask(208, arg(filter), 1, 32, words(mut a, [4_194_304]), 4)
+    a.used = before
+    let r = talk(filter, walls_message(all, gates))
+    let _ = Kernel.close(filter)
+    r
+}
+
+/// Where the names of a container are answered, see dns.blood.
+pub const EAR: u32 = 0x7F00_000B
+
+/// In the network of a container: who asks 127.0.0.11 at port 53 reaches the engine at these two. That is not simply
+/// port 53, because then no program in the container could answer names at that port itself.
+///
+/// `also`: whom else it asks. A container that began on the usual network has the workspace's name servers in its
+/// /etc/resolv.conf. When it is connected with another network it shall hear the names there too, and what is in that
+/// file by now is its own affair.
+pub fn ears_message(udp: u16, tcp: u16, also: Vec<u32>) -> std.bytes.Bytes {
+    in_one_step() { mut b =>
+        add_chain(mut b, "own", "nat", OUTPUT_HOOK, -100)
+        for (is_udp, port) in [(true, udp), (false, tcp)] {
+            add_rule(mut b, "own") { mut b => is_in(mut b, RECEIVER, EAR, 32); is_for(mut b, is_udp, 53); lead_to(mut b, EAR, port) }
+            for ip in also { add_rule(mut b, "own") { mut b => is_in(mut b, RECEIVER, ip, 32); is_for(mut b, is_udp, 53); lead_to(mut b, EAR, port) } }
+        }
+    }
+}

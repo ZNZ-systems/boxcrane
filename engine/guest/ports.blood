@@ -90,7 +90,7 @@ priv fn serve_peer(peer: i32, addr: [u8; 16], slots: i32) needs { std.Unsafe, Li
         let said = wire.started(peer)
         let size = said & ~wire.RINGS
         let tcp: i32 = -1
-        if said != size && size != wire.WIDE && size != wire.PORT { break }
+        if said != size && size != wire.WIDE && size != wire.PORT && size != wire.CONTAINER { break }
         if size == wire.HELLO {
             if wire.start(peer, size) { continue } else { break }
         } else if size == wire.STOP {
@@ -102,6 +102,17 @@ priv fn serve_peer(peer: i32, addr: [u8; 16], slots: i32) needs { std.Unsafe, Li
             tcp = dial(2, [2, 0, high, low, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0], 16)
             // Some servers listen on ::1 only.
             if tcp < 0 { tcp = dial(10, [10, 0, high, low, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0], 28) }
+        } else if size == wire.CONTAINER || size == wire.DATAGRAMS {
+            if size == wire.DATAGRAMS {
+                if wire.start(peer, size) { carry_datagrams(peer) }
+                break
+            }
+            let to: [u32; 6] = [0; 6]
+            for i in 0..6 { to[i] = wire.started(peer).to_u32() }
+            let ip = to[2] << 24 | to[3] << 16 | to[4] << 8 | to[5]
+            tcp = dial_container(peer, ip, (to[0] | to[1] << 8).to_u16())
+            // One with the network of the workspace. Some servers listen on ::1 only.
+            if tcp < 0 && ip == 0x7F00_0001 { tcp = dial(10, [10, 0, to[1].to_u8(), to[0].to_u8(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0], 28) }
         } else if size == wire.COMMAND {
             tcp = dial_commands()
         } else if size == wire.DOCKER {
@@ -110,13 +121,16 @@ priv fn serve_peer(peer: i32, addr: [u8; 16], slots: i32) needs { std.Unsafe, Li
             tcp = dial(2, addr, 16)
         } else { break }
         if !wire.start(peer, if tcp < 0 { wire.REFUSED } else { said }) { if tcp >= 0 { let _ = Pty.close(tcp) }; break }
-        if tcp >= 0 && !carry(tcp, peer, said, slots) { break }
+        if tcp >= 0 && !carry(tcp, peer, said, slots, size == wire.CONTAINER) { break }
     }
 }
 
-/// wire.relay(), and lends the Mac a slot when it asks for one.
-priv fn carry(tcp: i32, peer: i32, size: u8, slots: i32) -> bool needs { std.Unsafe, Linux, Pty, std.sys.Fs, std.sys.Clock, wire.Sockets } {
+/// wire.relay(), and lends the Mac a slot when it asks for one. `frank`: if the client was cut off, the server hears that,
+/// and not an end as usual.
+priv fn carry(tcp: i32, peer: i32, size: u8, slots: i32, frank: bool = false) -> bool needs { std.Unsafe, Linux, Pty, std.sys.Fs, std.sys.Clock, wire.Sockets } {
     let .Some(stream) = wire.open(tcp, peer, size) else { return false }
+    // Otherwise nobody would hear that the server has reset the connection as long as the client reads nothing.
+    if frank { wire.be_patient(mut stream, wire.FOR_EVER) }
     let lent: Option<Lent> = .None
     loop {
         let fine = match wire.go_on(mut stream) {
@@ -129,15 +143,18 @@ priv fn carry(tcp: i32, peer: i32, size: u8, slots: i32) -> bool needs { std.Uns
                 lent = .None
                 wire.left(mut stream)
             },
-            .Ended(drained) => {
-                // If it broke off, this process ends now, and its lock with it.
-                wire.close(mut stream)
-                return drained
-            },
+            .Ended(drained) => { end_stream(mut stream, tcp, frank && !drained); return drained },
             _ => false,
         }
-        if !fine { wire.close(mut stream); return false }
+        // The Mac has hung up in the middle of this.
+        if !fine { end_stream(mut stream, tcp, frank); return false }
     }
+}
+
+/// If it broke off, this process ends after this, and its lock with it. SO_LINGER without any time is a reset.
+priv fn end_stream(mut st: wire.Stream, tcp: i32, broken: bool) needs { Linux, wire.Sockets } {
+    if broken && wire.is_cut(st) { let _ = Linux.option(tcp, 1, 13, [1, 0], 8) }
+    wire.close(mut st)
 }
 
 /// Tells engine/ubuntu/start to end the workspace.

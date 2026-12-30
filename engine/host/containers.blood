@@ -1,0 +1,561 @@
+/// The ports that containers publish: `docker run -p`. The engine in the workspace says which ones it wants, see
+/// ../container/publish.blood, and this process listens there on the Mac.
+///
+/// Each client then goes the way of `bx forward`, and long streams through the memory of the VM. The guest's end calls
+/// the container itself, by its address. So there is no rule and no program on that way that a forwarded port of the
+/// workspace does not have, too. Datagrams have a thread of their own, see datagrams.blood.
+///
+/// One thread has all listeners and the line to the engine, and never waits for the guest: that may be hostile, or hang.
+/// If the engine ends, the next one says which ports it still knows. Containers and their ports go on meanwhile.
+///
+///     engine   only KEY...                                    all others are to be shut. The first line of each engine
+///              open KEY tcp|udp ADDRESS FIRST LAST IP PORT    a port of the Mac, any of these. 0 0: any at all. * is every address.
+///                                                             IP 0.0.0.0: nobody is there. If KEY is open, it leads there from now on
+///              shut KEY                                       nobody can connect any more once this is answered
+///     Mac      open KEY PORT 4|6|46                           with IPv4, IPv6 or both
+///              fail KEY taken|denied|address|full
+///              shut KEY
+///              quiet IP PORT                                  nothing is on its way to this UDP server any more: the
+///                                                             address, as a number, can be somebody else's
+namespace engine
+
+/// How many clients of containers are served at once: all of them, and of one port, so that a server that hangs cannot
+/// take all. Each takes a thread here, and macOS has 512 of these for the whole process. In a VM of Apple's each takes
+/// one of LINES, and commands and forwards need some as well.
+priv fn most_clients(vm: Vm) -> (u64, u64) { if vm is .Own(_) { (256, 192) } else { (48, 32) } }
+/// So many places more for ports that have hardly any clients, whatever the others do.
+priv fn kept_back(vm: Vm) -> u64 { if vm is .Own(_) { 64 } else { 8 } }
+const HARDLY_ANY: u64 = 4
+/// Whoever finds no place waits here, instead of being sent away by macOS: so many of one port, and of all together.
+/// A few can always wait, so that a port whose server hangs keeps nobody away from the others.
+const WAITING_EACH: u64 = 512
+const WAITING: u64 = 1024
+const ALWAYS: u64 = 32
+/// How often to look for those who have left while they waited, in nanoseconds.
+const LOOK_AGAIN: u64 = 1_000_000_000
+const DOORS: u64 = 1024
+/// How long clients may stay after their port was shut. The last words of a server can still be on their way.
+const STAY: u64 = 2_000_000_000
+/// The longest line. The first one has all keys.
+const LONGEST_LINE: u64 = 65536
+
+const IN_USE: i32 = 48
+const NOT_HERE: i32 = 49
+const DENIED: i32 = 13
+
+/// A port that is open. Closing `halt[1]` ends its clients that have not reached the server yet, and `stop[1]` all. Each
+/// writes a byte to `gone` when it is through. The sockets of a UDP port belong to the thread for datagrams.
+priv struct Door {
+    key: str
+    id: u64
+    udp: bool
+    address: str
+    ends: [i32; 2] = [-1, -1]
+    port: u16
+    four: bool
+    six: bool
+    /// 0: the container is in no network from which anybody can reach it.
+    ip: u32
+    guest: u16
+    halt: [i32; 2] = [-1, -1]
+    stop: [i32; 2] = [-1, -1]
+    gone: [i32; 2] = [-1, -1]
+    clients: u64 = 0
+    waiting: Vec<i32> = []
+    /// It is shut, and until when its clients may stay.
+    until: u64 = 0
+}
+
+/// The line to the engine.
+priv struct EngineLine { fd: i32 = -1, from: std.bytes.Bytes = std.bytes.Bytes.new(), open: bool = false, again: u64 = 0, pause: u64 = 0 }
+
+/// What all of this needs.
+priv struct House { vm: Vm, shared: Shared, book: i32, qos: Obj, office: Office, doors: Vec<Door> = [], line: EngineLine = EngineLine {}, ids: u64 = 0, starved: bool = false, next: u64 = 0, looked: u64 = 0 }
+
+pub fn serve_containers(vm: Vm, shared: Shared, book: i32) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
+    let qos = Mac.queue_attr_qos(.None, 0x21, 0)
+    let office = open_office(vm, qos)
+    let work = Mac.once() { keep_doors(House { vm, shared, book, qos, office }) }
+    Mac.submit(Mac.queue(c"boxcrane.containers", .Some(qos)), work)
+    objc.once_block_release(move work)
+}
+
+priv fn keep_doors(move house: House) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
+    let h = move house
+    // As long as this process.
+    while std.sys.Clock.now() > 0 {
+        let now = std.sys.Clock.now()
+        if h.line.fd < 0 && now >= h.line.again { call_engine(mut h) }
+        let next = if h.line.fd < 0 { h.line.again } else { std.u64.MAX }
+        let waiting = h.doors.fold(0u64, { n, d => n + d.waiting.len() })
+        if waiting > 0 && now - h.looked >= LOOK_AGAIN {
+            h.looked = now
+            for i in 0..h.doors.len() { h.doors[i].waiting = still_there(std.mem.take(mut h.doors[i].waiting)) }
+        }
+        if waiting > 0 { next = std.num.min(next, h.looked + LOOK_AGAIN) }
+        // The line, the free lines of Apple's VM, and for each door its two listeners and the pipe of its clients.
+        let fds: Vec<u64> = [if h.line.fd < 0 { 0xFFFF_FFFF } else { watch(h.line.fd) }, if h.starved { watch(h.shared.free) } else { 0xFFFF_FFFF }]
+        for d in h.doors {
+            let room = d.waiting.len() < ALWAYS || d.waiting.len() < WAITING_EACH && waiting < WAITING
+            for fd in d.ends { fds.push(if fd < 0 || !room { 0xFFFF_FFFF } else { watch(fd) }) }
+            fds.push(if d.clients > 0 { watch(d.gone[0]) } else { 0xFFFF_FFFF })
+            if d.until > 0 { next = std.num.min(next, d.until) }
+        }
+        let wait: i32 = if next == std.u64.MAX { -1 } else { (std.num.min((next - std.num.min(next, now)) / 1_000_000, 60_000)).to_i32() + 1 }
+        fds.push(if h.office.quiet < 0 { 0xFFFF_FFFF } else { watch(h.office.quiet) })
+        let count = fds.len()
+        if Mac.poll(mut fds.items.slice_mut(0, count), count.to_u32(), wait) < 0 { continue }
+        if fds[count - 1] >> 48 != 0 {
+            let all: [u64; 64] = [0; 64]
+            let n = Mac.read_words(h.office.quiet, mut all, 512)
+            for i in 0..std.num.max(n, 0).to_u64() / 8 { say_to(mut h, "quiet ${all[i] >> 16} ${all[i] & 0xFFFF}\n") }
+        }
+        for i in 0..h.doors.len() {
+            if fds[4 + 3 * i] >> 48 != 0 { count_gone(mut h.doors[i]) }
+            for k in 0u64..2 { if fds[2 + 3 * i + k] >> 48 != 0 { let_in(mut h.doors[i], k) } }
+        }
+        give_places(mut h)
+        // After those who have called until now: a port may be shut or lead elsewhere after this.
+        if fds[0] >> 48 != 0 { hear_engine(mut h) }
+        clear_doors(mut h.doors, std.sys.Clock.now())
+    }
+}
+
+/// Clients that have left since the last look.
+priv fn count_gone(mut d: Door) needs { Mac } {
+    let many: [u8; 256] = [0; 256]
+    let n = Mac.read(d.gone[0], mut many, 256)
+    if n > 0 { d.clients -= std.num.min(d.clients, n.to_u64()) }
+}
+
+/// Those who have not reset their connection. Whoever has only sent its end may still want an answer.
+priv fn still_there(move all: Vec<i32>) -> Vec<i32> needs { Mac } {
+    let rest: Vec<i32> = []
+    for fd in all { if (try Mac.write_try(fd, [], 0)) is .Err(e) && e.code != std.os.EAGAIN && e.code != std.os.EINTR { let _ = Mac.close(fd) } else { rest.push(fd) } }
+    rest
+}
+
+/// Lets those in who wait at a door.
+priv fn let_in(mut d: Door, k: u64) needs { Mac } {
+    // Not all of them in one go: the engine may have something to say, and others are at their doors.
+    for _ in 0..ALWAYS {
+        let client = Mac.accept(d.ends[k], .None, .None) catch {
+            std.os.Errno { code } => {
+                // The end of the VM closes all sockets of this process, see let_go().
+                if code != std.os.EAGAIN && code != std.os.EINTR && !passing(code) { d.ends[k] = -1 }
+                return
+            },
+        }
+        // FD_CLOEXEC, and not what it inherits from the listener.
+        let _ = try Mac.fcntl(client, std.os.F_SETFD, 1)
+        let _ = try Mac.fcntl(client, std.os.F_SETFL, 0)
+        // As in serve_client(), so that macOS finds out who is gone also while they wait.
+        let _ = Mac.option(client, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
+        let _ = Mac.option(client, std.os.SOL_SOCKET, 8, [1], 4)
+        let _ = Mac.option(client, std.os.IPPROTO_TCP, 16, [30], 4)
+        // Nobody is there. The port is still that of the container.
+        if d.ip == 0 { let _ = Mac.close(client) } else { d.waiting.push(client) }
+    }
+}
+
+/// Serves those who wait, one of each port in turn, as far as there are places. It goes on after the port that was served
+/// last, or the first ones would take each place that comes back.
+priv fn give_places(mut h: House) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
+    let (most, each) = most_clients(h.vm)
+    let all = h.doors.fold(0u64, { n, d => n + d.clients })
+    h.starved = false
+    let some = true
+    while some {
+        some = false
+        for n in 0..h.doors.len() {
+            let i = (h.next + n) % h.doors.len()
+            if h.doors[i].waiting.is_empty() || h.doors[i].clients >= each { continue }
+            if all >= most && (h.doors[i].clients >= HARDLY_ANY || all >= most + kept_back(h.vm)) { continue }
+            let own = h.vm is .Own(_)
+            let place: [u8; 1] = [0]
+            if !own && Mac.read(h.shared.free, mut place, 1) != 1 { h.starved = true; return }
+            let client = h.doors[i].waiting.remove(0) catch { std.NotFound => return }
+            h.doors[i].clients += 1
+            all += 1
+            some = true
+            serve_guest(h, i, client, if own { -1 } else { h.shared.back })
+            h.next = i + 1
+            break
+        }
+    }
+}
+
+/// Has a thread serve this client.
+priv fn serve_guest(h: House, i: u64, client: i32, back: i32) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
+    let (vm, shared, cached) = (h.vm, h.shared, pop_peer(h.shared.idle_r, h.shared.cap_w))
+    let d: view Door = h.doors[i]
+    let (gone, stop, halt, port) = (d.gone[1], d.stop[0], d.halt[0], d.guest)
+    // One with the network of the workspace is at 127.0.0.1 there.
+    let ip = d.ip
+    let own = Mac.queue(c"boxcrane.container", .Some(h.qos))
+    let work = Mac.once() {
+        serve_client(vm, client, cached, wire.CONTAINER, shared.slots, shared.idle_w, shared.cap_r, shared.cap_w, -1, port, stop, ip, halt)
+        // The place first: once `gone` has its byte, the door may be cleared away.
+        if back >= 0 { let _ = Mac.write(back, [0], 1) }
+        let _ = Mac.write(gone, [0], 1)
+    }
+    Mac.submit(own, work)
+    objc.once_block_release(move work)
+    Mac.release(own)
+}
+
+// ---- Doors
+
+priv fn close_both(mut ends: [i32; 2]) needs { Mac } { for k in 0..2 { if ends[k] >= 0 { let _ = Mac.close(ends[k]) }; ends[k] = -1 } }
+
+priv fn close_end(mut fd: i32) needs { Mac } { if fd >= 0 { let _ = Mac.close(fd) }; fd = -1 }
+
+/// Whether 127.0.0.1 of the Mac belongs to it, see CLAIMS.
+priv fn has_home(udp: bool, address: str) -> bool { !udp && (address == "*" || address == "0.0.0.0" || address == "127.0.0.1") }
+
+/// Nobody can connect any more, and whoever is on the way does not arrive. Those who are there may stay for a moment.
+priv fn shut_door(mut h: House, i: u64, now: u64) needs { Mac, std.sys.Clock } {
+    if h.doors[i].until > 0 { return }
+    h.doors[i].until = now + STAY
+    if h.doors[i].udp { order_office(h.office, POST_DOWN, h.doors[i].id, [-1, -1], 0, 0) }
+    close_both(mut h.doors[i].ends)
+    close_end(mut h.doors[i].halt[1])
+    for fd in std.mem.take(mut h.doors[i].waiting) { let _ = Mac.close(fd) }
+    if has_home(h.doors[i].udp, h.doors[i].address) { let _ = lock_port(h.book, h.doors[i].port, 2) }
+}
+
+/// Clears doors away that are shut and have no clients any more, and ends clients that stay for too long.
+priv fn clear_doors(mut doors: Vec<Door>, now: u64) needs { Mac } {
+    let i: u64 = 0
+    while i < doors.len() {
+        if doors[i].until == 0 { i += 1; continue }
+        if doors[i].clients > 0 {
+            if now >= doors[i].until { close_end(mut doors[i].stop[1]); doors[i].until = now + STAY }
+            i += 1
+            continue
+        }
+        close_both(mut doors[i].halt)
+        close_both(mut doors[i].stop)
+        close_both(mut doors[i].gone)
+        let _ = doors.swap_remove(i) catch { std.NotFound => return }
+    }
+}
+
+/// The pipes of a door. False if macOS has none left.
+priv fn furnish_door(mut d: Door) -> bool needs { Mac } {
+    if Mac.pipe(mut d.halt) == 0 && Mac.pipe(mut d.stop) == 0 && Mac.pipe(mut d.gone) == 0 { return true }
+    close_both(mut d.halt)
+    close_both(mut d.stop)
+    close_both(mut d.gone)
+    false
+}
+
+/// From now on the port leads to another address. Whoever is connected through the old one is cut off, because somebody
+/// else may get that next.
+priv fn move_door(mut h: House, i: u64, ip: u32, guest: u16, now: u64) needs { Mac, std.sys.Clock } {
+    if h.doors[i].ip == ip && h.doors[i].guest == guest { return }
+    if h.doors[i].udp { order_office(h.office, POST_MOVED, h.doors[i].id, [-1, -1], ip, guest); h.doors[i].ip = ip; h.doors[i].guest = guest; return }
+    let old: view Door = h.doors[i]
+    let new = Door { key: old.key.clone(), id: old.id, udp: false, address: old.address.clone(), ends: old.ends, port: old.port, four: old.four, six: old.six, ip, guest }
+    // Without pipes the old one would stay as it is, and that leads to the wrong place.
+    if !furnish_door(mut new) { shut_door(mut h, i, now); return }
+    new.waiting = std.mem.take(mut h.doors[i].waiting)
+    if ip == 0 { for fd in std.mem.take(mut new.waiting) { let _ = Mac.close(fd) } }
+    h.doors[i].ends = [-1, -1]
+    h.doors[i].until = now
+    h.doors[i].key = ""
+    close_end(mut h.doors[i].halt[1])
+    close_end(mut h.doors[i].stop[1])
+    h.doors.push(new)
+}
+
+/// struct sockaddr_in or sockaddr_in6, and its length.
+priv fn place_of(six: bool, address: [u8; 16], port: u16) -> ([u8; 28], u32) {
+    let a: [u8; 28] = [0; 28]
+    a[0] = if six { 28 } else { 16 }
+    a[1] = if six { 30 } else { 2 }
+    a[2] = (port >> 8).to_u8()
+    a[3] = (port & 255).to_u8()
+    for i in 0..if six { 16 } else { 4u64 } { a[(if six { 8 } else { 4u64 }) + i] = address[i] }
+    (a, a[0].to_u32())
+}
+
+/// A socket at this address of the Mac, or the error. `share`: also if connections of an earlier server are left there.
+/// `both`: with IPv6, it takes IPv4 too.
+priv fn socket_at(udp: bool, six: bool, address: [u8; 16], port: u16, share: bool, both: bool = false) -> Result<i32, i32> needs { Mac } {
+    let fd = Mac.socket(if six { 30 } else { 2 }, if udp { 2 } else { 1 }, 0)
+    if fd < 0 { return .Err(std.os.EMFILE) }
+    // FD_CLOEXEC: no program that this process starts may keep a port.
+    let _ = try Mac.fcntl(fd, std.os.F_SETFD, 1)
+    if six { let _ = Mac.option(fd, 41, 27, [if both { 0 } else { 1 }], 4) }
+    if share { let _ = Mac.option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, [1], 4) }
+    let (where, len) = place_of(six, address, port)
+    bind_there(fd, where, len)
+}
+
+priv fn bind_there(fd: i32, where: [u8; 28], len: u32) -> Result<i32, i32> needs { Mac } {
+    match try Mac.bind_try(fd, where, len) {
+        .Ok(_) => .Ok(fd),
+        .Err(e) => { let _ = Mac.close(fd); .Err(e.code) },
+    }
+}
+
+priv fn port_of(fd: i32) -> u16 needs { Mac } {
+    let a: [u8; 28] = [0; 28]
+    let n: [u32; 1] = [28]
+    if Mac.bound(fd, mut a, mut n) != 0 { 0 } else { a[2].to_u16() << 8 | a[3].to_u16() }
+}
+
+const ANY: [u8; 16] = [0; 16]
+
+/// Whether two doors would be for the same clients: the same port at the same address, or at all addresses.
+pub fn do_clash(a: str, b: str) -> bool {
+    let (every_a, every_b) = (a == "*", b == "*")
+    if every_a || every_b { return true }
+    let (six_a, six_b) = (a.contains(":"), b.contains(":"))
+    six_a == six_b && (a == b || a == "0.0.0.0" || b == "0.0.0.0" || a == "::" || b == "::")
+}
+
+/// Whether a server of somebody else has this port at one of the Mac's own addresses. macOS lets a server for all
+/// addresses begin beside it, and the clients of that address would never come here.
+///
+/// struct ifaddrs: the next one at 0, its address at 24. That has its length and its family in the first two bytes.
+priv fn is_elsewhere(udp: bool, six: bool, port: u16) -> bool needs { std.Unsafe, Mac } {
+    let first: [u64; 1] = [0]
+    if Mac.own_addresses(mut first) != 0 { return false }
+    defer { Mac.forget_addresses(first[0]) }
+    let at = first[0]
+    for _ in 0..1024 {
+        if at == 0 { break }
+        let address = std.ffi.MutPtr.from_raw<u64>(at + 24).read()
+        at = std.ffi.MutPtr.from_raw<u64>(at).read()
+        if address == 0 { continue }
+        let from = std.ffi.MutPtr.from_raw<u8>(address)
+        let len: u64 = if six { 28 } else { 16 }
+        if from.read_at(1) != (if six { 30 } else { 2 }) || from.read_at(0).to_u64() < len { continue }
+        let where: [u8; 28] = [0; 28]
+        for i in 0..len { where[i] = from.read_at(i) }
+        where[2] = (port >> 8).to_u8()
+        where[3] = (port & 255).to_u8()
+        let fd = Mac.socket(if six { 30 } else { 2 }, if udp { 2 } else { 1 }, 0)
+        if fd < 0 { return false }
+        if six { let _ = Mac.option(fd, 41, 27, [1], 4) }
+        // Or old connections would count as well.
+        if !udp { let _ = Mac.option(fd, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, [1], 4) }
+        match bind_there(fd, where, len.to_u32()) { .Ok(_) => { let _ = Mac.close(fd) }, .Err(code) => if code == IN_USE { return true } }
+    }
+    false
+}
+
+/// Listens at one address of the Mac, or at all.
+///
+/// With SO_REUSEADDR macOS lets two servers have one port if one of them has it for all addresses and the other for a
+/// certain one. That would take clients away from the first without a word. Without it, macOS refuses also as long as old
+/// connections are left, which is for a while after each restart of a container. So the first try is without it. If that
+/// is refused, each address that could belong to another server is tried alone.
+priv fn listen_there(udp: bool, six: bool, address: [u8; 16], port: u16) -> Result<i32, i32> needs { std.Unsafe, Mac } {
+    let everywhere = address == ANY
+    if everywhere && port != 0 && is_elsewhere(udp, six, port) { return .Err(IN_USE) }
+    let result = socket_at(udp, six, address, port, false)
+    if result is .Err(code) && code == IN_USE && !udp {
+        for (other_six, other) in [(six, address), (six, ANY), (true, ANY)] {
+            match socket_at(false, other_six, other, port, true, other_six && !six) { .Ok(fd) => { let _ = Mac.close(fd) }, .Err(x) => if x == IN_USE { return .Err(IN_USE) } }
+        }
+        result = socket_at(false, six, address, port, true)
+    }
+    let .Ok(fd) = result else { return result }
+    if everywhere && port == 0 && udp {
+        // This socket itself would count as somebody else's there. So macOS only chooses, and then the port is taken like any other.
+        let chosen = port_of(fd)
+        let _ = Mac.close(fd)
+        return if chosen == 0 { .Err(IN_USE) } else { listen_there(udp, six, address, chosen) }
+    }
+    if everywhere && port == 0 && is_elsewhere(udp, six, port_of(fd)) { let _ = Mac.close(fd); return .Err(IN_USE) }
+    if udp {
+        // macOS sends no datagram that is longer than this buffer, which has 9 KB unless asked.
+        let _ = Mac.option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [262_144], 4)
+        let _ = Mac.option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, [1_048_576], 4)
+    }
+    if !udp && Mac.listen(fd, 1024) != 0 || !set_nonblock(fd) { let _ = Mac.close(fd); return .Err(IN_USE) }
+    .Ok(fd)
+}
+
+/// Listeners for one published port: at all addresses (*), with IPv4 and, if macOS has that, with IPv6. Or at one.
+priv fn listeners_at(udp: bool, address: str, port: u16) -> Result<[i32; 2], i32> needs { std.Unsafe, Mac } {
+    if address != "*" {
+        let .Some((six, a)) = address_of(address) else { return .Err(NOT_HERE) }
+        return match listen_there(udp, six, a, port) { .Ok(fd) => .Ok(if six { [-1, fd] } else { [fd, -1] }), .Err(code) => .Err(code) }
+    }
+    let first = match listen_there(udp, false, ANY, port) { .Ok(fd) => fd, .Err(code) => return .Err(code) }
+    match listen_there(udp, true, ANY, if port == 0 { port_of(first) } else { port }) {
+        .Ok(fd) => .Ok([first, fd]),
+        .Err(code) => {
+            // A server that has only IPv6 at this port would get those clients that try it first.
+            if code != IN_USE { return .Ok([first, -1]) }
+            let _ = Mac.close(first)
+            .Err(IN_USE)
+        },
+    }
+}
+
+/// The first of these ports that is free at this address. If macOS chooses, somebody can have what it has chosen for all
+/// addresses at one of them. Then it chooses again. If 127.0.0.1 is among them, the port is claimed before anybody
+/// listens there, and that stays so.
+priv fn find_port(doors: Vec<Door>, book: i32, udp: bool, address: str, first: u16, last: u16) -> Result<[i32; 2], i32> needs { std.Unsafe, Mac } {
+    let others: Vec<u16> = [d.port for d in doors if d.until == 0 && d.udp == udp && do_clash(d.address, address)]
+    let home = has_home(udp, address)
+    if first == 0 {
+        for _ in 0..16 {
+            match listeners_at(udp, address, 0) {
+                .Err(code) => if code != IN_USE { return .Err(code) },
+                .Ok(ends) => {
+                    let port = port_of(if ends[0] >= 0 { ends[0] } else { ends[1] })
+                    if !others.contains(port) && (!home || lock_port(book, port, 3)) { return .Ok(ends) }
+                    for fd in ends { if fd >= 0 { let _ = Mac.close(fd) } }
+                },
+            }
+        }
+        return .Err(IN_USE)
+    }
+    for port in first.to_u32()..=std.num.max(first, last).to_u32() {
+        if others.contains(port.to_u16()) || home && !lock_port(book, port.to_u16(), 3) { continue }
+        let result = listeners_at(udp, address, port.to_u16())
+        if result is .Ok(_) { return result }
+        if home { let _ = lock_port(book, port.to_u16(), 2) }
+        if !(result is .Err(code) && code == IN_USE) { return result }
+    }
+    .Err(IN_USE)
+}
+
+/// An address as text: IPv4, or IPv6 with or without ::.
+pub fn address_of(s: str) -> Option<(bool, [u8; 16])> {
+    let out: [u8; 16] = [0; 16]
+    if !s.contains(":") {
+        let p = s.split(".")
+        if p.len() != 4 { return .None }
+        for i in 0..4 { let n = std.num.parse_u64(p[i]) ?? 256; if n > 255 { return .None }; out[i] = n.to_u8() }
+        return .Some((false, out))
+    }
+    let halves = s.split("::")
+    if halves.len() > 2 { return .None }
+    let (head, tail) = (groups_of(halves[0]), if halves.len() == 2 { groups_of(halves[1]) } else { Vec.new<str>() })
+    if head.len() + tail.len() > (if halves.len() == 2 { 7 } else { 8 }) || halves.len() == 1 && head.len() != 8 { return .None }
+    for (list, from) in [(head.clone(), 0u64), (tail.clone(), 8 - tail.len())] {
+        for i in 0..list.len() {
+            let .Some(n) = group_of(list[i]) else { return .None }
+            out[2 * (from + i)] = (n >> 8).to_u8()
+            out[2 * (from + i) + 1] = (n & 255).to_u8()
+        }
+    }
+    .Some((true, out))
+}
+
+priv fn groups_of(half: str) -> Vec<str> { if half.is_empty() { [] } else { half.split(":") } }
+
+priv fn group_of(s: str) -> Option<u32> {
+    if s.is_empty() || s.len() > 4 { return .None }
+    let n: u32 = 0
+    for b in std.bytes.of_str(s) {
+        let d = if b >= '0' && b <= '9' { b - '0' } else if b | 32 >= 'a' && b | 32 <= 'f' { (b | 32) - 'a' + 10 } else { return .None }
+        n = n << 4 | d.to_u32()
+    }
+    .Some(n)
+}
+
+// ---- The engine
+
+/// Calls the engine. As long as there is none, nobody takes the call.
+priv fn call_engine(mut h: House) needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock } {
+    h.line.from.clear()
+    h.line.open = false
+    h.line.fd = connect_port(h.vm, wire.PORTS) ?? -1
+    if h.line.fd < 0 || !set_nonblock(h.line.fd) { hang_up(mut h); return }
+    let _ = Mac.option(h.line.fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
+    let _ = try Mac.fcntl(h.line.fd, std.os.F_SETFD, 1)
+}
+
+/// Later again: soon after an engine that has worked, and then less often.
+priv fn hang_up(mut h: House) needs { Mac, std.sys.Clock } {
+    close_end(mut h.line.fd)
+    h.line.pause = if h.line.open { 2 } else { std.num.min(2 * std.num.max(h.line.pause, 2), 100) }
+    h.line.open = false
+    h.line.again = std.sys.Clock.now() + h.line.pause * 1_000_000
+}
+
+/// Never waits. An engine that does not read, although there is room for hundreds of answers, is none.
+priv fn say_to(mut h: House, words: str) needs { Mac, std.sys.Clock } {
+    if h.line.fd < 0 { return }
+    let n = Mac.write_try(h.line.fd, words, words.len()) catch { std.os.Errno { .. } => -1 }
+    if n != words.len().to_i64() { hang_up(mut h) }
+}
+
+priv fn hear_engine(mut h: House) needs { std.Unsafe, Mac, std.sys.Clock } {
+    let piece: [u8; 65536] = [0; 65536]
+    let n = Mac.read(h.line.fd, mut piece, 65536)
+    if n <= 0 { hang_up(mut h); return }
+    h.line.from.push_bytes(piece[0..n.to_u64()])
+    while h.line.fd >= 0 {
+        let .Some(at) = std.bytes.find_byte_opt(h.line.from.view_of(), '\n') else { break }
+        let words = std.text.from_utf8_lossy(h.line.from.view_range(0, at)).split(" ")
+        h.line.from.consume(at + 1)
+        obey_engine(mut h, words)
+    }
+    if h.line.from.len() > LONGEST_LINE { hang_up(mut h) }
+}
+
+priv fn small_number(s: str) -> u16 { let n = std.num.parse_u64(s) ?? 0; if n > 65535 { 0 } else { n.to_u16() } }
+
+priv fn ip_number(s: str) -> u32 { if address_of(s) is .Some((six, a)) && !six { a[0].to_u32() << 24 | a[1].to_u32() << 16 | a[2].to_u32() << 8 | a[3].to_u32() } else { 0 } }
+
+priv fn is_key(s: str) -> bool { !s.is_empty() && s.len() <= 32 && std.bytes.of_str(s).all({ b => b >= '0' && b <= '9' || b >= 'a' && b <= 'z' }) }
+
+priv fn obey_engine(mut h: House, words: Vec<str>) needs { std.Unsafe, Mac, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if words[0] == "only" {
+        h.line.open = true
+        h.line.pause = 0
+        for i in 0..h.doors.len() { let key = h.doors[i].key.clone(); if !words.contains(key) { shut_door(mut h, i, now) } }
+        return
+    }
+    if words.len() < 2 || !is_key(words[1]) { return }
+    let key = words[1].clone()
+    let known = h.doors.find_index({ d => d.key == key && d.until == 0 })
+    match words[0].clone() {
+        "shut" => {
+            if known is .Some(i) { shut_door(mut h, i, now) }
+            say_to(mut h, "shut $key\n")
+        },
+        "open" => if words.len() == 8 {
+            if known is .Some(i) { move_door(mut h, i, ip_number(words[6]), small_number(words[7]), now) }
+            // Also if it was open: the answer can have been lost with the line.
+            let again = h.doors.find_index({ d => d.key == key && d.until == 0 })
+            let i = if again is .Some(i) { i } else { match open_door(mut h, key, words) { .Ok(i) => i, .Err(why) => { say_to(mut h, "fail $key $why\n"); return } } }
+            let d: view Door = h.doors[i]
+            let answer = "open $key ${d.port} ${if d.four { "4" } else { "" }}${if d.six { "6" } else { "" }}\n"
+            say_to(mut h, answer)
+        },
+        _ => {},
+    }
+}
+
+/// Opens a port. Answers the place of its door, or why there is none.
+priv fn open_door(mut h: House, key: str, words: Vec<str>) -> Result<u64, str> needs { std.Unsafe, Mac, std.sys.Clock } {
+    let (udp, address, first, last, ip, guest) = (words[2] == "udp", words[3].clone(), small_number(words[4]), small_number(words[5]), ip_number(words[6]), small_number(words[7]))
+    if h.doors.len() >= DOORS || guest == 0 || udp && h.office.tell < 0 { return .Err("full") }
+    let ends: [i32; 2] = match find_port(h.doors, h.book, udp, address, first, last) {
+        .Ok(x) => x,
+        .Err(code) => return .Err(if code == IN_USE { "taken" } else if code == DENIED { "denied" } else if code == NOT_HERE { "address" } else { "full" }),
+    }
+    h.ids += 1
+    let d = Door { key: key.clone(), id: h.ids, udp, address, ends, port: port_of(if ends[0] >= 0 { ends[0] } else { ends[1] }), four: ends[0] >= 0, six: ends[1] >= 0, ip, guest }
+    if udp {
+        d.ends = [-1, -1]
+        order_office(h.office, POST_UP, d.id, ends, ip, guest)
+    } else if !furnish_door(mut d) {
+        for fd in ends { if fd >= 0 { let _ = Mac.close(fd) } }
+        if has_home(false, d.address) { let _ = lock_port(h.book, d.port, 2) }
+        return .Err("full")
+    }
+    h.doors.push(d)
+    .Ok(h.doors.len() - 1)
+}

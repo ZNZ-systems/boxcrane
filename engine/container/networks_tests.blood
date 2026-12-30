@@ -1,0 +1,77 @@
+namespace container
+
+priv fn made(body: str, taken: Vec<(u32, u32)> = []) -> str {
+    match network_from(std.json.Value.parse(body) ?? std.json.Value.Null, taken) {
+        .Ok(n) => "${ip_text(n.base)}/${n.bits} ${ip_text(n.gateway)} ${ip_text(n.first)} ${ip_text(n.last)}",
+        .Err(r) => "${r.code} ${r.why}",
+    }
+}
+
+priv fn with_range(range: str, more: str = "") -> str { made("{\"Name\":\"a\",\"IPAM\":{\"Config\":[{\"Subnet\":\"$range\"$more}]}}", [(0xAC11_0000u32, 16u32)]) }
+
+test "addresses and ranges as text" {
+    assert parse_ip("10.0.0.1") is .Some(ip) && ip == 0x0A00_0001 && ip_text(ip) == "10.0.0.1"
+    for bad in ["", "1.2.3", "1.2.3.4.5", "1.2.3.256", "01.2.3.4", "1.2.3.-4", "1.2.3.4 ", "a.b.c.d", "1..2.3", "::1"] { assert parse_ip(bad) is .None }
+    assert parse_range("10.1.0.0/16") is .Some(r) && r == (0x0A01_0000u32, 16u32)
+    for bad in ["10.1.0.0", "10.1.0.0/33", "10.1.0.0/", "10.1.0.0/-1", "/8", "10.1.0.0/8/8"] { assert parse_range(bad) is .None }
+    assert overlap(0x0A01_0000, 16, 0x0A00_0000, 8) && !overlap(0x0A01_0000, 16, 0x0A02_0000, 16)
+}
+
+test "ranges of new networks" {
+    assert made("{\"Name\":\"a\"}", [(0xAC11_0000u32, 16u32)]) == "172.18.0.0/16 172.18.0.1 172.18.0.1 172.18.255.254"
+    // Not one that touches what the workspace or another network has.
+    assert made("{\"Name\":\"a\"}", [(0xAC12_0000u32, 16u32), (0xAC13_4000, 24)]).starts_with("172.20.0.0/16")
+    let all: Vec<(u32, u32)> = [(0xAC00_0000u32, 8u32)]
+    assert made("{\"Name\":\"a\"}", all).starts_with("192.168.0.0/24")
+    all.push((0xC0A8_0000, 16))
+    all.push((0x0A00_0000, 8))
+    assert made("{\"Name\":\"a\"}", all).starts_with("400 could not find")
+    assert with_range("10.5.0.0/24") == "10.5.0.0/24 10.5.0.1 10.5.0.1 10.5.0.254"
+    assert with_range("10.5.0.0/24", ",\"Gateway\":\"10.5.0.254\",\"IPRange\":\"10.5.0.128/25\"") == "10.5.0.0/24 10.5.0.254 10.5.0.128 10.5.0.254"
+    for bad in ["172.17.5.0/24", "172.16.0.0/12"] { assert with_range(bad).starts_with("403 invalid pool request") }
+    for bad in ["10.5.0.1/24", "x", "127.0.0.0/8", "224.0.0.0/8", "0.0.0.0/0", "169.254.1.0/24", "10.0.0.0/30"] { assert with_range(bad).starts_with("400 invalid network config") }
+    for bad in [",\"Gateway\":\"10.6.0.1\"", ",\"Gateway\":\"10.5.0.0\"", ",\"Gateway\":\"10.5.0.255\"", ",\"IPRange\":\"10.6.0.0/25\"", ",\"IPRange\":\"10.0.0.0/8\""] { assert with_range("10.5.0.0/24", bad).starts_with("400 invalid network config") }
+    assert with_range("fd00::/64").starts_with("501")
+}
+
+test "what is no network" {
+    for bad in ["", "../x", "a/b", "-a", "a b", "a\\u0000b"] { assert made("{\"Name\":\"$bad\"}").starts_with("400") }
+    assert made("{\"Name\":\"a\",\"Driver\":\"host\"}").starts_with("403") && made("{\"Name\":\"a\",\"Driver\":\"macvlan\"}").starts_with("501")
+    assert made("{\"Name\":\"a\",\"EnableIPv6\":true}").contains("IPv6") && made("{\"Name\":\"a\",\"NewIn2030\":1}").contains("NewIn2030")
+    // Wherever it stands among those that are fine.
+    for bad in ["\"Scope\":\"local\",\"EnableIPv6\":true", "\"EnableIPv6\":true,\"Scope\":\"local\"", "\"Scope\":\"global\"", "\"Scope\":1"] { assert made("{\"Name\":\"a\",$bad}").starts_with("501") }
+    assert !made("{\"Name\":\"a\",\"Scope\":\"local\"}").starts_with("501")
+    // Its name goes into paths of /proc.
+    for bad in ["../../x", "docker0", "all", "lo", "veth1", "a-name-that-is-too-long"] { assert !is_device(bad) }
+    assert is_device("br-shop")
+}
+
+test "routes of Linux" {
+    let r = routes_of("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\neth0\t00000000\t0140A8C0\t0003\t0\t0\t0\t00000000\t0\ndocker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\n")
+    assert r.len() == 2 && mac_in(r) == 0xC0A8_4001 && r[1].base == 0xAC11_0000 && r[1].bits == 16 && r[1].device == "docker0"
+    assert mac_in([]) == 0
+}
+
+priv fn joined(body: str) -> Result<Wishes, str> {
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    networks_wanted(v, v.get("HostConfig") ?? std.json.Value.Null)
+}
+
+test "networks of a request" {
+    assert joined("{}") is .Ok(w) && w.net == Net.Bridge && w.links.is_empty()
+    assert joined("{\"HostConfig\":{\"NetworkMode\":\"shop\"},\"NetworkingConfig\":{\"EndpointsConfig\":{\"shop\":{\"Aliases\":[\"db\",\"db\"],\"IPAMConfig\":{\"IPv4Address\":\"10.5.0.9\"}},\"back\":null}}}") is .Ok(w)
+        && w.net == Net.Alone && w.links.len() == 2 && w.links[0].aliases == ["db"] && w.links[0].wanted == 0x0A05_0009 && w.links[1].network == "back"
+    for all in ["\"shop\":{\"Aliases\":[\"web\"]},\"bridge\":{}", "\"bridge\":{},\"shop\":{\"Aliases\":[\"web\"]}"] {
+        for mode in ["bridge", "default", ""] { assert joined("{\"HostConfig\":{\"NetworkMode\":\"$mode\"},\"NetworkingConfig\":{\"EndpointsConfig\":{$all}}}") is .Ok(w) && w.net == Net.Bridge && w.links.len() == 1 && w.links[0].network == "shop" && w.links[0].aliases == ["web"] }
+    }
+    assert joined("{\"HostConfig\":{\"NetworkMode\":\"container:web\"}}") is .Ok(w) && w.net == Net.Joined && w.joins == "web"
+    for bad in ["{\"HostConfig\":{\"NetworkMode\":\"host\"},\"NetworkingConfig\":{\"EndpointsConfig\":{\"shop\":{}}}}", "{\"HostConfig\":{\"NetworkMode\":\"container:\"}}",
+        "{\"NetworkingConfig\":{\"EndpointsConfig\":{\"bridge\":{\"Aliases\":[\"x\"]}}}}", "{\"HostConfig\":{\"NetworkMode\":\"a\"},\"NetworkingConfig\":{\"EndpointsConfig\":{\"a\":{\"Aliases\":[\"x y\"]}}}}",
+        "{\"HostConfig\":{\"NetworkMode\":\"a\"},\"NetworkingConfig\":{\"EndpointsConfig\":{\"a\":{\"MacAddress\":\"01:00:00:00:00:00\"}}}}"] { assert joined(bad) is .Err(_) }
+}
+
+test "labels" {
+    let l = "{\"a\":\"1\",\"b\":\"\"}"
+    assert has_labels(l, []) && has_labels(l, ["a"]) && has_labels(l, ["a=1", "b"]) && has_labels(l, ["b="])
+    assert !has_labels(l, ["a=2"]) && !has_labels(l, ["c"]) && !has_labels(l, ["a", "c"])
+}
