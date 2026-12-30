@@ -474,6 +474,25 @@ mkdir k; touch k/.wh.gone k/new k/.wh..wh..opq; tar -cf k.tar k/new k/.wh.gone k
                 self.assertEqual(p.returncode, 0, p.stderr[-500:])
         self.assertLess(int(self.guest("ps -C boxcrane-build -o rss= --sort=-rss | head -1")), 80_000)
 
+    def test_what_is_no_dockerfile(self):
+        """Another frontend, or all steps at once as buildctl sends them: whoever asks for that hears that it does not work."""
+        field = lambda n, text: bytes([n << 3 | 2, len(text)]) + text
+        frame = lambda kind, flags, stream, data: len(data).to_bytes(3, "big") + bytes([kind, flags]) + stream.to_bytes(4, "big") + data
+        path = b"/moby.buildkit.v1.Control/Solve"
+        head = b"\x83\x86\x44" + bytes([len(path)]) + path + b"\x5f\x10application/grpc\x40\x02te\x08trailers"
+        for what in (field(6, b"custom.v0"), field(6, b"gateway.v0"), field(2, b"\x0a\x02hi")):
+            question = field(1, b"name%d" % time.time_ns()) + what
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(5)
+                s.connect(self.socket)
+                s.sendall(b"POST /grpc HTTP/1.1\r\nHost: d\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\nPRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0, b"")
+                    + frame(1, 4, 1, head) + frame(0, 1, 1, b"\0" + len(question).to_bytes(4, "big") + question))
+                seen = b""
+                while b"Dockerfiles" not in seen:
+                    piece = s.recv(4096)
+                    self.assertTrue(piece, seen)
+                    seen += piece
+
     def test_messages_without_an_end(self):
         """Together, clients cannot fill the memory with what they only begin to say. Others go on."""
         steady = self.begin(self.folder({"Dockerfile": ALPINE + "RUN echo started; sleep 6\n"}))
@@ -1123,7 +1142,7 @@ volumes: {data: {}}
 
 # The tests of the containers themselves have run already.
 for name in dir(base.Containers):
-    if name.startswith("test_"):
+    if name.startswith("test_") and name not in vars(Builds):
         setattr(Builds, name, None)
 
 if __name__ == "__main__":
