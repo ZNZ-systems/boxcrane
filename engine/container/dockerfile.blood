@@ -1,0 +1,688 @@
+/// What a Dockerfile says: its stages and steps, texts with variables, and patterns for names. Nothing here touches a
+/// file or a process.
+namespace container
+
+/// Something is wrong with a build, and where in the Dockerfile. `code`: how the command of a step has ended.
+pub struct Wrong { why: str, from: u64 = 0, to: u64 = 0, code: i64 = 0 }
+
+/// A text in the Dockerfile that stands for a file: <<NAME, its lines, NAME. `expands`: variables in it count. `tabs`:
+/// those in front of a line do not.
+pub struct Doc { name: str, text: str = "", expands: bool = true, tabs: bool = false }
+
+pub struct Step {
+    /// All of it, as it stands there but on one line.
+    text: str = ""
+    /// In capital letters.
+    word: str = ""
+    flags: Vec<(str, str)> = []
+    /// What comes after the word and the flags, on one line.
+    rest: str = ""
+    /// The same as a list, if it is written as one: ["a", "b"].
+    items: Vec<str> = []
+    is_list: bool = false
+    docs: Vec<Doc> = []
+    /// The lines of these texts as they stand there, with the names at their ends.
+    below: str = ""
+    /// Its first and its last line.
+    from: u64 = 0
+    to: u64 = 0
+}
+
+pub struct Stage { base: str, name: str = "", platform: str = "", from: u64 = 0, steps: Vec<Step> = [] }
+
+pub struct Dockerfile {
+    /// ARG before the first FROM.
+    args: Vec<Step> = []
+    stages: Vec<Stage> = []
+    escape: u8 = '\\'
+    /// The frontend that it asks for, or "".
+    syntax: str = ""
+}
+
+const WORDS: [str; 18] = ["ADD", "ARG", "CMD", "COPY", "ENTRYPOINT", "ENV", "EXPOSE", "FROM", "HEALTHCHECK", "LABEL", "MAINTAINER", "ONBUILD", "RUN", "SHELL", "STOPSIGNAL", "USER", "VOLUME", "WORKDIR"]
+const LONGEST_FILE: u64 = 1_048_576
+const MOST_STEPS: u64 = 4096
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == 11 || b == 12 }
+
+priv fn is_name_start(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' }
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_name_part(b: u8) -> bool { is_name_start(b) || is_digit(b) }
+
+/// Parts between blanks. Quotes mean nothing.
+priv fn split_blank(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let data: [u8] = s
+    let i: u64 = 0
+    while i < data.len() {
+        while i < data.len() && (is_blank(data[i]) || data[i] == '\n') { i += 1 }
+        let from = i
+        while i < data.len() && !is_blank(data[i]) && data[i] != '\n' { i += 1 }
+        if i > from { out.push(s[from..i].clone()) }
+    }
+    out
+}
+
+/// Parts between blanks that are not in quotes. The quotes stay.
+priv fn split_quoted(s: str, escape: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let data: [u8] = s
+    let i: u64 = 0
+    while i < data.len() {
+        while i < data.len() && (is_blank(data[i]) || data[i] == '\n') { i += 1 }
+        let from = i
+        let quote: u8 = 0
+        while i < data.len() && (quote != 0 || !is_blank(data[i]) && data[i] != '\n') {
+            if data[i] == escape && quote != '\'' { i += 2; continue }
+            if quote == 0 && (data[i] == '"' || data[i] == '\'') { quote = data[i] } else if data[i] == quote { quote = 0 }
+            i += 1
+        }
+        i = std.num.min(i, data.len())
+        if i > from { out.push(s[from..i].clone()) }
+    }
+    out
+}
+
+/// "# name=value" at the very beginning of a Dockerfile.
+priv fn directive(line: str) -> Option<(str, str)> {
+    let l = line.trim()
+    if !l.starts_with("#") { return .None }
+    let at = l.find("=") catch { NotFound => return .None }
+    let name = std.text.lower("${l[1..at]}".trim())
+    if name.is_empty() || !std.bytes.of_str(name).all({ b => is_name_part(b) || b == '-' }) { return .None }
+    .Some((name, "${l[at + 1..l.len()]}".trim()))
+}
+
+/// The <<NAME in a line, without quotes, comments aside.
+priv fn docs_in(line: str, escape: u8) -> Vec<Doc> {
+    let out: Vec<Doc> = []
+    for word in split_quoted(line, escape) {
+        let at: u64 = 0
+        while at < word.len() && word.byte(at) >= '0' && word.byte(at) <= '9' { at += 1 }
+        if !word[at..word.len()].starts_with("<<") { continue }
+        at += 2
+        let tabs = at < word.len() && word.byte(at) == '-'
+        if tabs { at += 1 }
+        let raw = word[at..word.len()].clone()
+        let name = raw.replace("\"", "").replace("'", "")
+        if name.is_empty() || name.contains("<") { continue }
+        out.push(Doc { name: name.clone(), expands: name == raw, tabs })
+    }
+    out
+}
+
+/// The flags in front, those of them that have no value, and what comes after them.
+priv fn take_flags(s: str, escape: u8) -> (Vec<(str, str)>, Vec<str>, str) {
+    let out: Vec<(str, str)> = []
+    let bare: Vec<str> = []
+    let rest = s.trim()
+    while rest.starts_with("--") {
+        let all = split_quoted(rest, escape)
+        let first = all[0].clone()
+        rest = "${rest[first.len()..rest.len()]}".trim()
+        if first == "--" { break }
+        let plain = unquoted(first, escape)
+        let at = plain.find("=") catch { NotFound => plain.len() }
+        let name = plain[2..std.num.max(at, 2)].clone()
+        if at == plain.len() { bare.push(name.clone()) }
+        out.push((name, if at < plain.len() { plain[at + 1..plain.len()].clone() } else { "" }))
+    }
+    (out, bare, rest)
+}
+
+/// What is wrong with the flags of a step, or "".
+priv fn wrong_flags(word: str, flags: Vec<(str, str)>, bare: Vec<str>) -> str {
+    // Docker takes any flag of this one and does not look at it.
+    if word == "STOPSIGNAL" { return "" }
+    let switches: Vec<str> = match word { "COPY" => ["link", "parents"], "ADD" => ["link", "keep-git-dir", "unpack"], _ => [] }
+    let known: Vec<str> = match word {
+        "RUN" => ["mount", "network", "security"], "COPY" => ["from", "chown", "chmod", "exclude"], "ADD" => ["chown", "chmod", "checksum", "exclude"], "FROM" => ["platform"],
+        "HEALTHCHECK" => ["interval", "timeout", "start-period", "start-interval", "retries"], _ => [],
+    }
+    for i in 0..flags.len() {
+        let (name, value) = flags[i].clone()
+        let switch = switches.contains(name)
+        if !switch && !known.contains(name) { return "unknown flag: --$name" }
+        if !one_of(name, ["mount", "exclude"]) { for k in 0..i { if flags[k].0 == name { return "duplicate flag specified: --$name" } } }
+        if switch { if !bare.contains(name) && !one_of(std.text.lower(value), ["true", "false"]) { return if value.is_empty() { "missing a value on flag: --$name" } else { "expecting boolean value for flag --$name, not: $value" } } }
+        else if bare.contains(name) { return "missing a value on flag: --$name" }
+    }
+    ""
+}
+
+priv fn unquoted(s: str, escape: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    let data: [u8] = s
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < data.len() {
+        if data[i] == escape && quote != '\'' && i + 1 < data.len() { i += 1; out.push_byte(data[i]) }
+        else if quote == 0 && (data[i] == '"' || data[i] == '\'') { quote = data[i] }
+        else if quote != 0 && data[i] == quote { quote = 0 }
+        else { out.push_byte(data[i]) }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// ["a", "b"], and nothing but texts in it.
+priv fn list_of(s: str) -> Option<Vec<str>> fails { Wrong } {
+    let t = s.trim()
+    if !t.starts_with("[") { return .None }
+    let v = std.json.Value.parse(t) catch { std.json.Bad { .. } => return .None }
+    if !v.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { let .Some(one) = x.as_str() else { fail Wrong { why: "when using JSON array syntax, arrays must be comprised of strings only" } }; out.push(one) } }
+    .Some(out)
+}
+
+/// One step from its text. `lines` is for what is wrong with it.
+priv fn step_of(text: str, escape: u8, from: u64, to: u64) -> Step fails { Wrong } {
+    let t = text.trim()
+    let end: u64 = 0
+    while end < t.len() && !is_blank(t.byte(end)) && t.byte(end) != '\n' { end += 1 }
+    let word = std.text.upper(t[0..end])
+    if !WORDS.any({ w => w == word }) { fail Wrong { why: "dockerfile parse error on line $from: unknown instruction: ${t[0..end]}", from, to } }
+    let rest = "${t[end..t.len()]}".trim()
+    let step = Step { text: t.clone(), word, from, to }
+    // ONBUILD keeps those of its step.
+    let (flags, bare, more) = take_flags(rest, escape)
+    step.flags = flags
+    rest = more
+    // A shell can also be given nothing to do.
+    if rest.is_empty() && !one_of(step.word, ["CMD", "ENTRYPOINT"]) { fail Wrong { why: "dockerfile parse error on line $from: ${step.word} requires ${if one_of(step.word, ["USER", "WORKDIR", "STOPSIGNAL", "MAINTAINER"]) { "exactly" } else { "at least" }} one argument", from, to } }
+    let why = wrong_flags(step.word, step.flags, bare)
+    if !why.is_empty() { fail Wrong { why: "dockerfile parse error on line $from: $why", from, to } }
+    if step.word != "ENV" && step.word != "LABEL" && step.word != "ARG" {
+        let items = list_of(rest) catch { Wrong { why } => fail Wrong { why, from, to } }
+        if items is .Some(all) { step.items = all.clone(); step.is_list = true }
+        if step.is_list && step.items.is_empty() && one_of(step.word, ["VOLUME", "SHELL"]) { fail Wrong { why: "dockerfile parse error on line $from: ${step.word} requires at least one argument", from, to } }
+    }
+    step.rest = rest
+    step
+}
+
+/// What ONBUILD leaves for whoever is based on this. With the texts of the step, as Docker keeps them in an image, too.
+pub fn trigger_text(step: Step) -> str { if step.docs.is_empty() { step.rest.clone() } else { "${step.rest}\n${step.below}" } }
+
+/// Such a step again. It is read like a Dockerfile of its own, so a text without its end is a mistake and no empty file.
+/// `line` is where the base is named that has brought it.
+pub fn trigger_step(text: str, escape: u8, line: u64) -> Step fails { Wrong } {
+    let front = if escape == '`' { "# escape=`\n" } else { "" }
+    let d = read_dockerfile("${front}FROM scratch\n$text") catch { Wrong { why, .. } => fail Wrong { why: "ONBUILD of the base: $why", from: line, to: line } }
+    if d.stages.len() != 1 || d.stages[0].steps.len() != 1 { fail Wrong { why: "ONBUILD of the base is not one step", from: line, to: line } }
+    Step { from: line, to: line, ..d.stages[0].steps[0].clone() }
+}
+
+/// Reads a Dockerfile.
+pub fn read_dockerfile(text: str) -> Dockerfile fails { Wrong } {
+    if text.len() > LONGEST_FILE { fail Wrong { why: "the Dockerfile is longer than 1 MB" } }
+    let d = Dockerfile {}
+    let source = if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text.clone() }
+    let raw = source.split("\n")
+    let lines: Vec<str> = [if l.ends_with("\r") { l[0..l.len() - 1].clone() } else { l.clone() } for l in raw]
+    let i: u64 = 0
+    // What it says about itself, once for each word. A #! in front of that is for shells.
+    let seen: Vec<str> = []
+    if !lines.is_empty() && lines[0].starts_with("#!") { i = 1 }
+    while i < lines.len() {
+        let .Some(x) = directive(lines[i]) else { break }
+        if !one_of(x.0, ["syntax", "escape", "check"]) { break }
+        if seen.contains(x.0) { fail Wrong { why: "only one ${x.0} parser directive can be used", from: i + 1, to: i + 1 } }
+        if x.0 == "syntax" { d.syntax = x.1.clone() }
+        if x.0 == "escape" { if x.1 != "\\" && x.1 != "`" { fail Wrong { why: "invalid escape token '${x.1}' does not match ` or \\", from: i + 1, to: i + 1 } }; d.escape = x.1.byte(0) }
+        seen.push(x.0.clone())
+        i += 1
+    }
+    let count: u64 = 0
+    while i < lines.len() {
+        let first = lines[i].trim()
+        if first.is_empty() || first.starts_with("#") { i += 1; continue }
+        let from = i + 1
+        let whole = std.bytes.Bytes.new()
+        // A line goes on if it ends with one escape sign, but not with two. Comments and empty lines in between do not count.
+        let more = true
+        while more && i < lines.len() {
+            let bare = std.text.trim_start_view(lines[i])
+            if whole.len() > 0 && (bare.is_empty() || bare.starts_with("#")) { i += 1; continue }
+            let l = std.text.trim_end_view(lines[i])
+            more = !l.is_empty() && l.byte(l.len() - 1) == d.escape && (l.len() == 1 || l.byte(l.len() - 2) != d.escape)
+            let part: view str = if whole.len() == 0 { std.text.trim_start_view(l) } else { l }
+            whole.push_str(part[0..part.len() - (if more { 1 } else { 0 })])
+            i += 1
+        }
+        let line = whole.into_str_lossy()
+        // Nothing but signs that it goes on.
+        let words = split_blank(line)
+        if words.is_empty() { continue }
+        let head = std.text.upper(words[0])
+        let docs: Vec<Doc> = if one_of(head, ["RUN", "COPY", "ADD", "ONBUILD"]) { docs_in(line, d.escape) } else { [] }
+        let below: Vec<str> = []
+        for k in 0..docs.len() {
+            let body = std.bytes.Bytes.new()
+            loop {
+                if i >= lines.len() { fail Wrong { why: "unterminated heredoc", from, to: lines.len() } }
+                // With <<- the tabs in front do not count. All else stays, also what Windows puts at the end of a line.
+                let tabs: u64 = 0
+                if docs[k].tabs { while tabs < lines[i].len() && lines[i].byte(tabs) == '\t' { tabs += 1 } }
+                let over = lines[i][tabs..lines[i].len()] == docs[k].name
+                if !over { body.push_str(raw[i][tabs..raw[i].len()]); body.push_byte('\n') }
+                below.push(raw[i].clone())
+                i += 1
+                if over { break }
+            }
+            docs[k].text = body.into_str_lossy()
+        }
+        let step = step_of(line, d.escape, from, i)?
+        step.docs = docs
+        step.below = std.text.join(below, "\n")
+        count += 1
+        if count > MOST_STEPS { fail Wrong { why: "the Dockerfile has more than $MOST_STEPS steps", from, to: i } }
+        if step.word == "FROM" {
+            let parts = split_blank(step.rest)
+            if parts.len() != 1 && (parts.len() != 3 || std.text.lower(parts[1]) != "as") { fail Wrong { why: "dockerfile parse error on line $from: FROM requires either one or three arguments", from, to: i } }
+            let stage = Stage { base: parts[0].clone(), from }
+            if parts.len() == 3 {
+                stage.name = std.text.lower(parts[2])
+                if stage.name.byte(0) >= '0' && stage.name.byte(0) <= '9' || !std.bytes.of_str(stage.name).all({ b => is_name_part(b) || b == '-' || b == '.' }) { fail Wrong { why: "invalid name for build stage: \"${parts[2]}\", name can't start with a number or contain symbols", from, to: i } }
+            }
+            for f in step.flags { if f.0 == "platform" { stage.platform = f.1.clone() } else { fail Wrong { why: "dockerfile parse error on line $from: unknown flag: --${f.0}", from, to: i } } }
+            d.stages.push(stage)
+        } else if d.stages.is_empty() {
+            if step.word != "ARG" { fail Wrong { why: "dockerfile parse error on line $from: no build stage in current context", from, to: i } }
+            d.args.push(step)
+        } else { let last = d.stages.len() - 1; d.stages[last].steps.push(step) }
+    }
+    if d.stages.is_empty() { fail Wrong { why: "file with no instructions" } }
+    d
+}
+
+// ---- Texts with variables
+
+/// What a variable stands for. None if nobody has set it.
+priv fn value_of(env: Vec<(str, str)>, name: str) -> Option<str> {
+    for k in 0..env.len() { let e: view (str, str) = env[env.len() - 1 - k]; if e.0 == name { return .Some(e.1.clone()) } }
+    .None
+}
+
+/// So deep may one variable stand in the text for another one.
+const DEEP: u64 = 32
+
+/// `raw`: it reads a pattern, or what replaces one, in which an escape sign stays.
+priv struct Reader { data: Vec<u8>, at: u64 = 0, escape: u8, depth: u64 = 0, raw: bool = false }
+
+/// Reads up to `end`, which is not in quotes, or to the end of the text. `parts`: as several words, which end at blanks.
+priv fn read_text(mut r: Reader, env: Vec<(str, str)>, end: u8, parts: bool, mut words: Vec<str>) -> str fails { Wrong } {
+    let out = std.bytes.Bytes.new()
+    let begun = false
+    while r.at < r.data.len() {
+        let b = r.data[r.at]
+        if end != 0 && b == end { return out.into_str_lossy() }
+        if end == '/' && b == '}' { fail Wrong { why: "syntax error: missing '/' in $${}" } }
+        if b == '\'' {
+            begun = true
+            r.at += 1
+            while r.at < r.data.len() && r.data[r.at] != '\'' { out.push_byte(r.data[r.at]); r.at += 1 }
+            if r.at >= r.data.len() { fail Wrong { why: "unexpected end of statement while looking for matching single-quote" } }
+            r.at += 1
+        } else if b == '"' {
+            begun = true
+            r.at += 1
+            while r.at < r.data.len() && r.data[r.at] != '"' {
+                if r.data[r.at] == '$' { out.push_str(read_variable(mut r, env)?); continue }
+                if r.data[r.at] == r.escape && r.at + 1 < r.data.len() { let n = r.data[r.at + 1]; if n == '"' || n == '$' || n == r.escape { if r.raw { out.push_byte('\\') }; r.at += 1 } }
+                out.push_byte(r.data[r.at])
+                r.at += 1
+            }
+            if r.at >= r.data.len() { fail Wrong { why: "unexpected end of statement while looking for matching double-quote" } }
+            r.at += 1
+        } else if b == '$' {
+            let value = read_variable(mut r, env)?
+            if !parts { out.push_str(value); continue }
+            for x in std.bytes.of_str(value) { if is_blank(x) || x == '\n' { if out.len() > 0 || begun { words.push(std.mem.take(mut out).into_str_lossy()); begun = false } } else { out.push_byte(x) } }
+        } else if b == r.escape {
+            // At the very end it stands for itself no more.
+            r.at += 1
+            if r.raw { out.push_byte('\\') }
+            if r.at < r.data.len() { out.push_byte(r.data[r.at]); r.at += 1 }
+        } else if parts && (is_blank(b) || b == '\n') {
+            if out.len() > 0 || begun { words.push(std.mem.take(mut out).into_str_lossy()); begun = false }
+            r.at += 1
+        } else { out.push_byte(b); r.at += 1 }
+    }
+    if end != 0 { fail Wrong { why: "syntax error: missing '}'" } }
+    if parts && (out.len() > 0 || begun) { words.push(out.into_str_lossy()); return "" }
+    out.into_str_lossy()
+}
+
+/// Reads $NAME or ${NAME...}, at the dollar sign.
+priv fn read_variable(mut r: Reader, env: Vec<(str, str)>) -> str fails { Wrong } {
+    r.at += 1
+    if r.at >= r.data.len() { return "$$" }
+    let braces = r.data[r.at] == '{'
+    if braces { r.at += 1 }
+    let from = r.at
+    if r.at < r.data.len() && is_name_start(r.data[r.at]) { while r.at < r.data.len() && is_name_part(r.data[r.at]) { r.at += 1 } }
+    // What a shell calls by a sign or a number is always empty here.
+    else if r.at < r.data.len() && is_digit(r.data[r.at]) { while r.at < r.data.len() && is_digit(r.data[r.at]) { r.at += 1 } }
+    else if r.at < r.data.len() && "@*#?-$$!".contains(std.text.from_utf8_lossy(r.data.view_of()[r.at..r.at + 1])) { r.at += 1 }
+    let name = std.text.from_utf8_lossy(r.data.view_of()[from..r.at])
+    let found = value_of(env, name)
+    let is_set = found is .Some(_)
+    let value = found ?? ""
+    if !braces { return if name.is_empty() { "$$" } else { value.clone() } }
+    if name.is_empty() { fail Wrong { why: "syntax error: bad substitution" } }
+    if r.at >= r.data.len() { fail Wrong { why: "syntax error: missing '}'" } }
+    let sign = r.data[r.at]
+    r.at += 1
+    if sign == '}' { return value.clone() }
+    r.depth += 1
+    if r.depth > DEEP { fail Wrong { why: "syntax error: too many levels of substitution" } }
+    let none: Vec<str> = []
+    // :- counts an empty value as none, - does not.
+    let strict = sign != ':'
+    if sign == ':' { if r.at >= r.data.len() { fail Wrong { why: "syntax error: missing '}'" } }; sign = r.data[r.at]; r.at += 1 }
+    let there = if strict { is_set } else { !value.is_empty() }
+    let out = match sign {
+        '-' => { let other = read_text(mut r, env, '}', false, mut none)?; if there { value.clone() } else { other } },
+        '+' => { let other = read_text(mut r, env, '}', false, mut none)?; if there { other } else { "" } },
+        '?' => { let why = read_text(mut r, env, '}', false, mut none)?; if !there { fail Wrong { why: "$name: ${if why.is_empty() { "not allowed to be ${if strict { "unset" } else { "empty" }}" } else { why }}" } }; value.clone() },
+        '#' => cut_off(mut r, env, value, true, strict)?,
+        '%' => cut_off(mut r, env, value, false, strict)?,
+        '/' => {
+            let every = r.at < r.data.len() && r.data[r.at] == '/'
+            if every { r.at += 1 }
+            let before = std.mem.replace(mut r.raw, true)
+            let what = read_text(mut r, env, '/', false, mut none)?
+            r.at += 1
+            let by = read_text(mut r, env, '}', false, mut none)?
+            r.raw = before
+            replaced(value, what, by, every)?
+        },
+        _ => fail Wrong { why: "unsupported modifier (${if strict { "" } else { ":" }}${std.text.from_scalar(sign.to_u32())}) in substitution" },
+    }
+    r.at += 1
+    r.depth -= 1
+    out
+}
+
+/// ${NAME#PATTERN} and the like: without the shortest or the longest piece in front, or behind, that fits.
+priv fn cut_off(mut r: Reader, env: Vec<(str, str)>, value: str, front: bool, allowed: bool) -> str fails { Wrong } {
+    if !allowed { fail Wrong { why: "syntax error: bad substitution" } }
+    let sign: u8 = if front { '#' } else { '%' }
+    let long = r.at < r.data.len() && r.data[r.at] == sign
+    if long { r.at += 1 }
+    let none: Vec<str> = []
+    let before = std.mem.replace(mut r.raw, true)
+    let pattern = pieces_of(read_text(mut r, env, '}', false, mut none)?)?
+    r.raw = before
+    let all = letters_of(value)
+    may_take_long(all, pattern)?
+    if !front { all.reverse(); pattern.reverse() }
+    let .Some(n) = reach(pattern, all, 0, long) else { return value.clone() }
+    let left = all.slice(n, all.len())
+    if !front { left.reverse() }
+    letters_text(left)
+}
+
+/// ${NAME/WHAT/BY}, or with two slashes in front all that WHAT fits.
+priv fn replaced(value: str, what: str, by: str, every: bool) -> str fails { Wrong } {
+    let pattern = pieces_of(what)?
+    let all = letters_of(value)
+    may_take_long(all, pattern)?
+    let out = ""
+    let (at, last): (u64, u64) = (0, std.u64.MAX)
+    while at <= all.len() {
+        let end = reach(pattern, all, at, true)
+        // Where something was replaced just now, nothing is not replaced again.
+        if end is .Some(n) && !(n == at && last == at) {
+            out.push(by)
+            if !every { out.push(letters_text(all.slice(n, all.len()))); return out }
+            last = n
+            if n > at { at = n; continue }
+        }
+        if at < all.len() { out.push(letters_text(all.slice(at, at + 1))) }
+        at += 1
+    }
+    out
+}
+
+/// The parts of such a pattern: a letter by its number, or one of these. Both stand for nothing of the next line.
+const ANY_LETTER: i64 = -1
+const ANY_LETTERS: i64 = -2
+
+priv fn letters_of(s: str) -> Vec<i64> { [c.to_i64() for c in std.text.chars(s)] }
+priv fn letters_text(all: Vec<i64>) -> str { let out = ""; for c in all { out.push(std.text.from_scalar(c.to_u32())) }; out }
+
+priv fn pieces_of(pattern: str) -> Vec<i64> fails { Wrong } {
+    let out: Vec<i64> = []
+    let escaped = false
+    for c in letters_of(pattern) {
+        if escaped {
+            if c != '*' && c != '?' && c != '\\' && c != '/' && c != '}' { fail Wrong { why: "invalid pattern ($pattern) in substitution: invalid escape '\\${std.text.from_scalar(c.to_u32())}'" } }
+            out.push(c)
+            escaped = false
+        } else if c == '\\' { escaped = true } else { out.push(if c == '*' { ANY_LETTERS } else if c == '?' { ANY_LETTER } else { c }) }
+    }
+    if escaped { fail Wrong { why: "invalid pattern ($pattern) in substitution: invalid escape '\\'" } }
+    out
+}
+
+/// Whoever writes such a Dockerfile only holds up the own build, but should hear why.
+priv fn may_take_long(value: Vec<i64>, pattern: Vec<i64>) fails { Wrong } { if value.len() * pattern.len() > 4_000_000 { fail Wrong { why: "a variable is too long for a pattern" } } }
+
+/// How far a pattern can reach that begins at `from`: as far as it can, or no farther than it has to. None if it does not
+/// fit there.
+priv fn reach(p: Vec<i64>, s: Vec<i64>, from: u64, far: bool) -> Option<u64> {
+    let here = Vec.filled<bool>(p.len() + 1, false)
+    here[0] = true
+    let best: Option<u64> = .None
+    let at = from
+    loop {
+        // A star can stand for nothing, too.
+        for i in 0..p.len() { if here[i] && p[i] == ANY_LETTERS { here[i + 1] = true } }
+        if here[p.len()] { best = .Some(at); if !far { return best } }
+        if at >= s.len() { return best }
+        let next = Vec.filled<bool>(p.len() + 1, false)
+        let some = false
+        for i in 0..p.len() {
+            if !here[i] { continue }
+            if p[i] == ANY_LETTERS && s[at] != '\n' { next[i] = true; some = true }
+            if p[i] == s[at] || p[i] == ANY_LETTER && s[at] != '\n' { next[i + 1] = true; some = true }
+        }
+        if !some { return best }
+        here = next
+        at += 1
+    }
+}
+
+/// A text without its quotes and with what its variables stand for.
+pub fn expand(s: str, env: Vec<(str, str)>, escape: u8) -> str fails { Wrong } {
+    let r = Reader { data: std.bytes.of_str(s), escape }
+    let none: Vec<str> = []
+    read_text(mut r, env, 0, false, mut none) catch { Wrong { why, .. } => fail Wrong { why: "failed to process ${std.json.encode(s)}: $why" } }
+}
+
+/// The same for several words. A variable can stand for more than one.
+pub fn expand_words(s: str, env: Vec<(str, str)>, escape: u8) -> Vec<str> fails { Wrong } {
+    let r = Reader { data: std.bytes.of_str(s), escape }
+    let out: Vec<str> = []
+    let _ = read_text(mut r, env, 0, true, mut out) catch { Wrong { why, .. } => fail Wrong { why: "failed to process ${std.json.encode(s)}: $why" } }
+    out
+}
+
+/// The text of a <<NAME: only variables count, quotes are like any other letter. The escape sign is always this one here,
+/// and goes, whatever comes after it.
+pub fn expand_doc(s: str, env: Vec<(str, str)>) -> str fails { Wrong } {
+    let r = Reader { data: std.bytes.of_str(s), escape: '\\' }
+    let out = std.bytes.Bytes.new()
+    while r.at < r.data.len() {
+        let b = r.data[r.at]
+        if b == '$' { out.push_str(read_variable(mut r, env)?); continue }
+        if b == '\\' { r.at += 1 }
+        if r.at < r.data.len() { out.push_byte(r.data[r.at]) }
+        r.at += 1
+    }
+    out.into_str_lossy()
+}
+
+/// NAME=VALUE for ENV, LABEL and ARG, without variables filled in. ENV NAME VALUE is the old way to write one. A name
+/// without a value has none.
+pub fn settings_of(step: Step, escape: u8) -> Vec<(str, Option<str>)> fails { Wrong } {
+    let words = split_quoted(step.rest, escape)
+    if step.word != "ARG" && !words[0].contains("=") {
+        let value = "${step.rest[words[0].len()..step.rest.len()]}".trim()
+        if value.is_empty() { fail Wrong { why: "dockerfile parse error on line ${step.from}: ${step.word} must have two arguments", from: step.from, to: step.to } }
+        return [(words[0].clone(), .Some(value))]
+    }
+    let out: Vec<(str, Option<str>)> = []
+    for w in words {
+        let at = w.find("=") catch { NotFound => { if step.word != "ARG" { fail Wrong { why: "dockerfile parse error on line ${step.from}: can't find = in \"$w\", must be of the form: name=value", from: step.from, to: step.to } }; out.push((w.clone(), .None)); continue } }
+        if at == 0 { fail Wrong { why: "dockerfile parse error on line ${step.from}: ${step.word} names can not be blank", from: step.from, to: step.to } }
+        out.push((w[0..at].clone(), .Some(w[at + 1..w.len()].clone())))
+    }
+    out
+}
+
+/// 90, 1m30s, 500ms: in nanoseconds.
+pub fn duration_of(s: str) -> Option<i64> {
+    let total: i64 = 0
+    let data: [u8] = s
+    let i: u64 = 0
+    if data.len() == 0 || data.len() > 32 { return .None }
+    while i < data.len() {
+        let (n, part, scale): (i64, i64, i64) = (0, 0, 1)
+        let from = i
+        while i < data.len() && data[i] >= '0' && data[i] <= '9' { n = n * 10 + (data[i] - '0').to_i64(); i += 1; if n > 1_000_000_000 { return .None } }
+        if i < data.len() && data[i] == '.' { i += 1; while i < data.len() && data[i] >= '0' && data[i] <= '9' { if scale < 1_000_000 { part = part * 10 + (data[i] - '0').to_i64(); scale *= 10 }; i += 1 } }
+        if i == from { return .None }
+        let unit = i
+        while i < data.len() && data[i] >= 'a' && data[i] <= 'z' { i += 1 }
+        let size: i64 = match s[unit..i] { "ns" => 1, "us" => 1000, "ms" => 1_000_000, "s" => 1_000_000_000, "m" => 60_000_000_000, "h" => 3_600_000_000_000, _ => return .None }
+        if n > 9_000_000_000_000_000_000 / size / 2 { return .None }
+        total = total.saturating_add(n * size + part * (size / scale))
+    }
+    .Some(total)
+}
+
+// ---- Patterns for names
+
+/// Whether a name fits a pattern: * and ? stand for anything but a /, ** for anything, [a-z] for one letter of these. The
+/// time it takes grows with the length of both and not faster, whatever they are.
+pub fn is_match(pattern: str, name: str) -> bool {
+    let p = letters_of(pattern)
+    let s = letters_of(name)
+    // At which places in the pattern the part of the name before this letter can end.
+    let here = Vec.filled<bool>(p.len() + 1, false)
+    here[0] = true
+    skip_stars(p, mut here, true)
+    for k in 0..s.len() {
+        let next = Vec.filled<bool>(p.len() + 1, false)
+        let some = false
+        for i in 0..p.len() {
+            if !here[i] { continue }
+            let b = p[i]
+            if b == '*' {
+                let double = i + 1 < p.len() && p[i + 1] == '*'
+                // Of ** the first star is the one that stays.
+                if double || s[k] != '/' { next[i] = true; some = true }
+            } else {
+                let (yes, end) = fits_one(p, i, s[k])
+                if yes { next[end] = true; some = true }
+            }
+        }
+        if !some { return false }
+        skip_stars(p, mut next, s[k] == '/')
+        here = next
+    }
+    here[p.len()]
+}
+
+/// A star can also stand for nothing, and "**/" for no folder at all if a folder may begin here.
+priv fn skip_stars(p: Vec<i64>, mut at: Vec<bool>, begins: bool) {
+    for i in 0..p.len() {
+        if !at[i] || p[i] != '*' { continue }
+        if i + 1 < p.len() && p[i + 1] == '*' {
+            at[i + 2] = true
+            if i + 2 < p.len() && p[i + 2] == '/' && begins { at[i + 3] = true }
+        } else { at[i + 1] = true }
+    }
+}
+
+/// Whether one letter fits what is at `i` of the pattern, and where that ends.
+priv fn fits_one(p: Vec<i64>, i: u64, b: i64) -> (bool, u64) {
+    if p[i] == '\\' && i + 1 < p.len() { return (p[i + 1] == b, i + 2) }
+    if p[i] == '?' { return (b != '/', i + 1) }
+    if p[i] != '[' { return (p[i] == b, i + 1) }
+    let at = i + 1
+    let not = at < p.len() && p[at] == '^'
+    if not { at += 1 }
+    let found = false
+    let first = at
+    while at < p.len() && (p[at] != ']' || at == first) {
+        if p[at] == '\\' && at + 1 < p.len() { at += 1 }
+        let (low, high) = (p[at], p[at])
+        if at + 2 < p.len() && p[at + 1] == '-' && p[at + 2] != ']' { at += 2; if p[at] == '\\' && at + 1 < p.len() { at += 1 }; high = p[at] }
+        if b >= low && b <= high { found = true }
+        at += 1
+    }
+    // Without an end it fits nothing.
+    if at >= p.len() { return (false, p.len()) }
+    (found != not && b != '/', at + 1)
+}
+
+/// Whether a pattern is more than a name.
+pub fn is_pattern(s: str) -> bool { s.contains("*") || s.contains("?") || s.contains("[") || s.contains("\\") }
+
+/// A path without . and .. and double slashes. What would lead above its beginning is left out. No slash in front.
+pub fn clean_path(s: str) -> str {
+    let out: Vec<str> = []
+    for part in s.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." { let _ = out.pop() catch { std.NotFound => continue }; continue }
+        out.push(part.clone())
+    }
+    std.text.join(out, "/")
+}
+
+/// A pattern of --exclude. One that begins with a / or leads above the beginning fits nothing.
+pub fn clean_pattern(s: str) -> str {
+    let out: Vec<str> = []
+    for part in s.split("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." && !out.is_empty() && out[out.len() - 1] != ".." { out.truncate(out.len() - 1); continue }
+        out.push(part.clone())
+    }
+    let all = std.text.join(out, "/")
+    if s.starts_with("/") && !all.is_empty() { "/$all" } else { all }
+}
+
+/// The patterns of a .dockerignore, as BuildKit's clients want them.
+pub fn ignored_names(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let whole = if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text.clone() }
+    for line in whole.split("\n") {
+        if line.starts_with("#") { continue }
+        let l = line.trim()
+        let not = l.starts_with("!")
+        let name = clean_path(if not { "${l[1..l.len()]}".trim() } else { l.clone() })
+        if name.is_empty() { if l == "." || l == "/" || l == "!." { out.push(l.clone()) }; continue }
+        out.push("${if not { "!" } else { "" }}$name")
+    }
+    out
+}
+
+/// Whether these patterns leave out a path, or a folder above it. The last one that fits counts.
+pub fn is_ignored(patterns: Vec<str>, path: str) -> bool {
+    let out = false
+    for p in patterns {
+        let not = p.starts_with("!")
+        if not != out { continue }
+        let pattern = if not { p[1..p.len()].clone() } else { p.clone() }
+        let hit = is_match(pattern, path)
+        let data: [u8] = path
+        for i in 0..data.len() { if hit { break }; if data[i] == '/' { hit = is_match(pattern, path[0..i]) } }
+        if hit { out = !not }
+    }
+    out
+}

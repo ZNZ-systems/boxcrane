@@ -1,0 +1,133 @@
+/// The language of Dockerfiles. What is expected here follows Docker's reference of the format.
+namespace container
+
+priv fn file(text: str) -> Dockerfile { match try read_dockerfile(text) { .Ok(d) => d.clone(), .Err(w) => { dbg(w.why); assert false; Dockerfile {} } } }
+
+priv fn wrong(text: str) -> str { match try read_dockerfile(text) { .Ok(_) => "", .Err(w) => "${w.from}: ${w.why}" } }
+
+priv fn filled(s: str, env: Vec<(str, str)>) -> str { match try expand(s, env, '\\') { .Ok(x) => x.clone(), .Err(w) => { let at = std.text.rfind(w.why, "\": ") ?? 0; "! ${w.why[at + 3..w.why.len()]}" } } }
+
+test "stages, steps, flags and lists" {
+    let d = file("# syntax=docker/dockerfile:1\n# escape=\\\n\n# a remark\nARG V=3.21\nFROM --platform=$$BUILDPLATFORM alpine:$${V} AS Build\nRUN --mount=type=cache,target=\"/a b\" --network=none make \\\n  # in between\n\n  all\ncmd [\"a\", \"b c\"]\nFROM scratch\nCOPY --from=build --chown=1:2 /x /y /z/\n")
+    assert d.syntax == "docker/dockerfile:1" && d.args.len() == 1 && d.args[0].rest == "V=3.21" && d.args[0].from == 5
+    assert d.stages.len() == 2 && d.stages[0].base == "alpine:$${V}" && d.stages[0].name == "build" && d.stages[0].platform == "$$BUILDPLATFORM" && d.stages[1].name.is_empty()
+    let run: view Step = d.stages[0].steps[0]
+    assert run.word == "RUN" && run.rest == "make   all" && run.from == 7 && run.to == 10 && run.flags == [("mount", "type=cache,target=/a b"), ("network", "none")] && !run.is_list
+    let cmd: view Step = d.stages[0].steps[1]
+    assert cmd.word == "CMD" && cmd.is_list && cmd.items == ["a", "b c"]
+    assert d.stages[1].steps[0].flags == [("from", "build"), ("chown", "1:2")] && split_blank(d.stages[1].steps[0].rest) == ["/x", "/y", "/z/"]
+}
+
+test "lines that go on" {
+    assert [s.rest.clone() for s in file("FROM a\nRUN a \\  \n b \\\n# c \\\n\n\\\nd\nRUN e\n").stages[0].steps] == ["a  b d", "e"]
+    // Two signs are the sign itself.
+    assert [s.rest.clone() for s in file("FROM a\nRUN a \\\\\nRUN b \\\\\\  \nRUN c \\\n\\\\\nRUN d").stages[0].steps] == ["a \\\\", "b \\\\\\", "c \\\\", "d"]
+    assert [s.rest.clone() for s in file("# escape=`\nFROM a\nRUN a ``\nRUN b `\n\\\nRUN c \\").stages[0].steps] == ["a ``", "b \\", "c \\"]
+}
+
+test "texts of several lines" {
+    let d = file("FROM a\nRUN <<EOF\nset -e\n# not a remark\necho \"$$X\"\nEOF\nCOPY <<-\"one\" <<two /to/\n\t\tx $$Y\n\tone\nz\ntwo\nRUN cat <<EOF | tee /x && echo a<<b\nhi\nEOF\n")
+    let s: view Vec<Step> = d.stages[0].steps
+    assert s.len() == 3 && s[0].docs.len() == 1 && s[0].docs[0].text == "set -e\n# not a remark\necho \"$$X\"\n" && s[0].docs[0].expands && s[0].from == 2 && s[0].to == 6
+    assert s[1].docs.len() == 2 && s[1].docs[0].name == "one" && !s[1].docs[0].expands && s[1].docs[0].text == "x $$Y\n" && s[1].docs[1].text == "z\n" && s[1].docs[1].expands
+    assert s[2].docs.len() == 1 && s[2].docs[0].text == "hi\n" && s[2].rest == "cat <<EOF | tee /x && echo a<<b"
+}
+
+priv fn kept(text: str) -> str { trigger_text(file("FROM a\nONBUILD $text\n").stages[0].steps[0]) }
+
+test "steps that ONBUILD keeps for later" {
+    for t in ["COPY a b", "COPY <<EOF /m\nhello $$W\n  two\nEOF", "COPY <<-\"one\" <<two /to/\n\t\tx $$Y\n\tone\nz\ntwo", "RUN <<EOF\nEOF"] { assert kept(t) == t }
+    let s = trigger_step(kept("COPY <<-\"one\" <<two /to/\n\t\tx $$Y\n\tone\nz\ntwo"), '\\', 7) ?? Step {}
+    assert s.word == "COPY" && s.from == 7 && s.to == 7 && s.docs.len() == 2 && s.docs[0].text == "x $$Y\n" && !s.docs[0].expands && s.docs[1].text == "z\n" && s.docs[1].expands
+    // An image can say anything.
+    for t in ["COPY <<EOF /m\nhello", "RUN a\nRUN b", "RUN a\nFROM b\nRUN c", "", "WHAT is this"] { assert (try trigger_step(t, '\\', 7)).err() is .Some(w) && w.from == 7 }
+}
+
+test "what is wrong, and where" {
+    assert wrong("") == "0: file with no instructions"
+    assert wrong("FROM a\n\nRUNN x\n").starts_with("3: dockerfile parse error on line 3: unknown instruction: RUNN")
+    assert wrong("RUN x\n").contains("no build stage in current context")
+    assert wrong("FROM a\nRUN\n").contains("RUN requires at least one argument")
+    assert wrong("FROM a b\n").contains("either one or three arguments")
+    assert wrong("FROM a AS 1x\n").contains("invalid name for build stage")
+    assert wrong("FROM a\nRUN <<EOF\nx\n") == "2: unterminated heredoc"
+    assert wrong("# escape=x\nFROM a\n").contains("invalid escape token")
+}
+
+test "variables" {
+    let env: Vec<(str, str)> = [("A", "1"), ("B", "b b"), ("E", ""), ("P", "/usr/local/lib.tar.gz"), ("A", "2")]
+    for (text, expected) in [
+        ("$$A-$${A}x$$Z.", "2-2x."), ("\\$$A '$$A' \"$$A\\\"\"", "$$A $$A 2\""), ("$${Z:-x$$A}", "x2"), ("$${E:-y}$${E-y}", "y"), ("$${A:+z}$${Z:+z}$${E+w}", "zw"),
+        ("$${P##*/}", "lib.tar.gz"), ("$${P#*/}", "usr/local/lib.tar.gz"), ("$${P%.*}", "/usr/local/lib.tar"), ("$${P%%.*}", "/usr/local/lib"), ("$${P/lib/LIB}", "/usr/local/LIB.tar.gz"),
+        ("$${P//l/L}", "/usr/LocaL/Lib.tar.gz"), ("a\\ b", "a b"), ("$$", "$$"), ("$$/x", "$$/x"), ("$${A:?no}", "2"), ("$${Z:?no $$A}", "! Z: no 2"), ("$${A", "! syntax error: missing '}'"),
+        ("'a", "! unexpected end of statement while looking for matching single-quote"), ("$${}", "! syntax error: bad substitution"),
+    ] { if filled(text, env) != expected { dbg("$text: ${filled(text, env)}"); assert false } }
+    assert (try expand_words("80 $$B \"$$B\" ''", env, '\\')) is .Ok(w) && w == ["80", "b", "b", "b b", ""]
+    assert filled(std.text.repeat("$${Z:-", 40), env).contains("too many levels")
+    assert (try expand_doc("\"$$A\" '$$A' \\$$A\n", env)) is .Ok(t) && t == "\"2\" '2' $$A\n"
+}
+
+// Each of these was asked of Docker's own builder.
+test "patterns in variables, signs and texts as Docker has them" {
+    let env: Vec<(str, str)> = [("V", "foo-1.2-bar"), ("S", "a*b?c"), ("P", "/usr/local/lib.tar.gz"), ("E", ""), ("B", "x\\y"), ("N", "zab\nab"), ("F", "foo-bar"), ("X", "1")]
+    for (text, expected) in [
+        ("$${V/-*/X}", "fooX"), ("$${V//-*/X}", "fooX"), ("$${V/*-/X}", "Xbar"), ("$${V//?/x}", "xxxxxxxxxxx"), ("$${S/\\*/X}", "aXb?c"), ("$${S/'*'/X}", "X"), ("$${S/\"*\"/X}", "X"), ("$${S#a\\*}", "b?c"), ("$${S#\"a*\"}", "*b?c"),
+        ("$${P/l*l/X}", "/usr/Xib.tar.gz"), ("$${P//l?/X}", "/usr/XcaXXb.tar.gz"), ("$${V/[0-9]/N}", "foo-1.2-bar"), ("$${P%/*}", "/usr/local"), ("$${P%%/*}", ""), ("$${P##/*/}", "lib.tar.gz"), ("$${V/./X}", "foo-1X2-bar"), ("$${V/-/\\*}", "foo\\*1.2-bar"),
+        ("$${V/-/'q q'}", "fooq q1.2-bar"), ("$${V//o/}", "f-1.2-bar"), ("$${V/x*/Y}", "foo-1.2-bar"), ("$${V//*/Z}", "Z"), ("$${E/x/y}", ""), ("$${V/#foo/X}", "foo-1.2-bar"), ("$${V%?}", "foo-1.2-ba"), ("$${V#???}", "-1.2-bar"),
+        ("$${V//-/$${E:-_}}", "foo_1.2_bar"), ("$${P//\\//.}", ".usr.local.lib.tar.gz"), ("$${V/-1?2-/=}", "foo=bar"), ("$${B/\\\\/Z}", "xZy"), ("$${V/$$E/Q}", "Qfoo-1.2-bar"), ("$${F//$$E/.}", ".f.o.o.-.b.a.r."), ("$${V#'fo?'}", "-1.2-bar"), ("$${V#[f]}", "foo-1.2-bar"),
+        ("$${N/a*/X}", "zX\nab"), ("$${N%%b*}", "zab\na"), ("$${N#a*b}", "zab\nab"), ("$${F/-/\\}}", "foo\\}bar"), ("$${F/-/\"$$F\"}", "foofoo-barbar"), ("$${F/-/'$$F'}", "foo$$Fbar"), ("$${F:+\\*}", "*"), ("$${F/\\}/x}", "foo-bar"),
+        ("$${V/o\\o/X}", "! invalid pattern (o\\o) in substitution: invalid escape '\\o'"), ("$${V/a}", "! syntax error: missing '/' in $${}"), ("$${V//}", "! syntax error: missing '/' in $${}"), ("$${V^}", "! unsupported modifier (^) in substitution"),
+        ("x$$@y$$*z$$#a$$?b$$-c$$!d", "xyzabcd"), ("x$$$$y", "xy"), ("x$$12y", "xy"), ("x$$%y$$ z$$.a$$", "x$$%y$$ z$$.a$$"), ("[$${@}$${1}]", "[]"),
+    ] { if filled(text, env) != expected { dbg("$text: ${filled(text, env)}"); assert false } }
+    assert (try expand_doc("a\\.b \\\\ \\\" \\$$X \"$$X\" '$$X' \\n\nback\\\nnext $${Z:-d} [$$$$] [$$1] [$$] [$$%] end\\\n", env)) is .Ok(t) && t == "a.b \\ \" $$X \"1\" '1' n\nback\nnext d [] [] [$$] [$$%] end\n"
+    let d = file("FROM a\r\nCOPY <<-EOF /f\r\n\ta:\r\n\t  b\r\n    \tx\r\n\tEOF\r\nRUN x\r\n")
+    assert d.stages[0].steps[0].docs[0].text == "a:\r\n  b\r\n    \tx\r\n" && d.stages[0].steps[1].rest == "x"
+    assert is_match("caf?", "caf\u{e9}") && !is_match("caf?", "caf")
+}
+
+test "flags that nobody knows, and those without a value" {
+    for (step, expected) in [
+        ("CMD --foo bar", "unknown flag: --foo"), ("CMD -- bar", ""), ("CMD -f bar", ""), ("CMD [\"--foo\"]", ""), ("RUN --foo x", "unknown flag: --foo"), ("RUN -- true", ""), ("USER --foo", "requires"), ("WORKDIR --foo /x", "unknown flag: --foo"), ("STOPSIGNAL --foo 9", ""),
+        ("HEALTHCHECK --interval=5s --foo=1 CMD true", "unknown flag: --foo"), ("HEALTHCHECK --interval=5s --interval=6s CMD true", "duplicate flag specified: --interval"), ("ENV --foo=1 A=b", "unknown flag: --foo"), ("ARG --foo", "requires at least one argument"),
+        ("ONBUILD --foo RUN x", "unknown flag: --foo"), ("ONBUILD CMD --foo x", ""), ("COPY --chown x /y", "missing a value on flag: --chown"), ("COPY --link=maybe x /y", "expecting boolean value for flag --link, not: maybe"), ("COPY --link= x /y", "missing a value on flag: --link"),
+        ("COPY --link --parents=TRUE x /y", ""), ("COPY --from=a --from=b x /y", "duplicate flag specified: --from"), ("COPY --FROM=a x /y", "unknown flag: --FROM"), ("COPY --chown= --exclude=a --exclude=b x /y", ""), ("RUN --mount=type=tmpfs,target=/a --mount=type=tmpfs,target=/b x", ""),
+        ("ADD --from=a x /y", "unknown flag: --from"), ("FROM --platform b", "missing a value on flag: --platform"),
+    ] { let why = wrong("FROM a\n$step\n"); if expected.is_empty() != why.is_empty() || !why.contains(expected) { dbg("$step: $why"); assert false } }
+}
+
+test "names and values" {
+    let d = file("FROM a\nENV A=1 B=\"x y\" C=a\\ b\nENV OLD  way of it\nLABEL \"a b\"=c\nENV X\n")
+    let of: Vec<str> = []
+    for s in d.stages[0].steps { of.push(match try settings_of(s, '\\') { .Ok(v) => std.text.join([("${p.0}|${p.1 ?? "-"}") for p in v], ";"), .Err(w) => w.why.clone() }) }
+    assert of[0] == "A|1;B|\"x y\";C|a\\ b"
+    assert of[1] == "OLD|way of it"
+    assert of[2] == "\"a b\"|c"
+    assert of[3].contains("must have two arguments")
+    assert duration_of("1m30s") == .Some(90_000_000_000) && duration_of("1.5s") == .Some(1_500_000_000) && duration_of("500ms") == .Some(500_000_000)
+    assert duration_of("5") is .None && duration_of("99999999999h") is .None && duration_of("") is .None
+}
+
+test "patterns" {
+    for (pattern, name, expected) in [
+        ("*.log", "a.log", true), ("*.log", "x/a.log", false), ("**/*.log", "a.log", true), ("**/*.log", "x/y/a.log", true), ("a/**/b", "a/b", true), ("a/**/b", "a/x/y/b", true), ("a/**", "a/x/y", true), ("a?c", "abc", true),
+        ("a?c", "a/c", false), ("[a-c]x", "bx", true), ("[^a-c]x", "bx", false), ("[^a-c]x", "zx", true), ("a\\*", "a*", true), ("a\\*", "ab", false), ("[", "[", false), ("", "", true), ("*", "", true), ("**", "a/b", true),
+    ] { if is_match(pattern, name) != expected { dbg("$pattern $name"); assert false } }
+    // Many stars take no longer than others.
+    assert !is_match(std.text.repeat("*a", 200), std.text.repeat("a", 199))
+    let rules = ignored_names("# x\n*.log\n!keep.log\n/junk/\n\nsrc/../deep/**/tmp\n")
+    assert rules == ["*.log", "!keep.log", "junk", "deep/**/tmp"]
+    for (name, expected) in [("a.log", true), ("keep.log", false), ("junk", true), ("junk/x/y", true), ("deep/a/tmp/z", true), ("deep/a", false)] { assert is_ignored(rules, name) == expected }
+    for (p, clean) in [("./s", "s"), ("s/", "s"), ("/s", "/s"), ("//s", "/s"), ("../d", "../d"), ("a/../../d", "../d"), (".", ""), ("", ""), ("/", ""), ("!/s", "!/s"), ("a/./b//../c", "a/c")] { assert clean_pattern(p) == clean }
+    assert clean_path("/a/./b//../c/") == "a/c" && clean_path("../../x") == "x" && clean_path(".") == ""
+}
+
+test "no text takes the parser down" {
+    let words = ["FROM a\n", "RUN ", "<<E", "\n", "E\n", "\\", "$${", "}", "\"", "'", "[\"a\"", "]", "COPY --from=", "ENV a=", "# escape=`\n", " ", "$$", ":-", "\u{e9}", "ARG x\n", "`\n"]
+    let seed: u64 = 3
+    for _ in 0..4000 {
+        let text = if seed % 3 == 0 { "FROM a\n" } else { "" }
+        for _ in 0u64..12 { seed = (seed * 48271 + 11) % 2147483647; text.push(words[seed % words.len()]) }
+        let .Ok(d) = try read_dockerfile(text) else { continue }
+        for s in d.stages { for x in s.steps { let _ = filled(x.rest, [("x", "y")]); let _ = (try settings_of(x, d.escape)) is .Ok(_); let _ = is_match(x.rest, "a/b") } }
+    }
+}
