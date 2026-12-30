@@ -25,7 +25,8 @@ pub struct Publish { pub guest: u16, pub udp: bool = false, pub address: str = "
 pub struct Opened { pub key: str, pub guest: u16, pub udp: bool = false, pub address: str = "", pub port: u16 = 0, pub four: bool = true, pub six: bool = false }
 
 /// One for which the Mac has not answered yet.
-pub struct Opening { key: str, wish: Publish, times: u64 = 0 }
+/// `again_at`: somebody else had it, and it is asked for once more then.
+pub struct Opening { key: str, wish: Publish, times: u64 = 0, again_at: u64 = 0 }
 
 /// What an engine has of the ports of a container. `holds`: sockets that keep others away from them in the workspace.
 /// `ip`: where the Mac sends their clients. `asked`: who has connected a container that runs with its first network that
@@ -136,15 +137,25 @@ priv fn waits_for_ports(mut e: Engine, c: u64) -> bool needs { Kernel, std.Unsaf
     }
     let ip = address_for_ports(e, c)
     if ip == 0 { return false }
-    ask_for_ports(mut e, c, ip)
+    ask_for_ports(mut e, c, ip, e.tasks[main].setup.ports.clone())
     true
 }
 
-priv fn ask_for_ports(mut e: Engine, c: u64, ip: u32) needs { Kernel, std.Unsafe } {
+/// Those that a container wants and does not have.
+priv fn missing_ports(e: Engine, c: u64) -> Vec<Publish> {
+    let have = e.boxes[c].extra.opened.clone()
+    let all: Vec<Publish> = []
+    for p in e.tasks[e.boxes[c].task].setup.ports {
+        if have.find_index({ o => o.guest == p.guest && o.udp == p.udp && o.address == p.address && (p.first == 0 || o.port >= p.first && o.port <= p.last) }) is .Some(k) { let _ = have.swap_remove(k) catch { std.NotFound => continue } } else { all.push(p.clone()) }
+    }
+    all
+}
+
+priv fn ask_for_ports(mut e: Engine, c: u64, ip: u32, wanted: Vec<Publish>) needs { Kernel, std.Unsafe } {
     e.boxes[c].ports.until = std.perf.now_ns() + MAC_LIMIT
     e.boxes[c].ports.ip = ip
     e.opens = true
-    for p in e.tasks[e.boxes[c].task].setup.ports.clone() {
+    for p in wanted {
         let key = "${new_id(mut e.area)[0..16]}"
         e.boxes[c].ports.waiting.push(Opening { key, wish: p.clone() })
     }
@@ -157,7 +168,7 @@ priv fn opens_ports_late(mut e: Engine, c: u64, client: u64) -> bool needs { Ker
     let ip = address_for_ports(e, c)
     if ip == 0 || !e.boxes[c].extra.opened.is_empty() || e.tasks[e.boxes[c].task].setup.ports.is_empty() { return false }
     e.boxes[c].ports.asked.push(client)
-    ask_for_ports(mut e, c, ip)
+    ask_for_ports(mut e, c, ip, missing_ports(e, c))
     true
 }
 
@@ -261,6 +272,13 @@ priv fn port_is_refused(mut e: Engine, key: str, why: str) needs { Kernel, std.U
     }
     let k = e.boxes[c].ports.waiting.find_index({ o => o.key == key }) ?? 0
     let p = e.boxes[c].ports.waiting[k].wish.clone()
+    // Nobody waits for one that starts by itself. After a crash of the VM, the process on the Mac that had its ports can take
+    // a moment to end.
+    let again = std.perf.now_ns() + 250_000_000
+    if why == "taken" && e.boxes[c].start_after.is_empty() && e.boxes[c].ports.asked.is_empty() && again < e.boxes[c].ports.until {
+        e.boxes[c].ports.waiting[k] = Opening { key: "${new_id(mut e.area)[0..16]}", wish: p, again_at: again }
+        return
+    }
     let at = place_text(p.address, p.first)
     ports_failed(mut e, c, match why.clone() {
         "taken" => if p.first == 0 { "no port of the Mac is free at ${place_text(p.address, 0)}" } else if p.first != p.last { "Bind for $at-${p.last} failed: all ports are allocated" } else { "Bind for $at failed: port is already allocated" },
@@ -275,9 +293,14 @@ priv fn ports_failed(mut e: Engine, c: u64, why: str) needs { Kernel, std.Unsafe
     let b: view Container = e.boxes[c]
     let text = "failed to set up container networking: driver failed programming external connectivity on endpoint ${b.name} (${b.id}): $why"
     let asked = std.mem.take(mut e.boxes[c].ports.asked)
+    // It was connected by an engine that has ended before its ports were open. Nobody waits for that any more, and it keeps
+    // those that it has.
+    if e.boxes[c].state == State.Running && asked.is_empty() {
+        for o in std.mem.take(mut e.boxes[c].ports.waiting) { say_to_mac(mut e, "shut ${o.key}") }
+        note_trouble(text)
+        return
+    }
     close_ports(mut e, c)
-    // It was connected by an engine that has ended before its ports were open. Nobody waits for that any more.
-    if e.boxes[c].state == State.Running && asked.is_empty() { note_trouble(text); return }
     if e.boxes[c].state == State.Running {
         let last = e.boxes[c].extra.links.pop() ?? Link { network: "" }
         if !last.cable.is_empty() { unplug(e.at.route, last.cable) }
@@ -349,6 +372,10 @@ priv fn look_at_ports(mut e: Engine, now: u64) -> u64 needs { Kernel, std.Unsafe
     let next = NONE
     for c in 0..e.boxes.len() {
         if e.boxes[c].ports.waiting.is_empty() { continue }
+        for k in 0..e.boxes[c].ports.waiting.len() {
+            let at = e.boxes[c].ports.waiting[k].again_at
+            if at > 0 && now >= at { e.boxes[c].ports.waiting[k].again_at = 0; ask_mac(mut e, c, k) } else if at > 0 { next = std.num.min(next, at) }
+        }
         if now >= e.boxes[c].ports.until { ports_failed(mut e, c, why) } else { next = std.num.min(next, e.boxes[c].ports.until) }
     }
     e.opens = next != NONE
@@ -445,7 +472,9 @@ priv fn go_on_with_networks(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.F
         for o in e.boxes[c].extra.opened.clone() { if e.tasks[e.boxes[c].task].setup.net != Net.Host { if hold_port(mut e.area, o) is .Some(fd) { if fd >= 0 { e.boxes[c].ports.holds.push(fd) } } } }
         open_gates(mut e, c)
         let ip = e.boxes[c].ports.ip
-        if e.boxes[c].extra.opened.is_empty() && ip != 0 && !e.tasks[e.boxes[c].task].setup.ports.is_empty() { ask_for_ports(mut e, c, ip) }
+        // The last engine may have ended in the middle of opening them, see opens_ports_late().
+        let missing = missing_ports(e, c)
+        if ip != 0 && !missing.is_empty() { ask_for_ports(mut e, c, ip, missing) }
     }
 }
 

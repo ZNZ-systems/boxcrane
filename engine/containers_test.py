@@ -1824,6 +1824,16 @@ while True:
             self.assertEqual(self.ask(18199), b"this is turn%d\n" % k)
             self.assertLess(time.time() - t, .9)
         self.docker("rm", "-f", "turn19")
+        # An engine has given out a hardware address, and the next one does not know which.
+        self.server("odd", "--network", "turns", "--ip", "10.95.0.9", "--mac-address", "02:42:0a:5f:77:99")
+        self.assertEqual(self.says("asks", "nc -w 1 10.95.0.9 80"), "this is odd\n")
+        self.end("docker")
+        self.docker("rm", "-f", "odd")
+        self.server("even", "--network", "turns", "--ip", "10.95.0.9")
+        t = time.time()
+        self.assertEqual(self.says("asks", "for i in 1 2 3; do nc -w 1 10.95.0.9 80 && break; sleep .02; done"), "this is even\n")
+        self.assertLess(time.time() - t, .9)
+        self.docker("rm", "-f", "even")
         for _ in range(60):
             if (now := int(self.guest(cables))) <= before:
                 break
@@ -2102,6 +2112,7 @@ E""").split()[-1]
         self.assertEqual(self.docker("logs", "second"), "")
         self.docker("rm", "-f", "second")
         # And once the call is there, but whoever has it in the workspace is slow.
+        self.container("--name", "loud", "--network", "next", "-p", "127.0.0.1:18193:53/udp")
         self.container("--name", "first", "--network", "next", "--ip", "10.97.0.10", "-p", "127.0.0.1:18192:53/udp", command=("nc", "-ul", "-p", "53"))
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.sendto(b"hello\n", ("127.0.0.1", 18192))
@@ -2113,6 +2124,11 @@ E""").split()[-1]
             self.guest(f"(setsid sh -c 'kill -STOP {slow}; sleep 2; kill -CONT {slow}' >/dev/null 2>&1 </dev/null &); sleep .3")
             for k in range(20):
                 s.sendto(b"secret %d\n" % k, ("127.0.0.1", 18192))
+            # Others have much more to say meanwhile, so all is full.
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
+            for _ in range(60):
+                s.sendto(bytes(60_000), ("127.0.0.1", 18193))
+                time.sleep(.002)
         self.docker("rm", "-f", "first")
         self.container("--name", "second", "--network", "next", "--ip", "10.97.0.10", "-p", "127.0.0.1:18192:53/udp", command=("nc", "-ul", "-p", "53"))
         time.sleep(2.5)
@@ -2152,12 +2168,20 @@ print("mine", flush=True); time.sleep(999)
         self.network("inside", "--internal")
         self.network("outside")
         self.server("late", "--network", "inside", "-p", "127.0.0.1:18196:80")
-        t = threading.Thread(target=lambda: self.run_docker("network", "connect", "outside", "late"))
-        t.start()
+        self.server("noted", "--network", "inside", "-p", "127.0.0.1:18194:80", "-p", "127.0.0.1:18195:80")
+        both = [threading.Thread(target=self.run_docker, args=("network", "connect", "outside", c)) for c in ("late", "noted")]
+        for t in both:
+            t.start()
         time.sleep(1)
+        # With this, all of it is noted down as it is just now, so the next engine goes on from there by itself.
+        self.docker("rename", "noted", "known")
         self.end("docker")
-        t.join()
+        for t in both:
+            t.join()
         self.guest(end)
+        for port in (18194, 18195):
+            self.until(lambda: self.ask(port))
+            self.assertEqual(self.ask(port), b"this is noted\n")
         if "outside" not in self.docker("inspect", "-f", "{{json .NetworkSettings.Networks}}", "late"):
             self.docker("network", "connect", "outside", "late")
         for _ in range(50):
@@ -2271,7 +2295,10 @@ def reset(c):
         while True: c.sendall(b"g" * (1 << 20))
     except OSError: pass
     c.setsockopt(1, 13, struct.pack("ii", 1, 0)); c.close()
-def early(c): c.recv(1000); c.sendall(b"413 too large"); c.close()
+def early(c):
+    if c.recv(1000)[:1] == b"L": c.sendall(b"l" * 1_200_000)
+    else: c.sendall(b"413 too large")
+    c.close()
 def listen(port, what):
     s = socket.create_server(("", port), backlog=512)
     while True: c, _ = s.accept(); threading.Thread(target=what, args=(c,), daemon=True).start()
@@ -2323,6 +2350,19 @@ listen(80, give)
                 with contextlib.suppress(ConnectionError):
                     heard.append(s.recv(100))
         self.assertEqual(heard, [b"413 too large"] * 20)
+        # Linux throws away what is still in the server's own buffer. The rest arrives, also if the client takes its time.
+        whole = 0
+        for k in range(20):
+            with socket.create_connection(("127.0.0.1", 18202), 5) as s:
+                got = 0
+                with contextlib.suppress(ConnectionError):
+                    s.sendall(b"L" * 3000)
+                    time.sleep(.05 * (k % 3))
+                    while d := s.recv(1 << 16):
+                        got += len(d)
+                    self.assertEqual(got, 1_200_000)
+                whole += got == 1_200_000
+        self.assertGreater(whole, 2)
 
     def test_every_question_of_a_connection_is_answered(self):
         """Thousands are asked in one go, and the answers are read late, in small pieces and with pauses."""
@@ -2414,6 +2454,13 @@ except PermissionError: pass
             self.end("docker")
             self.docker("network", "rm", "again")
             self.assertNotIn("10.94.0", self.guest("ip -4 address"))
+        # But not one that somebody else has made meanwhile, and nobody uses that for a network either.
+        self.addCleanup(self.guest, "ip link del mine1 2>/dev/null || true")
+        self.docker("network", "create", "-o", "com.docker.network.bridge.name=mine1", "again")
+        self.guest("ip link add mine1 type bridge")
+        self.assertIn(b"not of this network", self.run_docker("run", "--rm", "--network", "again", ALPINE, "true").stderr)
+        self.docker("network", "rm", "again")
+        self.assertIn("mine1", self.guest("ip link show mine1"))
 
     def test_networks_and_volumes_after_a_power_cut(self):
         """Whoever has heard that a network or a volume is there, or gone, finds it so, however soon the power goes."""
@@ -2441,6 +2488,30 @@ except PermissionError: pass
             self.assertTrue(fine(), (path, nets(), volumes(), on()))
         self.docker("start", "-a", "member")
 
+    def test_volumes_that_cannot_go_or_come(self):
+        """Something is mounted at the place of one, or the disk is full: whoever asks hears that, and nobody waits for ever."""
+        self.volume("busy")
+        at = "/var/lib/boxcrane/docker/volumes/busy"
+        self.docker("run", "--rm", "-v", "busy:/b", ALPINE, "touch", "/b/before")
+        self.guest(f"mount --bind {at} {at}")
+        self.addCleanup(self.guest, f"umount {at} 2>/dev/null || true")
+        self.assertIn(b"another way", self.run_docker("volume", "rm", "busy").stderr)
+        self.assertIn("busy", self.docker("volume", "ls", "-q").split())
+        self.assertEqual(self.docker("run", "--rm", "-v", "busy:/b", ALPINE, "ls", "/b"), "before\n")
+        self.guest(f"umount {at}")
+        self.docker("volume", "rm", "busy")
+        self.docker("volume", "create", "busy")
+        self.assertEqual(self.docker("run", "--rm", "-v", "busy:/b", ALPINE, "ls", "/b"), "")
+        self.addCleanup(self.run_docker, "volume", "rm", "late")
+        self.fill()
+        for _ in range(3):
+            self.assertIn(b"disk of the workspace is full", self.run_docker("volume", "create", "late", timeout=10).stderr)
+        self.guest("rm -f /fill")
+        self.docker("volume", "create", "late")
+        self.pull_the_plug()
+        self.start()
+        self.assertIn("late", self.docker("volume", "ls", "-q").split())
+
     def test_ports_with_the_workspace(self):
         """Once `bx start` is done, containers that start with the workspace can be reached."""
         self.network("early")
@@ -2451,6 +2522,10 @@ except PermissionError: pass
             with socket.create_connection(("127.0.0.1", 18197), 2) as s:
                 s.settimeout(2)
                 self.assertEqual(s.recv(100), b"this is comes\n")
+        # The VM crashes, and the process that had the port on the Mac may still be there for a moment.
+        self.pull_the_plug()
+        self.start()
+        self.until(lambda: self.ask(18197))
         # It ends by itself and comes back, with its port.
         self.guest(f"kill -9 {self.docker('inspect', '-f', '{{.State.Pid}}', 'comes').strip()}")
         for _ in range(60):

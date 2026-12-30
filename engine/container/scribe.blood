@@ -14,7 +14,7 @@ namespace container
 
 /// What an answer that waits is about, for the case that it cannot be written.
 @derive(Copy)
-pub enum About { Nothing, NewBox { box: u64, turn: u64 }, Change { box: u64, turn: u64 }, List, ListInPieces, File }
+pub enum About { Nothing, NewBox { box: u64, turn: u64 }, Change { box: u64, turn: u64 }, List, ListInPieces, File, Removal { id: u64 } }
 
 pub struct Papers {
     /// Containers, with their turn, whose file is out of date. Removed ones, with the last hold on their mounts: their
@@ -27,6 +27,8 @@ pub struct Papers {
     /// outlive the VM: nobody waits for the disk.
     files: Vec<(u8, str, str)> = []
     failed_files: Vec<(u8, str, str)> = []
+    /// What `files` is about, to find out soon that something is not in there.
+    named: Set<str> = Set.new<str>()
     /// Containers whose file could not be written, for example because the disk is full, and when to try again, or 0.
     failed: Vec<(u64, u64)> = []
     again_at: u64 = 0
@@ -56,13 +58,17 @@ priv fn has_changes(e: Engine) -> bool { let p: view Papers = e.papers; p.list |
 priv fn save_again(mut e: Engine) {
     e.papers.again_at = 0
     e.papers.boxes.append_move(std.mem.take(mut e.papers.failed))
-    e.papers.files.append_move(std.mem.take(mut e.papers.failed_files))
+    file_again(mut e)
+}
+
+priv fn file_again(mut e: Engine) {
+    for f in std.mem.take(mut e.papers.failed_files) { if e.papers.named.insert(f.1.clone()) { e.papers.files.push(f.clone()) } }
 }
 
 /// Has the scribe do this. What was to happen to the same file before that has not begun yet, and does not count any more.
 priv fn save_file(mut e: Engine, kind: u8, path: str, value: str) {
-    e.papers.files.retain { f => f.1 != path }
-    e.papers.failed_files.retain { f => f.1 != path }
+    if !e.papers.named.insert(path.clone()) { e.papers.files.retain { f => f.1 != path } }
+    if !e.papers.failed_files.is_empty() { e.papers.failed_files.retain { f => f.1 != path } }
     e.papers.files.push((kind, path.clone(), value.clone()))
 }
 
@@ -75,6 +81,8 @@ priv fn save_list(mut e: Engine) { e.papers.list = true }
 
 /// Holds back what this client gets from here on until all that has changed by now is on the disk.
 priv fn once_saved(mut e: Engine, i: u64, about: About) {
+    // What could not be written before may be just what this client counts on, for example a volume that is there already.
+    if about is .File || about is .Removal(_) { file_again(mut e) }
     if e.conns[i].fd < 0 || !is_unsaved(e) { return }
     let p: view Papers = e.papers
     let last = if has_changes(e) { p.next } else { p.next - 1 }
@@ -99,6 +107,7 @@ priv fn send_papers(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs, std.s
     let graves = std.mem.take(mut e.papers.graves)
     for (id, _) in graves { push_paper(mut text, 'D', "${folder_of(id)}/state.json", "") }
     let files = std.mem.take(mut e.papers.files)
+    e.papers.named.clear()
     for (kind, path, value) in files { push_paper(mut text, kind, path, value) }
     let list = e.papers.list
     if list { push_paper(mut text, 'W', INDEX, std.json.encode(e.images)) }
@@ -171,12 +180,15 @@ priv fn take_receipt(mut e: Engine, said: str) needs { Kernel, std.Unsafe, std.s
     }
     for (id, mounts) in graves { k += 1; dig(mut e, id, mounts, true) }
     let unfiled = false
+    let barred: Vec<(u64, str)> = []
     for f in files {
-        if !(k < data.len() && data[k] == '+') {
+        if k < data.len() && data[k] == '!' {
+            if put_volume_back(mut e, f.1) is .Some(x) { barred.push(x.clone()) }
+        } else if !(k < data.len() && data[k] == '+') {
             unfiled = true
             // A newer one may be on its way already.
-            if !e.leaving && !e.papers.files.any({ x => x.1 == f.1 }) { e.papers.failed_files.push(f.clone()); e.papers.again_at = std.perf.now_ns() + 1_000_000_000 }
-        } else if f.0 | 32 == 'r' { throw_away(mut e, std.path.file_name(f.2) ?? "") }
+            if !e.leaving && !e.papers.named.contains(f.1) { e.papers.failed_files.push(f.clone()); e.papers.again_at = std.perf.now_ns() + 1_000_000_000 }
+        } else if f.0 | 32 == 'r' { e.removed.retain { r => r.0 != f.1 }; throw_away(mut e, std.path.file_name(f.2) ?? "") }
         k += 1
     }
     let listed = !list || k < data.len() && data[k] == '+'
@@ -191,7 +203,8 @@ priv fn take_receipt(mut e: Engine, said: str) needs { Kernel, std.Unsafe, std.s
             .Change { box, turn } => if failed.contains((box, turn)) { take_back(mut e, i, "This is done, but the disk of the workspace is full, so it is not saved yet. If the workspace stops before there is room again, container ${e.boxes[box].name} is as it was before", false) },
             .List => if !listed { take_back(mut e, i, NO_LIST, false) },
             .ListInPieces => if !listed { take_back(mut e, i, NO_LIST, true) },
-            .File => if unfiled { take_back(mut e, i, "This is done, but the disk of the workspace is full, so it is not saved yet. If the workspace stops before there is room again, all is as it was before", false) },
+            .File => if unfiled { take_back(mut e, i, UNFILED, false) },
+            .Removal { id } => if barred.find_index({ b => b.0 == id }) is .Some(b) { take_back(mut e, i, "remove ${barred[b].1}: the workspace uses its folder in another way, perhaps something is mounted there", false) } else if unfiled { take_back(mut e, i, UNFILED, false) },
             .Nothing => {},
         }
         e.conns[i].about = .Nothing
@@ -203,6 +216,7 @@ priv fn take_receipt(mut e: Engine, said: str) needs { Kernel, std.Unsafe, std.s
 }
 
 const TRASH: str = "trash-"
+const UNFILED: str = "This is done, but the disk of the workspace is full, so it is not saved yet. If the workspace stops before there is room again, all is as it was before"
 const NO_LIST: str = "cannot write the list of images, is the disk full?"
 
 /// Puts an error in place of an answer that has not left yet.
@@ -275,11 +289,12 @@ priv fn clear_store(mut a: Area, trash: str, needed: Set<str>) -> bool needs { K
     any
 }
 
-/// A plus or a minus for each, and a zero if there was nothing to do. First all get their names, and then it waits for the disk: with the first one all others
+/// A plus or a minus for each, a zero if there was nothing to do, and ! if it will never work. First all get their names, and then it waits for the disk: with the first one all others
 /// before it are there, too, so many take hardly longer than one.
 priv fn write_papers(mut a: Area, batch: Vec<u8>) -> str needs { Kernel, std.Unsafe, std.sys.Fs } {
     let all = read_papers(batch)
     let fine = Vec.filled<bool>(all.len(), false)
+    let barred = Vec.filled<bool>(all.len(), false)
     let open: Vec<(u64, i32)> = []
     let idle = false
     for k in 0..all.len() {
@@ -310,6 +325,8 @@ priv fn write_papers(mut a: Area, batch: Vec<u8>) -> str needs { Kernel, std.Uns
         if kind | 32 == 'r' {
             // If it is not there, nobody has made it yet.
             let r = ask(38, HERE, text(mut a, path), HERE, text(mut a, std.text.from_utf8_lossy(value)))
+            // EPERM, EACCES, EBUSY: it is not the disk that has no room.
+            if r == 0 - 1i64 || r == 0 - 13i64 || r == 0 - 16i64 { barred[k] = true }
             if r != 0 && r != 0 - 2i64 { continue }
             let fd = if kind == 'R' { open_file(mut a, std.path.parent(path) ?? "/", FOLDER_ONLY) } else { -1 }
             if fd < 0 { fine[k] = true } else { open.push((k, fd)) }
@@ -329,7 +346,7 @@ priv fn write_papers(mut a: Area, batch: Vec<u8>) -> str needs { Kernel, std.Uns
         if open.len() >= 256 { settle_papers(mut open, mut fine) }
     }
     settle_papers(mut open, mut fine)
-    let out = std.text.join([(if f { "+" } else { "-" }) for f in fine], "")
+    let out = std.text.join([(if fine[k] { "+" } else if barred[k] { "!" } else { "-" }) for k in 0..fine.len()], "")
     if idle { "${out[0..out.len() - 1]}0" } else { out }
 }
 
