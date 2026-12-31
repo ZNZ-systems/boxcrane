@@ -60,8 +60,9 @@ def main():
         rt_gpu.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(['cp', '-Rc', str(BOX_OUT / 'gpu'), str(rt_gpu)], check=True)
 
-    bx_cmd = [BOX_OUT / 'bx'] if (BOX_OUT / 'bx').exists() else [BOX_OUT / 'boxcrane', 'machine']
+    bx_cmd = K.boxcrane_cmd(BOX_OUT)
     print('Starting v0.10.0 --gpu --docker workspace (default native engine, NO BOXCRANE_DOCKER)...', flush=True)
+    ws_ok = False
     try:
         K.quiet(*bx_cmd, 'start', 'gpuws', '--cpus', '12', '--memory', '12288', '--docker', '--gpu', env=env)
         if not K.sh(DOCKER, 'images', '-q', 'ubuntu:24.04', env=cli).strip():
@@ -117,11 +118,12 @@ def main():
 
             res['models'][label] = mres
             OUT.write_text(json.dumps(res, indent=2) + '\n')
+        ws_ok = True
     finally:
-        try:
+        if ws_ok:
             K.quiet(*bx_cmd, 'stop', 'gpuws', env=env)
-        except Exception:
-            pass
+        else:
+            K.sh(*bx_cmd, 'stop', 'gpuws', env=env, check=False)
 
     # (3) Native macOS Vulkan (same MoltenVK) & (4) Native macOS Metal — VM is stopped so 100% quiet M6!
     vk_env = {**os.environ, 'VK_DRIVER_FILES': str(MAC_MVK_ICD)}

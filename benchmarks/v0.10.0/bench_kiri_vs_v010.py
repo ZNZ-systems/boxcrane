@@ -57,8 +57,7 @@ class ExactBoxcrane:
 
     def __init__(self, o):
         self.dir = Path(o.boxcrane_out).resolve()
-        bx_bin = self.dir / 'bx'
-        self.bx_cmd = [bx_bin] if bx_bin.exists() else [self.dir / 'boxcrane', 'machine']
+        self.bx_cmd = K.boxcrane_cmd(self.dir)
         self.home = Path(o.work) / 'bx'
         self.home.mkdir(parents=True, exist_ok=True)
         self.env = {**os.environ, 'HOME': str(self.home), 'BOXCRANE_NO_AUTO_INIT': '1'}
@@ -100,8 +99,8 @@ class ExactBoxcrane:
             self.off('dock', check=False)
             raise
 
-    def stop(self):
-        self.off('dock', check=False)
+    def stop(self, check=True):
+        self.off('dock', check=check)
 
     def run(self, network='bridge'):
         K.exact(DOCKER, 'run', '--rm', '--network', network, K.IMAGE, 'true', env=self.cli_env)
@@ -135,6 +134,7 @@ def run_warm(bx, engines, runs, busy_limit):
         order = engines if b == 0 else engines[::-1]
         for e in order:
             busy_before = K.gate(busy_limit)
+            ok = False
             try:
                 e.start()
                 sizes[e.name] = e.size()
@@ -149,15 +149,21 @@ def run_warm(bx, engines, runs, busy_limit):
                 add('cli_exec', K.several(lambda: e.execute(c), runs))
                 e.end(c)
                 if e.name == 'boxcrane':
+                    ws_ok = False
                     try:
                         bx.up('work', docker=False)
                         add('workspace_exec', K.several(bx.true, runs))
+                        ws_ok = True
                     finally:
-                        bx.off('work', check=False)
+                        bx.off('work', check=ws_ok)
                     add('own_vm', K.several(bx.vm, runs))
                     add('own_vm_paused', K.several(bx.vm, 20, 0.25))
+                ok = True
             finally:
-                e.stop()
+                if e is bx:
+                    bx.stop(check=ok)
+                else:
+                    e.stop()
             busy_after = K.busy()
             warm_loads.append({'block': b, 'engine': e.name, 'busy_before': busy_before, 'busy_after': busy_after})
             print(f'warm block {b} {e.name}: busy {busy_before} -> {busy_after}', flush=True)
@@ -168,20 +174,24 @@ def run_cold(bx, kvz, khv, rounds, busy_limit):
     cold_data, cold_loads = {}, []
 
     def bx_ws_cold():
+        ok = False
         try:
             t = K.timed(lambda: bx.up('work', docker=False), bx.true)
             time.sleep(1.5)
+            ok = True
             return t
         finally:
-            bx.off('work', check=False)
+            bx.off('work', check=ok)
 
     def bx_dkr_cold():
+        ok = False
         try:
             t = K.timed(lambda: bx.up('dock', docker=True), bx.run)
             time.sleep(1.5)
+            ok = True
             return t
         finally:
-            bx.off('dock', check=False)
+            bx.off('dock', check=ok)
 
     def kiri_asleep(k):
         k.sleep()
@@ -220,14 +230,17 @@ def run_cold(bx, kvz, khv, rounds, busy_limit):
 def run_memory(bx, kvz, khv, busy_limit):
     mem = {'boxcrane_stopped': {'mb': 0.0, 'processes': []}}
     K.gate(busy_limit)
+    ok = False
     try:
         bx.up('work', docker=False)
         time.sleep(60)
         mem['boxcrane_workspace_no_docker'] = K.footprint(bx.pids('work'))
+        ok = True
     finally:
-        bx.off('work', check=False)
+        bx.off('work', check=ok)
 
     K.gate(busy_limit)
+    ok = False
     try:
         bx.up('dock', docker=True)
         c = bx.container()
@@ -238,8 +251,9 @@ def run_memory(bx, kvz, khv, busy_limit):
         vz_helpers = [p for p, (_, cmd) in K.processes().items() if 'com.apple.Virtualization.VirtualMachine' in cmd]
         mem['boxcrane_vz_helpers'] = len(vz_helpers)
         bx.end(c)
+        ok = True
     finally:
-        bx.off('dock', check=False)
+        bx.off('dock', check=ok)
 
     for k in (kvz, khv):
         K.gate(busy_limit)
@@ -280,6 +294,7 @@ def run_build(engines, work, busy_limit):
 
     out = {}
     for e in engines:
+        ok = False
         try:
             e.start()
             e_res = {}
@@ -296,8 +311,12 @@ def run_build(engines, work, busy_limit):
                 e_res[name] = K.summary(times)
                 print(f'build {e.name:10} {name:12} p50={e_res[name]["p50"]:7.1f} ms', flush=True)
             out[e.name] = e_res
+            ok = True
         finally:
-            e.stop()
+            if isinstance(e, ExactBoxcrane):
+                e.stop(check=ok)
+            else:
+                e.stop()
     return out
 
 

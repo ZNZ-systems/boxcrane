@@ -33,6 +33,13 @@ def sh(*a, env=None, check=True, timeout=180):
     return p.stdout.decode(errors='replace')
 
 
+def boxcrane_cmd(box_out):
+    """Return [bx] if present in box_out, else [boxcrane, 'machine']."""
+    d = Path(box_out).resolve()
+    bx = d / 'bx'
+    return [bx] if bx.exists() else [d / 'boxcrane', 'machine']
+
+
 def quiet(*a, env=None):
     """Run a setup/teardown command whose child may keep stdio open."""
     p = subprocess.run(

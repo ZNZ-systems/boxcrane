@@ -37,8 +37,9 @@ def main():
     cli_env = {'HOME': str(WORK / 'cli-bx'), 'PATH': '/usr/bin:/bin', 'DOCKER_HOST': f'unix://{sock}'}
     (WORK / 'cli-bx').mkdir(parents=True, exist_ok=True)
 
-    bx_cmd = [BOX_OUT / 'bx'] if (BOX_OUT / 'bx').exists() else [BOX_OUT / 'boxcrane', 'machine']
+    bx_cmd = K.boxcrane_cmd(BOX_OUT)
     print('Gate before Boxcrane docker -p + vm --publish:', K.gate(1.0), flush=True)
+    ws_ok = False
     try:
         K.quiet(*bx_cmd, 'start', 'pdkr', '--cpus', '4', '--memory', '4096', '--docker', env=bx_env)
         if not K.sh(DOCKER, 'images', '-q', K.IMAGE, env=cli_env).strip():
@@ -52,11 +53,12 @@ def main():
         print('Boxcrane docker -p listening on', port, flush=True)
         run_tput([f'boxcrane_docker_p={port}'], OUT / 'ports-boxcrane-docker-p.json')
         K.sh(DOCKER, 'kill', c, env=cli_env)
+        ws_ok = True
     finally:
-        try:
+        if ws_ok:
             K.quiet(*bx_cmd, 'stop', 'pdkr', env=bx_env)
-        except Exception:
-            pass
+        else:
+            K.sh(*bx_cmd, 'stop', 'pdkr', env=bx_env, check=False)
 
     # 2. Boxcrane v0.10.0 vm --publish vs Kiri hvf, and Kiri vz alone
     class Opt:
