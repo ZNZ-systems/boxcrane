@@ -154,11 +154,11 @@ What is on the disk decides, and not a setting, so a fork goes on as its origina
 # All images that have a name. If there are none, leave out this line and the one with `docker load`.
 bx exec dev -- sh -c 'docker save -o images.tar $(docker images --format "{{.Repository}}:{{.Tag}}" | grep -v "<none>")'
 # Each volume, here db:
-bx exec dev -- sh -c 'docker run --rm -v db:/from ubuntu tar -C /from --numeric-owner -c . >db.tar'
+bx exec dev -- sh -c 'docker run --rm -v db:/from ubuntu tar -C /from --numeric-owner --acls --xattrs -c . >db.tar'
 
 bx stop dev && BOXCRANE_DOCKER=native bx start dev
 bx exec dev -- docker load -i images.tar
-bx exec dev -- sh -c 'docker run --rm -i -v db:/to ubuntu tar -C /to --numeric-owner -x <db.tar'
+bx exec dev -- sh -c 'docker run --rm -i -v db:/to ubuntu tar -C /to --numeric-owner --acls --xattrs --xattrs-include="*" -x <db.tar'
 ```
 
 Do not copy the folders of volumes themselves. With `userns-remap`, Docker's engine keeps other owners on the disk than its containers see, and ours would show those.
