@@ -261,14 +261,42 @@ pub fn nameless(size: u64) -> i32 needs { hv.Mac, Posix } {
     }
 }
 
+/// How much memory of the GPU each worker of a VM has: a page that all of them share, with a place for each
+/// seat, 8 bytes. A worker notes there what it is about to take, and refuses its program what would be too much
+/// for all of them together, see gpu/patches/0004. We only clear the place when a worker has gone.
+///
+/// Nobody else can do that. macOS counts memory that only the GPU uses for no process. A worker that was
+/// taken over can write what it likes there, so that others get no memory. It can also have that by taking
+/// all of it.
+@derive(Copy)
+pub struct Ledger { pub fd: i32, at: u64 }
+
+/// None if there is no memory for it. The caller gives it to Ledger.close().
+pub fn open_ledger() -> Option<Ledger> needs { hv.Mac, hv.Memory, Posix } {
+    let first = nameless(PAGE)
+    if first < 0 { return .None }
+    // F_DUPFD_CLOEXEC. Below 16 it could be in the way of the numbers that a worker gets, see start().
+    let fd = Posix.control(first, 67, 16)
+    let _ = Posix.close(first)
+    // PROT_READ | PROT_WRITE, MAP_SHARED
+    let at = if fd < 0 { std.u64.MAX } else { hv.Memory.map(0, PAGE, 3, 1, fd, 0) }
+    if at != std.u64.MAX { return .Some(Ledger { fd, at }) }
+    if fd >= 0 { let _ = Posix.close(fd) }
+    .None
+}
+
+pub fn Ledger.close(l: Ledger) needs { hv.Memory, Posix } { let _ = hv.Memory.unmap(l.at, PAGE); let _ = Posix.close(l.fd) }
+pub fn Ledger.has(l: Ledger, seat: u64) -> u64 needs { hv.Memory } { hv.Memory.load64(l.at + 8 * seat, 0) }
+pub fn Ledger.clear(l: Ledger, seat: u64) needs { hv.Memory } { hv.Memory.store64(l.at + 8 * seat, 0, 0) }
+
 /// A worker that was just started: its process, the line to it, and where it complains.
 @derive(Copy)
 pub struct Hired { pub pid: i32, pub line: i32, pub complaints: i32 }
 
 /// Starts, watches and ends workers. A test has others.
 pub shareable service Workers default Nobody {
-    /// `number` has never been used before in this process.
-    fn hire(shop: Shop, number: u64) -> Option<Hired>;
+    /// `number` has never been used before in this process. The worker gets the place `seat` in the ledger.
+    fn hire(shop: Shop, number: u64, seat: u64, ledger: Ledger) -> Option<Hired>;
     /// What it takes of the Mac's memory, in bytes. 0 if it has ended.
     fn size(pid: i32) -> u64;
     /// At once. Before is_gone() says so, its number belongs to nobody else.
@@ -280,7 +308,7 @@ pub shareable service Workers default Nobody {
 
 /// For a VM without a GPU.
 pub layer Nobody: Workers {
-    fn hire(shop: Shop, number: u64) -> Option<Hired> { .None }
+    fn hire(shop: Shop, number: u64, seat: u64, ledger: Ledger) -> Option<Hired> { .None }
     fn size(pid: i32) -> u64 { 0 }
     fn fire(pid: i32) {}
     fn is_gone(pid: i32) -> bool { true }
@@ -292,7 +320,7 @@ pub struct Shop {
     pub program: str = ""
     pub driver: str = ""
     pub profile: str = ""
-    /// In bytes, for the memory that one program can get from Vulkan.
+    /// In bytes, for the memory that all programs of the VM together can get from Vulkan.
     pub most: u64 = 0
 }
 
@@ -317,9 +345,9 @@ const LEAVES: u64 = 300
 const FAREWELL: u64 = 2000
 
 pub layer Workers.Real: Workers needs { hv.Mac, Posix, std.sys.ProcSys, std.sys.Fs } {
-    fn hire(shop: Shop, number: u64) -> Option<Hired> {
+    fn hire(shop: Shop, number: u64, seat: u64, ledger: Ledger) -> Option<Hired> {
         if number == 1 { sweep(cache_folder()) }
-        start(shop, cache_of(number))
+        start(shop, cache_of(number), seat, ledger)
     }
     fn size(pid: i32) -> u64 { hv.footprint_of(pid) }
     fn fire(pid: i32) { let _ = std.sys.ProcSys.kill(pid, 9) }
@@ -345,9 +373,9 @@ priv fn sweep(folder: str) needs { std.sys.ProcSys, std.sys.Fs } {
     }
 }
 
-/// posix_spawn with POSIX_SPAWN_CLOEXEC_DEFAULT: the worker gets the four descriptors that are named
+/// posix_spawn with POSIX_SPAWN_CLOEXEC_DEFAULT: the worker gets the five descriptors that are named
 /// here, and nothing else of ours. Its signals are as usual, and Ctrl-C in a terminal is not for it.
-priv fn start(shop: Shop, cache: str) -> Option<Hired> needs { Posix, std.sys.ProcSys } {
+priv fn start(shop: Shop, cache: str, seat: u64, ledger: Ledger) -> Option<Hired> needs { Posix, std.sys.ProcSys } {
     let line: [i32; 2] = [-1, -1]
     let complaints: [i32; 2] = [-1, -1]
     if Posix.pair(1, 1, 0, mut line) != 0 { return .None }
@@ -374,13 +402,14 @@ priv fn start(shop: Shop, cache: str) -> Option<Hired> needs { Posix, std.sys.Pr
     let _ = std.sys.ProcSys.actions_dup(mut actions, complaints[1], 2)
     let _ = std.sys.ProcSys.actions_dup(mut actions, 2, 1)
     let _ = std.sys.ProcSys.actions_dup(mut actions, line[1], 3)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, ledger.fd, 4)
     let _ = std.sys.ProcSys.attrs_flags(mut attributes, std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK | std.sys.SPAWN_SETPGROUP | 0x4000)
     let _ = std.sys.ProcSys.attrs_pgroup(mut attributes, 0)
     let _ = std.sys.ProcSys.attrs_sigmask(mut attributes, mut none)
     let _ = std.sys.ProcSys.attrs_sigdefault(mut attributes, mut all)
     // 192: Vulkan, and no OpenGL.
     let args: Vec<str> = [shop.program.clone(), "--worker-context-fd", "3", "--worker-context-id", "1", "--worker-context-init-flags", "192", "--worker-context-name", "boxcrane"]
-    let env: Vec<str> = ["VKR_VULKAN_LIBRARY=${shop.driver}", "VKR_MEMORY_LIMIT=${shop.most}", "RENDER_SERVER_SANDBOX=${shop.profile}", "RENDER_SERVER_CACHE=$cache", "MVK_CONFIG_LOG_LEVEL=1"]
+    let env: Vec<str> = ["VKR_VULKAN_LIBRARY=${shop.driver}", "VKR_MEMORY_LIMIT=${shop.most}", "VKR_MEMORY_LEDGER=4", "VKR_MEMORY_PLACE=$seat", "RENDER_SERVER_SANDBOX=${shop.profile}", "RENDER_SERVER_CACHE=$cache", "MVK_CONFIG_LOG_LEVEL=1"]
     let started = (try std.sys.ProcSys.spawn_attrs(mut pid, shop.program, .Some(actions), .Some(attributes), args, env)) is .Ok(code) && code == 0
     let _ = std.sys.ProcSys.actions_destroy(mut actions)
     let _ = std.sys.ProcSys.attrs_destroy(mut attributes)

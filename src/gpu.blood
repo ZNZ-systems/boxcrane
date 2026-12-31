@@ -10,11 +10,13 @@ pub fn gpu_help() -> str {
 }
 
 /// Whether these arguments of `boxcrane vm` or `bx start` ask for a GPU. `saved` is the settings.json of
-/// the workspace: a GPU stays until --no-gpu. What is behind "--" belongs to the program in the VM.
+/// the workspace: a GPU stays until --no-gpu. What is behind "--" belongs to the program in the VM. With
+/// --share the engine refuses it, so there is nothing to get.
 pub fn asks_for_gpu(args: Vec<str>, saved: str = "") -> bool {
     let wanted = (std.json.decode<SavedGpu>(saved) ?? SavedGpu {}).gpu.is_some()
     for a in args {
         if a == "--" { break }
+        if a == "--share" { return false }
         if a == "--gpu" || a == "--gpu-memory" { wanted = true }
         if a == "--no-gpu" { wanted = false }
     }
@@ -24,27 +26,57 @@ pub fn asks_for_gpu(args: Vec<str>, saved: str = "") -> bool {
 @derive(std.Json)
 priv struct SavedGpu { @std.Json(omit_empty) gpu: Option<u64> = .None }
 
-/// The version of Boxcrane that the pack in this folder is for, or "" if there is none.
-priv fn pack_version(runtime: str) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("$runtime/gpu/VERSION") ?? "").trim() }
+/// All that is in a pack.
+const GPU_FILES: [str; 8] = ["LICENSES.txt", "capset", "kernel-gpu", "libMoltenVK.dylib", "ramdisk-gpu", "worker.sb", "worker/boxcrane-gpu", "VERSION"]
+
+/// The version of Boxcrane that the pack in this folder is for, or "" if there is none, or not all of it.
+priv fn pack_version(pack: str) -> str needs { std.sys.Fs } {
+    for name in GPU_FILES { if !(std.sys.Fs.exists("$pack/$name") ?? false) { return "" } }
+    (std.sys.Fs.read_text("$pack/VERSION") ?? "").trim()
+}
 
 /// Before a VM with a GPU starts. A pack of another version does not fit: the program in its ramdisk
-/// and boxcrane-vm have to know each other.
-pub fn need_gpu_pack(runtime: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
-    if pack_version(runtime) == VERSION { return }
+/// and boxcrane-vm have to know each other. `bundled` is where this program is.
+pub fn need_gpu_pack(runtime: str, bundled: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { Failure } {
+    if pack_version("$runtime/gpu") == VERSION { return }
     // The engine refuses such a start on an older macOS, and says why. So get nothing for it.
     let macos = (run_cmd("/usr/bin/sw_vers", ["-productVersion"]) ?? "").split(".")
     if (std.num.parse_u64(macos[0].trim()) ?? 0) < 27 { return }
-    install_gpu_pack(runtime, std.sys.Env.var("BOXCRANE_RELEASE_URL") ?? "") catch {
-        Failure { message, .. } => fail Failure { code: "failed", message: "cannot get the GPU pack: $message", hint: "Try again with: bx gpu install. Or start without --gpu" }
+    install_gpu_pack(runtime, bundled, std.sys.Env.var("BOXCRANE_RELEASE_URL") ?? "", false) catch {
+        Failure { code, message, hint } => fail Failure { code: code.clone(), message: "cannot get the GPU pack: $message", hint: if hint.is_empty() { "Try again with: bx gpu install. Or start without --gpu" } else { hint.clone() } }
     }
 }
 
+/// `bx init` copies boxcrane-vm to the images. After an upgrade of `bx` alone the old one is still there,
+/// and it may know nothing of a GPU, or not the ramdisk of this pack.
+priv fn check_engine(runtime: str, bundled: str) needs { std.sys.Fs, std.sys.Process } fails { Failure } {
+    if runtime == bundled || !(std.sys.Fs.exists("$bundled/boxcrane-vm") ?? false) { return }
+    if sha256_file("$runtime/boxcrane-vm")? != sha256_file("$bundled/boxcrane-vm")? {
+        fail Failure { code: "failed", message: "boxcrane-vm in $runtime is from another version of Boxcrane", hint: "Run: bx init" }
+    }
+}
+
+/// A folder that is locked. `how` is LOCK_SH (1) or LOCK_EX (2), and LOCK_NB (4) if we do not wait.
+priv fn lock_of(folder: str, how: i32) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc } {
+    let fd = std.sys.Fs.open(folder, .ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => return .None }
+    if (try std.os.Libc.flock(fd.borrow().raw_fd(), how)) is .Ok(_) { return .Some(move fd) }
+    std.sys.Fs.close_quiet(move fd)
+    .None
+}
+
 /// Puts the pack beside the kernel and the images. `gpu` is a link to a folder that belongs to this very
-/// archive. A VM that runs goes on with the one that it has begun with, so that one stays. Those before
-/// it go.
-priv fn install_gpu_pack(runtime: str, release_url: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+/// archive. A VM needs the files that it has begun with until it ends, as each program in it that opens the GPU
+/// starts another process from there. So it has a lock on its folder (engine/host/gpu.blood), and only those
+/// without one go.
+priv fn install_gpu_pack(runtime: str, bundled: str, release_url: str, force: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { Failure } {
+    // One after the other: two workspaces may start at once.
+    let .Some(turn) = lock_of(runtime, 2) else { fail failed("cannot open $runtime") }
+    defer { std.sys.Fs.close_quiet(move turn) }
+    if !force && pack_version("$runtime/gpu") == VERSION { return }
+    check_engine(runtime, bundled)?
     let stage = "$runtime/.gpu-${std.sys.Process.pid()}"
-    std.sys.Fs.remove_tree(stage) ?? ()
+    // Those of installs that were interrupted. No other one is at work.
+    for item in std.sys.Fs.list(runtime) ?? [] { if item.kind == .Dir && item.name.starts_with(".gpu-") { std.sys.Fs.remove_tree("$runtime/${item.name}") ?? () } }
     std.sys.Fs.make_dir_all(stage) catch { std.sys.IoError { .. } => fail failed("cannot create $stage") }
     defer { std.sys.Fs.remove_tree(stage) ?? () }
     let base = if release_url.is_empty() { "https://github.com/ZNZ-systems/boxcrane/releases/download/v$VERSION" } else { release_url.clone() }
@@ -56,24 +88,33 @@ priv fn install_gpu_pack(runtime: str, release_url: str) needs { std.sys.Fs, std
     let got = sha256_file("$stage/$GPU_PACK")?
     if got != want { fail failed("$GPU_PACK checksum mismatch (expected $want, got $got)") }
     let _ = run_cmd("/usr/bin/tar", ["-xzf", "$stage/$GPU_PACK", "-C", stage.clone()])?
-    let version = pack_version(stage)
+    let version = pack_version("$stage/gpu")
+    if version.is_empty() { fail failed("$GPU_PACK is not complete") }
     if version != VERSION { fail failed("the GPU pack is for Boxcrane $version, and this is $VERSION") }
+    for name in GPU_FILES { put_on_drive("$stage/gpu/$name")? }
+
     let folder = "gpu-$VERSION-${want[0..12]}"
-    let before = std.sys.Fs.read_link("$runtime/gpu") ?? ""
-    for item in std.sys.Fs.list("$stage/gpu") ?? [] { if item.kind == .File { put_on_drive("$stage/gpu/${item.name}")? } }
-    put_on_drive("$stage/gpu/worker/boxcrane-gpu")?
-    // If it is there already, something in it may be damaged. A VM that uses it finds the same files again.
-    std.sys.Fs.rename("$runtime/$folder", "$stage/same") ?? ()
-    std.sys.Fs.rename("$stage/gpu", "$runtime/$folder") catch { std.sys.IoError { .. } => fail failed("cannot install $runtime/$folder") }
+    let place = "$runtime/$folder"
+    if std.sys.Fs.exists(place) ?? false {
+        // Something in it may be damaged. The folder itself stays, with the locks on it.
+        std.sys.Fs.make_dir_all("$place/worker") ?? ()
+        for name in GPU_FILES { std.sys.Fs.rename("$stage/gpu/$name", "$place/$name") catch { std.sys.IoError { .. } => fail failed("cannot install $place/$name") } }
+    } else {
+        std.sys.Fs.rename("$stage/gpu", place) catch { std.sys.IoError { .. } => fail failed("cannot install $place") }
+    }
     std.sys.Fs.symlink(folder, "$stage/link") catch { std.sys.IoError { .. } => fail failed("cannot install $runtime/gpu") }
     std.sys.Fs.rename("$stage/link", "$runtime/gpu") catch { std.sys.IoError { .. } => fail failed("cannot install $runtime/gpu") }
+    // Who starts from now on finds the new one.
     for item in std.sys.Fs.list(runtime) ?? [] {
-        if item.kind == .Dir && item.name.starts_with("gpu-") && item.name != folder && item.name != before { std.sys.Fs.remove_tree("$runtime/${item.name}") ?? () }
+        if item.kind != .Dir || !item.name.starts_with("gpu-") || item.name == folder { continue }
+        let .Some(unused) = lock_of("$runtime/${item.name}", 6) else { continue }
+        std.sys.Fs.rename("$runtime/${item.name}", "$stage/${item.name}") ?? ()
+        std.sys.Fs.close_quiet(move unused)
     }
 }
 
-/// `bx gpu ...`. `runtime` is where the kernel and the images are.
-pub fn run_gpu(args: Vec<str>, runtime: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+/// `bx gpu ...`. `runtime` is where the kernel and the images are, and `bundled` where this program is.
+pub fn run_gpu(args: Vec<str>, runtime: str, bundled: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { Failure } {
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args.contains("--help") { say(gpu_help())?; return 0 }
     if args[0] != "install" { fail invalid("unknown command \"${args[0]}\"", "See: bx gpu --help") }
     let url = std.sys.Env.var("BOXCRANE_RELEASE_URL") ?? ""
@@ -91,8 +132,11 @@ pub fn run_gpu(args: Vec<str>, runtime: str) -> u8 needs { std.sys.Env, std.sys.
         }
         i += 1
     }
-    if !(std.sys.Fs.exists("$runtime/boxcrane-vm") ?? false) { fail Failure { code: "failed", message: "there is no kernel and no image on this Mac yet", hint: "Run: bx init" } }
-    if force || pack_version(runtime) != VERSION { install_gpu_pack(runtime, url)? }
+    // What we ship has boxcrane-vm beside this program, but no kernel. `bx init` makes another folder then.
+    for name in ["boxcrane-vm", "kernel"] {
+        if !(std.sys.Fs.exists("$runtime/$name") ?? false) { fail Failure { code: "failed", message: "there is no kernel and no image on this Mac yet", hint: "Run: bx init" } }
+    }
+    install_gpu_pack(runtime, bundled, url, force)?
     say("GPU pack ready: $runtime/gpu\nStart a workspace with it: bx start dev --gpu\n")?
     0
 }

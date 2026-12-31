@@ -121,7 +121,7 @@ Any program that uses Vulkan, compute or graphics without a window, runs on the 
 
 - **When a program loses the GPU,** because its process on the Mac crashed or was ended, it gets a `SIGBUS` as soon as it touches memory of the GPU. Linux has no way to tell it that work has failed, and without this it would take old numbers for results. Other programs and the VM go on. `boot.log` says why, for `boxcrane vm` the terminal.
 - **Work without an end:** macOS lets a shader run for as long as it likes, and everything else on the screen gets slow. So who finishes nothing for 30 s loses the GPU.
-- **Memory:** all programs of a VM together get 5/9 of the Mac's memory, or what `--gpu-memory MiB` says. Vulkan answers `VK_ERROR_OUT_OF_DEVICE_MEMORY` beyond that. It is not part of the VM's own memory. If several programs exceed the limit together, the largest one loses the GPU.
+- **Memory:** all programs of a VM together get 5/9 of the Mac's memory, or what `--gpu-memory MiB` says. Vulkan answers `VK_ERROR_OUT_OF_DEVICE_MEMORY` beyond that. It is not part of the VM's own memory. What the processes on the Mac need for themselves has the same limit: a program that makes objects without end loses the GPU.
 - **At most 16 programs at once.** They cannot share memory of the GPU with each other.
 - **No buffer device addresses.** MoltenVK computes wrong results with them ([issue 2876](https://github.com/KhronosGroup/MoltenVK/issues/2876)), so programs do not see that feature. `BOXCRANE_GPU_DRIVER=/path/to/libvulkan_kosmickrisp.dylib` tries another Vulkan driver for the Mac.
 

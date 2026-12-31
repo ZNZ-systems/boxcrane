@@ -7,6 +7,7 @@
 //   endless                 a shader without an end
 //   hog MIB [map|fill]      allocates pieces of so many MiB until that fails. map: and writes to all of
 //                           it. fill: and the GPU does. Then it waits a while
+//   clutter                 makes objects without an end that need no memory of the GPU
 //   jump                    runs code from memory of the GPU
 //   crowd N                 opens the GPU N times at once
 //   nonsense N              sends N times what no driver would, each time as a new program
@@ -305,6 +306,18 @@ int main(int argc, char **argv) {
         printf("refused after %llu MiB: %d%s\n", (unsigned long long)(n * size >> 20), r, r == VK_ERROR_OUT_OF_DEVICE_MEMORY ? " VK_ERROR_OUT_OF_DEVICE_MEMORY" : "");
         if (argc > 4) sleep((unsigned)atoi(argv[4]));
         return r == VK_ERROR_OUT_OF_DEVICE_MEMORY ? 0 : 3;
+    }
+    if (!strcmp(what, "clutter")) {
+        // Objects without memory of the GPU. All that they need is in the process on the Mac.
+        const VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 100000};
+        const VkDescriptorPoolCreateInfo info = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 100000, .poolSizeCount = 1, .pPoolSizes = &size};
+        for (int i = 1; i <= 100000; i++) {
+            VkDescriptorPool pool;
+            const VkResult r = VK(vkCreateDescriptorPool)(device, &info, NULL, &pool);
+            if (r) { printf("refused after %d: %d\n", i, r); return 0; }
+            if (i % 10 == 0) printf("%d pools\n", i);
+        }
+        return 0;
     }
     if (!strcmp(what, "endless")) {
         make_job(endless_spv, sizeof endless_spv, 65536);

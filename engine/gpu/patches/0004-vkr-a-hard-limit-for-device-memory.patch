@@ -4,21 +4,50 @@ Date: Thu, 31 Dec 2026 00:47:23 +0000
 Subject: [PATCH 4/7] vkr: a hard limit for device memory
 
 ---
- src/venus/vkr_device_memory.c   | 51 +++++++++++++++++++++++++++++++--
- src/venus/vkr_device_memory.h   |  6 ++++
- src/venus/vkr_physical_device.c |  8 ++++++
- 3 files changed, 62 insertions(+), 3 deletions(-)
+ src/venus/vkr_device_memory.c   | 93 +++++++++++++++++++++++++++++++--
+ src/venus/vkr_device_memory.h   |  6 +++
+ src/venus/vkr_physical_device.c |  8 +++
+ 3 files changed, 104 insertions(+), 3 deletions(-)
 
 diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
-index 162255e5..f9cde52f 100644
+index 162255e5..7a1899d2 100644
 --- a/src/venus/vkr_device_memory.c
 +++ b/src/venus/vkr_device_memory.c
-@@ -642,11 +642,34 @@ vkr_fix_mappable_info(struct vkr_device *dev,
+@@ -642,11 +642,76 @@ vkr_fix_mappable_info(struct vkr_device *dev,
     return VK_SUCCESS;
  }
  
-+/* What all live VkDeviceMemory of this process hold. VKR_MEMORY_LIMIT is in bytes. */
-+static atomic_ullong vkr_memory_used;
++/* Several processes can share VKR_MEMORY_LIMIT, which is in bytes. The VMM lends all of them one
++ * page, the descriptor VKR_MEMORY_LEDGER, with a place for each. In there is what the live
++ * VkDeviceMemory of a process hold. Ours is VKR_MEMORY_PLACE, and the VMM clears it after our end.
++ * macOS does not count memory that only the GPU uses for any process, so nobody can see it from
++ * outside.
++ */
++#define VKR_MEMORY_PLACES 16
++static _Atomic uint64_t vkr_memory_alone[VKR_MEMORY_PLACES];
++static _Atomic uint64_t *vkr_memory_ledger;
++static unsigned vkr_memory_place;
++static pthread_once_t vkr_memory_once = PTHREAD_ONCE_INIT;
++
+ static void
+-vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+-                              struct vn_command_vkAllocateMemory *args)
++vkr_memory_open_ledger(void)
++{
++   const char *fd = getenv("VKR_MEMORY_LEDGER");
++   const char *place = getenv("VKR_MEMORY_PLACE");
++   if (!fd) {
++      vkr_memory_ledger = vkr_memory_alone;
++      return;
++   }
++   vkr_memory_place = place ? (unsigned)atoi(place) : VKR_MEMORY_PLACES;
++   void *page = mmap(NULL, sizeof(vkr_memory_alone), PROT_READ | PROT_WRITE, MAP_SHARED, atoi(fd), 0);
++   if (page == MAP_FAILED || vkr_memory_place >= VKR_MEMORY_PLACES) {
++      vkr_log("no ledger for device memory");
++      abort();
++   }
++   vkr_memory_ledger = page;
++}
 +
 +uint64_t
 +vkr_device_memory_limit(void)
@@ -32,17 +61,30 @@ index 162255e5..f9cde52f 100644
 +vkr_memory_take(uint64_t size)
 +{
 +   const uint64_t limit = vkr_device_memory_limit();
-+   uint64_t used = atomic_load(&vkr_memory_used);
-+   do {
-+      if (size > limit || used > limit - size)
-+         return false;
-+   } while (!atomic_compare_exchange_weak(&vkr_memory_used, &used, used + size));
-+   return true;
++   if (size > limit)
++      return false;
++   pthread_once(&vkr_memory_once, vkr_memory_open_ledger);
++   /* First take it and then look, so that two who do this at once never both get the rest */
++   atomic_fetch_add(&vkr_memory_ledger[vkr_memory_place], size);
++   uint64_t used = 0;
++   for (unsigned i = 0; i < VKR_MEMORY_PLACES; i++) {
++      const uint64_t held = atomic_load(&vkr_memory_ledger[i]);
++      used = held > UINT64_MAX - used ? UINT64_MAX : used + held;
++   }
++   if (used <= limit)
++      return true;
++   atomic_fetch_sub(&vkr_memory_ledger[vkr_memory_place], size);
++   return false;
 +}
 +
- static void
--vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
--                              struct vn_command_vkAllocateMemory *args)
++static void
++vkr_memory_give_back(uint64_t size)
++{
++   if (size)
++      atomic_fetch_sub(&vkr_memory_ledger[vkr_memory_place], size);
++}
++
++static void
 +vkr_allocate_memory(struct vn_dispatch_context *dispatch,
 +                    struct vn_command_vkAllocateMemory *args,
 +                    uint64_t counted)
@@ -51,7 +93,7 @@ index 162255e5..f9cde52f 100644
     struct vkr_context *ctx = dispatch->data;
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct vkr_physical_device *physical_dev = dev->physical_device;
-@@ -731,9 +754,30 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+@@ -731,9 +796,30 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
     mem->shm = blob_info.shm;
     mem->ahb = blob_info.ahb.buffer;
     mem->allocation_size = alloc_info->allocationSize;
@@ -76,17 +118,17 @@ index 162255e5..f9cde52f 100644
 +
 +   vkr_allocate_memory(dispatch, args, counted);
 +   if (args->ret != VK_SUCCESS)
-+      atomic_fetch_sub(&vkr_memory_used, counted);
++      vkr_memory_give_back(counted);
 +}
 +
  static void
  vkr_dispatch_vkFreeMemory(struct vn_dispatch_context *dispatch,
                            struct vn_command_vkFreeMemory *args)
-@@ -896,6 +940,7 @@ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx)
+@@ -896,6 +982,7 @@ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx)
  void
  vkr_device_memory_release(struct vkr_device_memory *mem)
  {
-+   atomic_fetch_sub(&vkr_memory_used, mem->counted);
++   vkr_memory_give_back(mem->counted);
     if (mem->ahb)
        vkr_ahb_release(mem->ahb);
     vkr_shm_destroy(mem->shm);

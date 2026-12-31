@@ -137,6 +137,7 @@ pub struct Gpu {
     priv shop: Shop
     /// In bytes, for all contexts together.
     priv most: u64
+    priv ledger: Ledger
     priv book: Mutex<Book>
     priv seats: Vec<Seat>
     /// Something in here: the guest has rung or has reset the device. One is enough.
@@ -159,28 +160,37 @@ pub struct Gpu {
 pub struct Plan {
     /// What the guest reads as the capability set, from the build of boxcrane-gpu.
     pub capset: Vec<u8>
-    /// The process to start. Its limit counts for each program, and for the whole VM.
+    /// The process to start.
     pub shop: Shop
 }
 
-pub fn Gpu.new(plan: Plan, window: hv.Window) -> Option<Gpu> needs { hv.Memory, Posix } {
+pub fn Gpu.new(plan: Plan, window: hv.Window) -> Option<Gpu> needs { hv.Mac, hv.Memory, Posix } {
+    // All that can fail comes before there is any thread. One that is missing later would hold up a reset for ever.
+    let .Some(ledger) = open_ledger() else { return .None }
+    let desks: Vec<u64> = []
+    for _ in 0..SEATS { desks.push(make_desk()) }
     let wake: [i32; 2] = [-1, -1]
-    if Posix.pipe(mut wake) != 0 { return .None }
+    if desks.contains(std.u64.MAX) || Posix.pipe(mut wake) != 0 {
+        for desk in desks { if desk != std.u64.MAX { clear_desk(desk) } }
+        ledger.close()
+        return .None
+    }
     for fd in wake { let _ = Posix.control(fd, std.os.F_SETFL, std.os.O_NONBLOCK); let _ = Posix.control(fd, std.os.F_SETFD, 1) }
     let seats: Vec<Seat> = Vec.new_linear<Seat>()
-    for _ in 0..SEATS { seats.push_linear(Seat.new()) }
+    for desk in desks { seats.push_linear(Seat.new(desk)) }
     .Some(Gpu {
-        window, capset: plan.capset.clone(), shop: plan.shop.clone(), most: plan.shop.most, book: Mutex.new(Book {}), seats, calls: std.sync.Channel.new(1), reset: Atomic.new(false), round: Atomic.new(0u64),
+        window, capset: plan.capset.clone(), shop: plan.shop.clone(), most: plan.shop.most, ledger, book: Mutex.new(Book {}), seats, calls: std.sync.Channel.new(1), reset: Atomic.new(false), round: Atomic.new(0u64),
         held: Atomic.new(0u64), over: Atomic.new(false), wake, cleared: std.sync.Semaphore.new(0), said: Atomic.new(0u64),
     })
 }
 
 pub fn Gpu.drop(move g: Gpu) needs { hv.Memory, Posix } {
-    let Gpu { window, capset, shop, most, book, seats, calls, reset, round, held, over, wake, cleared, said } = move g
+    let Gpu { window, capset, shop, most, ledger, book, seats, calls, reset, round, held, over, wake, cleared, said } = move g
     let book = Mutex.into_inner(move book)
     book.blobs.for_each { id, b => if b.fd >= 0 { let _ = Posix.close(b.fd) } }
     Vec.drain_with(move seats) { move s => s.drop() }
     std.sync.Channel.release(move calls)
+    ledger.close()
     for fd in wake { let _ = Posix.close(fd) }
 }
 

@@ -6,6 +6,7 @@
 """
 import contextlib
 import ctypes
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -209,17 +210,34 @@ class Gpu(smoke.Case):
         self.assertEqual(s.errors, b"")
 
     def test_memory_of_all_programs(self):
-        """Together they may not have more than one alone. Memory that only the GPU uses counts too."""
+        """Together they get no more than one alone, whether Linux sees the memory or only the GPU. What one had
+        is there for others when it has ended, or when its worker was killed."""
+        s = Session(self, "for how in fill map; do for i in 1 2 3; do /tmp/t hog 50 $how 1 >/tmp/$i & done; wait; for i in 1 2 3; do echo $how $(tail -n 1 /tmp/$i); done; done; "
+                          "/tmp/t hog 50 fill 60 & while ! [ -e /tmp/enough ]; do sleep .1; [ $(cut -d. -f1 /proc/uptime) -lt 15 ] || touch /tmp/enough; done; /tmp/t hog 50 fill; killall t; echo done", "--gpu-memory", "1024", "--memory", "2048")
+        s.until(r"^map .*\n(map .*\n){2}(.*\n)*refused after", 60)
+        holder, = workers(s.proc.pid)
+        os.kill(holder, signal.SIGKILL)
+        s.until("^done$", 30)
+        self.assertEqual(s.end(), 0)
         for how in ("fill", "map"):
-            with self.subTest(how=how):
-                s = Session(self, f"for i in 1 2 3; do (/tmp/t hog 100 {how} 4 >/tmp/$i; echo $? >>/tmp/$i) & done; sleep 3; /tmp/t rounds 100; wait; tail -n 1 /tmp/1 /tmp/2 /tmp/3; echo done", "--gpu-memory", "1024", "--memory", "2048")
-                s.until("^100 rounds", 30)
-                most, end = 0, time.monotonic() + 30
-                while s.proc.poll() is None and time.monotonic() < end:
-                    most = max(most, sum(map(footprint, workers(s.proc.pid))))
-                    time.sleep(.02)
-                self.assertEqual(s.end(), 0)
-                self.assertLess(most, 1500, "MiB at once")
+            got = [int(n) for n in re.findall(rf"^{how} refused after (\d+) MiB: -2 VK_ERROR_OUT_OF_DEVICE_MEMORY$", s.said, re.M)]
+            self.assertEqual(len(got), 3, s.said)
+            # Near the end two can be in each other's way, and then both hear that there is none.
+            self.assertTrue(850 <= sum(got) <= 1024, got)
+        alone = re.findall(r"^refused after (\d+) MiB: -2", s.said, re.M)
+        self.assertEqual(alone, ["1000", "1000"], s.said)
+
+    def test_clutter(self):
+        """What a program makes the process on the Mac need for itself has a limit too."""
+        s = Session(self, "/tmp/t clutter; echo clutter $?; /tmp/t rounds 100", "--gpu-memory", "512")
+        most, end = 0, time.monotonic() + 60
+        while s.proc.poll() is None and time.monotonic() < end:
+            most = max([most, *map(footprint, workers(s.proc.pid))])
+            time.sleep(.02)
+        self.assertEqual(s.end(), 0)
+        self.assertRegex(s.said, r"clutter 135\n100 rounds of 1024 values, 0 wrong")
+        self.assertRegex(s.errors, rb"t has lost the GPU: the processes for this VM took \d+ MiB of the Mac's memory, and the limit is 512 MiB")
+        self.assertTrue(512 < most < 2048, most)
 
     def test_crowd(self):
         """There are 16 places. Who comes later is refused, and gets one when others have left."""
@@ -335,6 +353,27 @@ class Gpu(smoke.Case):
         p = subprocess.run([folder / "boxcrane-vm", "--vm", "--gpu", "--", "echo", "ran"], env=env, capture_output=True, text=True, timeout=20)
         self.assertEqual((p.returncode, p.stdout), (125, ""))
         self.assertIn("bx gpu install", p.stderr)
+
+    def test_the_pack_stays_while_it_is_used(self):
+        """`bx gpu install` removes only packs that nobody has locked, and a VM needs its own until it ends."""
+        folder = self.home / "installed"
+        folder.mkdir()
+        for file in ("boxcrane-vm", "libboxcrane.dylib", "kernel", "ramdisk", "alpine.img"):
+            subprocess.run(["/bin/cp", "-c", OUT / file, folder], check=True)
+        subprocess.run(["/bin/cp", "-cR", PACK, folder / "gpu-1"], check=True)
+        (folder / "gpu").symlink_to("gpu-1")
+        p = subprocess.Popen([folder / "boxcrane-vm", "--vm", "--gpu", "-i", "--", "cat"], env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        p.stdin.write(b"up\n")
+        p.stdin.flush()
+        self.assertEqual(p.stdout.readline(), b"up\n")
+        pack = os.open(folder / "gpu-1", os.O_RDONLY)
+        self.addCleanup(os.close, pack)
+        with self.assertRaises(BlockingIOError):
+            fcntl.flock(pack, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        p.stdin.close()
+        self.assertEqual(p.wait(timeout=10), 0)
+        p.stdout.close()
+        fcntl.flock(pack, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     @unittest.skipUnless(os.environ.get("TEST_NET"), "set TEST_NET=1 to contact Alpine")
     def test_vulkaninfo_alpine(self):

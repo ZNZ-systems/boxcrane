@@ -58,12 +58,15 @@ priv struct State {
 pub struct Seat {
     priv jobs: std.sync.Channel<Job>
     priv state: Mutex<State>
+    /// For its thread alone, see Line.
+    priv desk: u64
 }
 
-pub fn Seat.new() -> Seat { Seat { jobs: std.sync.Channel.new(0), state: Mutex.new(State {}) } }
+pub fn Seat.new(desk: u64) -> Seat { Seat { jobs: std.sync.Channel.new(0), state: Mutex.new(State {}), desk } }
 
-pub fn Seat.drop(move s: Seat) {
-    let Seat { jobs, state } = move s
+pub fn Seat.drop(move s: Seat) needs { hv.Memory } {
+    let Seat { jobs, state, desk } = move s
+    clear_desk(desk)
     std.sync.Channel.release(move jobs)
     let _ = Mutex.into_inner(move state)
 }
@@ -94,8 +97,7 @@ const PAGE: u64 = hv.PAGE
 
 /// The thread of seat `i`, until the VM ends.
 pub fn Gpu.attend(g: Gpu, v: hv.Virtio, i: u64) needs { hv.Mac, hv.Memory, hv.Stage, hv.Lines, Posix, Workers, std.sys.Stdio } {
-    let desk = make_desk()
-    if desk == std.u64.MAX { return }
+    let desk = g.seats[i].desk
     let next: [u32; 64] = [0; 64]
     while (try g.seats[i].jobs.recv()) is .Ok(job) {
         match move job {
@@ -129,13 +131,12 @@ pub fn Gpu.attend(g: Gpu, v: hv.Virtio, i: u64) needs { hv.Mac, hv.Memory, hv.St
         }
     }
     g.finish(v, i, REFUSED)
-    clear_desk(desk)
 }
 
 /// Starts the process. If that does not work, the context is there, but everything fails.
 priv fn Gpu.open(g: Gpu, i: u64, turn: u64, name: str, desk: u64) needs { hv.Mac, hv.Memory, Posix, Workers, std.sys.Stdio } {
     if is_set(g.over) { return }
-    let .Some(w) = Workers.hire(g.shop, turn) else { g.note("cannot start the process for $name"); return }
+    let .Some(w) = Workers.hire(g.shop, turn, i, g.ledger) else { g.note("cannot start the process for $name"); return }
     let page = nameless(PAGE)
     let bell: [i32; 2] = [-1, -1]
     // PROT_READ, MAP_SHARED: only the worker counts.
@@ -166,12 +167,16 @@ priv fn Gpu.finish(g: Gpu, v: hv.Virtio, i: u64, answer: u32) needs { hv.Mac, hv
     for w in move waiting { let Waiting { count, since, held } = move w; g.answer(v, move held, answer) }
     if counters != 0 { let _ = hv.Memory.unmap(counters, PAGE) }
     if bell >= 0 { let _ = Posix.close(bell); g.poke() }
-    let .Some(w) = worker else { return }
+    if worker is .Some(w) { g.dismiss(i, turn, name, w) }
+}
+
+/// Waits for the end of a worker that nobody can find any more in the state, and clears away what it had.
+priv fn Gpu.dismiss(g: Gpu, i: u64, turn: u64, name: str, w: Hired) needs { hv.Mac, hv.Memory, Posix, Workers, std.sys.Stdio } {
     for fd in [w.line, w.complaints] { let _ = Posix.close(fd) }
     let gone = waits_for(w.pid, LEAVES)
     // Until it is reaped the number is its own.
     if !gone { Workers.fire(w.pid); gone = waits_for(w.pid, FAREWELL) }
-    if gone { Workers.clean_up(turn) } else { g.note("the process for $name does not end") }
+    if gone { g.ledger.clear(i); Workers.clean_up(turn) } else { g.note("the process for $name does not end") }
 }
 
 /// Whether a worker has ended within so many milliseconds.
@@ -201,13 +206,21 @@ pub fn Gpu.lose(g: Gpu, i: u64, turn: u64, why: str) needs { Workers, std.sys.St
 }
 
 /// Takes all memory from the program of a lost worker, and only then says that its work is done.
-/// Before anything else is answered for this context, and as often as anybody likes.
-priv fn Gpu.bury(g: Gpu, v: hv.Virtio, i: u64, turn: u64) needs { hv.Memory, hv.Stage, hv.Lines, std.sys.Stdio } {
+/// Before anything else is answered for this context, and as often as anybody likes. The program can keep
+/// the GPU open for as long as it wants, but what the worker had is for others from now on.
+priv fn Gpu.bury(g: Gpu, v: hv.Virtio, i: u64, turn: u64) needs { hv.Mac, hv.Memory, hv.Stage, hv.Lines, Posix, Workers, std.sys.Stdio } {
     let mine: Vec<u32> = []
     g.book.with { mut k => k.blobs.for_each { id, b => if b.seat == i && b.turn == turn && b.there { mine.push(id) } } }
     for id in mine { g.take_away(id) }
-    let waiting = g.seats[i].state.with { mut s => if s.turn == turn { std.mem.take(mut s.waiting) } else { [] } }
+    let (waiting, worker, name) = g.seats[i].state.with { mut s =>
+        let nothing: Vec<Waiting> = []
+        if s.turn != turn || !s.lost { return (nothing, Option<Hired>.None, "") }
+        let worker = s.worker
+        s.worker = .None
+        (std.mem.take(mut s.waiting), worker, s.name.clone())
+    }
     for w in move waiting { let Waiting { count, since, held } = move w; g.answer(v, move held, REFUSED) }
+    if worker is .Some(w) { g.dismiss(i, turn, name, w) }
 }
 
 /// The guest finds nothing there from now on. Its place stays its own until Linux gives it back.
@@ -312,8 +325,7 @@ priv fn Gpu.run(g: Gpu, v: hv.Virtio, i: u64, desk: u64, move held: Held, words:
     if g.seats[i].line(desk) is .Some((line, _)) && (try line.send(fence_message(ring, count).view_of())) is .Err(e) { g.lose(i, turn, e.why) }
 }
 
-/// How often to look how much memory the workers take, in milliseconds. A GPU can fill 10 GB in
-/// this time.
+/// How often to look how much memory the workers take, in milliseconds.
 const LOOK: i32 = 250
 /// What a worker may need for itself, besides the memory of its program: 16 MB, and more for each shader.
 const OWN: u64 = 134_217_728
@@ -374,8 +386,8 @@ priv fn Gpu.hear(g: Gpu, v: hv.Virtio, i: u64, turn: u64, mut waste: [u8; 4096])
 /// Reads what the workers complain about, and ends those whose work has no end, and the largest one if
 /// all together take too much memory.
 ///
-/// Each one refuses to give its program more than the limit. This is for several of them, and for
-/// one that does not keep to it. When the GPU ran out of memory, macOS 26 has panicked.
+/// They refuse their programs memory of the GPU beyond the limit, see Ledger. This is about what they take
+/// for themselves, for example if a program makes objects without an end.
 priv fn Gpu.weigh(g: Gpu, mut waste: [u8; 4096]) needs { hv.Mac, Posix, Workers, std.sys.Stdio } {
     let sum: u64 = 0
     let workers: u64 = 0
@@ -395,7 +407,7 @@ priv fn Gpu.weigh(g: Gpu, mut waste: [u8; 4096]) needs { hv.Mac, Posix, Workers,
         }
     }
     for (i, turn) in stuck { g.lose(i, turn, "the GPU has worked for $NO_END s without finishing anything") }
-    if too_much(sum, workers, g.most) { g.lose(largest.1, largest.2, "the programs in this VM took ${sum / MIB} MiB of the GPU's memory, and the limit is ${g.most / MIB} MiB (--gpu-memory)") }
+    if too_much(sum, workers, g.most) { g.lose(largest.1, largest.2, "the processes for this VM took ${sum / MIB} MiB of the Mac's memory, and the limit is ${g.most / MIB} MiB (--gpu-memory)") }
 }
 
 const MIB: u64 = 1_048_576
