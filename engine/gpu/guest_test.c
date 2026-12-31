@@ -4,7 +4,7 @@
 //   info                    what the GPU is
 //   rounds N [VALUES]       N times: write numbers, have a shader compute with them, check all results
 //   work [NAME]             the same without an end, with one line for every hundred rounds
-//   endless                 a shader without an end
+//   endless [quiet]         a shader without an end. quiet: and the program does not wait for it
 //   hog MIB [map|fill]      allocates pieces of so many MiB until that fails. map: and writes to all of
 //                           it. fill: and the GPU does. Then it waits a while
 //   hoard MIB               the same, but gives each piece back while another process still has it mapped.
@@ -160,20 +160,28 @@ static void begin(void) {
     MUST(vkBeginCommandBuffer, commands, &b);
 }
 
-static void finish(void) {
+static void submit(VkFence done) {
     MUST(vkEndCommandBuffer, commands);
     const VkSubmitInfo s = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &commands};
-    MUST(vkQueueSubmit, queue, 1, &s, fence);
+    MUST(vkQueueSubmit, queue, 1, &s, done);
+}
+
+static void finish(void) {
+    submit(fence);
     MUST(vkWaitForFences, device, 1, &fence, VK_TRUE, UINT64_MAX);
     MUST(vkResetFences, device, 1, &fence);
 }
 
-static void dispatch(uint32_t key, uint32_t groups) {
+static void record(uint32_t key, uint32_t groups) {
     begin();
     VK(vkCmdBindPipeline)(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     VK(vkCmdBindDescriptorSets)(commands, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, NULL);
     VK(vkCmdPushConstants)(commands, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4, &key);
     VK(vkCmdDispatch)(commands, groups, 1, 1);
+}
+
+static void dispatch(uint32_t key, uint32_t groups) {
+    record(key, groups);
     finish();
 }
 
@@ -358,6 +366,14 @@ int main(int argc, char **argv) {
         // It would end if there was a 1.
         memset(in.at, 0, 4 * 65536);
         puts("begins");
+        if (argc > 2) {
+            record(1, 1024);
+            submit(VK_NULL_HANDLE);
+            // Whoever looks at the memory of the GPU after that hears it.
+            for (int i = 0; i < 600; i++) { usleep(100000); (void)*(volatile uint32_t *)&out.at[0]; }
+            puts("nothing has happened for 60 s");
+            return 1;
+        }
         dispatch(1, 1024);
         const uint32_t first = out.at[0]; // who takes this for a result is wrong
         printf("it came back after %.1f s with %u\n", now() - start, first);

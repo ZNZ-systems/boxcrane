@@ -133,6 +133,8 @@ priv struct Book {
     /// Which context sits where. 0 is no context.
     contexts: [u32; 16] = [0; 16]
     turns: [u64; 16] = [0; 16]
+    /// How many BEGIN and END its thread has not done yet.
+    chores: [u64; 16] = [0; 16]
     /// How many contexts there have ever been.
     turn: u64 = 0
 }
@@ -384,13 +386,13 @@ priv fn Gpu.obey(g: Gpu, v: hv.Virtio, move h: Held, move b: Vec<u8>) needs { hv
         END => {
             let seat = g.book.with { mut k =>
                 let seat = seat_of(k, h.head.context)
-                if seat is .Some(i) { k.contexts[i] = 0 }
+                if seat is .Some(i) { k.contexts[i] = 0; k.chores[i] += 1 }
                 seat
             }
             let .Some(i) = seat else { g.answer(v, move h, NO_CONTEXT); return }
+            // The answer comes when that is done, as for BEGIN. Linux waits for neither.
             g.seats[i].hang_up()
-            g.seats[i].give(.End)
-            g.answer(v, move h, OK)
+            g.seats[i].give(.End { held: move h })
         },
         ATTACH | DETACH => {
             // Memory belongs to the context that has asked for it. No other one gets it: that would be
@@ -450,7 +452,7 @@ priv fn Gpu.bytes_waiting(g: Gpu) -> u64 {
 /// A program can have as much work under way as it likes, until the others need the places. A shader
 /// without an end holds all that came after it, and Linux lets everybody wait for a free place. So
 /// whoever has the most loses the GPU.
-priv fn Gpu.make_room(g: Gpu) needs { Workers, std.sys.Stdio } {
+priv fn Gpu.make_room(g: Gpu) needs { Posix, Workers, std.sys.Stdio } {
     let (most, seat) = (0u64, 0u64)
     for i in 0..SEATS {
         // A command counts as much as 32 KB. If the one with the most has lost it already, that is enough.
@@ -466,21 +468,20 @@ priv fn Gpu.begin(g: Gpu, v: hv.Virtio, move h: Held, b: Vec<u8>) needs { hv.Mem
     let context = h.head.context
     let seat = g.book.with { mut k =>
         if seat_of(k, context).is_some() { return Result<(u64, u64), u32>.Err(WRONG) }
-        for i in 0..SEATS {
-            if k.contexts[i] != 0 { continue }
-            k.turn += 1
-            k.contexts[i] = context
-            k.turns[i] = k.turn
-            return .Ok((i, k.turn))
-        }
-        Result<(u64, u64), u32>.Err(NO_MEMORY)
+        // The one that was free for the longest time. The end of the one before may still be under way there, but
+        // no more than that: a program can open and close the GPU faster than processes start and end, and all that
+        // waits takes the places of others.
+        let free = SEATS
+        for i in 0..SEATS { if k.contexts[i] == 0 && k.chores[i] <= 1 && (free == SEATS || k.turns[i] < k.turns[free]) { free = i } }
+        if free == SEATS { return .Err(NO_MEMORY) }
+        k.turn += 1
+        k.chores[free] += 1
+        k.contexts[free] = context
+        k.turns[free] = k.turn
+        .Ok((free, k.turn))
     }
     match seat {
-        .Ok((i, turn)) => {
-            // The end of the one before may still be under way there. Then this comes after it.
-            g.seats[i].give(.Begin { turn, name: name_of(b.view_of()[HEAD + 8..HEAD + 72]) })
-            g.answer(v, move h, OK)
-        },
+        .Ok((i, turn)) => g.seats[i].give(.Begin { held: move h, turn, name: name_of(b.view_of()[HEAD + 8..HEAD + 72]) }),
         .Err(kind) => g.answer(v, move h, kind),
     }
 }

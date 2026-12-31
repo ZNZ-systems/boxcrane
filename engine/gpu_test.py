@@ -82,8 +82,9 @@ class Session:
         self.proc = test.start("--gpu", "-i", *options, "--", "sh", "-c", f"head -c {len(test.program_bytes)} > /tmp/t; chmod +x /tmp/t; " + line,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.errors = b""
-        threading.Thread(target=self.read, daemon=True).start()
-        threading.Thread(target=self.read_errors, daemon=True).start()
+        self.readers = [threading.Thread(target=read, daemon=True) for read in (self.read, self.read_errors)]
+        for reader in self.readers:
+            reader.start()
         self.proc.stdin.write(test.program_bytes)
         self.proc.stdin.flush()
         if not keep:
@@ -117,7 +118,9 @@ class Session:
 
     def end(self, limit=60):
         code = self.proc.wait(timeout=limit)
-        time.sleep(.05)
+        for reader in self.readers:
+            reader.join(timeout=10)
+            self.test.assertFalse(reader.is_alive(), "somebody still has the output of the VM")
         return code
 
 
@@ -212,6 +215,19 @@ class Gpu(smoke.Case):
         self.assertEqual(set(re.findall(r", (\d+) wrong", s.said)), {"0"}, s.said)
         self.assertGreater(len(re.findall("^other:", s.said, re.M)), 100, "the other program stood still")
         self.assertIn(b"boxcrane-vm: GPU: t has lost the GPU: the GPU has worked for 30 s without finishing anything\n", s.errors)
+
+    def test_endless_shader_that_nobody_waits_for(self):
+        """The same for a program that asks for no fence, so that we cannot see from outside what it does."""
+        s = Session(self, "/tmp/t work other: & /tmp/t endless quiet; echo endless $?; killall t; /tmp/t rounds 100; echo done")
+        s.until("^begins$")
+        begin = time.monotonic()
+        self.assertEqual(s.until(r"^endless (\d+)$", 45)[1], "135", "not ended by SIGBUS")
+        self.assertAlmostEqual(time.monotonic() - begin, 35, delta=3)
+        s.until("^done$")
+        self.assertEqual(s.end(), 0)
+        self.assertEqual(set(re.findall(r", (\d+) wrong", s.said)), {"0"}, s.said)
+        self.assertGreater(len(re.findall("^other:", s.said, re.M)), 100, "the other program stood still")
+        self.assertRegex(s.errors, rb"boxcrane-vm: GPU: t has lost the GPU: its process has ended. Its process said: .*the GPU has worked for 32 s without finishing anything\n")
 
     def test_memory_limit(self):
         """One program hears of the limit from Vulkan, whether it uses the memory or not, and lives on."""

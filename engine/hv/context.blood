@@ -13,8 +13,8 @@ namespace hv.gpu
 
 /// What the thread of a context has to do, one after the other.
 priv enum Job {
-    Begin { turn: u64, name: str }
-    End
+    Begin { held: Held, turn: u64, name: str }
+    End { held: Held }
     Make { held: Held, id: u32, blob: u64, size: u64, flags: u32 }
     Map { held: Held, id: u32 }
     Unmap { held: Held, id: u32 }
@@ -31,7 +31,8 @@ priv enum Job {
 priv struct Waiting { count: u32, since: u64, held: Held }
 
 /// How long the GPU may work without finishing anything, in seconds. A shader without an end takes the
-/// GPU from everybody else on the Mac, above all from the screen, and macOS does nothing about it:
+/// GPU from everybody else on the Mac, above all from the screen, and macOS does nothing about it (see also
+/// gpu/patches/0007, for work that no fence of the guest waits for):
 /// one ran for two minutes. On Windows such work has 2 s, so programs cut theirs into parts anyway.
 const NO_END: u64 = 30
 
@@ -53,7 +54,13 @@ priv struct State {
     bytes: u64 = 0
     /// The last thing it has complained about.
     complaint: str = ""
+    /// The process of an earlier context that has not ended yet, although it was told to. Its memory still
+    /// counts, in the ledger's place of this seat. So nobody else gets that place.
+    late: Option<Late> = .None
 }
+
+@derive(Copy)
+priv struct Late { pid: i32, turn: u64 }
 
 pub struct Seat {
     priv jobs: std.sync.Channel<Job>
@@ -102,11 +109,17 @@ pub fn Gpu.attend(g: Gpu, v: hv.Virtio, i: u64) needs { hv.Mac, hv.Memory, hv.St
     let next: [u32; 64] = [0; 64]
     while (try g.seats[i].jobs.recv()) is .Ok(job) {
         match move job {
-            .Begin { turn, name } => {
+            .Begin { held, turn, name } => {
                 next = [0; 64]
                 g.open(i, turn, name, desk)
+                g.book.with { mut k => k.chores[i] -= 1 }
+                g.answer(v, move held, OK)
             },
-            .End => g.finish(v, i, OK),
+            .End { held } => {
+                g.finish(v, i, OK)
+                g.book.with { mut k => k.chores[i] -= 1 }
+                g.answer(v, move held, OK)
+            },
             .Make { held, id, blob, size, flags } => g.make(v, i, desk, move held, id, create_message(id, blob, size, flags), size, (flags & MAPPABLE) != 0),
             .Map { held, id } => g.map(v, i, move held, id),
             .Unmap { held, id } => {
@@ -136,7 +149,9 @@ pub fn Gpu.attend(g: Gpu, v: hv.Virtio, i: u64) needs { hv.Mac, hv.Memory, hv.St
 
 /// Starts the process. If that does not work, the context is there, but everything fails.
 priv fn Gpu.open(g: Gpu, i: u64, turn: u64, name: str, desk: u64) needs { hv.Mac, hv.Memory, Posix, Workers, std.sys.Stdio } {
-    if is_set(g.over) { return }
+    // Its end may be here already. To start a process only for that takes long, if somebody does it all the time.
+    if is_set(g.over) || !g.is_wanted(i, turn) { return }
+    if !g.settle(i, FAREWELL) { g.note("no process for $name: the one before it does not end"); return }
     let .Some(w) = Workers.hire(g.shop, turn, i, g.ledger) else { g.note("cannot start the process for $name"); return }
     let page = nameless(PAGE)
     let bell: [i32; 2] = [-1, -1]
@@ -151,22 +166,25 @@ priv fn Gpu.open(g: Gpu, i: u64, turn: u64, name: str, desk: u64) needs { hv.Mac
     // The worker has these now.
     for fd in [page, bell[1]] { if fd >= 0 { let _ = Posix.close(fd) } }
     g.seats[i].state.with { mut s =>
-        s = State { worker: .Some(w), turn, name: name.clone(), lost: !good, counters: if counters == std.u64.MAX { 0 } else { counters }, bell: bell[0], jobs: s.jobs, bytes: s.bytes }
+        s = State { worker: .Some(w), turn, name: name.clone(), lost: !good, counters: if counters == std.u64.MAX { 0 } else { counters }, bell: bell[0], jobs: s.jobs, bytes: s.bytes, late: s.late }
         // The end of the VM, or of this context, may have come before there was anybody to end.
         if !good || is_set(g.over) { s.lost = true; let _ = Posix.shutdown(w.line, 2) }
     }
-    if g.book.with({ mut k => k.turns[i] != turn || k.contexts[i] == 0 }) { g.seats[i].hang_up() }
+    if !g.is_wanted(i, turn) { g.seats[i].hang_up() }
     if !good { g.note("cannot talk to the process for $name") }
     g.poke()
 }
+
+/// Whether the guest has not ended this context yet.
+priv fn Gpu.is_wanted(g: Gpu, i: u64, turn: u64) -> bool { g.book.with { mut k => k.turns[i] == turn && k.contexts[i] != 0 } }
 
 /// The end of a context: nothing of it stays but memory that Linux still has mapped. And if some work was not
 /// done, not even that. Another program can have such memory from this one (a dma-buf), and would take what is
 /// in there for the results.
 priv fn Gpu.finish(g: Gpu, v: hv.Virtio, i: u64, answer: u32) needs { hv.Mac, hv.Memory, hv.Stage, hv.Lines, Posix, Workers, std.sys.Stdio } {
     g.seats[i].hang_up()
-    let old = g.seats[i].state.with { mut s => let empty = State { jobs: s.jobs, bytes: s.bytes }; std.mem.replace(mut s, empty) }
-    let State { worker, turn, name, lost, counters, bell, waiting, jobs, bytes, complaint } = move old
+    let old = g.seats[i].state.with { mut s => let empty = State { jobs: s.jobs, bytes: s.bytes, late: s.late }; std.mem.replace(mut s, empty) }
+    let State { worker, turn, name, lost, counters, bell, waiting, jobs, bytes, complaint, late } = move old
     if waiting.len() > 0 { g.take_all_away(i, turn) }
     for w in move waiting { let Waiting { count, since, held } = move w; g.answer(v, move held, answer) }
     if counters != 0 { let _ = hv.Memory.unmap(counters, PAGE) }
@@ -180,10 +198,22 @@ priv fn Gpu.dismiss(g: Gpu, i: u64, turn: u64, name: str, w: Hired) needs { hv.M
     let gone = waits_for(w.pid, LEAVES)
     // Until it is reaped the number is its own.
     if !gone { Workers.fire(w.pid); gone = waits_for(w.pid, FAREWELL) }
-    if !gone { g.note("the process for $name does not end"); return }
-    g.inherit(i, turn)
-    g.ledger.clear(i)
-    Workers.clean_up(turn)
+    g.seats[i].state.with { mut s => s.late = .Some(Late { pid: w.pid, turn }) }
+    if gone { let _ = g.settle(i, 0) } else { g.note("the process for $name does not end"); g.poke() }
+}
+
+/// Clears away what an earlier process of this seat had, if there is one, once it has ended. Waits for so many
+/// milliseconds, and answers whether nothing is left. Its own thread does this, and watch().
+priv fn Gpu.settle(g: Gpu, i: u64, ms: u64) -> bool needs { hv.Mac, hv.Memory, Posix, Workers } {
+    let .Some(late) = g.seats[i].state.with({ mut s => s.late }) else { return true }
+    if !waits_for(late.pid, ms) { return false }
+    // Only one of the two, and before the other one sees that nothing is left: then a new process may note its
+    // memory at the same place.
+    let mine = g.seats[i].state.with { mut s =>
+        if s.late is .Some(l) && l.turn == late.turn { g.inherit(i, late.turn); g.ledger.clear(i); s.late = .None; true } else { false }
+    }
+    if mine { Workers.clean_up(late.turn) }
+    true
 }
 
 /// What memory of a worker that has ended is still there: what Linux has mapped or can map. From now on we
@@ -210,18 +240,27 @@ priv fn waits_for(pid: i32, ms: u64) -> bool needs { hv.Mac, Posix, Workers } {
     let end = hv.Mac.ticks() + ms * 24_000
     let none: [u64; 1] = [0]
     while !Workers.is_gone(pid) {
-        if hv.Mac.ticks() >= end { return false }
+        if ms == 0 || hv.Mac.ticks() >= end { return false }
         let _ = Posix.poll(mut none, 0, 1)
     }
     true
 }
 
+/// What a worker has complained about since the last time.
+priv fn listen(mut s: State, w: Hired) needs { Posix } {
+    let text: [u8; 4096] = [0; 4096]
+    let n = Posix.read(w.complaints, mut text, 4096) ?? 0
+    if n > 0 { let line = last_line(text[0..n.to_u64()]); if !line.is_empty() { s.complaint = line } }
+}
+
 /// A worker is of no use any more. From any thread. That of the context sees to the rest.
-pub fn Gpu.lose(g: Gpu, i: u64, turn: u64, why: str) needs { Workers, std.sys.Stdio } {
+pub fn Gpu.lose(g: Gpu, i: u64, turn: u64, why: str) needs { Posix, Workers, std.sys.Stdio } {
     let news = ""
     g.seats[i].state.with { mut s =>
         // Whoever finds it lost already has nothing new to say.
         if s.turn != turn || s.lost { return }
+        // The last thing that it has said may be the reason.
+        if s.worker is .Some(w) { listen(mut s, w) }
         news = "${s.name} has lost the GPU: $why${if s.complaint.is_empty() { "" } else { ". Its process said: ${s.complaint}" }}"
         s.lost = true
         if s.worker is .Some(w) { Workers.fire(w.pid) }
@@ -371,17 +410,19 @@ pub fn Gpu.watch(g: Gpu, v: hv.Virtio) needs { hv.Mac, hv.Memory, hv.Lines, Posi
     while !is_set(g.over) {
         let fds: Vec<u64> = [readable(g.wake[0])]
         let who: Vec<(u64, u64)> = [(0, 0)]
+        let late = false
         for i in 0..SEATS {
+            if !g.settle(i, 0) { late = true }
             g.seats[i].state.with { mut s => if s.bell >= 0 && !s.lost { fds.push(readable(s.bell)); who.push((i, s.turn)) } }
         }
         let n = fds.len()
         // Without a worker there is nothing to look at.
-        let _ = Posix.poll(mut fds.items.slice_mut(0, n), n.to_u32(), if n > 1 { LOOK } else { -1 })
+        let _ = Posix.poll(mut fds.items.slice_mut(0, n), n.to_u32(), if n > 1 || late { LOOK } else { -1 })
         if (fds[0] >> 48) != 0 { while (Posix.read(g.wake[0], mut waste, 4096) ?? 0) == 4096 {} }
         for k in 1..n { if (fds[k] >> 48) != 0 { g.hear(v, who[k].0, who[k].1, mut waste) } }
         if n > 1 && hv.Mac.ticks() - looked >= LOOK.to_u64() * 24_000 {
             looked = hv.Mac.ticks()
-            g.weigh(mut waste)
+            g.weigh()
         }
     }
 }
@@ -419,7 +460,7 @@ priv fn Gpu.hear(g: Gpu, v: hv.Virtio, i: u64, turn: u64, mut waste: [u8; 4096])
 ///
 /// They refuse their programs memory of the GPU beyond the limit, see Ledger. This is about what they take
 /// for themselves, for example if a program makes objects without an end.
-priv fn Gpu.weigh(g: Gpu, mut waste: [u8; 4096]) needs { hv.Mac, Posix, Workers, std.sys.Stdio } {
+priv fn Gpu.weigh(g: Gpu) needs { hv.Mac, Posix, Workers, std.sys.Stdio } {
     let sum: u64 = 0
     let workers: u64 = 0
     let largest: (u64, u64, u64) = (0, 0, 0)
@@ -427,8 +468,7 @@ priv fn Gpu.weigh(g: Gpu, mut waste: [u8; 4096]) needs { hv.Mac, Posix, Workers,
     for i in 0..SEATS {
         g.seats[i].state.with { mut s =>
             let .Some(w) = s.worker else { return }
-            let n = Posix.read(w.complaints, mut waste, 4096) ?? 0
-            if n > 0 { let line = last_line(waste[0..n.to_u64()]); if !line.is_empty() { s.complaint = line } }
+            listen(mut s, w)
             if s.lost { return }
             for x in s.waiting { if hv.Mac.ticks() - x.since > NO_END * 24_000_000 { stuck.push((i, s.turn)); break } }
             let size = Workers.size(w.pid)
