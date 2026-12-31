@@ -98,7 +98,7 @@ else mkdir -p "$$1" && tar -xf - --no-same-owner -C "$$1"; fi
 """
 
 /// Starts the VM of a sandbox and prepares it. Whoever asked deletes it if this fails.
-pub fn start_sandbox_vm(vm_bin: str, home: str, r: RunRequest, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failure } {
+pub fn start_sandbox_vm(vm_bin: str, home: str, r: RunRequest, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { Failure } {
     let root = machines_root(home)
     let dir = "$root/${r.name}"
     let labels = r.labels.clone()
@@ -131,23 +131,21 @@ pub fn start_sandbox_vm(vm_bin: str, home: str, r: RunRequest, call: Call, halte
                 cleanup_stage(vm_bin, home, stage)
                 return copied?
             }
-            if !write_sandbox_labels_checked(sdir, labels) {
-                cleanup_stage(vm_bin, home, stage)
-                return Ran { code: 1, err: "Error: cannot write sandbox labels for ${r.name}" }
-            }
-            if (try std.sys.Fs.rename(sdir, dir)).is_err() {
-                cleanup_stage(vm_bin, home, stage)
-                let collision = has_disk(dir) || misses_disk(home, r.name) || (std.sys.Fs.exists(dir) ?? false)
-                return Ran { code: 1, err: if collision { "Error: ${r.name} already exists" } else { "Error: cannot publish sandbox ${r.name}" } }
-            }
+            let published = publish_staged_snapshot(home, stage, r.name, labels)
+            cleanup_stage(vm_bin, home, stage)
+            if published is .Some(err) { return Ran { code: 1, err } }
         } else {
             let copied = engine_call(vm_bin, ["fork", r.image.clone(), r.name.clone()], call, halted)?
             if copied.code != 0 { return copied }
-            write_sandbox_labels(dir, labels)
+            if !write_sandbox_labels(dir, labels) {
+                return Ran { code: 1, err: "Error: cannot write sandbox labels for ${r.name}" }
+            }
         }
     } else {
         // Before it runs, or a boxcrane that dies now would leave one behind that nobody deletes.
-        write_sandbox_labels(dir, labels)
+        if !write_sandbox_labels(dir, labels) {
+            return Ran { code: 1, err: "Error: cannot write sandbox labels for ${r.name}" }
+        }
     }
     let start: Vec<str> = ["start", r.name.clone()]
     if r.cpus > 0 { start.append_move(["--cpus", "${r.cpus}"]) }
@@ -257,7 +255,7 @@ pub fn save_snapshot(vm_bin: str, home: str, name: str, target: str, call: Call,
     let kept: Map<str, str> = Map.new()
     kept.insert(LABEL_SNAPSHOT.clone(), "true")
     if labels.lookup(LABEL_IMAGE) is .Some(image) { kept.insert(LABEL_IMAGE.clone(), image) }
-    write_sandbox_labels("$root/$target", kept)
+    let _ = write_sandbox_labels("$root/$target", kept)
     Ran { code: 0, out: "$target\n" }
 }
 
@@ -317,10 +315,41 @@ priv fn fork_stage_name(token: str) -> str {
     if valid_vm_name(name) { name } else { "" }
 }
 
-priv fn write_sandbox_labels_checked(dir: str, labels: Map<str, str>) -> bool needs { std.sys.Fs } {
-    if labels.is_empty() { return true }
-    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
-    (try std.sys.write_text("$dir/sandbox.json", std.json.encode(labels))).is_ok()
+/// Publishes `$root/$stage/root.img` and `labels` into `$root/$name` while preserving the inode
+/// (and thus `mac_of` guest MAC address) of an existing empty `$root/$name` directory.
+/// Takes the same folder `flock` as `engine/host/disks.blood` `reserve(dir, true)`, verifies `dir`
+/// is empty, and writes `sandbox.json` before moving `root.img`.
+priv fn publish_staged_snapshot(home: str, stage: str, name: str, labels: Map<str, str>) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let root = machines_root(home)
+    let sdir = "$root/$stage"
+    let dir = "$root/$name"
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() {
+        let collision = std.sys.Fs.exists(dir) ?? false
+        return .Some(if collision { "Error: $name already exists" } else { "Error: cannot create $dir" })
+    }
+    let lock = std.sys.Fs.open(dir, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => return .Some("Error: $name already exists"),
+    }
+    if (try std.os.Libc.flock(lock.borrow().raw_fd(), 6)).is_err() {
+        std.sys.Fs.close_quiet(move lock)
+        return .Some("Error: $name already exists")
+    }
+    let empty = (try std.sys.Fs.list(dir)) is .Ok(files) && files.is_empty()
+    if !empty {
+        std.sys.Fs.close_quiet(move lock)
+        return .Some("Error: $name already exists")
+    }
+    if !write_sandbox_labels(dir, labels) {
+        std.sys.Fs.close_quiet(move lock)
+        return .Some("Error: cannot write sandbox labels for $name")
+    }
+    if (try std.sys.Fs.rename("$sdir/root.img", "$dir/root.img")).is_err() {
+        std.sys.Fs.remove("$dir/sandbox.json") ?? ()
+        std.sys.Fs.close_quiet(move lock)
+        return .Some("Error: cannot publish sandbox $name")
+    }
+    std.sys.Fs.close_quiet(move lock)
+    .None
 }
 
 /// Cleans up a staging directory created by this attempt's snapshot fork (caller already verified

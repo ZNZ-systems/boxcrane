@@ -461,12 +461,11 @@ pub fn wait(request: WaitRequest) -> Waited needs { Cli, Halt, std.sys.Clock, Re
     let http_path = if request.http.is_empty() { "" }
         else if request.http.starts_with("/") { request.http.clone() }
         else { "/${request.http}" }
+    let deadline_ns = if timeout > (std.u64.MAX - started) / 1_000_000 { std.u64.MAX } else { started + timeout * 1_000_000 }
     let poll_ms: u64 = 25
     loop {
-        let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000
-        let remaining_ms = if elapsed_ms >= timeout { 1 } else { timeout - elapsed_ms }
         let met: Option<str> = if !state.is_empty() { in_state(request.name, state)? }
-            else { reachable(request, mut cached_addr, mut cached_port, mut cached_guest_port, mut cached_on_mac, mut cached_has_host_port, http_path, remaining_ms)? }
+            else { reachable(request, mut cached_addr, mut cached_port, mut cached_guest_port, mut cached_on_mac, mut cached_has_host_port, http_path, deadline_ns)? }
         let took = (std.sys.Clock.now() - started) / 1_000_000
         if Halt.asked() { fail failed("cancelled") }
         if took >= timeout { fail wait_timeout_failure(request.name, out.condition, timeout) }
@@ -515,6 +514,11 @@ priv fn guest_accepts_tcp(name: str, port: u16, timeout_ms: u64 = 5_000) -> bool
     (try Cli.run(Call { args: ["probe", name.clone(), "$port"], timeout_ms: budget })) is .Ok(ran) && ran.code == 0
 }
 
+priv fn remaining_budget_ms(deadline_ns: u64) -> Option<u64> needs { std.sys.Clock } {
+    let rem_ns = deadline_ns.saturating_sub(std.sys.Clock.now())
+    if rem_ns == 0 { .None } else { .Some(std.num.min(std.num.max(rem_ns / 1_000_000, 1), QUICK_MS)) }
+}
+
 priv fn reachable(
     request: WaitRequest,
     mut cached_addr: str,
@@ -523,10 +527,13 @@ priv fn reachable(
     mut cached_on_mac: bool,
     mut cached_has_host_port: bool,
     http_path: str,
-    remaining_ms: u64,
+    deadline_ns: u64,
 ) -> Option<str> needs { Cli, Halt, std.sys.Clock, Reach } fails { Failure } {
     if cached_addr.is_empty() && cached_guest_port == 0 {
-        let c = find(request.name)?
+        let .Some(find_ms) = remaining_budget_ms(deadline_ns) else { return .None }
+        let c = find(request.name, find_ms) catch {
+            f => if std.sys.Clock.now() >= deadline_ns { return .None } else { fail f },
+        }
         let address = c.address()
         if address.is_empty() { return .None }
         let guest_port = request.port
@@ -554,15 +561,15 @@ priv fn reachable(
         cached_on_mac = mac
     }
     if http_path.is_empty() {
-        let probe_start = std.sys.Clock.now()
         if cached_on_mac {
-            if !guest_accepts_tcp(request.name, cached_guest_port, remaining_ms) { return .None }
+            let .Some(probe_ms) = remaining_budget_ms(deadline_ns) else { return .None }
+            if !guest_accepts_tcp(request.name, cached_guest_port, probe_ms) { return .None }
             if !cached_has_host_port { return .Some("${request.name}:$cached_guest_port") }
-            let spent_ms = (std.sys.Clock.now() - probe_start) / 1_000_000
-            if spent_ms >= remaining_ms { return .None }
-            return if Reach.dials(cached_addr, cached_port, remaining_ms - spent_ms) { .Some("$cached_addr:$cached_port") } else { .None }
+            let .Some(dial_ms) = remaining_budget_ms(deadline_ns) else { return .None }
+            return if Reach.dials(cached_addr, cached_port, dial_ms) { .Some("$cached_addr:$cached_port") } else { .None }
         }
-        return if Reach.dials(cached_addr, cached_port, remaining_ms) { .Some("$cached_addr:$cached_port") } else { .None }
+        let .Some(dial_ms) = remaining_budget_ms(deadline_ns) else { return .None }
+        return if Reach.dials(cached_addr, cached_port, dial_ms) { .Some("$cached_addr:$cached_port") } else { .None }
     }
     let answer = Reach.get(cached_addr, cached_port, http_path)?
     if (std.num.parse_u64(answer.split(" ")[0]) ?? 500) >= 500 { return .None }

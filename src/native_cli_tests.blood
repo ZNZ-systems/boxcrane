@@ -590,11 +590,19 @@ test "interrupted snapshot fork after disk publication rolls back disk so same n
             assert std.sys.Fs.read_text("$root/trial/root.img")? == "other\n"
             for item in std.sys.Fs.list(root) ?? [] { assert !item.name.starts_with("sbx-") }
 
-            // Remove the competing disk, restore normal stub, and verify retry succeeds.
+            // Remove the competing disk, restore normal stub, and verify retry succeeds AND
+            // reusing an empty folder left by normal deletion preserves its inode (and thus MAC).
             std.sys.Fs.remove_tree("$root/trial")?
             std.sys.write_text(engine, "#!/bin/bash\nm='$root'\ncase $$2 in\n  fork) mkdir -p \"$$m/$$4\"; echo d >\"$$m/$$4/root.img\" ;;\n  start) mkdir -p \"$$m/$$3\"; echo d >\"$$m/$$3/root.img\" ;;\n  rm) rm -f \"$$m/$$3/root.img\" ;;\n  exec) cat >/dev/null ;;\nesac\n")?
             let retried = create_sandbox(SandboxRequest { name: "trial", image: "saved" }, "me")?
             assert retried.name == "trial" && has_disk("$root/trial")
+            let ino_before = std.sys.Fs.stat("$root/trial")?.inode
+            // Normal deletion removes root.img and sandbox.json while keeping the empty folder.
+            delete_sandbox("trial")?
+            assert !has_disk("$root/trial") && std.sys.Fs.exists("$root/trial")?
+            let reused = create_sandbox(SandboxRequest { name: "trial", image: "saved" }, "me")?
+            assert reused.name == "trial" && has_disk("$root/trial")
+            assert std.sys.Fs.stat("$root/trial")?.inode == ino_before
 
             // If --machine rm fails during cleanup, sandbox.json (and LABEL_CREATE) must NOT be deleted.
             std.sys.write_text(engine, "#!/bin/bash\nm='$root'\ncase $$2 in\n  fork) mkdir -p \"$$m/$$4\"; echo d >\"$$m/$$4/root.img\" ;;\n  start) echo 'start failed' >&2; exit 1 ;;\n  rm) echo 'rm failed' >&2; exit 1 ;;\nesac\n")?
@@ -664,5 +672,35 @@ test "wait enforces its deadline across delayed Compose inventory discovery duri
         assert waited is .Err(f) && f.code == "timeout"
         // Must abort near the 400ms budget rather than waiting for the 3s delayed inventory.
         assert elapsed_ms < 1_500
+    }
+}
+
+test "wait enforces its deadline on a delayed initial Compose inventory lookup without starting a guest probe" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let home = "/tmp/boxcrane-q10-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let engine = "$home/.local/share/boxcrane/agents/boxcrane-vm"
+        let ws_dir = "${machines_root(home)}/compose-shop"
+        for d in [std.path.parent(engine) ?? "", ws_dir.clone()] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("$ws_dir/root.img", "ws")?
+        std.sys.write_text("$ws_dir/compose.json", "{\"project\":\"shop\",\"ports\":[8080]}")?
+        // First containers/json stalls 3s; log any python3 probe invocation so we can assert none runs.
+        std.sys.write_text(engine, "#!/bin/sh\necho \"$$*\" >>'$home/orders'\ncase \"$$*\" in\n  *containers/json*)\n    sleep 3\n    printf '[{\"Id\":\"w1\",\"Names\":[\"/shop-web-1\"],\"Image\":\"nginx\",\"Created\":1,\"Ports\":[{\"PrivatePort\":80,\"PublicPort\":8080,\"Type\":\"tcp\"}],\"Labels\":{\"com.docker.compose.project\":\"shop\",\"com.docker.compose.service\":\"web\"},\"State\":\"running\",\"Status\":\"Up\",\"NetworkSettings\":{\"Networks\":{\"shop_default\":{\"IPAddress\":\"172.18.0.2\"}}},\"Mounts\":[]}]' ;;\n  *python3*) printf 'OPEN\\n' ;;\nesac\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["+x", engine.clone()]
+        assert std.sys.Process.run_status(chmod)?.status is .Code { code: 0 }
+
+        let held = std.sys.Fs.open(ws_dir, .ReadNonBlockNoFollow)?
+        let locked = (try std.os.Libc.flock(held.borrow().raw_fd(), 6)).is_ok()
+        let started = std.sys.Clock.now()
+        let waited = provide { Halt.Never, Account.Fake, Reach.Always, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+            try wait(WaitRequest { name: "shop-web-1", port: 80, timeout_ms: 400 })
+        }
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000
+        std.sys.Fs.close_quiet(move held)
+        assert locked
+        assert waited is .Err(f) && f.code == "timeout"
+        assert elapsed_ms < 1_500
+        assert !(std.sys.Fs.read_text("$home/orders") ?? "").contains("python3")
     }
 }
