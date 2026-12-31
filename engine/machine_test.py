@@ -2619,6 +2619,18 @@ print({c.recv(12) for c in clients})
         self.guest("sh", "-ec", "tar -C image -c . | docker import - guest; docker info -f '{{.Driver}}' | grep -qx overlay2", name="copy")
         self.assertEqual(again("copy"), ("moby", True))
 
+        # And with userns-remap all of it is one folder further down.
+        m("stop", "copy")
+        self.start("copy", engine="native")
+        self.guest("sudo", "sh", "-c", """rm -rf /var/lib/docker; echo '{"userns-remap": "default"}' >/etc/docker/daemon.json""", name="copy")
+        self.assertEqual(again("copy", "moby"), ("moby", False))
+        self.assertEqual(again("copy"), ("native", False))
+        self.assertEqual(again("copy", "moby"), ("moby", False))
+        self.guest("docker", "volume", "create", "db", name="copy")
+        self.guest("sudo", "sh", "-ec", "ls -d /var/lib/docker/*.*/volumes/db; test ! -e /var/lib/docker/volumes/db", name="copy")
+        self.assertEqual(again("copy"), ("moby", True))
+        self.assertEqual(self.guest("docker", "volume", "ls", "-q", name="copy"), b"db\n")
+
     def test_container_removal_is_quick(self):
         # Linux waits for several timer ticks when a container's network goes away.
         # At 100 ticks per second this took 4 to 6 times as long as without a network.

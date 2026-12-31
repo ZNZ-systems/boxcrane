@@ -146,7 +146,7 @@ Docker's own engine (Moby) is in the workspace too. Which one runs is decided at
 | `BOXCRANE_DOCKER=moby bx start dev` | Docker's, for this start |
 | `BOXCRANE_DOCKER=native bx start dev` | our own, for this start |
 
-What is on the disk decides, and not a setting, so a fork goes on as its original does. Before the Mac chooses, the first process in the VM looks into `/var/lib/docker`, or where `data-root` in `/etc/docker/daemon.json` says (`has_moby_data` in `guest/docker.blood`). It does not count that Docker's engine has merely run there.
+What is on the disk decides, and not a setting, so a fork goes on as its original does. Before the Mac chooses, the first process in the VM looks into `/var/lib/docker`, and where `data-root` in `/etc/docker/daemon.json` says, also at what `userns-remap` has put there (`has_moby_data` in `guest/docker.blood`). It does not count that Docker's engine has merely run there.
 
 **To move a workspace to our own engine,** take the images along. Containers have to be made anew.
 
@@ -158,6 +158,8 @@ bx exec dev -- docker load -i images.tar
 bx exec dev -- docker volume create db
 bx exec dev -- sudo cp -a /var/lib/docker/volumes/db/_data/. /var/lib/boxcrane/docker/volumes/db/_data/
 ```
+
+`/var/lib/docker` is the usual place. Before you switch, `docker info -f '{{.DockerRootDir}}'` says whether yours is another one, as with `data-root` or `userns-remap`. Then take that folder here and below.
 
 The old data stays, and as long as it does, a start without `BOXCRANE_DOCKER` goes back to Docker's engine. Once you miss nothing, `sudo rm -rf /var/lib/docker` in the workspace deletes it for good.
 
