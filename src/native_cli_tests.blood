@@ -751,3 +751,50 @@ test "bounded list times out across stalled native forwards and handles huge tim
         }
     }
 }
+
+test "snapshot staging tolerates transient shared reader locks while refusing exclusive owners" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let home = "/tmp/boxcrane-q11-shlock-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let root = machines_root(home)
+        let engine = "$home/.local/share/boxcrane/agents/boxcrane-vm"
+        std.sys.Fs.make_dir_all(std.path.parent(engine) ?? "")?
+        std.sys.Fs.make_dir_all("$root/saved")?
+        std.sys.write_text("$root/saved/root.img", "snap")?
+        std.sys.write_text("$root/saved/sandbox.json", "{\"$LABEL_SNAPSHOT\":\"true\"}")?
+        // Stub holds a real LOCK_SH on the staging dir across fork's return and releases it 60 ms later,
+        // matching an inventory reader (`is_running` / `active`) inspecting workspaces during fork.
+        let holder = "import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_RDONLY); fcntl.flock(fd, fcntl.LOCK_SH); open(sys.argv[2], 'w').close(); time.sleep(0.06); os.close(fd)"
+        std.sys.write_text(engine, "#!/bin/bash\nm='$root'\ncase $$2 in\n  fork)\n    mkdir -p \"$$m/$$4\"; echo d >\"$$m/$$4/root.img\"\n    python3 -c \"$holder\" \"$$m/$$4\" \"$$m/.locked-$$4\" </dev/null >/dev/null 2>&1 &\n    n=0; while [ ! -f \"$$m/.locked-$$4\" ] && [ \"$$n\" -lt 200 ]; do sleep 0.005; n=$$((n+1)); done\n    rm -f \"$$m/.locked-$$4\"\n    if [ -f '$home/fail-fork' ]; then echo 'interrupted' >&2; exit 1; fi ;;\n  start) mkdir -p \"$$m/$$3\"; echo d >\"$$m/$$3/root.img\" ;;\n  rm) rm -f \"$$m/$$3/root.img\" ;;\n  exec) cat >/dev/null ;;\nesac\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["+x", engine.clone()]
+        assert std.sys.Process.run_status(chmod)?.status is .Code { code: 0 }
+
+        provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+            // 1. Successful fork under transient shared reader lock publishes normally with no stray sbx-* dir.
+            let made = create_sandbox(SandboxRequest { name: "reader-ok", image: "saved" }, "me")?
+            assert made.name == "reader-ok" && has_disk("$root/reader-ok")
+            for item in std.sys.Fs.list(root) ?? [] { assert !item.name.starts_with("sbx-") }
+
+            // 2. Interrupted fork under transient shared reader lock cleans up its staging disk once released.
+            std.sys.write_text("$home/fail-fork", "1")?
+            assert (try create_sandbox(SandboxRequest { name: "reader-fail", image: "saved" }, "me")).is_err()
+            assert !has_disk("$root/reader-fail")
+            for item in std.sys.Fs.list(root) ?? [] { assert !item.name.starts_with("sbx-") }
+        }
+
+        // 3. Exclusively owned competing workspace fails fast and remains completely untouched.
+        std.sys.Fs.make_dir_all("$root/sbx-owned")?
+        std.sys.write_text("$root/sbx-owned/root.img", "precious")?
+        let owned_fd = std.sys.Fs.open("$root/sbx-owned", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move owned_fd)
+        assert (try std.os.Libc.flock(owned_fd.borrow().raw_fd(), 6)).is_ok()
+        let started = std.sys.Clock.now()
+        let published = publish_staged_snapshot(home, "sbx-owned", "target", Map.new())
+        cleanup_stage(home, "sbx-owned")
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000
+        assert published.is_some()
+        assert elapsed_ms < 500
+        assert std.sys.Fs.read_text("$root/sbx-owned/root.img")? == "precious"
+    }
+}
