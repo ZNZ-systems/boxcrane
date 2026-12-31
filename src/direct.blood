@@ -188,6 +188,13 @@ pub fn tell_networks(home: str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc }
     }
 }
 
+priv fn has_frame(h: Heard) -> bool {
+    let have = h.bytes.len() - h.at
+    if have < 5 { return false }
+    let size = h.bytes.byte(h.at + 1).to_u64() | (h.bytes.byte(h.at + 2).to_u64() << 8) | (h.bytes.byte(h.at + 3).to_u64() << 16) | (h.bytes.byte(h.at + 4).to_u64() << 24)
+    size > FRAME_LIMIT || have >= 5 + size
+}
+
 /// All that the command prints, if it ends well and says something at least every `limit`.
 pub fn read_inside(move call: std.os.Fd, limit: u64) -> Option<str> needs { std.sys.Net, std.os.Libc } {
     defer std.sys.Net.close_quiet(move call)
@@ -198,6 +205,33 @@ pub fn read_inside(move call: std.os.Fd, limit: u64) -> Option<str> needs { std.
         if kind == 'Q' { return if code_of(data) == 0 { .Some(std.sys.decode_utf8_lossy(all.view_of().to_vec())) } else { .None } }
     }
     .None
+}
+
+/// Like `read_inside`, bounded by a total wall-clock `limit` (in ns) and aborting when `halted()` fires.
+pub fn read_inside_checked(move call: std.os.Fd, limit: u64, halted: () -> bool) -> Option<str> needs { std.sys.Net, std.sys.Clock, std.os.Libc } {
+    defer std.sys.Net.close_quiet(move call)
+    let deadline = std.sys.Clock.now() + limit
+    let heard = Heard {}
+    let all = std.bytes.Bytes.new()
+    let fd = call.borrow().raw_fd()
+    loop {
+        if halted() { return .None }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .None }
+        if !has_frame(heard) {
+            let rem_ms = std.num.max((deadline - now) / 1_000_000, 1)
+            let wait_ms = std.num.min(rem_ms, 50).to_i32()
+            let one = std.os.poll_batch(fd, std.os.POLLIN)
+            let ready = std.os.Libc.poll(mut one, std.ffi.CNfds.from_u64(1), wait_ms) catch { std.os.Errno { .. } => -1 }
+            if ready == 0 { continue }
+            if ready < 0 { return .None }
+        }
+        let rem = deadline.saturating_sub(std.sys.Clock.now())
+        if rem == 0 { return .None }
+        let .Some((kind, data)) = next_frame(call, mut heard, rem) else { return .None }
+        if kind == 'O' { all.push_bytes(data) }
+        if kind == 'Q' { return if code_of(data) == 0 { .Some(std.sys.decode_utf8_lossy(all.view_of().to_vec())) } else { .None } }
+    }
 }
 
 /// Whether this call is one for this file: no input, and nobody has closed the output, or

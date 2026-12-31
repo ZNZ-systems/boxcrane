@@ -668,13 +668,14 @@ pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs 
             let port_u64 = std.num.parse_u64(args[2]) ?? 0
             if port_u64 == 0 || port_u64 > 65535 { return Ran { code: 1, err: "Error: invalid port ${args[2]}" } }
             let port = port_u64.to_u16()
+            let probe_ms = if call.timeout_ms > 0 { call.timeout_ms } else { 5_000 }
             if find_inside(vm_bin, home, target, halted) is .Some(c) {
                 if !c.raw.running() { return Ran { code: 1 } }
-                return Ran { code: if probe_guest_tcp(vm_bin, home, c.workspace, c.guest_ips, port, halted) { 0 } else { 1 } }
+                return Ran { code: if probe_guest_tcp(vm_bin, home, c.workspace, c.guest_ips, port, probe_ms, halted) { 0 } else { 1 } }
             }
             let mdir = "${machines_root(home)}/$target"
             if valid_vm_name(target) && has_disk(mdir) && is_running(mdir) {
-                return Ran { code: if probe_guest_tcp(vm_bin, home, target, ["127.0.0.1"], port, halted) { 0 } else { 1 } }
+                return Ran { code: if probe_guest_tcp(vm_bin, home, target, ["127.0.0.1"], port, probe_ms, halted) { 0 } else { 1 } }
             }
             Ran { code: 1 }
         },
@@ -721,17 +722,20 @@ pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs 
         },
         "delete" => {
             let force = args.contains("--force") || args.contains("-f")
+            let has_if_label = false
             let if_label_key = ""
             let if_label_val = ""
             let targets: Vec<str> = []
             let j: u64 = 1
             while j < args.len() {
-                if args[j] == "--if-label" && j + 1 < args.len() {
+                if args[j] == "--if-label" {
+                    if j + 1 >= args.len() { return Ran { code: 1, err: "Error: --if-label requires KEY=VALUE" } }
                     let spec = args[j + 1].clone()
-                    if (try spec.find("=")) is .Ok(eq) {
-                        if_label_key = spec[0..eq].clone()
-                        if_label_val = spec[eq + 1..spec.len()].clone()
-                    }
+                    let .Ok(eq) = try spec.find("=") else { return Ran { code: 1, err: "Error: --if-label requires KEY=VALUE" } }
+                    if eq == 0 { return Ran { code: 1, err: "Error: --if-label requires KEY=VALUE" } }
+                    has_if_label = true
+                    if_label_key = spec[0..eq].clone()
+                    if_label_val = spec[eq + 1..spec.len()].clone()
                     j += 2
                     continue
                 }
@@ -742,11 +746,14 @@ pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs 
             let mroot = machines_root(home)
             let vroot = vms_root(home)
             for t in targets {
-                if !if_label_key.is_empty() {
+                if has_if_label {
                     // Ownership-checked cleanup: take the same-name claim non-blockingly so a
-                    // stale discard never blocks on or races an active creator.
+                    // stale discard never deadlocks an active creator; return nonzero when busy
+                    // so `discard` retries instead of treating skipped cleanup as success.
                     if !valid_vm_name(t) { continue }
-                    let .Some(claim) = acquire_sandbox_claim(home, t) else { continue }
+                    let .Some(claim) = acquire_sandbox_claim(home, t) else {
+                        return Ran { code: 1, err: "Error: $t is busy" }
+                    }
                     let done = try remove_if_labeled(vm_bin, home, t, if_label_key, if_label_val, force, halted)
                     release_sandbox_claim(home, t, move claim)
                     let r = done?

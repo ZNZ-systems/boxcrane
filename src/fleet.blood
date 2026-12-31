@@ -169,17 +169,21 @@ priv fn raw_stats(name: str) -> Vec<RawLoad> needs { Cli, Halt } {
 }
 
 priv fn sample_stats(name: str) -> Vec<RawLoad> needs { Cli, Halt, std.sys.Clock } {
-    let t0 = std.sys.Clock.now()
+    let t0a = std.sys.Clock.now()
     let first = raw_stats(name)
+    let t0b = std.sys.Clock.now()
     if !first.any({ l => l.cpu_utilization.is_none() && l.cpu_usage_usec.is_some() }) || Halt.asked() {
         return first
     }
     std.sys.Clock.sleep(std.time.millis(250))
     if Halt.asked() { return first }
-    let t1 = std.sys.Clock.now()
+    let t1a = std.sys.Clock.now()
     let second = raw_stats(name)
+    let t1b = std.sys.Clock.now()
     if second.is_empty() { return first }
-    derive_cpu_utilization(first, second, if t1 > t0 { t1 - t0 } else { 0 })
+    let mid0 = t0a + (t0b.saturating_sub(t0a)) / 2
+    let mid1 = t1a + (t1b.saturating_sub(t1a)) / 2
+    derive_cpu_utilization(first, second, mid1.saturating_sub(mid0))
 }
 
 priv fn measure() -> Vec<RawLoad> needs { Cli, Halt, std.sys.Clock } {
@@ -457,8 +461,10 @@ pub fn wait(request: WaitRequest) -> Waited needs { Cli, Halt, std.sys.Clock, Re
         else { "/${request.http}" }
     let poll_ms: u64 = 25
     loop {
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000
+        let remaining_ms = if elapsed_ms >= timeout { 1 } else { timeout - elapsed_ms }
         let met: Option<str> = if !state.is_empty() { in_state(request.name, state)? }
-            else { reachable(request, mut cached_addr, mut cached_port, mut cached_guest_port, mut cached_on_mac, mut cached_has_host_port, http_path)? }
+            else { reachable(request, mut cached_addr, mut cached_port, mut cached_guest_port, mut cached_on_mac, mut cached_has_host_port, http_path, remaining_ms)? }
         let took = (std.sys.Clock.now() - started) / 1_000_000
         if met is .Some(detail) {
             out.detail = detail.clone()
@@ -502,8 +508,9 @@ priv fn in_state(name: str, state: str) -> Option<str> needs { Cli, Halt, std.sy
 }
 
 /// Verifies directly inside Linux that a guest application accepts TCP connections on `port`.
-priv fn guest_accepts_tcp(name: str, port: u16) -> bool needs { Cli, Halt } {
-    (try Cli.run(Call { args: ["probe", name.clone(), "$port"], timeout_ms: QUICK_MS })) is .Ok(ran) && ran.code == 0
+priv fn guest_accepts_tcp(name: str, port: u16, timeout_ms: u64 = 5_000) -> bool needs { Cli, Halt } {
+    let budget = std.num.min(std.num.max(timeout_ms, 100), QUICK_MS)
+    (try Cli.run(Call { args: ["probe", name.clone(), "$port"], timeout_ms: budget })) is .Ok(ran) && ran.code == 0
 }
 
 priv fn reachable(
@@ -514,6 +521,7 @@ priv fn reachable(
     mut cached_on_mac: bool,
     mut cached_has_host_port: bool,
     http_path: str,
+    remaining_ms: u64,
 ) -> Option<str> needs { Cli, Halt, std.sys.Clock, Reach } fails { Failure } {
     if cached_addr.is_empty() && cached_guest_port == 0 {
         let c = find(request.name)?
@@ -545,7 +553,7 @@ priv fn reachable(
     }
     if http_path.is_empty() {
         if cached_on_mac {
-            if !guest_accepts_tcp(request.name, cached_guest_port) { return .None }
+            if !guest_accepts_tcp(request.name, cached_guest_port, remaining_ms) { return .None }
             if !cached_has_host_port { return .Some("${request.name}:$cached_guest_port") }
             return if Reach.dials(cached_addr, cached_port) { .Some("$cached_addr:$cached_port") } else { .None }
         }
