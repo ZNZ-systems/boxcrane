@@ -326,10 +326,14 @@ mkdir -p /mnt/o; mount --bind $m /mnt/o || exit 0; echo again; mount -o remount,
         self.assertIn(why, state["Error"])
         self.assertFalse(state["Running"])
         self.assertEqual(self.docker("run", "--rm", ALPINE, "echo", "fine"), "fine\n")
+        # Word for word, in a shell that has chosen no engine. For this disk that would be Docker's own, which does not have
+        # these containers.
+        self.addCleanup(self.guest, "rm -rf /var/lib/docker/volumes/theirs")
+        self.guest("mkdir -p /var/lib/docker/volumes/theirs")
         self.machine("stop")
-        # Word for word, in a shell that knows nothing of our engine. Another one would not have these containers.
         env = {k: v for k, v in self.env.items() if k != "BOXCRANE_DOCKER"}
         subprocess.run(["/bin/sh", "-c", f"bx() {{ '{base.BOX}' machine \"$@\"; }}; {why.replace('NAME', base.NAME)}"], env=env, check=True, capture_output=True, timeout=60)
+        self.guest("rm -rf /var/lib/docker/volumes/theirs")
         self.assertIn(" 0 wrong", self.docker("start", "-a", "made"))
         # This one has started with the workspace.
         self.assertTrue(self.state("always")["Running"])
