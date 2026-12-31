@@ -438,7 +438,8 @@ class GpuWorkspace(smoke.Case):
         # What the user has written stays, and counts more than ours. So does our block if it is damaged.
         for own in ("A=1\n  export VK_DRIVER_FILES=/mine\n\nB=2\n", "A=1\n# boxcrane --gpu\nVK_DRIVER_FILES=/mine\n", f"A=1\n# boxcrane --gpu\nVK_DRIVER_FILES={where}\nB=2\n",
                     # Whole, but with something that is not from us, or no longer.
-                    f"# boxcrane --gpu\nVK_DRIVER_FILES={where}\nVK_LAYER_PATH=/layers\n# end of boxcrane --gpu\n", "# boxcrane --gpu\nVK_DRIVER_FILES=/mine\n# end of boxcrane --gpu\nB=2\n"):
+                    f"# boxcrane --gpu\nVK_DRIVER_FILES={where}\nVK_LAYER_PATH=/layers\n# end of boxcrane --gpu\n", "# boxcrane --gpu\nVK_DRIVER_FILES=/mine\n# end of boxcrane --gpu\nB=2\n",
+                    f"# boxcrane --gpu\nVK_DRIVER_FILES={where}:/usr/share/vulkan/icd.d/lvp_icd.json\n# end of boxcrane --gpu\n"):
             with self.subTest(own=own):
                 self.guest("sudo", "tee", "/etc/environment", data=own.encode())
                 for gpu, more in (("--gpu", f"# boxcrane --gpu\nVK_ICD_FILENAMES={where}\nVN_PERF=no_async_mem_alloc\n# end of boxcrane --gpu\n"), ("--no-gpu", "")):

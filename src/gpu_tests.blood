@@ -101,6 +101,10 @@ test "gpu: the pack goes where VMs look for it, whole and checked" {
 /// What must not touch `first`, the pack that a VM uses.
 priv fn install_others(root: str, runtime: str, first: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, Failure } {
     let args: Vec<str> = ["install", "--force", "--release-url", "file://$root/release"]
+    // These only look as if they were ours. The last two are packs, and somebody has moved them.
+    let others: Vec<str> = ["gpu-backup", ".gpu-notes", "gpu-0.0.1-0123456789ab", "gpu-$VERSION-backup", "gpu-old-0123456789ab"]
+    for name in others { std.sys.Fs.make_dir_all("$runtime/$name")?; std.sys.write_text("$runtime/$name/mine", "mine")? }
+    for name in ["gpu-$VERSION-backup", "gpu-old-0123456789ab"] { std.sys.write_text("$runtime/$name/VERSION", "$VERSION\n")? }
     make_pack(root, VERSION, "second")?
     for _ in 0..2 { assert run_gpu(args, runtime, runtime)? == 0 }
     let second = std.sys.Fs.resolve("$runtime/gpu")?
@@ -115,6 +119,7 @@ priv fn install_others(root: str, runtime: str, first: str) needs { std.sys.Env,
     assert std.sys.Fs.resolve("$runtime/gpu")? == first && mark_of(first) == "first"
     assert run_gpu(args, runtime, runtime)? == 0
     assert mark_of("$runtime/gpu") == "third" && mark_of(first) == "first"
+    for name in others { assert (std.sys.Fs.read_text("$runtime/$name/mine") ?? "") == "mine" }
 }
 
 test "gpu: a pack stays for as long as a VM uses it" {
@@ -137,5 +142,38 @@ test "gpu: a pack stays for as long as a VM uses it" {
         make_pack(root, VERSION, "fourth")?
         assert run_gpu(args, runtime, runtime)? == 0
         assert !(std.sys.Fs.exists(first) ?? false) && mark_of("$runtime/gpu") == "fourth"
+    }
+}
+
+test "gpu: whoever starts a workspace in another way hears that the pack does not fit" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = "/tmp/boxcrane-gpu-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let runtime = std.path.parent(engine_stub(home)?) ?? ""
+        for (name, settings) in [("plain", "{\"cpus\":4,\"memory\":8192,\"docker\":false}"), ("dev", "{\"cpus\":4,\"memory\":8192,\"docker\":false,\"gpu\":0}")] {
+            std.sys.Fs.make_dir_all("${machines_root(home)}/$name")?
+            std.sys.write_text("${machines_root(home)}/$name/settings.json", settings)?
+        }
+        for file in ["ubuntu.img", "kernel"] { std.sys.write_text("$runtime/$file", file)? }
+        // As the terminal UI starts and restarts one, as `boxcrane up` and MCP do, and a workspace that gets its GPU now.
+        let ways: Vec<Vec<str>> = [["start", "dev"], ["machine", "start", "dev"], ["machine", "start", "dev", "--docker"], ["machine", "start", "plain", "--gpu"]]
+        provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+            for (version, why) in [("", "is missing or not complete"), ("0.0.1", "is for Boxcrane 0.0.1, and this is $VERSION"), (VERSION, "")] {
+                if !version.is_empty() {
+                    make_pack(home, version, "pack")?
+                    std.sys.Fs.remove_tree("$runtime/gpu") ?? ()
+                    std.sys.Fs.rename("$home/pack/gpu", "$runtime/gpu")?
+                }
+                for way in ways {
+                    std.sys.Fs.remove("$home/orders") ?? ()
+                    let ran = Cli.start(Call { args: way.clone() }, { => false })?
+                    let asked = std.sys.Fs.read_text("$home/orders") ?? ""
+                    if why.is_empty() { assert ran.code == 0 && asked.contains("--machine start ") } else { assert ran.code == 1 && asked == "" && ran.err == "Error: the GPU pack on this Mac $why. Run: bx gpu install" }
+                }
+                // Nobody else needs one.
+                let free: Vec<Vec<str>> = [["start", "plain"], ["machine", "start", "dev", "--no-gpu"]]
+                for way in free { assert Cli.start(Call { args: way.clone() }, { => false })?.code == 0 }
+            }
+        }
     }
 }

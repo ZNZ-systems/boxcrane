@@ -35,6 +35,19 @@ priv fn pack_version(pack: str) -> str needs { std.sys.Fs } {
     (std.sys.Fs.read_text("$pack/VERSION") ?? "").trim()
 }
 
+/// What a workspace was last started with, or "".
+pub fn saved_settings(home: str, name: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("${machines_root(home)}/$name/settings.json") ?? "" }
+
+/// Why a start with these words (`start NAME ...`) must not go on, or "". Only `bx start` and `boxcrane vm` get the
+/// pack themselves, see need_gpu_pack(). The other ways to start a workspace have nobody who sees a download,
+/// or a screen that it would spoil. After an upgrade the old pack is still there, and the engine does not know.
+pub fn unfit_pack(vm_bin: str, home: str, words: Vec<str>) -> str needs { std.sys.Fs } {
+    if words.len() < 2 || !asks_for_gpu(words, saved_settings(home, words[1])) { return "" }
+    let version = pack_version("${std.path.parent(vm_bin) ?? ""}/gpu")
+    if version == VERSION { return "" }
+    "Error: the GPU pack on this Mac ${if version.is_empty() { "is missing or not complete" } else { "is for Boxcrane $version, and this is $VERSION" }}. Run: bx gpu install"
+}
+
 /// Before a VM with a GPU starts. A pack of another version does not fit: the program in its ramdisk
 /// and boxcrane-vm have to know each other. `bundled` is where this program is.
 pub fn need_gpu_pack(runtime: str, bundled: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { Failure } {
@@ -64,6 +77,24 @@ priv fn lock_of(folder: str, how: i32) -> Option<std.os.Fd> needs { std.sys.Fs, 
     .None
 }
 
+/// Whether this folder is a pack that we have put there: gpu-VERSION-HASH, with that VERSION in it. Anything else
+/// that begins with gpu- belongs to somebody else.
+priv fn is_ours(runtime: str, name: str) -> bool needs { std.sys.Fs } {
+    let version = (std.sys.Fs.read_text("$runtime/$name/VERSION") ?? "").trim()
+    let start = "gpu-$version-"
+    !version.is_empty() && name.starts_with(start) && name.len() == start.len() + 12 && is_number(name, start.len(), true)
+}
+
+/// Whether there are only digits from there on, with a to f if `hex`, and at least one.
+priv fn is_number(text: str, from: u64, hex: bool = false) -> bool {
+    let bytes: [u8] = text
+    for i in from..bytes.len() {
+        let c = bytes[i]
+        if !(c >= '0' && c <= '9' || hex && c >= 'a' && c <= 'f') { return false }
+    }
+    from < bytes.len()
+}
+
 /// Puts the pack beside the kernel and the images. `gpu` is a link to a folder that belongs to this very
 /// archive. A VM needs the files that it has begun with until it ends, as each program in it that opens the GPU
 /// starts another process from there. So it has a lock on its folder (engine/host/gpu.blood), and only those
@@ -79,7 +110,7 @@ priv fn install_gpu_pack(runtime: str, bundled: str, release_url: str, force: bo
     }
     let stage = "$runtime/.gpu-${std.sys.Process.pid()}"
     // Those of installs that were interrupted. No other one is at work.
-    for item in std.sys.Fs.list(runtime) ?? [] { if item.kind == .Dir && item.name.starts_with(".gpu-") { std.sys.Fs.remove_tree("$runtime/${item.name}") ?? () } }
+    for item in std.sys.Fs.list(runtime) ?? [] { if item.kind == .Dir && item.name.starts_with(".gpu-") && is_number(item.name, 5) { std.sys.Fs.remove_tree("$runtime/${item.name}") ?? () } }
     std.sys.Fs.make_dir_all(stage) catch { std.sys.IoError { .. } => fail failed("cannot create $stage") }
     defer { std.sys.Fs.remove_tree(stage) ?? () }
     let base = if release_url.is_empty() { "https://github.com/ZNZ-systems/boxcrane/releases/download/v$VERSION" } else { release_url.clone() }
@@ -109,7 +140,7 @@ priv fn install_gpu_pack(runtime: str, bundled: str, release_url: str, force: bo
     std.sys.Fs.rename("$stage/link", "$runtime/gpu") catch { std.sys.IoError { .. } => fail failed("cannot install $runtime/gpu") }
     // Who starts from now on finds the new one.
     for item in std.sys.Fs.list(runtime) ?? [] {
-        if item.kind != .Dir || !item.name.starts_with("gpu-") || item.name == folder { continue }
+        if item.kind != .Dir || item.name == folder || !is_ours(runtime, item.name) { continue }
         let .Some(unused) = lock_of("$runtime/${item.name}", 6) else { continue }
         std.sys.Fs.rename("$runtime/${item.name}", "$stage/${item.name}") ?? ()
         std.sys.Fs.close_quiet(move unused)
