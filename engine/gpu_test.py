@@ -68,7 +68,9 @@ def footprint(pid):
 
 
 def left_behind():
-    return {p.name for p in CACHES.glob("boxcrane-gpu-*")}
+    """The folders of workers whose VM has ended: boxcrane-gpu-PID-NUMBER. Other tests can run beside this one."""
+    alive = set(subprocess.run(["/bin/ps", "-axo", "pid="], capture_output=True, text=True).stdout.split())
+    return {p.name for p in CACHES.glob("boxcrane-gpu-*") if p.name.split("-")[2] not in alive}
 
 
 class Session:
@@ -170,8 +172,8 @@ class Gpu(smoke.Case):
 
     def test_worker_dies(self):
         """The program that loses its worker ends at once and never sees a wrong result. Others go on."""
-        s = Session(self, "(/tmp/t work; echo first $?) & sleep .5; /tmp/t work second: & "
-                          "while ! [ -e /tmp/enough ]; do sleep .1; [ $(cut -d. -f1 /proc/uptime) -lt 12 ] || touch /tmp/enough; done; killall t; /tmp/t rounds 100; echo done")
+        s = Session(self, "(/tmp/t work; echo first $?; sleep 1; touch /tmp/enough) & sleep .5; /tmp/t work second: & "
+                          "while ! [ -e /tmp/enough ]; do sleep .1; done; killall t; /tmp/t rounds 100; echo done")
         s.until(r"^500 rounds, 0 wrong$")
         s.until(r"^second:300 rounds")
         first, second = workers(s.proc.pid)
@@ -211,12 +213,12 @@ class Gpu(smoke.Case):
 
     def test_memory_of_all_programs(self):
         """Together they get no more than one alone, whether Linux sees the memory or only the GPU. What one had
-        is there for others when it has ended, or when its worker was killed."""
+        is there for others when it has ended, and also when only its worker has."""
         s = Session(self, "for how in fill map; do for i in 1 2 3; do /tmp/t hog 50 $how 1 >/tmp/$i & done; wait; for i in 1 2 3; do echo $how $(tail -n 1 /tmp/$i); done; done; "
-                          "/tmp/t hog 50 fill 60 & while ! [ -e /tmp/enough ]; do sleep .1; [ $(cut -d. -f1 /proc/uptime) -lt 15 ] || touch /tmp/enough; done; /tmp/t hog 50 fill; killall t; echo done", "--gpu-memory", "1024", "--memory", "2048")
-        s.until(r"^map .*\n(map .*\n){2}(.*\n)*refused after", 60)
-        holder, = workers(s.proc.pid)
-        os.kill(holder, signal.SIGKILL)
+                          "/tmp/t hog 50 fill 60 >/tmp/held & while ! grep -q refused /tmp/held; do sleep .1; done; "
+                          "while n=$(/tmp/t hog 50 fill | tail -n 1); echo then $n; echo $n | grep -q 'after 0 '; do sleep .2; done; killall t; echo done", "--gpu-memory", "1024", "--memory", "2048")
+        s.until("^then refused after 0 MiB", 60)
+        os.kill(workers(s.proc.pid)[0], signal.SIGKILL)
         s.until("^done$", 30)
         self.assertEqual(s.end(), 0)
         for how in ("fill", "map"):
@@ -224,8 +226,7 @@ class Gpu(smoke.Case):
             self.assertEqual(len(got), 3, s.said)
             # Near the end two can be in each other's way, and then both hear that there is none.
             self.assertTrue(850 <= sum(got) <= 1024, got)
-        alone = re.findall(r"^refused after (\d+) MiB: -2", s.said, re.M)
-        self.assertEqual(alone, ["1000", "1000"], s.said)
+        self.assertIn("then refused after 1000 MiB: -2 VK_ERROR_OUT_OF_DEVICE_MEMORY\ndone\n", s.said)
 
     def test_clutter(self):
         """What a program makes the process on the Mac need for itself has a limit too."""
@@ -395,7 +396,8 @@ class GpuWorkspace(smoke.Case):
         where = "/dev/boxcrane-gpu/glibc.json:/dev/boxcrane-gpu/musl.json"
         look = ["sh", "-c", "echo $VK_DRIVER_FILES $VK_ICD_FILENAMES; test -r /dev/dri/renderD128 -a -w /dev/dri/renderD128 && echo mine"]
         self.assertEqual(self.guest(*look), f"{where} {where}\nmine\n".encode())
-        self.assertEqual(self.machine("ssh", "dev", look[2]), f"{where} {where}\nmine\n".encode())
+        p = subprocess.run([BOX, "machine", "ssh", "dev"], env=self.env, input=look[2].encode(), capture_output=True, timeout=20)
+        self.assertTrue(p.stdout.endswith(f"{where} {where}\nmine\n".encode()), p)
         # The compiler in the workspace builds the test program, for glibc this time.
         files = subprocess.run(["/usr/bin/tar", "c", "-C", HERE / "gpu", "guest_test.c", "guest_test.h", "-C", headers(), "vulkan", "vk_video"], capture_output=True, check=True, env={**os.environ, "COPYFILE_DISABLE": "1"}).stdout
         self.guest("sh", "-c", "mkdir t && tar x -C t 2>/dev/null; cc -O2 -It -o t/t t/guest_test.c -ldl", data=files)

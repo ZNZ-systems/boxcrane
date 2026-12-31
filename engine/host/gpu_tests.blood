@@ -28,3 +28,39 @@ test "gpu: a workspace keeps its GPU until it is told otherwise" {
     assert std.json.encode(Resources { cpus: 4, memory: 8192, docker: false }) == "{\"cpus\":4,\"memory\":8192,\"docker\":false}"
     assert std.json.encode(Resources { cpus: 4, memory: 8192, docker: true, gpu: .Some(0) }) == "{\"cpus\":4,\"memory\":8192,\"docker\":true,\"gpu\":0}"
 }
+
+test "gpu: a VM starts only with a pack that it has locked" {
+    provide { std.sys.Host, Mac } {
+        let folder = "/tmp/boxcrane-pack-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(folder) ?? () }
+        for name in ["gpu-1", "gpu-2"] {
+            std.sys.Fs.make_dir_all("$folder/$name/worker")?
+            for file in PACK { std.sys.write_text("$folder/$name/$file", name)? }
+        }
+        std.sys.Fs.symlink("gpu-1", "$folder/gpu")?
+        let first = std.sys.Fs.resolve("$folder/gpu-1")?
+        // An install has it for itself, and has not removed it yet.
+        let install = provide { std.mem.Arena } { Mac.open(std.ffi.CStr.from_str(first) ?? c"", 0) }
+        assert Mac.lock(install, OWN) == 0
+        let why = ""
+        if (try choose_pack(folder)) is .Err(f) { why = f.message.clone() }
+        assert why == "the GPU pack is just being replaced: $first. Try again"
+        // As it really is: by then the link names another one.
+        std.sys.Fs.symlink("gpu-2", "$folder/link")?
+        std.sys.Fs.rename("$folder/link", "$folder/gpu")?
+        assert choose_pack(folder)?.ends_with("/gpu-2")
+        let _ = Mac.close(install)
+
+        std.sys.Fs.symlink("gpu-1", "$folder/link")?
+        std.sys.Fs.rename("$folder/link", "$folder/gpu")?
+        assert choose_pack(folder)? == first
+        // Now this process has it, and no install gets it.
+        let install = provide { std.mem.Arena } { Mac.open(std.ffi.CStr.from_str(first) ?? c"", 0) }
+        assert Mac.lock(install, OWN) != 0
+        let _ = Mac.close(install)
+
+        std.sys.Fs.remove("$first/capset")?
+        if (try choose_pack(folder)) is .Err(f) { why = f.message.clone() }
+        assert why == "the GPU pack is not complete: $first/capset is missing. Run: bx gpu install"
+    }
+}

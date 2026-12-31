@@ -48,31 +48,45 @@ pub fn gpu_limit(wanted: u64, ram: u64) -> u64 fails { Failure } {
 /// The names of what has to be in the pack.
 const PACK: [str; 6] = ["kernel-gpu", "ramdisk-gpu", "capset", "worker.sb", "libMoltenVK.dylib", "worker/boxcrane-gpu"]
 
-/// Until this process ends, `bx gpu install` leaves the pack alone. Each program in the VM that opens the GPU
-/// starts another process from there.
-priv fn keep_pack(pack: str) needs { Mac } {
-    provide { std.mem.Arena } {
-        let fd = Mac.open(std.ffi.CStr.from_str(pack) ?? c"", 0)
-        if fd >= 0 && Mac.lock(fd, READ) != 0 { let _ = Mac.close(fd) }
+/// The pack for a VM that starts now. It is locked until this process ends, so `bx gpu install` leaves it alone:
+/// each program in the VM that opens the GPU starts another process from there.
+///
+/// Whoever installs another one changes the link first, and then locks the old one and removes it. So a pack that
+/// we cannot lock is about to go, even if all of it is still there, and the link names another one by now.
+priv fn choose_pack(folder: str) -> str needs { Mac, std.sys.Fs } fails { Failure } {
+    let pack = ""
+    let missing = ""
+    let looks: u64 = 0
+    for _ in 0..200 {
+        // Not by way of a link. This VM shall go on with these files if others come there.
+        pack = std.sys.Fs.resolve("$folder/gpu") ?? "$folder/gpu"
+        // The folder that we lock has to be the one of that name, also afterwards.
+        let before = inode_of(pack)
+        let fd = provide { std.mem.Arena } { Mac.open(std.ffi.CStr.from_str(pack) ?? c"", 0) }
+        let locked = fd >= 0 && Mac.lock(fd, READ) == 0
+        missing = ""
+        for name in PACK { if missing.is_empty() && !(std.sys.Fs.exists("$pack/$name") ?? false) { missing = name.clone() } }
+        if locked && missing.is_empty() && inode_of(pack) == before { return pack }
+        if fd >= 0 { let _ = Mac.close(fd) }
+        // Nobody is at work on it, so to wait does not help.
+        if locked || fd < 0 { looks += 1 }
+        if looks == 3 { break }
+        let none: [u64; 1] = [0]
+        let _ = Mac.poll(mut none, 0, 5)
     }
+    if missing.is_empty() { fail Failure { message: "the GPU pack is just being replaced: $pack. Try again" } }
+    fail Failure { message: "the GPU pack is not complete: $pack/$missing is missing. Run: bx gpu install" }
 }
+
+/// APFS never gives an inode number to a second folder.
+priv fn inode_of(folder: str) -> u64 needs { std.sys.Fs } { if (try std.sys.Fs.stat(folder)) is .Ok(info) { info.inode } else { 0 } }
 
 /// Everything is there, or the user hears what is missing. BOXCRANE_GPU_DRIVER names another Vulkan
 /// driver for the Mac, for tests.
 pub fn find_gpu(folder: str, wanted: u64, share: bool) -> Gpu needs { Mac, std.sys.Env, std.sys.Fs } fails { Failure } {
     let why = no_gpu(std.sys.Env.var("BOXCRANE_VM") ?? "", share, macos())
     if !why.is_empty() { fail Failure { message: why } }
-    let (pack, missing) = ("", "")
-    // `bx gpu install` may be about to remove the pack that we have found. Then there is a new one already.
-    for _ in 0..3 {
-        // Not by way of a link. This VM shall go on with these files if others come there.
-        pack = std.sys.Fs.resolve("$folder/gpu") ?? "$folder/gpu"
-        keep_pack(pack)
-        missing = ""
-        for name in PACK { if missing.is_empty() && !(std.sys.Fs.exists("$pack/$name") ?? false) { missing = name.clone() } }
-        if missing.is_empty() { break }
-    }
-    if !missing.is_empty() { fail Failure { message: "the GPU pack is not complete: $pack/$missing is missing. Run: bx gpu install" } }
+    let pack = choose_pack(folder)?
     let driver = std.sys.Env.var("BOXCRANE_GPU_DRIVER") ?? ""
     if driver.is_empty() { driver = "$pack/libMoltenVK.dylib" }
     if !driver.starts_with("/") || !(std.sys.Fs.exists(driver) ?? false) { fail Failure { message: "BOXCRANE_GPU_DRIVER is \"$driver\". Use the absolute path of a Vulkan driver for the Mac" } }
