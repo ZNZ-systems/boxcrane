@@ -69,7 +69,7 @@ priv fn filters_of(mut e: Engine, i: u64, r: Request, known: Vec<str>) -> Option
     let v = std.json.Value.parse(if r.ask("filters").is_empty() { "{}" } else { r.ask("filters") }) catch { std.json.Bad { .. } => { refuse(mut e, i, 400, "invalid filters"); return .None } }
     if v is std.json.Value.Object { keys, .. } {
         if keys.len() > 1000 { refuse(mut e, i, 400, "too many filters"); return .None }
-        for k in 0..keys.len() { if !one_of(keys.get(k), known) { refuse(mut e, i, 501, "the filter ${keys.get(k)}: $OWN"); return .None } }
+        for k in 0..keys.len() { if !one_of(keys.get(k), known) { refuse(mut e, i, 400, "invalid filter '${keys.get(k)}'"); return .None } }
     }
     let total: u64 = 0
     for k in known { total += filter_words(v, k).len() }
@@ -96,12 +96,24 @@ pub fn moment_of(s: str) -> i64 {
     (std.time.parse_rfc3339(s) catch { _ => std.time.Timestamp { ns: 0 } }).ns
 }
 
+/// Before when something has to be made for all filters `until`: moments, or how long ago. Nothing is later than the last one.
+pub fn until_meant(filters: std.json.Value, now: i64) -> Result<i64, str> {
+    let first = std.i64.MAX
+    for x in filter_words(filters, "until") {
+        let at = if duration_of(x) is .Some(ns) { now - ns } else { moment_of(x) }
+        if at == 0 { return .Err("invalid filter 'until=$x': it must be a time, or how long ago") }
+        first = std.num.min(first, at)
+    }
+    .Ok(first)
+}
+
 priv fn repo_digests(m: Image) -> Vec<str> { [short(d) for d in m.digests] }
 
 priv fn list_images(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe } {
     let .Some(f) = filters_of(mut e, i, r, ["reference", "dangling", "label", "before", "since", "until"]) else { return }
-    let (names, labels, until) = (filter_words(f, "reference"), filter_words(f, "label"), filter_words(f, "until"))
-    let loose = filter_words(f, "dangling")
+    let (names, labels) = (filter_words(f, "reference"), filter_words(f, "label"))
+    let until = match until_meant(f, wall(mut e.area)) { .Ok(x) => x, .Err(why) => { refuse(mut e, i, 400, why); return } }
+    let loose = match asked_yes(f, "dangling") { .Ok(x) => x, .Err(why) => { refuse(mut e, i, 400, why); return } }
     let edge: [i64; 2] = [0, std.i64.MAX]
     for (k, key) in [(0u64, "since"), (1, "before")] {
         for x in filter_words(f, key) { let .Some(m) = find_image(e.images, x) else { refuse(mut e, i, 404, "No such image: $x"); return }; edge[k] = seconds_of(created_at(e.images[m])) }
@@ -111,8 +123,8 @@ priv fn list_images(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsaf
     for m in e.images {
         let created = seconds_of(created_at(m))
         if !names.is_empty() && !m.names.any({ n => names.any({ x => fits_reference(n, x) }) }) { continue }
-        if !loose.is_empty() && (loose[0] == "true" || loose[0] == "1") != m.names.is_empty() { continue }
-        if edge[0] != 0 && created <= edge[0] || created >= edge[1] || until.any({ x => created >= moment_of(x) / 1_000_000_000 }) { continue }
+        if loose is .Some(yes) && yes != m.names.is_empty() { continue }
+        if edge[0] != 0 && created <= edge[0] || created >= edge[1] || created >= until / 1_000_000_000 { continue }
         let own = image_labels(m)
         if !labels.all({ x => has_label(own, x) }) { continue }
         let id = m.id.clone()
@@ -266,7 +278,8 @@ priv fn unneeded_size(e: Engine, before: Vec<Image>) -> u64 needs { std.sys.Fs }
 priv fn prune_images(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs } {
     let .Some(f) = filters_of(mut e, i, r, ["dangling", "until", "label", "label!"]) else { return }
     let every = filter_words(f, "dangling").any({ x => x == "false" || x == "0" })
-    let (until, labels, without) = (filter_words(f, "until"), filter_words(f, "label"), filter_words(f, "label!"))
+    let (labels, without) = (filter_words(f, "label"), filter_words(f, "label!"))
+    let until = match until_meant(f, wall(mut e.area)) { .Ok(x) => x, .Err(why) => { refuse(mut e, i, 400, why); return } }
     let before = e.images.clone()
     let done: Vec<str> = []
     let k: u64 = 0
@@ -275,7 +288,7 @@ priv fn prune_images(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsa
         let own = image_labels(e.images[k])
         let created = seconds_of(created_at(e.images[k]))
         let goes = (every || e.images[k].names.is_empty()) && !e.boxes.any({ b => b.used && b.image_id == id })
-            && until.all({ x => created < moment_of(x) / 1_000_000_000 }) && labels.all({ x => has_label(own, x) }) && !without.any({ x => has_label(own, x) })
+            && created < until / 1_000_000_000 && labels.all({ x => has_label(own, x) }) && !without.any({ x => has_label(own, x) })
         if goes { done.append_move(drop_image(mut e, k)) } else { k += 1 }
     }
     let size = if done.is_empty() { 0 } else { unneeded_size(e, before) }
@@ -421,6 +434,12 @@ pub fn start_commit(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsaf
     let shape = over(shape_of(std.json.Value.parse(e.boxes[c].request) ?? std.json.Value.Null), old)
     let own = body_of(r)
     if own.is_object() { shape = over(shape_of(own), shape) }
+    // Field by field: from the request, then from the container, which has it from its image already.
+    let shown = e.tasks[e.boxes[c].task].setup.check.shown.clone()
+    let known = std.json.Value.parse("{\"Healthcheck\":${if shown.is_empty() { "null" } else { shown }}}") ?? std.json.Value.Null
+    let check = match check_from(own, known) { .Ok(x) => x.shown.clone(), .Err(why) => { refuse(mut e, i, 400, why); return } }
+    shape.others.retain { x => x.0 != "Healthcheck" }
+    if !check.is_empty() { shape.others.push(("Healthcheck", check)) }
     let changes: Vec<str> = [v.clone() for (k, v) in r.query if k == "changes"]
     if apply_changes(mut shape, changes) is .Some(why) { refuse(mut e, i, 400, why); return }
     if e.boxes[c].burying || is_made(e.tasks[e.boxes[c].task]) && e.boxes[c].state != State.Running { come_later(mut e, i, r); return }

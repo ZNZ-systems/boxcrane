@@ -50,6 +50,7 @@ Every TCP port that a service publishes opens on `127.0.0.1` of the Mac. Other c
 - macOS reserves ports below 1024. Publish `8080:80` and not `80:80`. `up` says so and carries on.
 - UDP ports are open in the workspace only. `up` says so too.
 - If a port is in use on the Mac, the services run and `up` fails with the name of the port.
+- With Boxcrane's own engine for containers (`BOXCRANE_DOCKER=native`) the engine opens the ports itself, UDP ones as well, also only on `127.0.0.1`. If one is in use, the service that publishes it does not start, and `up` fails with the name of the port.
 - With `network_mode: host` nothing is published. Use `bx forward compose-shop 3000:3000`.
 - The ports close when the workspace stops. After `bx start compose-shop`, run `boxcrane up` to open them again.
 

@@ -36,9 +36,11 @@ def request(method, path, body=None, *more):
     return "\r\n".join(head).encode() + b"\r\n\r\n" + data
 
 
-BODY = {"Image": ALPINE, "Cmd": ["true"], "Env": ["A=1"], "Tty": False, "OpenStdin": True, "StdinOnce": True, "User": "1000:1000", "WorkingDir": "/tmp", "Hostname": "h", "StopSignal": "INT", "StopTimeout": 3,
+BODY = {"Image": ALPINE, "Cmd": ["true"], "Env": ["A=1"], "Tty": False, "OpenStdin": True, "StdinOnce": True, "User": "1000:1000", "WorkingDir": "/tmp", "Hostname": "h", "StopSignal": "INT", "StopTimeout": 3, "Domainname": "d.e",
+        "Healthcheck": {"Test": ["CMD-SHELL", "echo x"], "Interval": 1000000, "Timeout": 5000000, "StartPeriod": 9000000, "StartInterval": 1000000, "Retries": 2},
         "HostConfig": {"AutoRemove": True, "NetworkMode": "none", "Binds": ["/tmp:/data:ro"], "CapAdd": ["NET_ADMIN"], "CapDrop": ["ALL"], "Memory": 67108864, "MemorySwap": -1, "NanoCpus": 1500000000, "CpuShares": 512, "PidsLimit": 100,
-                       "ShmSize": 1048576, "Tmpfs": {"/run": "size=1m"}, "SecurityOpt": ["no-new-privileges"], "Mounts": [{"Type": "tmpfs", "Target": "/c"}], "ExtraHosts": ["a:1.2.3.4"], "GroupAdd": ["6"]}}
+                       "ShmSize": 1048576, "Tmpfs": {"/run": "size=1m"}, "SecurityOpt": ["no-new-privileges"], "Mounts": [{"Type": "tmpfs", "Target": "/c"}], "ExtraHosts": ["a:1.2.3.4"], "GroupAdd": ["6"],
+                       "Ulimits": [{"Name": "nofile", "Soft": 100, "Hard": 200}], "Sysctls": {"kernel.shmmax": "1000000"}, "CpusetCpus": "0-1", "CpusetMems": "0", "OomScoreAdj": 100, "Annotations": {"a": "b"}, "VolumesFrom": ["there:ro"]}}
 # `there` is a container that runs all the time.
 FILES = tar_of(("f", b"x" * 700), ("d", None), ("d/g", b"y"))
 WHOLE = [
@@ -64,6 +66,10 @@ WHOLE = [
     request("POST", "/containers/there/update", {"Memory": 67108864, "NanoCpus": 0, "PidsLimit": 200, "RestartPolicy": {"Name": "no"}}), request("POST", "/containers/nobody/pause"), request("POST", "/containers/nobody/unpause"),
     # Not `containers/prune`: with a damaged filter it rightly removes what an innocent client has just created.
     request("GET", '/containers/json?all=1&filters={"label":["nobody"],"status":["exited"],"until":["10m"]}'),
+    request("GET", '/containers/json?all=1&limit=3&filters={"name":["^/(there|n.t[0-9]{1,3})$"],"health":["healthy","none"],"network":["net"],"volume":["/v"],"exited":["0"],"publish":["80-90/tcp"],"expose":["80"],"ancestor":["alpine:3.21"],"before":["there"]}'),
+    # One that is looked at a thousand times each second, for as long as the next requests take.
+    request("POST", "/containers/create?name=ill", {"Image": ALPINE, "Cmd": ["sleep", "5"], "Healthcheck": {"Test": ["CMD", "sh", "-c", "yes; sleep 9 &"], "Interval": 1000000, "Timeout": 3000000, "Retries": 1}, "HostConfig": {"NetworkMode": "none"}}),
+    request("POST", "/containers/ill/start"), request("GET", "/containers/ill/json"), request("POST", "/containers/ill/pause"), request("POST", "/containers/ill/unpause"), request("POST", "/containers/ill/restart?t=0"), request("DELETE", "/containers/ill?force=1"),
 ]
 # Networks, volumes and ports. No fixed port of the Mac: a damaged one would be another one, which somebody may need.
 NET = {"Image": ALPINE, "Cmd": ["true"], "Volumes": {"/v": {}}, "ExposedPorts": {"80/tcp": {}}, "NetworkingConfig": {"EndpointsConfig": {"net": {"Aliases": ["a", "b"], "IPAMConfig": {"IPv4Address": "10.88.0.9"}, "MacAddress": "02:00:00:00:00:09"}}},
@@ -72,6 +78,8 @@ WHOLE += [
     request("POST", "/networks/create", {"Name": "n1", "Driver": "bridge", "Internal": True, "Labels": {"a": "b"}, "Options": {"com.docker.network.bridge.name": "br-x"}, "IPAM": {"Driver": "default", "Config": [{"Subnet": "10.99.0.0/24", "Gateway": "10.99.0.1", "IPRange": "10.99.0.0/25"}]}}),
     request("POST", "/networks/create", {"Name": "n2"}), request("GET", '/networks?filters={"name":{"n":true},"label":{"a=b":true}}'), request("GET", "/networks/net"), request("DELETE", "/networks/n1"), request("DELETE", "/networks/n2"),
     request("POST", "/networks/net/connect", {"Container": "there", "EndpointConfig": {"Aliases": ["x"], "IPAMConfig": {"IPv4Address": "10.88.0.7"}}}), request("POST", "/networks/net/disconnect", {"Container": "there", "Force": True}), request("POST", "/networks/prune?filters={}"),
+    request("POST", "/volumes/create", {"Name": "v3", "DriverOpts": {"type": "none", "o": "bind", "device": "/tmp"}}), request("DELETE", "/volumes/v3"),
+    request("POST", "/containers/create", {**NET, "HostConfig": {"NetworkMode": "net", "Links": ["there:friend"], "Sysctls": {"net.core.somaxconn": "9"}}}), request("POST", "/containers/create", {**NET, "HostConfig": {"Links": ["there"]}}),
     request("POST", "/volumes/create", {"Name": "v1", "Labels": {"a": "b"}}), request("POST", "/volumes/create", {}), request("GET", '/volumes?filters={"dangling":{"true":true}}'), request("GET", "/volumes/vol"), request("DELETE", "/volumes/v1?force=1"), request("POST", "/volumes/prune"),
     request("POST", "/containers/create?name=net1", NET), request("POST", "/containers/net1/start"), request("DELETE", "/containers/net1?force=1&v=1"), request("POST", "/containers/create", {**NET, "HostConfig": {"NetworkMode": "container:there"}}),
 ]
@@ -105,11 +113,22 @@ KNOWN = {
     "very many volumes": request("POST", "/containers/create", {**NET, "Volumes": {f"/v{k}": {} for k in range(100_000)}}),
     "very many networks": request("POST", "/containers/create", {**NET, "NetworkingConfig": {"EndpointsConfig": {f"n{k}": {} for k in range(100_000)}}}),
     "very many names": request("POST", "/networks/net/connect", {"Container": "there", "EndpointConfig": {"Aliases": [f"a{k}" for k in range(200_000)]}}),
+    "very many limits": request("POST", "/containers/create", {**BODY, "HostConfig": {"Ulimits": [{"Name": "nofile", "Soft": 1, "Hard": 2}] * 60_000}}),
+    "very many settings": request("POST", "/containers/create", {**BODY, "HostConfig": {"Sysctls": {f"net.a{k}": "1" for k in range(80_000)}}}),
+    "very many links": request("POST", "/containers/create", {**NET, "HostConfig": {"NetworkMode": "net", "Links": [f"there:a{k}" for k in range(150_000)]}}),
+    "a way out in a setting": request("POST", "/containers/create", {**BODY, "HostConfig": {"Sysctls": {"net/../kernel/core_pattern": "|/tmp/x"}}}),
+    "a long health check": request("POST", "/containers/create", {**BODY, "Healthcheck": {"Test": ["CMD", *["a" * 1000] * 3000]}}),
     "a way out in a volume": request("POST", "/volumes/create", {"Name": "../../x"}),
     "a way out in the name of a bridge": request("POST", "/networks/create", {"Name": "b", "Options": {"com.docker.network.bridge.name": "../../x"}}),
     "a 0 in a folder": request("POST", "/containers/create", {**BODY, "HostConfig": {"Binds": ["/tmp\0/x:/y"]}}),
     "no HTTP": b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03" * 20 + b"\r\n\r\n",
     "HTTP/2": b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+}
+# These are odd but not wrong. An answer has to come as soon.
+FINE = {
+    "patterns that would take for ever": request("GET", "/containers/json?all=1&filters=" + json.dumps({"name": ["(a*)*b", "(t|th|the)*x", "(h?){200}h{200}"]}).replace(" ", "")),
+    "very many patterns": request("GET", "/containers/json?all=1&filters=" + json.dumps({"name": [f"^(a|b){k}.*c$" for k in range(1500)]}).replace(" ", "")),
+    "names of networks and volumes by pattern": request("GET", "/networks?filters=" + json.dumps({"name": ["(b*)*x"]}).replace(" ", "")),
 }
 
 
@@ -256,13 +275,13 @@ time.sleep(1); print("fine")
             before, store, processes, log = test.left(), test.at_rest(), test.processes(), Containers.guest("cat /var/log/boxcrane-docker.log")
             memory = lambda: {k: int(Containers.guest(f"grep VmRSS /proc/{p}/status").split()[1]) for k, p in test.processes().items() if p}
             rss = memory()
-            for name, data in KNOWN.items():
+            for name, data in {**KNOWN, **FINE}.items():
                 t = time.time()
                 try:
                     out = self.ask(data)
                 except socket.timeout:
                     out = b"nothing for a long time"
-                if time.time() - t > 2 or out and not (out.startswith(b"HTTP/1.1 4") or out.startswith(b"HTTP/1.1 5") or b'"error"' in out):
+                if time.time() - t > 2 or out and not (out.startswith(b"HTTP/1.1 4") or out.startswith(b"HTTP/1.1 5") or b'"error"' in out or name in FINE and out.startswith(b"HTTP/1.1 200")):
                     self.wrong.append((name, time.time() - t, out[:200]))
             self.stop = time.time() + SECONDS
             others = [threading.Thread(target=self.guard, args=(f,)) for f in (self.innocent, self.slow, self.crowd)]
@@ -282,7 +301,7 @@ time.sleep(1); print("fine")
                 ids += len(left)
                 for k in range(0, len(left), 50):
                     Containers.run_docker("rm", "-fv", *left[k:k + 50])
-                Containers.run_docker("rm", "-fv", "net1")
+                Containers.run_docker("rm", "-fv", "net1", "ill")
                 Containers.run_docker("network", "disconnect", "net", "there")
                 for what in ("network", "volume"):
                     Containers.docker(what, "prune", "-f", *(["-a"] if what == "volume" else []))

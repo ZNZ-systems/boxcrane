@@ -1,0 +1,223 @@
+/// Wishes about a container that Compose files have and that take more than a word to fulfil: limits for each process, settings
+/// of Linux, certain CPUs, names for other containers, and the volumes of others.
+namespace container
+
+// ---- What a client wants
+
+/// HostConfig.Ulimits, as Plan.rlimits has them.
+pub fn ulimits_from(host: std.json.Value) -> Result<Vec<u64>, str> {
+    let out: Vec<u64> = []
+    let .Some(all) = host.get_view("Ulimits") else { return .Ok(out) }
+    if all.is_null() { return .Ok(out) }
+    if !all.is_array() { return .Err("Ulimits must be a list") }
+    if all.len() > 64 { return .Err("too many ulimits") }
+    for i in 0..all.len() {
+        let .Some(x) = all.at_view(i) else { continue }
+        let name = txt(x, "Name")
+        let .Some(k) = LIMITS.find_index({ l => l.0 == name }) else { return .Err("invalid ulimit type: $name") }
+        // -1 is none at all.
+        let (soft, hard) = (num(x, "Soft").to_u64(), num(x, "Hard").to_u64())
+        if soft > hard { return .Err("ulimit soft limit must be less than or equal to hard limit: ${num(x, "Soft")} > ${num(x, "Hard")}") }
+        for n in [LIMITS[k].1, soft, hard] { out.push(n) }
+    }
+    .Ok(out)
+}
+
+/// Settings that each container has for itself: those of its network, and of what its processes share with each other.
+priv fn is_own_setting(name: str) -> bool {
+    name.starts_with("net.") || name.starts_with("fs.mqueue.") || one_of(name, ["kernel.msgmax", "kernel.msgmnb", "kernel.msgmni", "kernel.sem", "kernel.shmall", "kernel.shmmax", "kernel.shmmni", "kernel.shm_rmid_forced"])
+}
+
+/// HostConfig.Sysctls: the files below /proc/sys and what goes into them.
+pub fn sysctls_from(host: std.json.Value, net: Net) -> Result<Vec<(str, str)>, str> {
+    let out: Vec<(str, str)> = []
+    let .Some(all) = host.get_view("Sysctls") else { return .Ok(out) }
+    if all.is_null() { return .Ok(out) }
+    let std.json.Value.Object { keys, values } = all else { return .Err("Sysctls must be an object") }
+    if keys.len() > 256 { return .Err("too many sysctls") }
+    for i in 0..keys.len() {
+        let name = keys.get(i).clone()
+        let .Some(value) = values.get(i).as_str() else { return .Err("the value of the sysctl \"$name\" must be a string") }
+        // No part may be empty, and with the dots gone none can be "..", so this leads nowhere else.
+        let plain = std.bytes.of_str(name).all({ b => b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '-' || b == '.' })
+        if !plain || name.split(".").contains("") || !is_own_setting(name) { return .Err("sysctl \"$name\" is not in a separate kernel namespace") }
+        if name.starts_with("net.") && net == Net.Host { return .Err("sysctl \"$name\" not allowed in host network namespace") }
+        out.push(("/proc/sys/${name.replace(".", "/")}", value))
+    }
+    .Ok(out)
+}
+
+/// 0-3,5: the first and the last of each part. None if it is no such list.
+pub fn numbers_in(s: str) -> Option<Vec<(u64, u64)>> {
+    let out: Vec<(u64, u64)> = []
+    for part in s.split(",") {
+        let ends = part.split("-")
+        if ends.len() > 2 || ends.any({ x => !is_number(x) || x.len() > 5 }) { return .None }
+        let first = std.num.parse_u64(ends[0]) ?? 0
+        let last = std.num.parse_u64(ends[ends.len() - 1]) ?? 0
+        if last < first { return .None }
+        out.push((first, last))
+    }
+    .Some(out)
+}
+
+/// Certain CPUs, as limits of its cgroup.
+priv fn cpus_from(host: std.json.Value) -> Result<Vec<(str, str)>, str> {
+    let out: Vec<(str, str)> = []
+    for (key, file, word) in [("CpusetCpus", "cpuset.cpus", "cpus"), ("CpusetMems", "cpuset.mems", "mems")] {
+        let value = txt(host, key)
+        if value.is_empty() { continue }
+        if numbers_in(value) is .None { return .Err("Invalid value $value for cpuset $word: invalid format: $value") }
+        out.push((file.clone(), value))
+    }
+    .Ok(out)
+}
+
+/// Linux takes a CPU that is not there without a word, and gives the container all others instead.
+priv fn lacks_cpus(mut a: Area, limits: Vec<(str, str)>) -> Option<str> needs { Kernel, std.Unsafe } {
+    for (file, where_known, what) in [("cpuset.cpus", "/sys/devices/system/cpu/online", "CPUs"), ("cpuset.mems", "/sys/devices/system/node/online", "memory nodes")] {
+        let .Some(k) = limits.find_index({ l => l.0 == file }) else { continue }
+        let there = get_file(mut a, where_known).trim().clone()
+        // Without a list there is only the first one.
+        if there.is_empty() { there = "0" }
+        let known = numbers_in(there) ?? []
+        for (first, last) in numbers_in(limits[k].1) ?? [] {
+            for n in first..=last { if !known.any({ x => n >= x.0 && n <= x.1 }) { return .Some("Requested $what are not available - requested ${limits[k].1}, available: $there") } }
+        }
+    }
+    .None
+}
+
+/// Another container under a name of one's own choice: web:www, or web. None if it is neither.
+pub fn other_name(s: str) -> Option<(str, str)> {
+    let parts = s.split(":")
+    if parts.len() > 2 || parts[0].is_empty() { return .None }
+    let bare: view str = if parts[0].starts_with("/") { parts[0][1..parts[0].len()] } else { parts[0][0..parts[0].len()] }
+    // /web:/mine/www is how inspect shows it.
+    let alias = if parts.len() == 2 { let p = parts[1].split("/"); p[p.len() - 1].clone() } else { bare.to_owned() }
+    if bare.is_empty() || !is_label(alias) { .None } else { .Some((bare.to_owned(), alias)) }
+}
+
+priv fn other_names(v: std.json.Value) -> Result<Vec<str>, str> {
+    if has_other_than_text(v, ["Links"]) is .Some(why) { return .Err(why) }
+    let out: Vec<str> = []
+    for l in texts(v, "Links") {
+        let .Some((who, alias)) = other_name(l) else { return .Err("invalid link: \"$l\"") }
+        if !out.contains("$who:$alias") { out.push("$who:$alias") }
+        if out.len() > 256 { return .Err("too many links") }
+    }
+    .Ok(out)
+}
+
+/// What a container calls itself: with its domain, if it has one, and without it.
+pub fn own_names(hostname: str, domain: str) -> str {
+    if !domain.is_empty() { return "$hostname.$domain $hostname" }
+    let at = hostname.find(".") catch { NotFound => return hostname.clone() }
+    if at == 0 { hostname.clone() } else { "$hostname ${hostname[0..at]}" }
+}
+
+// ---- What becomes of that
+
+/// Writes settings from within the network and the other namespaces of a sandbox, where these files are those of the sandbox.
+/// In there, its program finds them closed. None if all went well.
+priv fn set_settings(mut e: Engine, process: i32, all: Vec<(str, str)>) -> Option<str> needs { Kernel, std.Unsafe } {
+    if all.is_empty() { return .None }
+    let home = open_file(mut e.area, "/proc/self/ns/ipc", 0)
+    if home < 0 { return .Some("cannot change settings of Linux") }
+    defer { let _ = Kernel.close(home) }
+    let shared: u64 = 0x800_0000 // CLONE_NEWIPC
+    if ask(SETNS, arg(process), NEW_NETWORK | shared) < 0 { return .Some("the sandbox of the container has ended") }
+    let trouble: Option<str> = .None
+    for (file, value) in all {
+        let r = tell(mut e.area, file, value)
+        if r < 0 { trouble = .Some("cannot write \"$value\" to $file: ${error_name(-r)}"); break }
+    }
+    // Anywhere else, this engine could do nothing right.
+    assert ask(SETNS, arg(e.at.home), NEW_NETWORK) == 0 && ask(SETNS, arg(home), shared) == 0
+    trouble
+}
+
+/// Whether all containers are there that a new one wants to call by a name of its own.
+priv fn lacks_others(e: Engine, s: Setup) -> Option<str> {
+    let all = s.others.clone()
+    for l in s.links { for x in l.others { all.push(x.clone()) } }
+    for x in all { if other_name(x) is .Some((who, _)) { if find_container(e, who) is .None { return .Some("could not get container for $who: No such container: $who") } } }
+    .None
+}
+
+/// On the usual network nobody answers names, so there a link is a line of /etc/hosts, with the address of this moment.
+priv fn lines_for_others(e: Engine, c: u64) -> Result<str, str> {
+    let out = ""
+    for x in e.tasks[e.boxes[c].task].setup.others {
+        let .Some((who, alias)) = other_name(x) else { continue }
+        let .Some(o) = find_container(e, who) else { return .Err("could not get container for $who: No such container: $who") }
+        if e.boxes[o].state != State.Running || e.boxes[o].host == 0 { return .Err("Cannot link to a non running container: /${e.boxes[o].name} AS /${e.boxes[c].name}/$alias") }
+        out.push("${address(e.boxes[o].host)}\t$alias ${e.boxes[o].id[0..12]} ${e.boxes[o].name}\n")
+    }
+    .Ok(out)
+}
+
+/// Where a container finds the one that it calls by this name, in the networks that both are in.
+priv fn others_by_name(e: Engine, c: u64, name: str) -> Vec<u32> {
+    let found: Vec<u32> = []
+    for mine in e.boxes[c].extra.links {
+        if mine.ip == 0 || mine.others.is_empty() { continue }
+        for x in mine.others {
+            let .Some((who, alias)) = other_name(x) else { continue }
+            if lower(alias) != name { continue }
+            let .Some(o) = find_container(e, who) else { continue }
+            if e.boxes[o].state != State.Running { continue }
+            for l in e.boxes[o].extra.links { if l.network == mine.network && l.ip != 0 && !found.contains(l.ip) && found.len() < MOST_ANSWERS { found.push(l.ip) } }
+        }
+    }
+    found
+}
+
+priv fn wants_volumes_of_others(body: std.json.Value) -> bool { if body.get_view("HostConfig") is .Some(h) { asks_for(h, "VolumesFrom") } else { false } }
+
+/// The request with the volumes and folders of the containers that HostConfig.VolumesFrom names, as mounts of its own. So
+/// they stay the same whatever becomes of the others. What the request itself has at the same place comes first.
+priv fn with_volumes_of(e: Engine, body: std.json.Value) -> Result<str, Refusal> {
+    let nothing = std.json.Value.Null
+    let host: view std.json.Value = if body.get_view("HostConfig") is .Some(h) { h } else { nothing }
+    if has_other_than_text(host, ["VolumesFrom", "Binds"]) is .Some(why) { return .Err(Refusal { code: 400, why }) }
+    // The rest is checked later, but nobody would see that what is replaced here was no list.
+    if of_another_kind(host, [], ["Mounts"]) is .Some(why) { return .Err(Refusal { code: 400, why }) }
+    let own = match places_wanted(body, host, nothing) { .Ok(p) => p.clone(), .Err(why) => return .Err(Refusal { code: if why.contains(" yet") { 501 } else { 400 }, why: why.clone() }) }
+    let taken = Set.new<str>()
+    for b in own.binds { taken.insert(plain_path(b.to)) }
+    for b in own.tmpfs { taken.insert(plain_path(b.to)) }
+    for v in own.volumes { taken.insert(plain_path(v.to)) }
+    let more = std.json.Writer.new()
+    more.begin_array()
+    if host.get_view("Mounts") is .Some(all) { for i in 0..all.len() { if all.at_view(i) is .Some(m) { more.value(m) } } }
+    for from in texts(host, "VolumesFrom") {
+        let parts = from.split(":")
+        let how = if parts.len() > 1 { parts[1].clone() } else { "" }
+        if parts.len() > 2 || !one_of(how, ["", "ro", "rw", "z", "Z"]) { return .Err(Refusal { code: 400, why: "invalid mode: $how" }) }
+        let .Some(c) = find_container(e, parts[0]) else { return .Err(Refusal { code: 400, why: "No such container: ${parts[0]}" }) }
+        let b: view Container = e.boxes[c]
+        for m in e.tasks[b.task].setup.plan.binds {
+            if !taken.insert(plain_path(m.to)) { continue }
+            let volume = b.extra.kept.find_index({ k => k.to == m.to })
+            more.object() { mut w =>
+                w.field_str("Type", if volume is .Some(_) { "volume" } else { "bind" })
+                w.field_str("Source", if volume is .Some(k) { b.extra.kept[k].name } else { m.from })
+                w.field_str("Target", m.to)
+                w.field_bool("ReadOnly", m.read_only || how == "ro")
+                // What is in there is the other one's, also if that is nothing. An image must not fill it.
+                if volume is .Some(_) { w.field_object("VolumeOptions") { mut w => w.field_bool("NoCopy", true) } }
+            }
+        }
+    }
+    more.end_array()
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if body is std.json.Value.Object { keys, values } { for i in 0..keys.len() { if keys.get(i) != "HostConfig" { w.key(keys.get(i)); w.value(values.get(i)) } } }
+    w.field_object("HostConfig") { mut w =>
+        if host is std.json.Value.Object { keys, values } { for i in 0..keys.len() { if keys.get(i) != "Mounts" { w.key(keys.get(i)); w.value(values.get(i)) } } }
+        w.field_raw("Mounts", more.finish()) ?? ()
+    }
+    w.end_object()
+    .Ok(w.finish())
+}

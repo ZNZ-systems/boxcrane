@@ -20,6 +20,10 @@ pub struct Volume {
     pub labels: str = "{}"
     /// Nobody has given it a name, so it goes with its container, or with `docker volume prune`.
     pub anonymous: bool = false
+    /// It is really this folder of the workspace, and these are the options that said so.
+    pub device: str = ""
+    @std.Json(raw)
+    pub options: str = "{}"
 }
 
 /// A volume that a request wants somewhere. Without a name it gets one of its own.
@@ -39,7 +43,7 @@ pub struct Kept { pub to: str, pub name: str, pub anonymous: bool = false }
 
 // ---- What a client wants
 
-pub struct Places { binds: Vec<Bind> = [], tmpfs: Vec<Bind> = [], volumes: Vec<VolumeWish> = [] }
+pub struct Places { binds: Vec<Bind> = [], tmpfs: Vec<Bind> = [], volumes: Vec<VolumeWish> = [], plain: Vec<str> = [] }
 
 /// /a//b/./c/ is /a/b/c. The same place must not count as two.
 pub fn plain_path(path: str) -> str { "/${std.text.join([p.clone() for p in path.split("/") if !p.is_empty() && p != "."], "/")}" }
@@ -93,6 +97,7 @@ pub fn places_wanted(body: std.json.Value, host: std.json.Value, image: std.json
         let how = if values.get(i) is .Str { value } { value.clone() } else { "" }
         if !is_absolute(to) || plain_path(to) == "/" { return .Err("invalid tmpfs: $to") }
         let .Some(options) = tmpfs_options(how) else { return .Err("invalid tmpfs options: $how") }
+        p.plain.push(to.clone())
         p.tmpfs.push(Bind { from: options, to, read_only: how.split(",").contains("ro") })
     } } }
     if host.get_view("Mounts") is .Some(all) {
@@ -168,6 +173,22 @@ priv fn load_volumes(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs, std.
 
 pub fn volume_folder(name: str) -> str { "$VOLUMES/$name/_data" }
 
+/// What a client says with --opt, or driver_opts in a Compose file. Only a folder of the workspace can be a volume in that way.
+/// Answers which one, or "".
+pub fn device_of(options: std.json.Value) -> Result<str, str> {
+    if options.is_null() { return .Ok("") }
+    if !options.is_object() { return .Err("DriverOpts must be an object") }
+    if options.len() == 0 { return .Ok("") }
+    if unknown_wish(options, ["type", "o", "device"]) is .Some(key) { return .Err("invalid option: \"$key\"") }
+    let words = txt(options, "o").split(",")
+    let kind = txt(options, "type")
+    if !one_of(kind, ["", "none", "bind"]) || !words.contains("bind") && !words.contains("rbind") { return .Err(not_known("volumes of the type \"$kind\"")) }
+    for w in words { if !one_of(w, ["bind", "rbind", "rw"]) { return .Err(not_known("the option $w of a volume")) } }
+    let device = txt(options, "device")
+    if !is_absolute(device) { return .Err("missing device in volume options: it must be the absolute path of a folder") }
+    .Ok(device)
+}
+
 /// Whether a volume with this name is only being removed: until that has happened, nobody can have a new one. Whoever wants
 /// that waits for a moment, but not until a full disk has room again, see is_stuck().
 priv fn is_going(e: Engine, name: str) -> bool { let path = "$VOLUMES/$name"; e.removed.any({ r => r.0 == path }) }
@@ -187,12 +208,13 @@ priv fn put_volume_back(mut e: Engine, path: str) -> Option<(u64, str)> {
 
 /// Makes a volume, unless there is one with this name. The scribe makes its folder, or the sandbox that needs it, if that is
 /// faster. `lasts`: it outlives the workspace's sudden end once the client has its answer, see once_saved().
-priv fn make_volume(mut e: Engine, name: str, labels: str, anonymous: bool, lasts: bool) -> Option<str> needs { Kernel, std.Unsafe, std.sys.Clock } {
+priv fn make_volume(mut e: Engine, move v: Volume, lasts: bool) -> Option<str> needs { Kernel, std.Unsafe, std.sys.Clock } {
+    let name = v.name.clone()
     // Whoever gets here has checked it. This is the last place before it becomes a path.
     if !is_name(name) { return .Some(bad_volume_name(name)) }
     if e.volumes.contains(name) { return .None }
     if e.volumes.len() >= MOST_VOLUMES { return .Some("there are $MOST_VOLUMES volumes already") }
-    let v = Volume { name: name.clone(), created: stamp(), labels: labels.clone(), anonymous }
+    v.created = stamp()
     if is_going(e, name) { return .Some(is_only_going(name)) }
     save_file(mut e, if lasts { 'V' } else { 'v' }, "$VOLUMES/$name", std.json.encode(v))
     e.volumes.insert(name.clone(), v)
@@ -211,8 +233,10 @@ priv fn settle_volumes(mut e: Engine, mut setup: Setup, mut kept: Vec<Kept>) -> 
             if name.is_empty() { name = new_id(mut e.area) }
             kept.push(Kept { to: w.to.clone(), name: name.clone(), anonymous: w.name.is_empty() })
         }
-        if make_volume(mut e, name, w.labels, w.name.is_empty(), !setup.remove || !w.name.is_empty()) is .Some(why) { return .Some(why) }
-        more.push(Bind { from: volume_folder(name), to: w.to.clone(), read_only: w.read_only, fill: !w.no_copy, make: true })
+        if make_volume(mut e, Volume { name: name.clone(), labels: w.labels.clone(), anonymous: w.name.is_empty() }, !setup.remove || !w.name.is_empty()) is .Some(why) { return .Some(why) }
+        let device = if e.volumes.get_view(name) is .Some(v) { v.device.clone() } else { "" }
+        // One that is somebody's folder stays as it is, and is not made.
+        more.push(Bind { from: if device.is_empty() { volume_folder(name) } else { device.clone() }, to: w.to.clone(), read_only: w.read_only, fill: !w.no_copy && device.is_empty(), make: device.is_empty() })
     }
     setup.unsettled = false
     for b in more { setup.plan.binds.push(b.clone()) }
@@ -279,7 +303,9 @@ priv fn create_volume(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Uns
     if !body.is_object() { refuse(mut e, i, 400, "invalid JSON"); return }
     if has_zero(body) { refuse(mut e, i, 400, ZERO); return }
     if !one_of(txt(body, "Driver"), ["", "local"]) { refuse(mut e, i, 404, "error looking up volume plugin ${txt(body, "Driver")}: plugin \"${txt(body, "Driver")}\" not found"); return }
-    if unknown_wish(body, ["Name", "Driver", "Labels"]) is .Some(key) { refuse(mut e, i, 501, not_known("$key of a volume")); return }
+    if unknown_wish(body, ["Name", "Driver", "Labels", "DriverOpts"]) is .Some(key) { refuse(mut e, i, 501, not_known("$key of a volume")); return }
+    let options = body.get("DriverOpts") ?? std.json.Value.Null
+    let device = match device_of(options) { .Ok(d) => d.clone(), .Err(why) => { refuse(mut e, i, if why.contains(" yet") { 501 } else { 400 }, why); return } }
     let labels = "{}"
     if body.get_view("Labels") is .Some(l) { if l.is_object() { labels = l.encode() } else if !l.is_null() { refuse(mut e, i, 400, "Labels must be an object"); return } }
     let name = txt(body, "Name")
@@ -287,7 +313,8 @@ priv fn create_volume(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Uns
     if anonymous { name = new_id(mut e.area) } else if !is_name(name) { refuse(mut e, i, 400, bad_volume_name(name)); return }
     if is_stuck(e, name) { refuse(mut e, i, 500, is_only_going(name)); return }
     if is_going(e, name) { come_later(mut e, i, r); return }
-    if make_volume(mut e, name, labels, anonymous, true) is .Some(why) { refuse(mut e, i, 500, why); return }
+    if e.volumes.get_view(name) is .Some(v) { if !device.is_empty() && v.device != device { refuse(mut e, i, 409, "a volume named $name already exists with other options"); return } }
+    if make_volume(mut e, Volume { name: name.clone(), labels, anonymous, options: if device.is_empty() { "{}" } else { options.encode() }, device }, true) is .Some(why) { refuse(mut e, i, 500, why); return }
     once_saved(mut e, i, .File { of: mark_of("$VOLUMES/$name") })
     let w = std.json.Writer.new()
     describe_volume(e, name, mut w)
@@ -302,7 +329,7 @@ priv fn describe_volume(e: Engine, name: str, mut w: std.json.Writer) {
         w.field_raw("Labels", v.labels) ?? ()
         w.field_str("Mountpoint", volume_folder(v.name))
         w.field_str("Name", v.name)
-        w.field_null("Options")
+        if v.device.is_empty() { w.field_null("Options") } else { w.field_raw("Options", v.options) ?? () }
         w.field_str("Scope", "local")
     }
 }
@@ -312,6 +339,8 @@ priv fn is_yes(word: str) -> bool { one_of(word, ["true", "1", "True", "TRUE", "
 priv fn list_volumes(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe } {
     let f = match asked_filters(r, ["name", "label", "driver", "dangling"]) { .Ok(v) => v.clone(), .Err(x) => { let (code, why) = (x.code, x.why.clone()); refuse(mut e, i, code, why); return } }
     let (names, labels, drivers, lonely) = (filter_words(f, "name"), filter_words(f, "label"), filter_words(f, "driver"), filter_words(f, "dangling"))
+    let named = names_from(names)
+    let free = match asked_yes(f, "dangling") { .Ok(x) => x, .Err(why) => { refuse(mut e, i, 400, why); return } }
     let used = Set.new<str>()
     if !lonely.is_empty() { for b in e.boxes { if b.used { for k in b.extra.kept { used.insert(k.name.clone()) } } } }
     let w = std.json.Writer.new()
@@ -319,8 +348,8 @@ priv fn list_volumes(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsa
     w.field_array("Volumes") { mut w =>
         for name in e.volumes.keys_view() {
             let .Some(v) = e.volumes.get_view(name) else { continue }
-            if !names.is_empty() && !names.any({ x => name.contains(x) }) || !has_labels(v.labels, labels) || !drivers.is_empty() && !drivers.contains("local") { continue }
-            if !lonely.is_empty() && is_yes(lonely[0]) == used.contains(name) { continue }
+            if !names.is_empty() && !is_named(named, name) || !has_labels(v.labels, labels) || !drivers.is_empty() && !drivers.contains("local") { continue }
+            if free is .Some(yes) && yes == used.contains(name) { continue }
             describe_volume(e, name, mut w)
         }
     }
@@ -395,11 +424,11 @@ priv fn pruned_text(gone: Vec<Pruned>) -> str {
 priv fn describe_mounts(e: Engine, c: u64, mut w: std.json.Writer) {
     let b: view Container = e.boxes[c]
     for m in e.tasks[b.task].setup.plan.binds {
-        let volume = b.extra.kept.find_index({ k => k.to == m.to && volume_folder(k.name) == m.from })
+        let volume = b.extra.kept.find_index({ k => k.to == m.to })
         w.object() { mut w =>
             w.field_str("Type", if volume is .Some(_) { "volume" } else { "bind" })
             if volume is .Some(k) { w.field_str("Name", b.extra.kept[k].name) }
-            w.field_str("Source", m.from)
+            w.field_str("Source", if volume is .Some(k) { volume_folder(b.extra.kept[k].name) } else { m.from })
             w.field_str("Destination", m.to)
             if volume is .Some(_) { w.field_str("Driver", "local") }
             w.field_str("Mode", if m.read_only { "ro" } else { "" })
@@ -408,6 +437,7 @@ priv fn describe_mounts(e: Engine, c: u64, mut w: std.json.Writer) {
         }
     }
     for t in e.tasks[b.task].setup.plan.tmpfs {
+        if e.tasks[b.task].setup.plain_tmpfs.contains(t.to) { continue }
         w.object() { mut w => w.field_str("Type", "tmpfs"); w.field_str("Source", ""); w.field_str("Destination", t.to); w.field_str("Mode", ""); w.field_bool("RW", !t.read_only); w.field_str("Propagation", "") }
     }
 }

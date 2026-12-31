@@ -32,7 +32,7 @@ r["files"] = sum(len(os.listdir(p + "/fd")) for p in own.values())
 r["processes"] = len(own)
 r["others"] = len([p for p in glob.glob("/proc/[0-9]*/comm") if read(p).strip() in ("boxcrane-spare", "boxcrane-enter", "boxcrane-errand", "boxcrane-layer")])
 r["zombies"] = len([p for p in glob.glob("/proc/[0-9]*/stat") if ") Z " in read(p)])
-r["groups"] = len(glob.glob("/sys/fs/cgroup/docker/*/"))
+r["groups"] = len(glob.glob("/sys/fs/cgroup/docker/*/")) + len(glob.glob("/sys/fs/cgroup/docker/*/*/"))
 r["dying groups"] = int(read("/sys/fs/cgroup/cgroup.stat").split("nr_dying_descendants ")[1].split()[0])
 r["mounts"] = read("/proc/self/mountinfo").count("\n")
 r["cables"] = len(glob.glob("/sys/class/net/veth*"))
@@ -91,8 +91,8 @@ class Client:
     def create(self, network, command, host={}, **more):
         return json.loads(self.ask("POST", "/containers/create", {"Image": ALPINE, "Cmd": command, "HostConfig": {"AutoRemove": True, "NetworkMode": network, **host}, **more}))["Id"]
 
-    def run(self, network, code, **more):
-        c = self.create(network, ["true"] if code == 0 else ["sh", "-c", f"exit {code}"], **more)
+    def run(self, network, code, command=None, **more):
+        c = self.create(network, command or (["true"] if code == 0 else ["sh", "-c", f"exit {code}"]), **more)
         end = self.wait(c)
         self.ask("POST", f"/containers/{c}/start")
         got = re.search(rb'"StatusCode":(\d+)', self.rest(end))
@@ -106,8 +106,11 @@ class Client:
     def one(self, k):
         network = ("none", "bridge")[k % 2]
         kind = k // 2 % 10
-        if kind < 5:
+        if kind < 4:
             self.run(network, k % 3)
+        elif kind == 4:
+            # Looked at again and again until it ends, also in the middle of that.
+            self.run(network, 0, command=["sleep", ".02"], Healthcheck={"Test": ["CMD-SHELL", ("true", "sleep 9 & sleep 9", "exit 1")[k % 3]], "Interval": 1_000_000, "Timeout": 5_000_000})
         elif kind == 5:
             # A network of a user, a port of the Mac, and a volume that nobody has given a name.
             self.run("stress", 0, host={"PortBindings": {"80/tcp": [{"HostIp": "127.0.0.1", "HostPort": ""}]}}, Volumes={"/v": {}})

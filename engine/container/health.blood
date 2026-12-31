@@ -1,0 +1,405 @@
+/// Checks of a container's health: a command that runs in it again and again, and what its exit codes say.
+///
+/// A check is a command like any other, see porter.blood, so it has the rights of its container and nothing of the engine.
+/// Three things are different. Nobody hears what it prints, of which the first bytes are kept. It has a cgroup of its own
+/// below that of the container, so that one that takes too long ends with all that it has started, and nothing else does.
+/// And the engine's clock starts it, see look_at_checks(): one at a time in each container, and no engine ever waits for one.
+namespace container
+
+/// What is wanted, all times in nanoseconds.
+pub struct Check {
+    pub on: bool = false
+    pub args: Vec<str> = []
+    /// From the end of one to the next, and how long one may take.
+    pub pace: u64 = 30_000_000_000
+    pub limit: u64 = 30_000_000_000
+    /// So long after the start a failure counts for nothing, and the pace is this one, until the first one is fine.
+    pub grace: u64 = 0
+    pub grace_pace: u64 = 5_000_000_000
+    /// After so many failures in a row it is unhealthy.
+    pub most: u64 = 3
+    /// As inspect shows it. "": nobody has said anything about it.
+    pub shown: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum Vital { Starting, Healthy, Unhealthy }
+
+/// How one check has ended, as inspect shows it.
+@derive(std.Json, Eq)
+pub struct Checked {
+    @std.Json(rename: "Start")
+    pub start: str = ""
+    @std.Json(rename: "End")
+    pub end: str = ""
+    @std.Json(rename: "ExitCode")
+    pub code: i64 = 0
+    @std.Json(rename: "Output")
+    pub output: str = ""
+}
+
+pub struct Health {
+    pub vital: Vital = .Starting
+    /// Failures in a row.
+    pub streak: u64 = 0
+    /// The last ones.
+    pub log: Vec<Checked> = []
+    /// When the next one begins, or the present one has taken too long. 0: there are none now.
+    due: u64 = 0
+    /// The present one: its task, its cgroup, when it has begun, and the beginning of what it has printed.
+    task: u64 = NONE
+    group: str = ""
+    began: u64 = 0
+    start: str = ""
+    said: std.bytes.Bytes = std.bytes.Bytes.new()
+    more: bool = false
+    /// The number of its cgroup, and those of earlier ones that may still have something in them.
+    number: u64 = 0
+    left: Vec<u64> = []
+}
+
+const KEPT_CHECKS: u64 = 5
+const KEPT_WORDS: u64 = 4096
+/// One that prints more than anybody will see is read so much slower: a pipe full each millisecond.
+const LOUD: u64 = 1_000_000
+/// A container that somebody has stand still for a moment is looked at again after so long.
+const STILL: u64 = 20_000_000
+const CHECK_GROUP: str = "boxcrane-check"
+const LEFT_RUNNING: str = "trusted.boxcrane.left"
+
+// ---- What is wanted
+
+/// A field that is a number of nanoseconds, of the container or else of its image.
+priv fn time_in(own: std.json.Value, image: std.json.Value, key: str) -> Result<u64, str> {
+    if own.get_view(key) is .Some(x) { if !x.is_null() && x.as_i64() is .None { return .Err("$key in Healthcheck must be a whole number") } }
+    let n = num(own, key)
+    if n != 0 && n < 1_000_000 { return .Err("$key in Healthcheck cannot be less than 1ms") }
+    .Ok(std.num.max(if n != 0 { n } else { num(image, key) }, 0).to_u64())
+}
+
+/// From the request for a container and the configuration of its image. What the request leaves out, the image decides, each
+/// field by itself.
+pub fn check_from(body: std.json.Value, image: std.json.Value) -> Result<Check, str> {
+    let nothing = std.json.Value.Null
+    let own: view std.json.Value = if body.get_view("Healthcheck") is .Some(x) { x } else { nothing }
+    let from: view std.json.Value = if image.get_view("Healthcheck") is .Some(x) { x } else { nothing }
+    if !own.is_object() && !from.is_object() { return if own.is_null() { .Ok(Check {}) } else { .Err("Healthcheck must be an object") } }
+    if !own.is_object() && !own.is_null() { return .Err("Healthcheck must be an object") }
+    if has_other_than_text(own, ["Test"]) is .Some(why) { return .Err(why) }
+    if unknown_wish(own, ["Test", "Interval", "Timeout", "StartPeriod", "StartInterval", "Retries"]) is .Some(key) { return .Err(not_known("$key in Healthcheck")) }
+    if is_too_much(texts(own, "Test"), []) is .Some(_) { return .Err("the command of the Healthcheck is too long") }
+    if num(own, "Retries") < 0 { return .Err("Retries in Healthcheck cannot be negative") }
+    let words = if texts(own, "Test").is_empty() { texts(from, "Test") } else { texts(own, "Test") }
+    let retries = if num(own, "Retries") > 0 { num(own, "Retries") } else { std.num.max(num(from, "Retries"), 0) }
+    let c = Check {}
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if !words.is_empty() { w.field("Test", words) }
+    for key in ["Interval", "Timeout", "StartPeriod", "StartInterval"] {
+        let ns = match time_in(own, from, key) { .Ok(n) => n, .Err(why) => return .Err(why.clone()) }
+        if ns == 0 { continue }
+        w.field_u64(key, ns)
+        match key { "Interval" => c.pace = ns, "Timeout" => c.limit = ns, "StartPeriod" => c.grace = ns, _ => c.grace_pace = ns }
+    }
+    if retries > 0 { w.field_i64("Retries", retries); c.most = retries.to_u64() }
+    w.end_object()
+    c.shown = w.finish()
+    if words.is_empty() { return .Ok(c) }
+    match words[0].clone() {
+        "CMD" => { c.on = true; c.args = words.slice(1, words.len()) },
+        // Always this one, whatever SHELL the image has. That is how Docker does it.
+        "CMD-SHELL" => { c.on = true; c.args = both(["/bin/sh", "-c"], words.slice(1, words.len())) },
+        _ => {},
+    }
+    .Ok(c)
+}
+
+/// A number with so many digits behind its point, without the zeros at the end.
+priv fn decimal(whole: u64, rest: u64, digits: u64, unit: str) -> str {
+    let tail = "$rest"
+    while tail.len() < digits { tail = "0$tail" }
+    while tail.ends_with("0") { tail = "${tail[0..tail.len() - 1]}" }
+    "$whole${if tail.is_empty() { "" } else { ".$tail" }}$unit"
+}
+
+/// 1.5s, 300ms or 2m30s
+pub fn time_text(ns: u64) -> str {
+    if ns < 1000 { return "${ns}ns" }
+    if ns < 1_000_000 { return decimal(ns / 1000, ns % 1000, 3, "µs") }
+    if ns < 1_000_000_000 { return decimal(ns / 1_000_000, ns % 1_000_000, 6, "ms") }
+    let minutes = ns / 60_000_000_000
+    let seconds = decimal(ns / 1_000_000_000 % 60, ns % 1_000_000_000, 9, "s")
+    if minutes == 0 { seconds } else if minutes < 60 { "${minutes}m$seconds" } else { "${minutes / 60}h${minutes % 60}m$seconds" }
+}
+
+// ---- What it is
+
+pub fn vital_word(v: Vital) -> str { match v { .Starting => "starting", .Healthy => "healthy", .Unhealthy => "unhealthy" } }
+
+/// What one more check says about a container. `counts`: a failure does, because the time for its start is over.
+pub fn count_check(mut h: Health, move x: Checked, most: u64, counts: bool) {
+    let fine = x.code == 0
+    h.log.push(x)
+    if h.log.len() > KEPT_CHECKS { let _ = h.log.remove(0) ?? Checked {} }
+    if fine { h.streak = 0; h.vital = .Healthy; return }
+    // Once it was well, it has started.
+    if h.vital == Vital.Starting && !counts { return }
+    h.streak += 1
+    if h.streak >= most { h.vital = .Unhealthy }
+}
+
+/// The part Health of inspect, which is also how it is noted down.
+pub fn write_health(h: Health, mut w: std.json.Writer) {
+    w.field_str("Status", vital_word(h.vital))
+    w.field_u64("FailingStreak", h.streak)
+    w.field("Log", h.log)
+}
+
+/// What an engine before this one has noted down.
+pub fn health_from(v: std.json.Value) -> Health {
+    let h = Health { vital: match txt(v, "Status") { "healthy" => .Healthy, "starting" => .Starting, _ => .Unhealthy }, streak: std.num.max(num(v, "FailingStreak"), 0).to_u64() }
+    if v.get_view("Log") is .Some(l) { h.log = std.json.decode<Vec<Checked>>(l.encode()) catch { std.json.Bad { .. } => [] } }
+    h
+}
+
+/// Whether there is anything to say about its health. Not before it has been started for the first time.
+priv fn has_health(e: Engine, c: u64) -> bool { let b: view Container = e.boxes[c]; e.tasks[b.task].setup.check.on && (b.state != State.Created || !b.health.log.is_empty()) }
+
+/// The word that `docker ps` can look for.
+priv fn health_word(e: Engine, c: u64) -> str { if has_health(e, c) { vital_word(e.boxes[c].health.vital) } else { "none" } }
+
+/// What `docker ps` shows behind the time that a container has been running.
+priv fn health_note(e: Engine, c: u64) -> str {
+    if !e.tasks[e.boxes[c].task].setup.check.on { return "" }
+    if e.boxes[c].health.vital == Vital.Starting { " (health: starting)" } else { " (${vital_word(e.boxes[c].health.vital)})" }
+}
+
+// ---- When
+
+/// Its program runs, from the start or again after a pause: checks begin after the first pause between them. `anew`: it has
+/// just started, so nothing is known about it.
+priv fn begin_checks(mut e: Engine, c: u64, anew: bool) {
+    if !e.tasks[e.boxes[c].task].setup.check.on { return }
+    if anew { e.boxes[c].health.vital = .Starting; e.boxes[c].health.streak = 0; e.boxes[c].health.number = 0; e.boxes[c].health.left = [] }
+    let me = (c, e.boxes[c].turn)
+    if !e.checked.contains(me) { e.checked.push(me) }
+    plan_check(mut e, c)
+}
+
+priv fn plan_check(mut e: Engine, c: u64) {
+    let now = std.perf.now_ns()
+    let check: view Check = e.tasks[e.boxes[c].task].setup.check
+    let early = e.boxes[c].health.vital == Vital.Starting && now - std.num.min(now, e.boxes[c].start_time) < check.grace
+    look_again(mut e, c, now.saturating_add(if early { check.grace_pace } else { check.pace }))
+}
+
+priv fn look_again(mut e: Engine, c: u64, at: u64) {
+    e.boxes[c].health.due = at
+    e.check_at = std.num.min(e.check_at, at)
+}
+
+/// Its program has ended, or stands still. What is just being checked counts for nothing.
+priv fn end_checks(mut e: Engine, c: u64) needs { Kernel, std.Unsafe } {
+    if !e.tasks[e.boxes[c].task].setup.check.on { return }
+    let me = (c, e.boxes[c].turn)
+    e.checked.retain { x => x != me }
+    e.boxes[c].health.due = 0
+    e.boxes[c].health.vital = .Unhealthy
+    drop_check(mut e, c)
+}
+
+/// Does what has come due. Answers when to look again.
+priv fn look_at_checks(mut e: Engine, now: u64) -> u64 needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if now < e.check_at { return e.check_at }
+    let there: Vec<(u64, u64)> = [x for x in e.checked if e.boxes[x.0].turn == x.1 && e.boxes[x.0].health.due > 0]
+    e.checked = there.clone()
+    // Those that are due now set this once more.
+    e.check_at = NONE
+    let begun = false
+    for (c, turn) in there {
+        // One that has failed may have taken its container along.
+        if e.boxes[c].turn != turn || e.boxes[c].health.due == 0 { continue }
+        if now >= e.boxes[c].health.due {
+            if is_held_still(e, c) { look_again(mut e, c, now + STILL) }
+            else if e.boxes[c].health.task != NONE { if is_over(e, c, now) { end_late(mut e, c) } else { read_on_slowly(mut e, c, now) } }
+            // One at a time, so that nobody has to wait for many.
+            else if !begun { begun = true; begin_check(mut e, c) }
+        }
+        e.check_at = std.num.min(e.check_at, e.boxes[c].health.due)
+    }
+    e.check_at
+}
+
+priv fn time_limit(e: Engine, c: u64) -> u64 { e.boxes[c].health.began.saturating_add(e.tasks[e.boxes[c].task].setup.check.limit) }
+
+priv fn is_over(e: Engine, c: u64, now: u64) -> bool { now >= time_limit(e, c) }
+
+// ---- One check
+
+/// A cgroup for the next one, which is alone in there: what an earlier one has left running stays in that one's. None if Linux
+/// gives none, for example because the container has forbidden more of them. Then there is no check either, because nobody could
+/// end it as a whole.
+priv fn check_group(mut e: Engine, c: u64) -> Option<str> needs { Kernel, std.Unsafe } {
+    let all = group_of(e.boxes[c].id)
+    let before = e.area.used
+    // Some may be empty by now. A few each time, so that they go sooner than they come.
+    for _ in 0..std.num.min(e.boxes[c].health.left.len(), 4) {
+        let n = e.boxes[c].health.left.remove(0) ?? 0
+        if ask(UNLINKAT, HERE, text(mut e.area, "$all/$CHECK_GROUP$n"), 0x200) == -16 { e.boxes[c].health.left.push(n) }
+        e.area.used = before
+    }
+    // Somebody in the container may have made one with this name.
+    for _ in 0..16 {
+        let path = "$all/$CHECK_GROUP${e.boxes[c].health.number}"
+        let r = make_dir(mut e.area, path)
+        e.area.used = before
+        if r == 0 { return .Some(path) }
+        if r != -17 { return .None }
+        e.boxes[c].health.number += 1
+    }
+    .None
+}
+
+priv fn begin_check(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let main = e.boxes[c].task
+    if e.boxes[c].state != State.Running || e.boxes[c].paused || e.leaving { e.boxes[c].health.due = 0; return }
+    e.boxes[c].health.began = std.perf.now_ns()
+    e.boxes[c].health.start = stamp()
+    e.boxes[c].health.said.clear()
+    e.boxes[c].health.more = false
+    look_again(mut e, c, time_limit(e, c))
+    let args = e.tasks[main].setup.check.args.clone()
+    let setup = match command_of(std.json.Value.parse("{\"Cmd\":${std.json.encode(args)}}") ?? std.json.Value.Null, e.tasks[main].setup) {
+        .Ok(s) => s.clone(),
+        .Err(why) => { let why = why.clone(); note_check(mut e, c, -1, why); return },
+    }
+    let .Some(group) = check_group(mut e, c) else { note_check(mut e, c, -1, "cannot make a cgroup for the check"); return }
+    let id = new_id(mut e.area)
+    let t = new_task(mut e, move setup, c, id, true)
+    e.tasks[t].check = true
+    e.boxes[c].health.task = t
+    e.boxes[c].health.group = group
+    note_command(mut e, t, "exec_create", [])
+    begin_task(mut e, t, [])
+}
+
+/// Keeps the beginning of what a check prints.
+priv fn hear_check(mut e: Engine, t: u64, data: [u8]) {
+    let c = e.tasks[t].owner
+    let have = e.boxes[c].health.said.len()
+    let n = std.num.min(data.len(), KEPT_WORDS - std.num.min(have, KEPT_WORDS))
+    if n > 0 { e.boxes[c].health.said.push_bytes(data[0..n]) }
+    if n == data.len() || e.boxes[c].health.more { return }
+    // There is no end to what some print. It has to go somewhere, or the check would never end, but there is no hurry.
+    e.boxes[c].health.more = true
+    look_again(mut e, c, std.num.min(std.perf.now_ns() + LOUD, time_limit(e, c)))
+}
+
+priv fn is_loud(e: Engine, t: u64) -> bool { e.tasks[t].check && e.boxes[e.tasks[t].owner].health.more }
+
+/// Throws away what a loud one has printed since the last time.
+priv fn read_on_slowly(mut e: Engine, c: u64, now: u64) needs { Kernel, std.Unsafe } {
+    let t = e.boxes[c].health.task
+    let piece: [u8; 65536] = [0; 65536]
+    for fd in [e.tasks[t].output, e.tasks[t].errors] { if fd >= 0 { let _ = Kernel.read(fd, mut piece, 65536) ?? 0 } }
+    look_again(mut e, c, std.num.min(now + LOUD, time_limit(e, c)))
+}
+
+priv fn check_said(e: Engine, c: u64) -> str { "${std.text.from_utf8_lossy(e.boxes[c].health.said.view_of())}${if e.boxes[c].health.more { "..." } else { "" }}" }
+
+/// The program of a check has ended, or could not begin.
+priv fn check_ended(mut e: Engine, t: u64, code: i64) needs { Kernel, std.Unsafe, std.sys.Clock } {
+    let c = e.tasks[t].owner
+    forget_check(mut e, t)
+    if e.boxes[c].health.task != t { return }
+    e.boxes[c].health.task = NONE
+    leave_group(mut e, c)
+    let said = check_said(e, c)
+    note_check(mut e, c, code, said)
+}
+
+/// It has taken too long.
+priv fn end_late(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let t = e.boxes[c].health.task
+    // Or it has ended just now, or long ago if nobody has looked for a while, for example because the Mac was asleep.
+    if e.tasks[t].fd >= 0 { if end_of(mut e.area, e.tasks[t].fd) is .Some(_) { task_ended(mut e, t); return } }
+    read_last(mut e, t)
+    let said = check_said(e, c)
+    let limit = time_text(e.tasks[e.boxes[c].task].setup.check.limit)
+    note_command(mut e, t, "exec_die", [("exitCode", "137")])
+    drop_check(mut e, c)
+    note_check(mut e, c, -1, "Health check exceeded timeout ($limit)${if said.is_empty() { "" } else { ": $said" }}")
+}
+
+/// Ends the present check with all that it has started. Nobody hears of that.
+priv fn drop_check(mut e: Engine, c: u64) needs { Kernel, std.Unsafe } {
+    let t = e.boxes[c].health.task
+    if t == NONE { return }
+    e.boxes[c].health.task = NONE
+    let _ = tell(mut e.area, "${e.boxes[c].health.group}/cgroup.kill", "1")
+    forget_check(mut e, t)
+    // It takes a moment until they are gone.
+    keep_group(mut e, c)
+}
+
+/// Unlike other commands it is not kept for clients that ask how it has ended.
+priv fn forget_check(mut e: Engine, t: u64) needs { Kernel } {
+    release_task(mut e, t)
+    // Checks can come in thousands, and look_at_clock() goes through all of these.
+    e.waits.retain { w => w.task != t }
+    e.tasks[t].used = false
+    e.tasks[t].check = false
+    e.tasks[t].setup = Setup { plan: Plan {} }
+}
+
+/// The next check gets another cgroup, and this one goes later.
+priv fn keep_group(mut e: Engine, c: u64) {
+    let n = e.boxes[c].health.number
+    e.boxes[c].health.left.push(n)
+    e.boxes[c].health.number = n + 1
+}
+
+/// A check is over, and its cgroup goes. What it has left running stays, as with Docker: some checks start again what they find
+/// missing. The mark says so to the next engine, see end_old_checks().
+priv fn leave_group(mut e: Engine, c: u64) needs { Kernel, std.Unsafe } {
+    let before = e.area.used
+    let at = text(mut e.area, e.boxes[c].health.group)
+    if ask(UNLINKAT, HERE, at, 0x200) == -16 {
+        let _ = ask(5, at, text(mut e.area, LEFT_RUNNING), text(mut e.area, "1"), 1, 0) // setxattr
+        keep_group(mut e, c)
+    }
+    e.area.used = before
+}
+
+/// The last engine may have ended in the middle of a check. Nobody will ever hear how that ends, so it ends now. All others that
+/// are still there have a mark.
+priv fn end_old_checks(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let all = group_of(e.boxes[c].id)
+    for item in std.sys.Fs.list(all) ?? [] {
+        if item.kind != .Dir || !item.name.starts_with(CHECK_GROUP) { continue }
+        let .Some(n): Option<u64> = try std.num.parse_u64(item.name[CHECK_GROUP.len()..item.name.len()]) else { continue }
+        let before = e.area.used
+        // getxattr
+        if ask(8, text(mut e.area, "$all/${item.name}"), text(mut e.area, LEFT_RUNNING), 0, 0) < 0 { let _ = tell(mut e.area, "$all/${item.name}/cgroup.kill", "1") }
+        e.area.used = before
+        e.boxes[c].health.left.push(n)
+        e.boxes[c].health.number = std.num.max(e.boxes[c].health.number, n.saturating_add(1))
+    }
+}
+
+/// Notes how a check has ended, and says so if that changes anything.
+priv fn note_check(mut e: Engine, c: u64, code: i64, output: str) needs { Kernel, std.Unsafe, std.sys.Clock } {
+    let (grace, most) = (e.tasks[e.boxes[c].task].setup.check.grace, e.tasks[e.boxes[c].task].setup.check.most)
+    let was = e.boxes[c].health.vital
+    let (began, started) = (e.boxes[c].health.began, e.boxes[c].start_time)
+    let x = Checked { start: e.boxes[c].health.start.clone(), end: stamp(), code, output: output.clone() }
+    count_check(mut e.boxes[c].health, x, most, began - std.num.min(began, started) >= grace)
+    e.boxes[c].health.said.clear()
+    // The next engine goes on counting from here. The disk need not know: after the end of the VM nothing of this counts any
+    // more. Checks go on for as long as the workspace runs, so they may not fill the memory with old notes.
+    jot(mut e, c)
+    if e.notes_size > e.checks_limit { e.notes_limit = 0 }
+    let now = e.boxes[c].health.vital
+    if now != was { note_box(mut e, c, "health_status: ${vital_word(now)}", []) }
+    plan_check(mut e, c)
+}

@@ -267,22 +267,34 @@ priv fn note_ports(project: str, ports: Vec<u64>) needs { Cli, Halt } fails { Fa
     let _ = ask(Call { args: ["machine", "note", workspace_of(project), std.json.encode(ComposeNote { project: project.clone(), ports: ports.clone() })], timeout_ms: QUICK_MS })?
 }
 
+/// Whether Boxcrane's own engine runs in the workspace. Then the ports of a container are open on the Mac before it starts,
+/// and closed when it ends, see engine/host/containers.blood.
+priv fn opens_ports_itself(workspace: str) -> bool needs { Cli, Halt } fails { Failure } {
+    inside(workspace, ["sh", "-c", "if [ -e /run/boxcrane/engine.ready ]; then echo itself; fi"], .Nothing, QUICK_MS)?.trim() == "itself"
+}
+
 /// Opens what the running containers publish on the Mac, and closes what they no longer do.
 /// `known` are the ports that were opened the last time.
 priv fn open_ports(project: str, known: str, now: Vec<RawContainer>, mut notes: Vec<str>) needs { Cli, Halt, Steps } fails { Failure } {
     let workspace = workspace_of(project)
+    let itself = opens_ports_itself(workspace)?
     let wanted: Vec<(u64, i64, str)> = []
+    let opened: Vec<u64> = []
     for c in now {
         if !c.running() { continue }
         for port in c.configuration.published_ports {
             let service = label(c, LABEL_SERVICE)
-            if port.proto != "tcp" {
+            if port.proto != "tcp" && !itself {
                 notes.push("$service: port ${port.host_port}/${port.proto} is open in $workspace only. boxcrane can forward TCP ports")
             } else if port.host_port < 1024 {
                 notes.push("$service: port ${port.host_port} is open in $workspace only, because macOS reserves ports below 1024. Publish another one, such as ${port.host_port + 8000}:${port.container_port}")
+            } else if itself {
+                opened.push(port.host_port.to_u64())
+                Steps.step(service, "localhost:${port.host_port} leads to its port ${port.container_port}${if port.proto == "tcp" { "" } else { "/${port.proto}" }}")
             } else { wanted.push((port.host_port.to_u64(), port.container_port, service)) }
         }
     }
+    if itself { note_ports(project, opened)?; return }
     let open: Set<str> = Set.new()
     for line in ask(Call { args: ["machine", "forward", workspace.clone(), "--list"], timeout_ms: QUICK_MS })?.out.lines() {
         // 127.0.0.1:8080 -> 8080
@@ -294,7 +306,6 @@ priv fn open_ports(project: str, known: str, now: Vec<RawContainer>, mut notes: 
         if port == 0 || wanted.any({ w => w.0 == port }) || !open.contains("$port:$port") { continue }
         let _ = try ask(Call { args: ["machine", "forward", workspace.clone(), "--stop", "$port"], timeout_ms: QUICK_MS })
     }
-    let opened: Vec<u64> = []
     let refused: Vec<str> = []
     for (port, target, service) in wanted {
         if !open.contains("$port:$port") {

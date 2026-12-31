@@ -24,7 +24,8 @@ pub struct Interest {
     pub others: Vec<(str, Vec<str>)> = []
 }
 
-pub struct Listener { pub conn: u64, pub until: i64 = 0, pub interest: Interest }
+/// `began`: by the clock of the engine.
+pub struct Listener { pub conn: u64, pub until: i64 = 0, pub interest: Interest, pub began: u64 = 0 }
 
 /// As many as Docker keeps, and no more memory than this, because labels can be long.
 const KEPT: u64 = 256
@@ -102,6 +103,26 @@ pub fn note_box(mut e: Engine, c: u64, action: str, more: Vec<(str, str)>) needs
     happened(mut e, "container", action, id, move traits)
 }
 
+/// The networks and volumes of a container that begins to use them, or no longer does.
+priv fn note_what_it_has(mut e: Engine, c: u64, begins: bool) needs { Kernel, std.Unsafe } {
+    let id = e.boxes[c].id.clone()
+    let volumes = e.boxes[c].extra.kept.clone()
+    if begins { note_volumes(mut e, c, volumes, true) }
+    for l in all_links(e, c) { if l.ip != 0 { if find_network(e, l.network) is .Some(n) { note_network(mut e, e.nets[n].clone(), if begins { "connect" } else { "disconnect" }, [("container", id.clone())]) } } }
+    if !begins { note_volumes(mut e, c, volumes, false) }
+}
+
+priv fn note_volumes(mut e: Engine, c: u64, all: Vec<Kept>, begins: bool) needs { Kernel, std.Unsafe } {
+    for k in all {
+        let traits: Vec<(str, str)> = [("container", e.boxes[c].id.clone()), ("driver", "local")]
+        if begins {
+            let closed = e.tasks[e.boxes[c].task].setup.plan.binds.any({ m => m.to == k.to && m.read_only })
+            for t in [("destination", k.to.clone()), ("propagation", ""), ("read/write", if closed { "false" } else { "true" })] { traits.push((t.0.clone(), t.1.clone())) }
+        }
+        happened(mut e, "volume", if begins { "mount" } else { "unmount" }, k.name, move traits)
+    }
+}
+
 /// Something about a command in a container.
 priv fn note_command(mut e: Engine, t: u64, action: str, more: Vec<(str, str)>) needs { Kernel, std.Unsafe } {
     let c = e.tasks[t].owner
@@ -123,6 +144,16 @@ pub fn follow_events(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsa
         labels: filter_words(f, "label"), others: [(k.clone(), filter_words(f, k)) for k in more],
     }
     let (since, until) = (moment_of(r.ask("since")), moment_of(r.ask("until")))
+    // Whoever is not understood would otherwise wait for ever.
+    for (key, at) in [("since", since), ("until", until)] { let word = r.ask(key); if !word.is_empty() && at == 0 && word != "0" { refuse(mut e, i, 400, "invalid value for $key: $word"); return } }
+    // 1970 is a time as well: all that is known, and over at once.
+    if r.ask("since") == "0" || r.ask("until") == "0" && since == 0 { since = 1 }
+    if r.ask("until") == "0" { until = wall(mut e.area) }
+    if since > 0 && until > 0 && since > until { refuse(mut e, i, 400, "`since` time ($since) cannot be after `until` time ($until)"); return }
+    // All that happens here is about this engine alone, which has no other name than its workspace.
+    let host = get_file(mut e.area, "/proc/sys/kernel/hostname").trim().clone()
+    let (scopes, engines) = (filter_words(f, "scope"), filter_words(f, "daemon"))
+    if !scopes.is_empty() && !scopes.contains("local") || !engines.is_empty() && !engines.contains(host) { interest.kinds = ["none"] }
     promise(mut e, i)
     if e.conns[i].fd < 0 { return }
     if since > 0 {
@@ -133,9 +164,31 @@ pub fn follow_events(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsa
     }
     if until > 0 && until <= wall(mut e.area) { end_pieces(mut e, i); return }
     let me = ticket(e, i)
-    e.listeners.push(Listener { conn: me, until, interest })
+    e.listeners.push(Listener { conn: me, until, interest, began: std.perf.now_ns() })
     e.conns[i].listens = true
     flush(mut e, i)
+}
+
+const PROJECT: str = "com.docker.compose.project"
+/// For how long a start waits for Compose, and how long before it attached the same `docker compose up` can have begun to listen.
+const TUNE_IN: u64 = 200_000_000
+const SAME_CLIENT: u64 = 1_000_000_000
+
+/// Until when a start waits for Compose to listen, or 0. `docker compose up` attaches to its containers, and then asks for events and
+/// for the first start at the same time. If that container has ended before Compose listens, Compose waits for its end for ever. So it
+/// does with Docker, which only takes longer for a start than Compose does to listen. Here a container can be over in a millisecond.
+/// The `docker` command and `docker compose run` ask to wait before they start anything, so they lose no time here.
+priv fn waits_for_compose(e: Engine, c: u64) -> u64 {
+    let project = ""
+    for (k, v) in e.tasks[e.boxes[c].task].setup.labels { if k == PROJECT { project = "$PROJECT=$v" } }
+    if project.is_empty() { return 0 }
+    let last: u64 = 0
+    for b in e.boxes {
+        if !b.used || !b.waiters.is_empty() || e.tasks[b.task].viewers.is_empty() || !has_label(e.tasks[b.task].setup.labels, project) { continue }
+        for v in e.tasks[b.task].viewers { if place(e, v) is .Some(k) { last = std.num.max(last, e.conns[k].joined) } }
+    }
+    let listens = e.listeners.any({ l => l.began + SAME_CLIENT > last && l.interest.labels.contains(project) })
+    if last == 0 || listens || std.perf.now_ns() >= last + TUNE_IN { 0 } else { last + TUNE_IN }
 }
 
 /// Lets those go whose time is over. Answers when the next one's is, by the clock of the engine.

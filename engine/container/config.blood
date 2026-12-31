@@ -50,13 +50,22 @@ pub struct Setup {
     pub links: Vec<Link> = []
     pub joins: str = ""
     pub names: NameWish = NameWish {}
+    /// Its domain, and other containers that it wants to call by names of its own on the usual network, see wishes.blood.
+    pub domain: str = ""
+    pub others: Vec<str> = []
+    /// Settings of Linux: the files, and what goes into them.
+    pub settings: Vec<(str, str)> = []
     /// See volumes.blood.
     pub volumes: Vec<VolumeWish> = []
+    /// What came with --tmpfs, which inspect does not count as mounts.
+    pub plain_tmpfs: Vec<str> = []
     /// They could not be made the last time. Without them it must not start.
     pub unsettled: bool = false
     /// Ports of the Mac, and those that are only known, see publish.blood.
     pub ports: Vec<Publish> = []
     pub exposed: Vec<str> = []
+    /// See health.blood.
+    pub check: Check = Check {}
     /// Those of the image, and over them those of the client.
     pub labels: Vec<(str, str)> = []
     /// When it starts again by itself, and how often at most, or 0. See restart.blood.
@@ -130,14 +139,15 @@ priv fn bind_of(s: str) -> Result<Bind, str> {
 /// What this engine does with a container, by the fields of the request and of its HostConfig, and what means
 /// nothing here: sizes of windows, notes of the client. Everything else that is not empty is refused. So a wish
 /// that nobody here has heard of is never dropped without a word.
-const KNOWN: [str; 21] = [
+const KNOWN: [str; 23] = [
     "Hostname", "User", "AttachStdin", "AttachStdout", "AttachStderr", "Tty", "OpenStdin", "StdinOnce", "Env", "Cmd", "Image", "WorkingDir",
-    "Entrypoint", "Labels", "StopSignal", "StopTimeout", "HostConfig", "NetworkingConfig", "ExposedPorts", "ArgsEscaped", "Volumes",
+    "Entrypoint", "Labels", "StopSignal", "StopTimeout", "HostConfig", "NetworkingConfig", "ExposedPorts", "ArgsEscaped", "Volumes", "Healthcheck", "Domainname",
 ]
-const KNOWN_HOST: [str; 33] = [
+const KNOWN_HOST: [str; 41] = [
     "Binds", "Mounts", "Tmpfs", "NetworkMode", "RestartPolicy", "AutoRemove", "CapAdd", "CapDrop", "GroupAdd", "IpcMode", "Privileged", "ReadonlyRootfs",
     "SecurityOpt", "ShmSize", "Init", "Memory", "MemorySwap", "MemoryReservation", "NanoCpus", "CpuQuota", "CpuPeriod", "CpuShares", "PidsLimit", "ExtraHosts",
     "LogConfig", "ConsoleSize", "ContainerIDFile", "PortBindings", "PublishAllPorts", "Dns", "DnsSearch", "DnsOptions", "VolumeDriver",
+    "Ulimits", "Sysctls", "CpusetCpus", "CpusetMems", "OomScoreAdj", "Links", "VolumesFrom", "Annotations",
 ]
 
 /// The first field that this engine does not know and that asks for something. Goes through all of them once.
@@ -239,7 +249,7 @@ pub fn setup_of(body: std.json.Value, image: str) -> Result<Setup, str> {
     if has_other_than_text(body, ["Cmd", "Entrypoint", "Env"]) is .Some(why) { return .Err(why) }
     if has_other_than_text(host, ["CapAdd", "CapDrop", "SecurityOpt", "Binds", "GroupAdd", "ExtraHosts", "Dns", "DnsSearch", "DnsOptions"]) is .Some(why) { return .Err(why) }
     if of_another_kind(body, ["HostConfig", "NetworkingConfig", "Volumes", "ExposedPorts", "Labels"], []) is .Some(why) { return .Err(why) }
-    if of_another_kind(host, ["PortBindings", "Tmpfs", "RestartPolicy", "LogConfig"], ["Mounts"]) is .Some(why) { return .Err(why) }
+    if of_another_kind(host, ["PortBindings", "Tmpfs", "RestartPolicy", "LogConfig", "Annotations"], ["Mounts"]) is .Some(why) { return .Err(why) }
     let first = texts(body, "Entrypoint")
     let rest = texts(body, "Cmd")
     if first.is_empty() { first = texts(from, "Entrypoint"); if rest.is_empty() { rest = texts(from, "Cmd") } }
@@ -268,6 +278,7 @@ pub fn setup_of(body: std.json.Value, image: str) -> Result<Setup, str> {
     if host.get_view("LogConfig") is .Some(l) { if l.get_view("Config") is .Some(o) { match log_limits(txt(o, "max-size"), txt(o, "max-file")) { .Ok(x) => { log_size = x.0; log_files = x.1 }, .Err(why) => return .Err(why.clone()) } } }
     let labels = labels_of(from)
     merge_labels(mut labels, labels_of(body))
+    let check = match check_from(body, from) { .Ok(x) => x.clone(), .Err(why) => return .Err(why.clone()) }
     let ipc = txt(host, "IpcMode")
     if !one_of(ipc, ["", "private", "shareable"]) { return .Err("this engine does not know --ipc $ipc yet") }
 
@@ -275,6 +286,12 @@ pub fn setup_of(body: std.json.Value, image: str) -> Result<Setup, str> {
     let names = match names_wanted(host) { .Ok(w) => w.clone(), .Err(why) => return .Err(why.clone()) }
     let ports = match ports_wanted(body, host, from) { .Ok(w) => w.clone(), .Err(why) => return .Err(why.clone()) }
     let places = match places_wanted(body, host, from) { .Ok(w) => w.clone(), .Err(why) => return .Err(why.clone()) }
+    let rlimits = match ulimits_from(host) { .Ok(w) => w.clone(), .Err(why) => return .Err(why.clone()) }
+    let settings = match sysctls_from(host, networks.net) { .Ok(w) => w.clone(), .Err(why) => return .Err(why.clone()) }
+    let oom = num(host, "OomScoreAdj")
+    if oom < -1000 || oom > 1000 { return .Err("Invalid value $oom, range for oom score adj is [-1000, 1000]") }
+    let domain = txt(body, "Domainname")
+    if !domain.is_empty() && !is_label(domain) || domain.len() > 64 { return .Err("invalid domain name: $domain") }
     if networks.net == Net.Joined && !ports.ports.is_empty() { return .Err("conflicting options: port publishing and the container type network mode") }
     if networks.net == Net.Joined && !txt(body, "Hostname").is_empty() { return .Err("conflicting options: hostname and the network mode") }
     for h in texts(host, "ExtraHosts") { if !is_extra_host(h) { return .Err("bad format for add-host: \"$h\"") } }
@@ -314,6 +331,7 @@ pub fn setup_of(body: std.json.Value, image: str) -> Result<Setup, str> {
     // From 2 to 262144 onto 1 to 10000.
     if shares > 1 { limits.push(("cpu.weight", "${1 + (std.num.min(shares, 262_144) - 2) * 9999 / 262_142}")) }
     if num(host, "PidsLimit") > 0 { limits.push(("pids.max", "${num(host, "PidsLimit")}")) }
+    match cpus_from(host) { .Ok(all) => for l in all { limits.push(l.clone()) }, .Err(why) => return .Err(why.clone()) }
 
     let stop = if txt(body, "StopSignal").is_empty() { txt(from, "StopSignal") } else { txt(body, "StopSignal") }
     let stop_signal: u64 = 15
@@ -326,11 +344,11 @@ pub fn setup_of(body: std.json.Value, image: str) -> Result<Setup, str> {
             throwaway: flag(host, "AutoRemove"), hostname: txt(body, "Hostname"), args, env, cwd,
             user: if txt(body, "User").is_empty() { txt(from, "User") } else { txt(body, "User") }, groups: texts(host, "GroupAdd"),
             caps, no_new_rights, filtered, privileged, read_only: flag(host, "ReadonlyRootfs"), tty: flag(body, "Tty"), init: flag(host, "Init"),
-            binds: places.binds.clone(), tmpfs: places.tmpfs.clone(), shm: if shm > 0 { shm.to_u64() } else { USUAL_SHM }, has_input: flag(body, "OpenStdin"),
+            binds: places.binds.clone(), tmpfs: places.tmpfs.clone(), shm: if shm > 0 { shm.to_u64() } else { USUAL_SHM }, has_input: flag(body, "OpenStdin"), rlimits, oom, domain: domain.clone(),
         },
-        net: networks.net, links: networks.links.clone(), joins: networks.joins.clone(), names, volumes: places.volumes.clone(), ports: ports.ports.clone(), exposed: ports.exposed.clone(), limits, open_input: flag(body, "OpenStdin"), input_once: flag(body, "StdinOnce"), remove: flag(host, "AutoRemove"), stop_signal,
+        net: networks.net, links: networks.links.clone(), joins: networks.joins.clone(), others: networks.others.clone(), names, domain, settings, volumes: places.volumes.clone(), plain_tmpfs: places.plain.clone(), ports: ports.ports.clone(), exposed: ports.exposed.clone(), limits, open_input: flag(body, "OpenStdin"), input_once: flag(body, "StdinOnce"), remove: flag(host, "AutoRemove"), stop_signal,
         stop_seconds: if asks_for(body, "StopTimeout") { num(body, "StopTimeout") } else { 10 }, hosts: texts(host, "ExtraHosts"),
-        labels, restart, restart_most: restart_most.to_u64(), log_size, log_files, config: without_host(body), host_config: shown_host(host),
+        check, labels, restart, restart_most: restart_most.to_u64(), log_size, log_files, config: without_host(body), host_config: shown_host(host),
     })
 }
 
@@ -363,11 +381,19 @@ pub fn setup_despite(body: std.json.Value, image: str, why: str) -> Setup {
     s
 }
 
-/// The HostConfig as inspect shows it. Clients count on these two, and not all of them send them.
+/// The HostConfig as inspect shows it. Clients count on these, and not all of them send them.
 priv fn shown_host(host: std.json.Value) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
-    if host is std.json.Value.Object { keys, values } { for k in 0..keys.len() { if keys.get(k) != "NetworkMode" && keys.get(k) != "RestartPolicy" { w.key(keys.get(k)); w.value(values.get(k)) } } }
+    if host is std.json.Value.Object { keys, values } { for k in 0..keys.len() { if !one_of(keys.get(k), ["NetworkMode", "RestartPolicy", "LogConfig", "IpcMode", "CgroupnsMode", "ShmSize"]) { w.key(keys.get(k)); w.value(values.get(k)) } } }
+    w.field_object("LogConfig") { mut w =>
+        let kind = if host.get_view("LogConfig") is .Some(l) { txt(l, "Type") } else { "" }
+        w.field_str("Type", if kind.is_empty() { "json-file" } else { kind })
+        w.field_object("Config") { mut w => if host.get_view("LogConfig") is .Some(l) { if l.get_view("Config") is .Some(o) { if o is std.json.Value.Object { keys, values } { for k in 0..keys.len() { w.key(keys.get(k)); w.value(values.get(k)) } } } } }
+    }
+    w.field_str("IpcMode", if txt(host, "IpcMode").is_empty() { "private" } else { txt(host, "IpcMode") })
+    w.field_str("CgroupnsMode", "private")
+    w.field_u64("ShmSize", if num(host, "ShmSize") > 0 { num(host, "ShmSize").to_u64() } else { USUAL_SHM })
     w.field_str("NetworkMode", if txt(host, "NetworkMode").is_empty() || txt(host, "NetworkMode") == "default" { "bridge" } else { txt(host, "NetworkMode") })
     w.field_object("RestartPolicy") { mut w =>
         let nothing = std.json.Value.Null
@@ -413,6 +439,7 @@ pub fn command_of(body: std.json.Value, s: Setup) -> Result<Setup, str> {
         plan: Plan {
             args, env, cwd, user: if txt(body, "User").is_empty() { s.plan.user.clone() } else { txt(body, "User") }, groups: s.plan.groups.clone(),
             caps: if all { ALL_CAPS } else { s.plan.caps }, no_new_rights: s.plan.no_new_rights && !all, filtered: s.plan.filtered && !all, tty, command: true, has_input: flag(body, "AttachStdin"),
+            rlimits: s.plan.rlimits.clone(),
         },
         open_input: flag(body, "AttachStdin"), input_once: true, config: body.encode(),
     })

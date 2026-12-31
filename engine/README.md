@@ -117,8 +117,9 @@ docker run --rm alpine echo hello   # on the Mac
 - **Containers do not depend on the engine.** If it crashes, `keeper.blood` starts the next one, which goes on with all containers that have run for more than 2 ms: their output, input, exit codes and logs. Commands of `docker exec` go on too, but nobody hears what they print from then on. What the engine writes about itself is in `/var/log/boxcrane-docker.log` in the workspace.
 - **Rights are those of Docker:** 14 capabilities, no devices of the workspace, and a filter for system calls. Programs with the setuid bit, such as `sudo`, work. `--security-opt no-new-privileges` prevents that.
 - **`docker build` works**, see below.
-- **Works:** `run`, `create`, `start`, `stop`, `restart`, `kill`, `pause`, `rm`, `exec`, `attach`, `logs`, `ps`, `inspect`, `wait`, `rename`, `update`, `stats`, `top`, `cp`, `events`, `login`, `pull`, `push`, `images`, `tag`, `history`, `rmi`, `save`, `load`, `import`, `commit`, and `prune` for containers, images, networks and volumes. Networks of your own, `bridge`, `none`, `host` and `container:NAME`, volumes and folders of the workspace with `-v` and `--mount`, ports with `-p` and `-P`, limits for memory, CPUs and processes, `--restart`, `--init`, `--privileged`, and logs with `max-size` and `max-file`.
-- **Not yet:** IPv6 between containers, drivers other than `bridge` and `local`, `diff`, `export`, and `compose` as a whole: simple projects come up, also with `--build`. The engine refuses what it does not know and says so.
+- **`docker compose` works,** with the client on the Mac and with the one in the workspace, and so does `boxcrane up`. See below.
+- **Works:** `run`, `create`, `start`, `stop`, `restart`, `kill`, `pause`, `rm`, `exec`, `attach`, `logs`, `ps`, `inspect`, `wait`, `rename`, `update`, `stats`, `top`, `cp`, `events`, `login`, `pull`, `push`, `images`, `tag`, `history`, `rmi`, `save`, `load`, `import`, `commit`, and `prune` for containers, images, networks and volumes. Networks of your own, `bridge`, `none`, `host` and `container:NAME`, volumes and folders of the workspace with `-v` and `--mount`, ports with `-p` and `-P`, limits for memory, CPUs and processes, `--cpuset-cpus`, `--ulimit`, `--sysctl`, `--oom-score-adj`, `--link`, `--volumes-from`, `--health-cmd` and what belongs to it, `--restart`, `--init`, `--privileged`, and logs with `max-size` and `max-file`. All filters of `docker ps`, also by pattern (`name=^web$`).
+- **Not yet:** IPv6 between containers, drivers other than `bridge` and `local`, volumes with options other than those for a folder of the workspace, `--pid`, `--ipc` and `--uts` of others, `--device`, `ps --size`, `diff` and `export`. The engine refuses what it does not know and says so.
 - **Ports are opened on the Mac.** `-p 8080:80` listens there on all addresses, as with Docker, so others in your network can reach it. `-p 127.0.0.1:8080:80` is only for the Mac. The data goes the way of `bx forward`, straight to the container's address: there is no proxy and no rule in between. Programs in the workspace reach the same port at `127.0.0.1`. A port is closed before anybody hears that its container has ended. It is refused if a program on the Mac, or in the workspace, has it already. 256 connections are served at once, at most 192 of them of one port, and 48 and 32 with `BOXCRANE_VM=vz`. About a thousand others can wait for a place, and a port whose server hangs keeps nobody away from the others. What a client has sent before it left waits until the server takes it, unless the server takes nothing for ten minutes.
 - **Networks of your own are kept apart** by rules of nftables that go by interface and not by address, see `walls.blood`. An `--internal` one reaches nothing outside, not by asking for names either.
 - **Names:** on a network of your own, containers find each other by name, alias and short number (`dns.blood`). `host.docker.internal` is the Mac, on the usual network as well. It reaches what listens on all addresses of the Mac, not what listens only on the Mac's `127.0.0.1`.
@@ -130,6 +131,22 @@ docker run --rm alpine echo hello   # on the Mac
 - **A container that cannot hear its stop signal is ended at once,** where Docker waits ten seconds. That is so if its first program does not handle the signal, or, with nothing else running, hands it on to itself, as Node does.
 - **`docker cp` and archives from others:** whoever unpacks one has made the target its root before, and has only the rights to change files there. Devices in an archive are never made.
 - A workspace does not remember the choice. `BOXCRANE_DOCKER=moby` is Docker's engine, as without the variable.
+
+### Health checks and Compose
+
+A health check is a command in the container, like one of `docker exec`: it has the container's user, rights, limits and variables, and nothing of the engine (`health.blood`). The engine's clock starts it, and nothing waits for it.
+
+- **Each check has a cgroup of its own** below that of its container. One that takes too long is ended with everything that it has started. Docker ends only the first program and leaves the rest. What a check that ends in time has left running stays, as with Docker, because some checks start again what they find missing.
+- **A check is over when its program ends,** also if something in the background still has its output. Docker waits for that, and then the check is sometimes late and sometimes not.
+- **If the engine ends in the middle of a check,** the next one ends that check, keeps the state that the container had, and goes on.
+- `docker inspect` shows the last five checks with the first 4 KB of what each has printed. While a container stands still or has ended, it is `unhealthy`, as with Docker.
+
+`docker compose` with version 2.40 in the workspace and 5.8 on the Mac: `depends_on` with all three conditions, several networks with aliases and addresses, `network_mode` of all kinds, replicas and `--scale`, profiles, `build`, secrets and configs, named volumes and those that are a folder (`driver_opts` with `o: bind`), `links`, `ulimits`, `sysctls`, `up --wait`, `--exit-code-from`, `run`, `exec`, `cp`, `logs -f`, `top`, and changed or orphaned services.
+
+- **`docker compose up` listens first.** It asks for events and for its first start at the same time, and waits for ever if a container has ended before it listens. Here that takes a millisecond, so the start waits until Compose listens, for 0.2 s at most.
+- **`docker compose` on the Mac** sends paths of the Mac, and the workspace has none of them. A folder that a project mounts is empty there. `boxcrane up` copies what the project needs, and `docker compose` in the workspace works on files that are in there.
+- **The ports of a project that `boxcrane up` has started are only for this Mac,** also without `127.0.0.1:` in the file. With `docker compose up` they are open for your network, as with Docker.
+- **On the usual network,** a `--link` is a line in `/etc/hosts` with the address that the other container has at that moment.
 
 ### How it builds
 
@@ -145,9 +162,10 @@ docker run --rm alpine echo hello   # on the Mac
 
 Whoever ends a build, by Ctrl-C, by `bx stop` or by killing a part of the engine, leaves nothing behind: all of a build is in one cgroup, and its mounts are in a namespace that ends with it.
 
-Four programs test it from the Mac. All need `DOCKER=/path/to/docker` and Docker Hub:
+Five programs test it from the Mac. All need `DOCKER=/path/to/docker` and Docker Hub:
 
 - `containers_test.py`, with more in `containers_test_more.py`: what a container is, what Docker's users expect, what archives of people who mean harm can do, and what happens when a part of the engine ends, or the whole VM (`KILLS=20` does that twenty times).
+- `containers_compose_test.py`, with projects in `containers_compose_projects.py`: health checks and Compose, with the client of the Mac and that of the workspace. `ENGINE=moby` runs the same tests with Docker's own engine, to see that they say what Docker does.
 - `containers_build_test.py`: `docker build`, with `docker buildx` and the old builder. `containers_build_attack.py` is the part that tries to get out.
 - `containers_fuzz.py [SECONDS] [SEED]`: clients that send nonsense, never finish, or are too many.
 - `containers_stress.py [CONTAINERS]`: ten thousand containers, and whether anything is left of them.
