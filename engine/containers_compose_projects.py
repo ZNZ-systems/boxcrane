@@ -567,7 +567,7 @@ services:
 
     def test_boxcrane_up(self):
         """`boxcrane up`, `ps`, `wait` and `down`: the project has a workspace of its own, and its ports are for this Mac alone."""
-        port, more, names, six, pair = (self.port() for _ in range(5))
+        port, more, names, six, pair, span = (self.port() for _ in range(6))
         d = self.home / "a mart"
         text = f"""name: mart
 services:
@@ -583,6 +583,7 @@ services:
   db: {{image: {REDIS}, volumes: ["data:/data"], healthcheck: {{test: redis-cli ping, interval: 200ms, retries: 50}}}}
   job: {{image: {ALPINE}, command: "sh -c 'ping -c1 db && echo made'", depends_on: {{db: {{condition: service_healthy}}}}}}
   six: {{image: {PYTHON}, command: python -m http.server 8000, init: true, ports: ["[::1]:{six}:8000"]}}
+  span: {{image: {PYTHON}, command: python -m http.server 8000, init: true, profiles: [span], ports: ["127.0.0.1:{span}-{span + 5}:8000", "[::1]:{span}:8000"]}}
   extra: {{image: {ALPINE}, command: sleep 999, profiles: [extra]}}
 volumes: {{data: {{}}}}
 """
@@ -633,6 +634,37 @@ volumes: {{data: {{}}}}
         self.box(d, "wait", "mart-job-1", "--for", "stopped", "--timeout", "5s")
         self.assertIn("made", self.box(d, "logs", "mart-job-1"))
         self.assertRegex(inside("exec", "mart-web-1", "grep", "host.docker.internal", "/etc/hosts") if not self.no_network("compose-mart") else "1.2.3.4\thost.docker.internal", r"^[\d.]+\s+host\.docker\.internal")
+
+        if not MOBY:
+            # Somebody in the workspace has a port at one of two addresses. One key of it moves on, and the other one stays.
+            taken = "import socket, time; s = socket.create_server(('127.0.0.1', %d)); print('mine', flush=True); time.sleep(99)" % span
+            other = subprocess.Popen([base.BOX, "machine", "exec", "compose-mart", "--", "python3", "-c", taken], env=self.env, stdout=subprocess.PIPE)
+            self.addCleanup(other.stdout.close)
+            self.addCleanup(other.wait)
+            self.addCleanup(other.kill)
+            self.said_until(other, lambda out: b"mine" in out)
+            self.assertEqual(up("span", COMPOSE_PROFILES="span")["span"], "started")
+            shown = json.loads(inside("inspect", "mart-span-1"))[0]["NetworkSettings"]["Ports"]["8000/tcp"]
+            self.assertEqual({x["HostIp"]: int(x["HostPort"]) for x in shown}, {"127.0.0.1": span + 1, "::1": span})
+            self.box(d, "wait", "mart-span-1", "--port", "8000", "--timeout", "9s")
+            self.box(d, "wait", "mart-span-1", "--http", "/", "--timeout", "9s")
+            for p in (span, span + 1):
+                self.assertIn("Directory listing", self.get("/", p, True))
+            self.box(d, "down", "span")
+            for p in (span, span + 1):
+                with self.assertRaises(ConnectionRefusedError):
+                    socket.create_connection(("127.0.0.1", p), timeout=2)
+            # The same with datagrams: the address is free for the next container as soon as nothing is on its way any more.
+            inside("network", "create", "--subnet", "10.79.1.0/24", "fixed")
+            run = ("run", "-d", "--name", "told", "--network", "fixed", "--ip", "10.79.1.5", "-p", f"127.0.0.1:{span}:53/udp", "-p", f"[::1]:{span}:53/udp", ALPINE, "sleep", "99")
+            for _ in range(3):
+                inside(*run)
+                began = time.time()
+                inside("rm", "-f", "told")
+            inside(*run)
+            self.assertLess(time.time() - began, 3)
+            inside("rm", "-f", "told")
+            inside("network", "rm", "fixed")
 
         # Again, then with something changed, then a part of it.
         self.assertEqual(up(GREETING="hello there"), {"web": "already running", "db": "already running", "six": "already running", "job": "finished"})

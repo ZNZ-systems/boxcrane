@@ -15,7 +15,8 @@
 ///
 /// The workspace of a project that `boxcrane up` has started is only for this Mac: whatever address its containers name, they
 /// get 127.0.0.1, which is also where `boxcrane wait` looks for them. If a container names the same port at two addresses, that
-/// is one port. What macOS keeps for root there, the ports below 1024, is open in the workspace alone, and `up` says so.
+/// is one listener with two keys. It stays until both are shut: the engine can give up one of them and keep the other, if
+/// somebody in the workspace has that port at one of the addresses. What macOS keeps for root there, the ports below 1024, is open in the workspace alone, and `up` says so.
 ///
 ///     Mac      open KEY PORT 4|6|46                           with IPv4, IPv6 or both
 ///              fail KEY taken|denied|address|full
@@ -69,13 +70,15 @@ priv struct Door {
     waiting: Vec<i32> = []
     /// It is shut, and until when its clients may stay.
     until: u64 = 0
+    /// The same number for all keys of one listener. Only one of their doors has that, and an address.
+    pair: u64 = 0
 }
 
 /// The line to the engine.
 priv struct EngineLine { fd: i32 = -1, from: std.bytes.Bytes = std.bytes.Bytes.new(), open: bool = false, again: u64 = 0, pause: u64 = 0 }
 
 /// What all of this needs.
-priv struct House { vm: Vm, shared: Shared, book: i32, qos: Obj, office: Office, doors: Vec<Door> = [], line: EngineLine = EngineLine {}, ids: u64 = 0, starved: bool = false, next: u64 = 0, looked: u64 = 0, private: bool = false }
+priv struct House { vm: Vm, shared: Shared, book: i32, qos: Obj, office: Office, doors: Vec<Door> = [], line: EngineLine = EngineLine {}, ids: u64 = 0, starved: bool = false, next: u64 = 0, looked: u64 = 0, private: bool = false, owed: Vec<u64> = [] }
 
 pub fn serve_containers(vm: Vm, shared: Shared, book: i32, private: bool) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
     let qos = Mac.queue_attr_qos(.None, 0x21, 0)
@@ -113,7 +116,11 @@ priv fn keep_doors(move house: House) needs { std.Unsafe, Mac, objc.BlockRuntime
         if fds[count - 1] >> 48 != 0 {
             let all: [u64; 64] = [0; 64]
             let n = Mac.read_words(h.office.quiet, mut all, 512)
-            for i in 0..std.num.max(n, 0).to_u64() / 8 { say_to(mut h, "quiet ${all[i] >> 16} ${all[i] & 0xFFFF}\n") }
+            for i in 0..std.num.max(n, 0).to_u64() / 8 {
+                // For each key of that listener, because the engine counts them.
+                for _ in 0..1 + h.owed.count({ x => x == all[i] }) { say_to(mut h, "quiet ${all[i] >> 16} ${all[i] & 0xFFFF}\n") }
+                h.owed.retain { x => x != all[i] }
+            }
         }
         for i in 0..h.doors.len() {
             if fds[4 + 3 * i] >> 48 != 0 { count_gone(mut h.doors[i]) }
@@ -218,11 +225,33 @@ priv fn close_end(mut fd: i32) needs { Mac } { if fd >= 0 { let _ = Mac.close(fd
 /// Whether 127.0.0.1 of the Mac belongs to it, see CLAIMS.
 priv fn has_home(udp: bool, address: str) -> bool { !udp && (address == "*" || address == "0.0.0.0" || address == "127.0.0.1") }
 
+/// Another key of the same listener that is still open, if this door has that listener.
+priv fn heir_of(doors: Vec<Door>, i: u64) -> Option<u64> {
+    if doors[i].address.is_empty() || doors[i].until > 0 { return .None }
+    let pair = doors[i].pair
+    doors.find_index({ d => d.pair == pair && d.until == 0 && d.address.is_empty() })
+}
+
+/// From now on the door `k` has the listener of the door `i`, with the claim to the port and those who wait there.
+priv fn hand_over(mut h: House, i: u64, k: u64) {
+    h.doors[k].address = h.doors[i].address.clone()
+    h.doors[i].address = ""
+    h.doors[k].ends = h.doors[i].ends
+    h.doors[i].ends = [-1, -1]
+    h.doors[k].waiting = std.mem.take(mut h.doors[i].waiting)
+    // That of datagrams is known by its number.
+    let id = h.doors[k].id
+    h.doors[k].id = h.doors[i].id
+    h.doors[i].id = id
+}
+
 /// Nobody can connect any more, and whoever is on the way does not arrive. Those who are there may stay for a moment.
 priv fn shut_door(mut h: House, i: u64, now: u64) needs { Mac, std.sys.Clock } {
     if h.doors[i].until > 0 { return }
+    if heir_of(h.doors, i) is .Some(k) { hand_over(mut h, i, k) }
     h.doors[i].until = now + STAY
-    if h.doors[i].udp { order_office(h.office, POST_DOWN, h.doors[i].id, [-1, -1], 0, 0) }
+    if h.doors[i].address.is_empty() { if h.doors[i].udp { let word = h.doors[i].ip.to_u64() << 16 | h.doors[i].guest.to_u64(); h.owed.push(word) } }
+    else if h.doors[i].udp { order_office(h.office, POST_DOWN, h.doors[i].id, [-1, -1], 0, 0) }
     close_both(mut h.doors[i].ends)
     close_end(mut h.doors[i].halt[1])
     for fd in std.mem.take(mut h.doors[i].waiting) { let _ = Mac.close(fd) }
@@ -261,7 +290,7 @@ priv fn move_door(mut h: House, i: u64, ip: u32, guest: u16, now: u64) needs { M
     if h.doors[i].ip == ip && h.doors[i].guest == guest { return }
     if h.doors[i].udp { order_office(h.office, POST_MOVED, h.doors[i].id, [-1, -1], ip, guest); h.doors[i].ip = ip; h.doors[i].guest = guest; return }
     let old: view Door = h.doors[i]
-    let new = Door { key: old.key.clone(), id: old.id, udp: false, address: old.address.clone(), ends: old.ends, port: old.port, four: old.four, six: old.six, ip, guest }
+    let new = Door { key: old.key.clone(), id: old.id, pair: old.pair, udp: false, address: old.address.clone(), ends: old.ends, port: old.port, four: old.four, six: old.six, ip, guest }
     // Without pipes the old one would stay as it is, and that leads to the wrong place.
     if !furnish_door(mut new) { shut_door(mut h, i, now); return }
     new.waiting = std.mem.take(mut h.doors[i].waiting)
@@ -555,9 +584,8 @@ priv fn open_door(mut h: House, key: str, words: Vec<str>) -> Result<u64, str> n
     if h.doors.len() >= DOORS || guest == 0 || udp && h.office.tell < 0 { return .Err("full") }
     let twin = if h.private { h.doors.find_index({ d => is_the_same(d, udp, first, last, ip, guest) }) } else { Option<u64>.None }
     if twin is .Some(i) {
-        // One of the two has the listener. This one takes no port from anybody, so it has no address.
         h.ids += 1
-        let d = Door { key: key.clone(), id: h.ids, udp, address: "", port: h.doors[i].port, four: true, six: false, ip, guest }
+        let d = Door { key: key.clone(), id: h.ids, pair: h.doors[i].pair, udp, address: "", port: h.doors[i].port, four: true, six: false, ip, guest }
         if !furnish_door(mut d) { return .Err("full") }
         h.doors.push(d)
         return .Ok(h.doors.len() - 1)
@@ -568,7 +596,7 @@ priv fn open_door(mut h: House, key: str, words: Vec<str>) -> Result<u64, str> n
     }
     let nowhere = ends[0] < 0 && ends[1] < 0
     h.ids += 1
-    let d = Door { key: key.clone(), id: h.ids, udp, address, ends, port: if nowhere { first } else { port_of(if ends[0] >= 0 { ends[0] } else { ends[1] }) }, four: nowhere || ends[0] >= 0, six: ends[1] >= 0, ip, guest }
+    let d = Door { key: key.clone(), id: h.ids, pair: h.ids, udp, address, ends, port: if nowhere { first } else { port_of(if ends[0] >= 0 { ends[0] } else { ends[1] }) }, four: nowhere || ends[0] >= 0, six: ends[1] >= 0, ip, guest }
     if udp {
         d.ends = [-1, -1]
         order_office(h.office, POST_UP, d.id, ends, ip, guest)
