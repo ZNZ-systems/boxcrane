@@ -28,7 +28,7 @@ IMAGES = {"ubuntu:22.04": APT, UBUNTU: APT, "debian:12": APT, ALPINE: "apk add -
 USERS = ("0:0", "1000:1000")
 ALL = ("--gpus", "all")
 THE_GPU = r"deviceName += Virtio-GPU Venus \(Apple M\d.*\)\n"
-LOST = "boxcrane: ended by SIGBUS (135)."
+LOST = "boxcrane: exit code 135, probably SIGBUS."
 
 
 def with_tools(image):
@@ -49,13 +49,7 @@ class Gpu(compose.Compose):
     def setUpClass(cls):
         # Not that of Compose, which gets the images of its projects.
         base.Containers.setUpClass.__func__(cls)
-        plugins = Path(cls.cli["HOME"]) / ".docker/cli-plugins"
-        plugins.mkdir(parents=True, exist_ok=True)
-        folders = [os.environ.get("BUILDX", ""), Path.home() / ".docker/cli-plugins", "/opt/homebrew/lib/docker/cli-plugins"]
-        found = next((Path(f) / "docker-compose" for f in folders if f and (Path(f) / "docker-compose").exists()), None)
-        if found and not (plugins / "docker-compose").exists():
-            (plugins / "docker-compose").symlink_to(found.resolve())
-        cls.on_the_mac = (plugins / "docker-compose").exists()
+        cls.link_plugins()
         with concurrent.futures.ThreadPoolExecutor(len(IMAGES)) as pool:
             list(pool.map(cls.get_image, IMAGES))
         # The program of gpu_test.py, for both C libraries. It loads our driver itself, so an image needs nothing for it.
@@ -92,6 +86,12 @@ class Gpu(compose.Compose):
 
     def state(self, name):
         return json.loads(self.docker("inspect", name))[0]["State"]
+
+    @classmethod
+    def start_again(cls):
+        cls.wish = "--gpu"
+        cls.machine("stop", check=False)
+        cls.start()
 
     def refused(self, *args, why):
         """Before anything has begun, and nothing of it stays."""
@@ -307,28 +307,27 @@ mkdir -p /mnt/o; mount --bind $m /mnt/o || exit 0; echo again; mount -o remount,
         self.assertEqual(self.docker("run", "--rm", ALPINE, "sh", "-c", "mknod /x c 226 128; (: <>/x) 2>/dev/null || echo closed"), "closed\n")
 
     def test_workspace_without_gpu(self):
-        """Then nobody gets one, also not a container that was made when there was one. With the next --gpu it is back."""
+        """Then nobody gets one, also not a container that was made when there was one. Whoever does what the error says has it back."""
         for name in ("always", "made"):
             self.addCleanup(self.run_docker, "rm", "-f", name)
         self.docker("run", "-d", "--name", "always", "--restart", "always", *ALL, *self.program(), UBUNTU, "/t", "work")
         self.docker("create", "--name", "made", *ALL, *self.program(), UBUNTU, "/t", "rounds", "100")
-        why = "bx start NAME --gpu"
-        self.addCleanup(setattr, type(self), "wish", "--gpu")
-        try:
-            self.machine("stop")
-            type(self).wish = "--no-gpu"
-            self.start()
-            for wish in ("all", "2", "device=0", "driver=nvidia"):
-                self.refused("run", "--rm", "--gpus", wish, ALPINE, "echo", "ran", why=why)
-            self.assertIn(why, self.run_docker("start", "made").stderr.decode())
-            state = self.wait_for(lambda: (s := self.state("always"))["Error"] and s)
-            self.assertIn(why, state["Error"])
-            self.assertFalse(state["Running"])
-            self.assertEqual(self.docker("run", "--rm", ALPINE, "echo", "fine"), "fine\n")
-        finally:
-            self.machine("stop")
-            type(self).wish = "--gpu"
-            self.start()
+        why = "BOXCRANE_DOCKER=native bx start NAME --gpu"
+        self.addCleanup(self.start_again)
+        self.machine("stop")
+        type(self).wish = "--no-gpu"
+        self.start()
+        for wish in ("all", "2", "device=0", "driver=nvidia"):
+            self.refused("run", "--rm", "--gpus", wish, ALPINE, "echo", "ran", why=why)
+        self.assertIn(why, self.run_docker("start", "made").stderr.decode())
+        state = self.wait_for(lambda: (s := self.state("always"))["Error"] and s)
+        self.assertIn(why, state["Error"])
+        self.assertFalse(state["Running"])
+        self.assertEqual(self.docker("run", "--rm", ALPINE, "echo", "fine"), "fine\n")
+        self.machine("stop")
+        # Word for word, in a shell that knows nothing of our engine. Another one would not have these containers.
+        env = {k: v for k, v in self.env.items() if k != "BOXCRANE_DOCKER"}
+        subprocess.run(["/bin/sh", "-c", f"bx() {{ '{base.BOX}' machine \"$@\"; }}; {why.replace('NAME', base.NAME)}"], env=env, check=True, capture_output=True, timeout=60)
         self.assertIn(" 0 wrong", self.docker("start", "-a", "made"))
         # This one has started with the workspace.
         self.assertTrue(self.state("always")["Running"])
