@@ -62,27 +62,42 @@ pub fn say_line(call: std.os.Fd, line: str) needs { std.sys.Net } {
 /// What has arrived and is not used yet.
 priv struct Heard { bytes: std.bytes.Bytes = std.bytes.Bytes.new(), at: u64 = 0 }
 
+priv enum FrameRead {
+    Ready(u8, Vec<u8>)
+    NeedMore
+    Bad
+}
+
+priv fn take_frame(mut h: Heard) -> FrameRead {
+    let have = h.bytes.len() - h.at
+    if have >= 5 {
+        let size = h.bytes.byte(h.at + 1).to_u64() | (h.bytes.byte(h.at + 2).to_u64() << 8) | (h.bytes.byte(h.at + 3).to_u64() << 16) | (h.bytes.byte(h.at + 4).to_u64() << 24)
+        if size > FRAME_LIMIT { return .Bad }
+        if have >= 5 + size {
+            let kind = h.bytes.byte(h.at)
+            let from = h.at + 5
+            let data = h.bytes.view_range(from, from + size).to_vec()
+            h.at = from + size
+            if h.at == h.bytes.len() { h.bytes.clear(); h.at = 0 }
+            return .Ready(kind, data)
+        }
+    }
+    if h.at > 0 {
+        h.bytes.copy_within(0, h.at, have)
+        h.bytes.resize(have, 0)
+        h.at = 0
+    }
+    .NeedMore
+}
+
 /// The next frame: its letter and its data, or none if the workspace is gone.
 /// `limit` in nanoseconds is for each piece of it, 0 for no limit.
 priv fn next_frame(call: std.os.Fd, mut h: Heard, limit: u64) -> Option<(u8, Vec<u8>)> needs { std.sys.Net, std.os.Libc } {
     loop {
-        let have = h.bytes.len() - h.at
-        if have >= 5 {
-            let size = h.bytes.byte(h.at + 1).to_u64() | (h.bytes.byte(h.at + 2).to_u64() << 8) | (h.bytes.byte(h.at + 3).to_u64() << 16) | (h.bytes.byte(h.at + 4).to_u64() << 24)
-            if size > FRAME_LIMIT { return .None }
-            if have >= 5 + size {
-                let kind = h.bytes.byte(h.at)
-                let from = h.at + 5
-                let data = h.bytes.view_range(from, from + size).to_vec()
-                h.at = from + size
-                if h.at == h.bytes.len() { h.bytes.clear(); h.at = 0 }
-                return .Some((kind, data))
-            }
-        }
-        if h.at > 0 {
-            h.bytes.copy_within(0, h.at, have)
-            h.bytes.resize(have, 0)
-            h.at = 0
+        match take_frame(mut h) {
+            .Ready(kind, data) => return .Some((kind, data)),
+            .Bad => return .None,
+            .NeedMore => {},
         }
         let got = try {
             if limit > 0 { std.sys.read_fd_within(call.borrow().raw_fd(), "the workspace", mut h.bytes, limit, false)? } else { std.sys.Net.recv_upto(call, mut h.bytes, FRAME_LIMIT + 5)? }
@@ -188,13 +203,6 @@ pub fn tell_networks(home: str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc }
     }
 }
 
-priv fn has_frame(h: Heard) -> bool {
-    let have = h.bytes.len() - h.at
-    if have < 5 { return false }
-    let size = h.bytes.byte(h.at + 1).to_u64() | (h.bytes.byte(h.at + 2).to_u64() << 8) | (h.bytes.byte(h.at + 3).to_u64() << 16) | (h.bytes.byte(h.at + 4).to_u64() << 24)
-    size > FRAME_LIMIT || have >= 5 + size
-}
-
 /// All that the command prints, if it ends well and says something at least every `limit`.
 pub fn read_inside(move call: std.os.Fd, limit: u64) -> Option<str> needs { std.sys.Net, std.os.Libc } {
     defer std.sys.Net.close_quiet(move call)
@@ -215,22 +223,28 @@ pub fn read_inside_checked(move call: std.os.Fd, limit: u64, halted: () -> bool)
     let all = std.bytes.Bytes.new()
     let fd = call.borrow().raw_fd()
     loop {
+        match take_frame(mut heard) {
+            .Ready(kind, data) => {
+                if kind == 'O' { all.push_bytes(data) }
+                if kind == 'Q' { return if code_of(data) == 0 { .Some(std.sys.decode_utf8_lossy(all.view_of().to_vec())) } else { .None } }
+                continue
+            },
+            .Bad => return .None,
+            .NeedMore => {},
+        }
         if halted() { return .None }
         let now = std.sys.Clock.now()
         if now >= deadline { return .None }
-        if !has_frame(heard) {
-            let rem_ms = std.num.max((deadline - now) / 1_000_000, 1)
-            let wait_ms = std.num.min(rem_ms, 50).to_i32()
-            let one = std.os.poll_batch(fd, std.os.POLLIN)
-            let ready = std.os.Libc.poll(mut one, std.ffi.CNfds.from_u64(1), wait_ms) catch { std.os.Errno { .. } => -1 }
-            if ready == 0 { continue }
-            if ready < 0 { return .None }
+        let rem_ms = std.num.max((deadline - now) / 1_000_000, 1)
+        let wait_ms = std.num.min(rem_ms, 50).to_i32()
+        let one = std.os.poll_batch(fd, std.os.POLLIN)
+        let ready = std.os.Libc.poll(mut one, std.ffi.CNfds.from_u64(1), wait_ms) catch {
+            std.os.Errno { code } => if code == std.os.EINTR { 0 } else { -1 },
         }
-        let rem = deadline.saturating_sub(std.sys.Clock.now())
-        if rem == 0 { return .None }
-        let .Some((kind, data)) = next_frame(call, mut heard, rem) else { return .None }
-        if kind == 'O' { all.push_bytes(data) }
-        if kind == 'Q' { return if code_of(data) == 0 { .Some(std.sys.decode_utf8_lossy(all.view_of().to_vec())) } else { .None } }
+        if ready == 0 { continue }
+        if ready < 0 { return .None }
+        let got = std.sys.Net.recv_upto(call, mut heard.bytes, FRAME_LIMIT + 5) catch { std.sys.IoError { .. } => 0 }
+        if got == 0 { return .None }
     }
 }
 
