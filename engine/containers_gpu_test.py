@@ -246,11 +246,11 @@ mkdir -p /mnt/o; mount --bind $m /mnt/o || exit 0; echo again; mount -o remount,
                                  env=self.cli, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.addCleanup(self.run_docker, "rm", "-f", "loses")
         self.addCleanup(first.kill)
-        self.wait_for(lambda: len(self.workers()) == 1)
+        worker = self.wait_for(lambda: len(all := self.workers()) == 1 and all[0])
         second = self.container(*ALL, *self.program(), image=UBUNTU, command=("/t", "work"))
         self.wait_for(lambda: len(self.workers()) == 2)
         self.wait_for(lambda: self.docker("logs", second).count("\n") > 5)
-        os.kill(self.workers()[0], signal.SIGKILL)
+        os.kill(worker, signal.SIGKILL)
         out, errors = first.communicate(timeout=10)
         self.assertEqual((first.returncode, out), (135, data))
         self.assertTrue(errors.decode().startswith(LOST) and errors.count(b"\n") == 1, errors)
@@ -328,12 +328,12 @@ mkdir -p /mnt/o; mount --bind $m /mnt/o || exit 0; echo again; mount -o remount,
         self.assertEqual(self.docker("run", "--rm", ALPINE, "echo", "fine"), "fine\n")
         # Word for word, in a shell that has chosen no engine. For this disk that would be Docker's own, which does not have
         # these containers.
-        self.addCleanup(self.guest, "rm -rf /var/lib/docker/volumes/theirs")
-        self.guest("mkdir -p /var/lib/docker/volumes/theirs")
+        theirs = self.guest("mkdir -p /var/lib/docker/volumes && mktemp -d /var/lib/docker/volumes/theirs.XXXXXX").strip()
+        self.addCleanup(self.guest, f"rmdir {theirs}", check=False)
         self.machine("stop")
         env = {k: v for k, v in self.env.items() if k != "BOXCRANE_DOCKER"}
         subprocess.run(["/bin/sh", "-c", f"bx() {{ '{base.BOX}' machine \"$@\"; }}; {why.replace('NAME', base.NAME)}"], env=env, check=True, capture_output=True, timeout=60)
-        self.guest("rm -rf /var/lib/docker/volumes/theirs")
+        self.guest(f"rmdir {theirs}")
         self.assertIn(" 0 wrong", self.docker("start", "-a", "made"))
         # This one has started with the workspace.
         self.assertTrue(self.state("always")["Running"])
