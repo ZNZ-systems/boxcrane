@@ -1,0 +1,218 @@
+/// Between the process that talks to clients (builder.blood) and those that build (build.blood). Each of the latter
+/// does one thing after the other and may wait. The first one never does.
+///
+/// A message is a letter, 1 if the rest comes in another one, two bytes for nothing, a number, and data. The number is
+/// that of a call to the client that waits for the build, or of a question to the server. Whoever builds has chosen it, and
+/// the answer has the same one: stages of one build ask at the same time, and not all answers take equally long.
+///
+///     to the server   O  begins a call: a Protobuf with the method (1) and fields (2)
+///                     M  a message of it,  E  the last one was,  X  forget it
+///                     S  news for whoever watches, as BuildKit's StatusResponse
+///                     I  an image that shall be there from now on. The answer is K, with what is wrong, if anything
+///                     A  wants an address for a sandbox. The answer is K with its number
+///                     B  a sandbox begins, D  it is gone. The data is its name
+///                     N  another process of the same build, with its end of a line
+///                     R  the build is done: a Protobuf with the answer (1), or with what is wrong (2, 3, 4)
+///     from there      M  a message of a call,  H  its end: a Protobuf with the code (1) and a text (2)
+///                     K  see above
+namespace container
+
+pub struct Said { kind: u8 = 0, call: u64 = 0, data: Vec<u8> = [] }
+
+/// The end of a line at which somebody builds.
+pub struct Line { fd: i32, next: u64 = 1, waiting: Vec<Said> = [] }
+
+/// So much data goes in one message.
+const LINE_PIECE: u64 = 65000
+
+priv fn head_of(kind: u8, more: bool, call: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([kind, if more { 1 } else { 0 }, 0, 0])
+    b.push_u32_le(call.to_u32())
+    b
+}
+
+/// Sends, and waits for room if need be. Whoever cannot send has nobody left to work for.
+pub fn send_line(l: Line, kind: u8, call: u64, data: [u8]) needs { Kernel } {
+    let at: u64 = 0
+    loop {
+        let n = std.num.min(data.len() - at, LINE_PIECE)
+        let b = head_of(kind, at + n < data.len(), call)
+        b.push_bytes(data[at..at + n])
+        loop {
+            let _ = Kernel.write(l.fd, b.view_of(), b.len()) catch { std.os.Errno { code } => { if code == 4 { continue }; Kernel.exit(1); return } }
+            break
+        }
+        at += n
+        if at >= data.len() { return }
+    }
+}
+
+/// The next message about a call, or the answer to a question. Others are kept for later.
+pub fn hear_line(mut l: Line, call: u64, answer: bool = false) -> Said needs { Kernel } {
+    if l.waiting.find_index({ s => is_wanted(s, call, answer) }) is .Some(i) { return l.waiting.remove(i) ?? Said {} }
+    loop {
+        let s = read_said(l)
+        if is_wanted(s, call, answer) { return s }
+        l.waiting.push(s)
+    }
+}
+
+/// Waits for a whole message. The server is gone if there is none, and then nobody wants this build any more.
+priv fn read_said(l: Line) -> Said needs { Kernel } {
+    let piece = Vec.filled<u8>(LINE_PIECE + 8, 0)
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = Kernel.read(l.fd, mut piece.items.slice_mut(0, LINE_PIECE + 8), LINE_PIECE + 8) catch { std.os.Errno { code } => { if code == 4 { continue }; 0 } }
+        if n < 8 { Kernel.exit(1); return Said {} }
+        let b: [u8] = piece.view_of()[0..n.to_u64()]
+        out.push_bytes(b[8..b.len()])
+        if b[1] != 1 { return Said { kind: b[0], call: std.bytes.load_u32_le(b, 4).to_u64(), data: out.into_vec() } }
+    }
+}
+
+/// The next message, whatever it is about.
+pub fn hear_any(mut l: Line) -> Said needs { Kernel } { if l.waiting.is_empty() { read_said(l) } else { l.waiting.remove(0) ?? Said {} } }
+
+priv fn is_wanted(s: Said, call: u64, answer: bool) -> bool { s.call == call && (s.kind == 'K') == answer }
+
+/// Asks the server for something, and waits for its answer.
+pub fn ask_line(mut l: Line, kind: u8, data: [u8]) -> str needs { Kernel } {
+    let id = l.next
+    l.next += 1
+    send_line(l, kind, id, data)
+    std.text.from_utf8_lossy(hear_line(mut l, id, true).data)
+}
+
+// ---- Calls to the client
+
+/// Begins a call to the client, for example to one that has the files to build. Answers its number.
+pub fn begin_call(mut l: Line, path: str, fields: Vec<(str, str)>) -> u64 needs { Kernel } {
+    let id = l.next
+    l.next += 1
+    let b = std.bytes.Bytes.new()
+    put_text(mut b, 1, path)
+    for (k, v) in fields {
+        // Only letters of ASCII may be in a field. BuildKit's clients look for this second one.
+        if std.bytes.of_str(v).all({ x => x >= 32 && x < 127 }) { put_pair(mut b, 2, k, v) } else {
+            let coded = ""
+            std.enc.push_percent_bytes(mut coded, std.bytes.of_str(v), .Form)
+            put_pair(mut b, 2, k, coded)
+            put_pair(mut b, 2, "$k-encoded", "1")
+        }
+    }
+    send_line(l, 'O', id, b.view_of())
+    id
+}
+
+/// How a call has ended, from an H.
+pub fn end_of_call(data: [u8]) -> (u64, str) { (number_at(data, 1), text_at(data, 2)) }
+
+/// A call with one question and one answer.
+pub fn call_once(mut l: Line, path: str, question: [u8]) -> Result<Vec<u8>, str> needs { Kernel } {
+    let id = begin_call(mut l, path, [])
+    send_line(l, 'M', id, question)
+    send_line(l, 'E', id, [])
+    let out: Vec<u8> = []
+    loop {
+        let s = hear_line(mut l, id)
+        if s.kind == 'M' { out = s.data; continue }
+        let (code, why) = end_of_call(s.data)
+        return if code == 0 { .Ok(out) } else { .Err(why) }
+    }
+}
+
+// ---- What the client sees
+
+/// How a build tells what it does: to BuildKit's clients as news for the server to pass on, and to those of the old
+/// builder as lines of JSON, straight to their connection.
+pub struct Voice { classic: bool = false, conn: i32 = -1, name: str = "", count: u64 = 0, quiet: bool = false, gone: bool = false }
+
+/// One thing that is being done, as the client shows it.
+pub struct Vertex { id: str = "", name: str = "", from: i64 = 0, cached: bool = false, inputs: Vec<str> = [] }
+
+priv fn clock_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns }
+
+pub fn text_sum(s: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(s))) }
+
+priv fn put_vertex(mut b: std.bytes.Bytes, v: Vertex, to: i64, error: str) {
+    let p = std.bytes.Bytes.new()
+    put_text(mut p, 1, v.id)
+    for i in v.inputs { put_text(mut p, 2, i) }
+    put_text(mut p, 3, v.name)
+    put_number(mut p, 4, if v.cached { 1 } else { 0 })
+    put_time(mut p, 5, v.from)
+    if to > 0 { put_time(mut p, 6, to) }
+    put_text(mut p, 7, error)
+    put_bytes(mut b, 1, p.view_of())
+}
+
+pub fn begin_vertex(mut v: Voice, l: Line, name: str, inputs: Vec<str> = []) -> Vertex needs { Kernel, std.sys.Clock } {
+    v.count += 1
+    let x = Vertex { id: "sha256:${text_sum("${v.name} ${v.count} $name")}", name: name.clone(), from: clock_now(), inputs: inputs.clone() }
+    if !v.classic { let b = std.bytes.Bytes.new(); put_vertex(mut b, x, 0, ""); send_line(l, 'S', 0, b.view_of()) }
+    x
+}
+
+pub fn end_vertex(v: Voice, l: Line, x: Vertex, error: str = "") needs { Kernel, std.sys.Clock } {
+    if v.classic { return }
+    let b = std.bytes.Bytes.new()
+    put_vertex(mut b, x, clock_now(), error)
+    send_line(l, 'S', 0, b.view_of())
+}
+
+/// A line below a vertex: how far something is.
+pub fn tell_progress(v: Voice, l: Line, x: Vertex, what: str, from: i64, current: u64 = 0, total: u64 = 0, done: bool = false) needs { Kernel, std.sys.Clock } {
+    if v.classic { return }
+    let p = std.bytes.Bytes.new()
+    put_text(mut p, 1, what)
+    put_text(mut p, 2, x.id)
+    put_text(mut p, 3, what)
+    put_number(mut p, 4, current)
+    put_number(mut p, 5, total)
+    put_time(mut p, 6, clock_now())
+    put_time(mut p, 7, from)
+    if done { put_time(mut p, 8, clock_now()) }
+    let b = std.bytes.Bytes.new()
+    put_bytes(mut b, 2, p.view_of())
+    send_line(l, 'S', 0, b.view_of())
+}
+
+/// What a command prints.
+pub fn tell_output(mut v: Voice, l: Line, x: Vertex, stream: u64, data: [u8]) needs { Kernel, std.sys.Clock } {
+    if v.classic { tell_classic(mut v, std.text.from_utf8_lossy(data)); return }
+    let p = std.bytes.Bytes.new()
+    put_text(mut p, 1, x.id)
+    put_time(mut p, 2, clock_now())
+    put_number(mut p, 3, stream)
+    put_bytes(mut p, 4, data)
+    let b = std.bytes.Bytes.new()
+    put_bytes(mut b, 3, p.view_of())
+    send_line(l, 'S', 0, b.view_of())
+}
+
+pub fn tell_warning(mut v: Voice, l: Line, x: Vertex, what: str) needs { Kernel, std.sys.Clock } {
+    if v.classic { tell_classic(mut v, "[Warning] $what\n"); return }
+    let p = std.bytes.Bytes.new()
+    put_text(mut p, 1, x.id)
+    put_number(mut p, 2, 1)
+    put_text(mut p, 3, what)
+    let b = std.bytes.Bytes.new()
+    put_bytes(mut b, 4, p.view_of())
+    send_line(l, 'S', 0, b.view_of())
+}
+
+@derive(std.Json)
+priv struct Printed { stream: str }
+
+/// A text for a client of the old builder. With `q` it only wants the name of the image.
+pub fn tell_classic(mut v: Voice, s: str) needs { Kernel } { if v.classic && !v.quiet { tell_json(mut v, std.json.encode(Printed { stream: s.clone() })) } }
+
+pub fn tell_json(mut v: Voice, line: str) needs { Kernel } {
+    if v.gone || v.conn < 0 { return }
+    let b = std.bytes.Bytes.new()
+    b.push_hex(line.len() + 2, 0, .Lower)
+    b.push_str("\r\n$line\r\n\r\n")
+    // Nobody is there any more. The server hears that, too, and ends this process.
+    if write_whole(v.conn, b.view_of()) < 0 { v.gone = true }
+}

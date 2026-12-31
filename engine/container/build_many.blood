@@ -1,0 +1,141 @@
+/// Stages that do not need each other are built at the same time, each by a child of the process that has the build. The
+/// child has everything that its parent knew when it began, and hands back what has become of the stage.
+///
+/// The parent passes on what its children and the server have to say to each other. Numbers of calls tell whom an answer
+/// is for: each child has numbers of its own. For the other answers (K) it counts who has asked.
+namespace container
+
+/// Calls, places for mounts and so on of the child for stage 0 begin here, those of the next one at twice that.
+const SHARE: u64 = 1_000_000
+
+/// What a child hands back.
+@derive(std.Json)
+priv struct Carried { layers: Vec<str>, sums: Vec<str>, size: u64, config: str, past: Vec<str>, created: str, args: Vec<str>, late: Vec<str>, own_cmd: bool, chain: str }
+
+priv fn carry_draft(d: Draft) -> str {
+    std.json.encode(Carried { layers: d.layers.clone(), sums: d.sums.clone(), size: d.size, config: config_text(d), past: d.past.clone(), created: d.created.clone(), args: in_a_row(d.args), late: in_a_row(d.late), own_cmd: d.shape.own_cmd, chain: d.chain.clone() })
+}
+
+priv fn carried_draft(text: str) -> Option<Draft> {
+    let c = std.json.decode<Carried>(text) catch { std.json.Bad { .. } => return .None }
+    let shape = shape_from(c.config)
+    shape.own_cmd = c.own_cmd
+    .Some(Draft { layers: c.layers, sums: c.sums, size: c.size, shape, past: c.past, created: c.created, args: in_pairs(c.args), late: in_pairs(c.late), chain: c.chain })
+}
+
+/// The stages that a stage needs. `triggers`: the steps that come with what it is based on.
+priv fn needs_of(b: Build, i: u64, base: str, triggers: Vec<Step>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if context_of(b, base, i, false).is_empty() { if stage_named(b.file, base, i, false) is .Some(n) { out.push(n) } }
+    for all in [b.file.stages[i].steps.clone(), triggers.clone()] {
+        for step in all { for name in sources_named(step) { if context_of(b, name, i, true).is_empty() { if stage_named(b.file, name, i, true) is .Some(n) { if !out.contains(n) { out.push(n) } } } } }
+    }
+    out
+}
+
+/// Folders of the client that these stages want. They come before anything else, so that no two children ask for them.
+priv fn fetch_folders(mut b: Build, plan: Vec<StagePlan>) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    let names: Vec<str> = []
+    for p in plan {
+        if !p.needed { continue }
+        if p.triggers { names.push("context") }
+        for step in b.file.stages[p.stage].steps {
+            let from = sources_named(step)
+            for f in from { let to = context_of(b, f, p.stage, true); if to.starts_with("local:") { names.push(to[6..to.len()].clone()) } }
+            let copies = one_of(step.word, ["COPY", "ADD"]) && from.is_empty() && split_blank(step.rest).any({ w => !w.starts_with("<<") && !w.contains("://") })
+            let mounts = step.word == "RUN" && step.flags.any({ f => f.0 == "mount" && !f.1.contains("from=") && (f.1.contains("type=bind") || !f.1.contains("type=")) })
+            if copies || mounts { names.push("context") }
+        }
+    }
+    let seen: Vec<str> = []
+    for n in names { if !seen.contains(n) { seen.push(n.clone()); let _ = client_folder(mut b, n)? } }
+}
+
+priv struct Child { stage: u64, line: i32, process: i64, over: bool = false }
+
+/// Builds all stages, those that can at once. A mistake in one ends them all.
+priv fn build_side_by_side(mut b: Build, plan: Vec<StagePlan>) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Wrong } {
+    fetch_folders(mut b, plan)?
+    let waiting: Vec<u64> = [p.stage for p in plan if p.needed]
+    let children: Vec<Child> = []
+    let wrong: Option<Wrong> = .None
+    let piece = Vec.filled<u8>(LINE_PIECE + 8, 0)
+    loop {
+        for i in waiting.clone() {
+            if !plan[i].needs.all({ n => b.done[n] is .Some(_) }) { continue }
+            waiting.retain { w => w != i }
+            let ends = new_pair(mut b.area)
+            if ends.to < 0 { wrong = .Some(Wrong { why: "too many open files" }); break }
+            let me = ask(172) // getpid
+            let child = ask(220, 17)
+            if child == 0 { build_as_child(mut b, plan[i], ends.to, me); Kernel.exit(0) }
+            let _ = Kernel.close(ends.to)
+            children.push(Child { stage: i, line: ends.from, process: child })
+        }
+        if wrong is .Some(_) || children.is_empty() { break }
+        let fds: Vec<i32> = [b.line.fd]
+        for c in children { fds.push(c.line) }
+        let ready = poll_all(mut b.area, fds)
+        if ready[0] { pass_down(b.line.fd, children, mut piece) }
+        for k in 0..children.len() { if ready[k + 1] { pass_up(mut b, mut children, k, mut wrong, mut piece) } }
+        for c in children { if c.over { let _ = Kernel.close(c.line) } }
+        children.retain { c => !c.over }
+        if wrong is .Some(_) { break }
+    }
+    // Their sandboxes are cleared away by the server.
+    for c in children { let _ = ask(129, c.process.to_u64(), 9); let _ = Kernel.close(c.line) }
+    if wrong is .Some(w) { fail Wrong { why: w.why.clone(), from: w.from, to: w.to, code: w.code } }
+}
+
+/// Passes on a piece of a message from the server, to the stage that has chosen its number. All pieces of one follow each
+/// other.
+priv fn pass_down(from: i32, children: Vec<Child>, mut piece: Vec<u8>) needs { Kernel } {
+    let n = Kernel.read(from, mut piece.items.slice_mut(0, LINE_PIECE + 8), LINE_PIECE + 8) ?? 0
+    if n < 8 { Kernel.exit(1); return }
+    let m: [u8] = piece.view_of()[0..n.to_u64()]
+    let stage = std.num.max(std.bytes.load_u32_le(m, 4).to_u64() / SHARE, 1) - 1
+    if children.find(({ c => c.stage == stage })) is .Some(c) { let _ = Kernel.write(c.line, m, m.len()) ?? 0 }
+}
+
+priv fn pass_up(mut b: Build, mut children: Vec<Child>, k: u64, mut wrong: Option<Wrong>, mut piece: Vec<u8>) needs { Kernel } {
+    let stage = children[k].stage
+    let whole = std.bytes.Bytes.new()
+    loop {
+        let n = Kernel.read(children[k].line, mut piece.items.slice_mut(0, LINE_PIECE + 8), LINE_PIECE + 8) ?? 0
+        if n < 8 {
+            children[k].over = true
+            if b.done[stage] is .None && wrong is .None { wrong = .Some(Wrong { why: "a stage has ended by itself, probably because there was no memory left" }) }
+            return
+        }
+        let m: [u8] = piece.view_of()[0..n.to_u64()]
+        if m[0] != 'R' {
+            let _ = Kernel.write(b.line.fd, m, m.len()) catch { std.os.Errno { .. } => { Kernel.exit(1); return } }
+            // The pieces of a message must not be mixed with those of others.
+            if m[1] == 1 { continue }
+            return
+        }
+        whole.push_bytes(m[8..m.len()])
+        if m[1] != 1 { break }
+    }
+    let data: [u8] = whole.view_of()
+    let why = text_at(data, 3)
+    if why.is_empty() { b.done[stage] = carried_draft(text_at(data, 5)) } else { wrong = .Some(Wrong { why, from: number_at(data, 6), to: number_at(data, 7), code: number_at(data, 8).to_i64() }) }
+}
+
+priv fn build_as_child(mut b: Build, p: StagePlan, line: i32, parent: i64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    // If the parent is killed this ends, too (PR_SET_PDEATHSIG), also if that was a moment ago (getppid).
+    let _ = ask(PRCTL, 1, 9)
+    if ask(173) != parent { Kernel.exit(1) }
+    let _ = Kernel.close(b.line.fd)
+    let first = (p.stage + 1) * SHARE
+    b.line = Line { fd: line, next: first }
+    // It shares the mounts of its parent, because what that has open can only be mounted there.
+    b.spots = first
+    b.voice.count = first
+    let out = std.bytes.Bytes.new()
+    try { put_text(mut out, 5, carry_draft(build_stage(mut b, p)?)) } catch {
+        Wrong { why, from, to, code } => { put_text(mut out, 3, if why.is_empty() { "a stage has failed" } else { why }); put_number(mut out, 6, from); put_number(mut out, 7, to); put_number(mut out, 8, std.num.max(code, 0).to_u64()) },
+    }
+    keep_sums(b)
+    send_line(b.line, 'R', 0, out.view_of())
+}

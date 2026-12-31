@@ -1,0 +1,406 @@
+/// How the files of a client get here: with BuildKit's protocol only what has changed since the last build, and from
+/// clients of the old builder as an archive.
+///
+/// The protocol: the client names all files, with size and time, in order. This side asks for those that it does not
+/// have, by their number in that list, and gets them in pieces. Last time's folder is the one to compare with. Whoever
+/// sends that is not to be trusted: a name never leads out of the folder, see tree.blood.
+namespace container
+
+const SYNC: str = "/moby.filesync.v1.FileSync/DiffCopy"
+
+/// More files than any project has.
+const MOST_FILES: u64 = 4_000_000
+
+// Kinds of packets.
+const ABOUT: u64 = 0
+const PLEASE: u64 = 1
+const CONTENT: u64 = 2
+const DONE: u64 = 3
+const FAILURE: u64 = 4
+
+/// The file mode of Go in that of Linux: the kind, and the rest.
+priv fn mode_from_go(m: u64) -> (u64, u64) {
+    let mode = m & 0o777 | (if m >> 23 & 1 != 0 { 0o4000 } else { 0 }) | (if m >> 22 & 1 != 0 { 0o2000 } else { 0 }) | (if m >> 20 & 1 != 0 { 0o1000 } else { 0 })
+    let kind = if m >> 31 & 1 != 0 { FOLDER_KIND } else if m >> 27 & 1 != 0 { LINK_KIND } else if m >> 25 & 1 != 0 { 0o010000 } else if m >> 24 & 1 != 0 { 0o140000 } else if m >> 26 & 1 != 0 { DEVICE_KIND } else { FILE_KIND }
+    (kind, mode)
+}
+
+priv fn packet(kind: u64, id: u64) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); put_number(mut b, 1, kind); put_number(mut b, 3, id); b }
+
+/// A file that is on its way.
+priv struct Coming { id: u64, fd: i32, path: str, mode: u64, when: i64, attributes: Vec<(Vec<u8>, Vec<u8>)> = [] }
+
+/// Brings a folder up to date with what the client has. `follow`: only these files. `known`: what is known about those that
+/// are there. Answers how many bytes came.
+priv fn sync_folder(mut b: Build, root: i32, name: str, follow: Vec<str>, leave_out: Vec<str>, x: Vertex, known: Known = Known {}) -> u64 needs { Kernel, std.Unsafe, std.sys.Clock } fails { Wrong } {
+    let head: Vec<(str, str)> = [("dir-name", name.clone())]
+    for f in follow { head.push(("followpaths", f.clone())) }
+    for p in leave_out { head.push(("exclude-patterns", p.clone())) }
+    let call = begin_call(mut b.line, SYNC, head)
+    let since = clock_now()
+    let what = if name == "dockerfile" { "transferring dockerfile:" } else { "transferring context:" }
+    let (count, received, waiting, told_at): (u64, u64, u64, i64) = (0, 0, 0, since)
+    let seen = Set.new<str>()
+    let coming: Vec<Coming> = []
+    let times: Vec<(str, i64)> = []
+    // The files here with several names that one of the client's has been found in.
+    let taken = Set.new<str>()
+    // Other names for files. They can only be made once all content is there.
+    let names: Vec<(str, str)> = []
+    let listed = false
+    let wrong = ""
+    loop {
+        if listed && waiting == 0 { break }
+        b.area.used = 0
+        let s = hear_line(mut b.line, call)
+        if s.kind == 'H' {
+            let (code, why) = end_of_call(s.data)
+            wrong = if code == 0 { "the client has ended the transfer of $name" } else { why }
+            break
+        }
+        let p: [u8] = s.data
+        received += p.len()
+        let (kind, id, from, to): (u64, u64, u64, u64) = (0, 0, 0, 0)
+        let about: Option<Field> = .None
+        for f in fields(p) { match f.number { 1 => kind = f.value, 2 => about = .Some(f), 3 => id = f.value, 4 => { from = f.from; to = f.to }, _ => {} } }
+        match kind {
+            ABOUT => {
+                let .Some(f) = about else { listed = true; continue }
+                let n = count
+                count += 1
+                if count > MOST_FILES { wrong = "the folder $name has too many files"; break }
+                let st: [u8] = p[f.from..f.to]
+                let path = clean_path(text_at(st, 1))
+                if text_at(st, 1).split("/").contains("..") || text_at(st, 1).contains("\0") || path.is_empty() { wrong = "the client has sent a name that cannot be: ${text_at(st, 1)}"; break }
+                seen.insert(path.clone())
+                if mode_from_go(number_at(st, 2)).0 == FILE_KIND && !text_at(st, 7).is_empty() { names.push((path, clean_path(text_at(st, 7)))); continue }
+                match try place_file(mut b.area, root, path, st, known, mut taken) {
+                    .Ok(c) => if c is .Some(w) {
+                        coming.push(Coming { id: n, ..w })
+                        waiting += 1
+                        send_line(b.line, 'M', call, packet(PLEASE, n).view_of())
+                    },
+                    .Err(t) => { wrong = t.why.clone(); break },
+                }
+                let (k, _) = mode_from_go(number_at(st, 2))
+                if k == FOLDER_KIND { times.push((path, number_at(st, 6).to_i64())) }
+            },
+            CONTENT => {
+                let .Some(i) = coming.find_index({ c => c.id == id }) else { wrong = "the client has sent a file that nobody has asked for"; break }
+                if from == to {
+                    let c = coming.swap_remove(i) ?? Coming { id: 0, fd: -1, path: "", mode: 0, when: 0 }
+                    if c.fd < 0 { c.fd = new_file(mut b.area, root, c.path) }
+                    if c.fd < 0 { wrong = "cannot make ${c.path}: ${error_name(-c.fd.to_i64())}"; break }
+                    let _ = ask(FCHMOD, arg(c.fd), c.mode)
+                    let set = try set_attributes(mut b.area, c.fd, c.attributes)
+                    if set.err() is .Some(t) { wrong = t.why.clone(); break }
+                    set_mtime(mut b.area, c.fd, [], c.when / 1_000_000_000, c.when % 1_000_000_000)
+                    let _ = Kernel.close(c.fd)
+                    waiting -= 1
+                    continue
+                }
+                if coming[i].fd < 0 { coming[i].fd = new_file(mut b.area, root, coming[i].path) }
+                let r = if coming[i].fd < 0 { coming[i].fd.to_i64() } else { write_whole(coming[i].fd, p[from..to]) }
+                if r < 0 { wrong = "cannot write ${coming[i].path}: ${error_name(-r)}"; break }
+            },
+            FAILURE => { wrong = std.text.from_utf8_lossy(p[from..to]); break },
+            _ => {},
+        }
+        let now = clock_now()
+        if now - told_at > 100_000_000 { told_at = now; tell_progress(b.voice, b.line, x, what, since, received) }
+    }
+    for c in coming { if c.fd >= 0 { let _ = Kernel.close(c.fd) } }
+    if !wrong.is_empty() { send_line(b.line, 'X', call, []); fail Wrong { why: "failed to read $name: $wrong" } }
+    send_line(b.line, 'M', call, packet(DONE, 0).view_of())
+    send_line(b.line, 'E', call, [])
+    // Until it says that, too.
+    loop { let s = hear_line(mut b.line, call); if s.kind == 'H' { break } }
+    for (path, to) in names { name_file(mut b.area, root, path, to) catch { Broken { why } => fail Wrong { why: "failed to read $name: $why" } } }
+    remove_others(mut b.area, root, "", seen)
+    for k in 0..times.len() {
+        let t: view (str, i64) = times[times.len() - 1 - k]
+        let fd = open_below(mut b.area, root, std.bytes.of_str(t.0), AS_FOLDER)
+        if fd >= 0 { set_mtime(mut b.area, fd.to_i32(), [], t.1 / 1_000_000_000, t.1 % 1_000_000_000); let _ = Kernel.close(fd.to_i32()) }
+    }
+    tell_progress(b.voice, b.line, x, what, since, received, 0, true)
+    received
+}
+
+priv fn split_path(path: str) -> (str, str) { if (try std.text.rfind(path, "/")) is .Ok(at) { (path[0..at].clone(), path[at + 1..path.len()].clone()) } else { ("", path.clone()) } }
+
+priv fn new_file(mut a: Area, root: i32, path: str) -> i32 needs { Kernel, std.Unsafe } {
+    let (above, name) = split_path(path)
+    let dir = open_below(mut a, root, std.bytes.of_str(above), AS_FOLDER)
+    if dir < 0 { return dir.to_i32() }
+    let _ = remove_below(mut a, dir.to_i32(), std.bytes.of_str(name))
+    let fd = open_below(mut a, dir.to_i32(), std.bytes.of_str(name), 1 | 0x40 | 0x80, 0o600)
+    let _ = Kernel.close(dir.to_i32())
+    fd.to_i32()
+}
+
+/// Gives a file one more name.
+priv fn name_file(mut a: Area, root: i32, path: str, to: str) needs { Kernel, std.Unsafe } fails { Broken } {
+    let (above, bare) = split_path(path)
+    let name = std.bytes.of_str(bare)
+    let file = must_open(open_below(mut a, root, std.bytes.of_str(to), AS_PATH | NO_LINK), std.bytes.of_str(to))?
+    let dir = folder_in(mut a, root, std.bytes.of_str(above), false)?
+    let (old, new) = (facts_at(mut a, file, []) ?? FileFacts {}, facts_at(mut a, dir, name) ?? FileFacts {})
+    let r: i64 = if old.inode == new.inode && old.disk == new.disk { 0 } else {
+        if new.kind != 0 { let _ = remove_below(mut a, dir, name) }
+        ask(LINKAT, arg(file), text(mut a, ""), arg(dir), name_at(mut a, name), 0x1000)
+    }
+    for fd in [file, dir] { let _ = Kernel.close(fd) }
+    must_do(r, name)?
+}
+
+/// The attributes that a client names, as far as they may come along.
+priv fn attributes_in(st: [u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    for f in fields(st) {
+        if f.number != 10 { continue }
+        let one: [u8] = st[f.from..f.to]
+        let (key, value): (Vec<u8>, Vec<u8>) = ([], [])
+        for p in fields(one) { if p.number == 1 { key = one[p.from..p.to].to_vec() } else if p.number == 2 { value = one[p.from..p.to].to_vec() } }
+        if may_bring(key) && !key.view_of().any({ x => x == 0 }) { out.push((key, value)) }
+    }
+    out.sort_by({ x, y => std.slice.cmp(x.0.view_of(), y.0.view_of()) })
+    out
+}
+
+/// Gives an open file these attributes and no others.
+priv fn only_attributes(mut a: Area, fd: i32, all: Vec<(Vec<u8>, Vec<u8>)>) needs { Kernel, std.Unsafe } fails { Broken } {
+    let old = attributes_of(mut a, fd)
+    if old == all { return }
+    for (key, _) in old { let _ = ask(16, arg(fd), name_at(mut a, key)) } // fremovexattr
+    set_attributes(mut a, fd, all)?
+}
+
+/// Makes what needs no content. Answers a file whose content has to come. `taken`: files that are already one of the
+/// client's, so that this one was only another name for it and is now a file of its own.
+priv fn place_file(mut a: Area, root: i32, path: str, st: [u8], known: Known, mut taken: Set<str>) -> Option<Coming> needs { Kernel, std.Unsafe } fails { Broken } {
+    let (kind, mode) = mode_from_go(number_at(st, 2))
+    let (size, when, link) = (number_at(st, 5), number_at(st, 6).to_i64(), text_at(st, 7))
+    let (above, bare) = split_path(path)
+    let name = std.bytes.of_str(bare)
+    let dir = folder_in(mut a, root, std.bytes.of_str(above), false)?
+    let before = a.used
+    let out: Result<Option<Coming>, Broken> = try {
+        let old = facts_at(mut a, dir, name) ?? FileFacts {}
+        match kind {
+            FOLDER_KIND => {
+                if old.kind != 0 && old.kind != FOLDER_KIND { let _ = remove_below(mut a, dir, name) }
+                let _ = ask(MKDIRAT, arg(dir), name_at(mut a, name), 0o755)
+                let fd = must_open(open_below(mut a, dir, name, AS_FOLDER), name)?
+                let _ = ask(FCHMOD, arg(fd), mode)
+                let done = try only_attributes(mut a, fd, attributes_in(st))
+                let _ = Kernel.close(fd)
+                if done.err() is .Some(t) { fail Broken { why: t.why.clone() } }
+                .None
+            },
+            LINK_KIND => {
+                if old.kind == LINK_KIND && link_text(mut a, dir, name).view_of() == std.bytes.of_str(link).view_of() { .None } else {
+                    if old.kind != 0 { let _ = remove_below(mut a, dir, name) }
+                    must_do(ask(SYMLINKAT, text(mut a, link), arg(dir), name_at(mut a, name)), name)?
+                    set_mtime(mut a, dir, name, when / 1_000_000_000, when % 1_000_000_000)
+                    .None
+                }
+            },
+            FILE_KIND => {
+                // What is changed in one with several names would change under all of them.
+                let own = old.links <= 1 || old.mode == mode && taken.insert("${old.disk}:${old.inode}")
+                if old.kind == FILE_KIND && own && old.size == size && old.when * 1_000_000_000 + old.part == when {
+                    let wanted = attributes_in(st)
+                    // Nothing to do for most files, which have no attributes and never had any.
+                    let same = old.mode == mode && wanted.is_empty() && (known.by.lookup(mark_for("/$path", old)) ?? "").starts_with(WITHOUT)
+                    let fd = if same { -1 } else { open_below(mut a, dir, name, 0) }
+                    if fd >= 0 {
+                        if old.mode != mode { let _ = ask(FCHMOD, fd.to_u64(), mode) }
+                        let done = try only_attributes(mut a, fd.to_i32(), wanted)
+                        let _ = Kernel.close(fd.to_i32())
+                        if done.err() is .Some(t) { fail Broken { why: t.why.clone() } }
+                    }
+                    .None
+                } else { .Some(Coming { id: 0, fd: -1, path: path.clone(), mode, when, attributes: attributes_in(st) }) }
+            },
+            0o010000 => {
+                if old.kind == kind && old.mode == mode { .None } else {
+                    if old.kind != 0 { let _ = remove_below(mut a, dir, name) }
+                    must_do(ask(MKNODAT, arg(dir), name_at(mut a, name), kind | mode), name)?
+                    set_mode(mut a, dir, name, mode)
+                    .None
+                }
+            },
+            // A socket or a device is of no use to anybody here. But what had its name is gone.
+            _ => { if old.kind != 0 { let _ = remove_below(mut a, dir, name) }; .None },
+        }
+    }
+    a.used = before
+    let _ = Kernel.close(dir)
+    match out { .Ok(c) => c, .Err(t) => fail Broken { why: t.why.clone() } }
+}
+
+/// What the client does not have any more.
+priv fn remove_others(mut a: Area, folder: i32, path: str, seen: Set<str>) needs { Kernel, std.Unsafe } {
+    for n in names_below(mut a, folder) ?? [] {
+        let full = if path.is_empty() { readable(n) } else { "$path/${readable(n)}" }
+        if !seen.contains(full) { let _ = remove_below(mut a, folder, n); continue }
+        if (facts_at(mut a, folder, n) ?? FileFacts {}).kind != FOLDER_KIND { continue }
+        let fd = open_below(mut a, folder, n, AS_FOLDER)
+        if fd >= 0 { remove_others(mut a, fd.to_i32(), full, seen); let _ = Kernel.close(fd.to_i32()) }
+    }
+}
+
+/// A folder for files of the client: the one of last time, or a new one if another build has that just now.
+priv fn open_store(mut b: Build, name: str) -> (i32, str) needs { Kernel, std.Unsafe, std.sys.Fs } fails { Wrong } {
+    let key = text_sum("${b.shared}\n$name")[0..32].clone()
+    if !b.shared.is_empty() {
+        let dir = "$BUILD/context/$key"
+        let _ = make_dir(mut b.area, dir, 0o700)
+        let _ = make_dir(mut b.area, "$dir/files", 0o755)
+        // Open until the end of this process, and so locked.
+        let lock = open_file(mut b.area, dir, AS_FOLDER)
+        if lock >= 0 && ask(32, arg(lock), LOCK_ALONE | LOCK_NOW) == 0 {
+            let _ = ask(UTIMENSAT, HERE, text(mut b.area, dir), 0, 0)
+            // Not by its name: somebody may have deleted this folder a moment ago, and another build made a new one.
+            let fd = open_below(mut b.area, lock, b"files", AS_FOLDER)
+            if fd >= 0 { return (fd.to_i32(), "$dir/sums") }
+        }
+        close(mut lock)
+    }
+    let id = open_box(mut b)?
+    let fd = open_file(mut b.area, "${folder_of(id)}/work", AS_FOLDER)
+    if fd < 0 { fail Wrong { why: "cannot make a folder for the files of the client, is the disk full?" } }
+    (fd, "")
+}
+
+/// The place in b.folders of files of the client, which come now if they were not there yet.
+pub fn client_folder(mut b: Build, name: str) -> u64 needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    if b.folders.find_index({ f => f.name == name }) is .Some(i) { return i }
+    if b.voice.classic { fail Wrong { why: "there is no context \"$name\"" } }
+    let from = if name == "context" { wish(b, "context") } else { "" }
+    if !from.is_empty() && !from.starts_with("http://buildkit-session/") { fail Wrong { why: "this engine does not know how to build from $from yet. Clone it first, and build its folder" } }
+    let archive = !from.is_empty()
+    if name != "context" || archive {
+        let x = begin_vertex(mut b.voice, b.line, if archive { "[internal] load remote build context" } else { "[context $name] load from client" })
+        if archive { b.shared = "" }
+        let leave_out = if archive { [] } else { ignored_in(mut b, name, x)? }
+        let (root, _) = open_store(mut b, name)?
+        if archive { take_archive(mut b, root, from[24..from.len()].clone())? } else { let _ = sync_folder(mut b, root, name, [], leave_out, x)? }
+        end_vertex(b.voice, b.line, x)
+        b.folders.push(Folder { name: name.clone(), root })
+        return b.folders.len() - 1
+    }
+    let x = begin_vertex(mut b.voice, b.line, "[internal] load .dockerignore")
+    let (root, sums) = open_store(mut b, name)?
+    // One for this Dockerfile alone wins.
+    let own = open_ignore(mut b.area, b.folders, b.file_name)?
+    let leave_out: Vec<str> = if own is .Some(text) { ignored_names(text) } else { ignored_in(mut b, name, x)? }
+    end_vertex(b.voice, b.line, x)
+    let y = begin_vertex(mut b.voice, b.line, "[internal] load build context")
+    let wanted = wish(b, "wanted files")
+    let known = Known {}
+    if !sums.is_empty() { known.by = std.json.decode<Map<str, str>>(std.sys.Fs.read_text(sums) ?? "") ?? Map.new() }
+    let _ = sync_folder(mut b, root, name, if wanted.is_empty() { [] } else { wanted.split("\n") }, leave_out, y, known)?
+    end_vertex(b.voice, b.line, y)
+    // The client has left these out by itself.
+    b.folders.push(Folder { name: name.clone(), root, sums, known })
+    b.folders.len() - 1
+}
+
+/// The .dockerignore of a folder of the client.
+priv fn ignored_in(mut b: Build, name: str, x: Vertex) -> Vec<str> needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    let (small, _) = open_store(mut b, "$name .dockerignore")?
+    let _ = sync_folder(mut b, small, name, [".dockerignore"], [], x)?
+    let fd = open_below(mut b.area, small, std.bytes.of_str(".dockerignore"), NONBLOCK)
+    let text = rule_file(mut b.area, fd, ".dockerignore")? ?? ""
+    let _ = Kernel.close(small)
+    ignored_names(text)
+}
+
+/// What is in a file that says how to build. None if it is not there. Somebody can have sent something else under that name,
+/// such as a pipe, which nobody ever ends.
+priv fn rule_file(mut a: Area, fd: i64, name: str) -> Option<str> needs { Kernel, std.Unsafe } fails { Wrong } {
+    if fd < 0 { return .None }
+    if (facts_at(mut a, fd.to_i32(), []) ?? FileFacts {}).kind != FILE_KIND { let _ = Kernel.close(fd.to_i32()); fail Wrong { why: "cannot read $name: that is no file" } }
+    .Some(read_whole(fd.to_i32()))
+}
+
+priv fn open_ignore(mut a: Area, folders: Vec<Folder>, file: str) -> Option<str> needs { Kernel, std.Unsafe } fails { Wrong } {
+    let .Some(i) = folders.find_index({ f => f.name == "dockerfile" }) else { return .None }
+    let fd = open_below(mut a, folders[i].root, std.bytes.of_str("${clean_path(file)}.dockerignore"), NONBLOCK)
+    rule_file(mut a, fd, "$file.dockerignore")?
+}
+
+/// Checksums of files that are known now, for the next build. Several stages may each know a part.
+pub fn keep_sums(b: Build) needs { std.sys.Fs } {
+    for f in b.folders {
+        if f.sums.is_empty() || f.known.fresh.len() == 0 { continue }
+        let all = f.known.fresh.clone()
+        // Files that are gone would stay for ever otherwise.
+        if f.known.by.len() < 4 * all.len() + 1000 { f.known.by.for_each { k, v => if !all.contains(k) { all.insert(k.clone(), v.clone()) } } }
+        std.sys.Fs.write_atomic(f.sums, std.bytes.of_str(std.json.encode(all))) ?? ()
+    }
+}
+
+/// Reads the Dockerfile of a client of BuildKit.
+pub fn fetch_dockerfile(mut b: Build) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    if has_wish(b, "filename") { b.file_name = wish(b, "filename") }
+    let parts = b.file_name.split("/")
+    let x = begin_vertex(mut b.voice, b.line, "[internal] load build definition from ${parts[parts.len() - 1]}")
+    let archive = wish(b, "context").starts_with("http://buildkit-session/")
+    if archive {
+        // It is in there.
+        let i = client_folder(mut b, "context")?
+        let root = b.folders[i].root
+        read_dockerfile_in(mut b, root)?
+        end_vertex(b.voice, b.line, x)
+        return
+    }
+    let (root, _) = open_store(mut b, "dockerfile")?
+    let name = clean_path(b.file_name)
+    let _ = sync_folder(mut b, root, "dockerfile", [name.clone(), "$name.dockerignore", std.text.lower(name)], [], x)?
+    b.folders.push(Folder { name: "dockerfile", root })
+    read_dockerfile_in(mut b, root) catch { Wrong { why, from, to, code } => { end_vertex(b.voice, b.line, x, why); fail Wrong { why, from, to, code } } }
+    end_vertex(b.voice, b.line, x)
+}
+
+pub fn read_dockerfile_in(mut b: Build, root: i32) needs { Kernel, std.Unsafe } fails { Wrong } {
+    let fd = open_in(mut b.area, root, std.bytes.of_str(clean_path(b.file_name)), NONBLOCK)
+    // As Docker does if there is no Dockerfile.
+    if fd < 0 { fd = open_in(mut b.area, root, std.bytes.of_str(std.text.lower(clean_path(b.file_name))), NONBLOCK) }
+    let .Some(text) = rule_file(mut b.area, fd, b.file_name)? else { fail Wrong { why: "failed to read dockerfile: open ${b.file_name}: no such file or directory" } }
+    b.source = text
+    b.file = read_dockerfile(b.source)?
+}
+
+/// `docker build - <x.tar`: the client hands over an archive when it is asked for it.
+priv fn take_archive(mut b: Build, root: i32, path: str) needs { Kernel, std.Unsafe, std.sys.Fs } fails { Wrong } {
+    let call = begin_call(mut b.line, "/moby.upload.v1.Upload/Pull", [("urlpath", "/${clean_path(path)}")])
+    let pipe = new_pipe(mut b.area)
+    if pipe.to < 0 { fail Wrong { why: "too many open files" } }
+    // One process passes it on, and this one unpacks.
+    let line = b.line.fd
+    if ask(220, 17) == 0 {
+        only_keep([pipe.to, line, -1, -1, -1, -1, -1])
+        let l = Line { fd: line }
+        loop {
+            let s = hear_line(mut l, call)
+            if s.kind != 'M' { break }
+            for f in fields(s.data) { if f.number == 1 { let _ = write_whole(pipe.to, s.data.view_of()[f.from..f.to]) } }
+        }
+        Kernel.exit(0)
+    }
+    let _ = Kernel.close(pipe.to)
+    let done = try take_context(mut b.area, Source { fd: pipe.from }, root)
+    let _ = Kernel.close(pipe.from)
+    if done.err() is .Some(w) { fail Wrong { why: w.why.clone() } }
+}
+
+/// Unpacks an archive, packed or not, that somebody has sent to be built.
+priv fn take_context(mut a: Area, from: Source, root: i32) needs { Kernel, std.Unsafe, std.sys.Fs } fails { Wrong } {
+    let s = unpacked(mut a, from)?
+    // Files from elsewhere belong to root here, as with every context.
+    unpack_into(mut a, mut s, root, false, Changes { user: 0, group: 0 }) catch { Broken { why } => fail Wrong { why: "cannot read the build context: $why" } }
+    // Whoever sends it waits until all is taken.
+    while fill_source(mut s, 1) { s.at = s.held.len() }
+}

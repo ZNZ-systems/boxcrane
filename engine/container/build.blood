@@ -1,0 +1,657 @@
+/// Builds an image from a Dockerfile. Each build is a process of its own, a child of the one in builder.blood, which
+/// talks to the clients. This one does a step after the other and may wait.
+///
+/// A step that changes files is a layer: overlayfs over the layers so far, with a new folder on top, which becomes the
+/// next layer. RUN gets a sandbox like any container (spare.blood) with the rights that containers usually have. COPY and
+/// ADD are done by this process itself, and every name in the image or in what the client has sent is looked up as in
+/// tree.blood, so that no link leads out.
+///
+/// The key of a step is a checksum of everything that its files can depend on: the layers before it, the command with its
+/// variables, the contents of what is copied. Whoever finds a layer under the same key takes that. It is the layers and
+/// not how they came about: the same command can give other files when it runs again, and then nothing that was built on
+/// the old ones fits any more.
+///
+/// This process has a mount namespace of its own. If it is killed, its mounts end with it.
+namespace container
+
+/// What builds keep: `cache` has a file for each key, `mounts` what RUN --mount=type=cache keeps, `context` the folders
+/// of clients as they were sent last.
+pub const BUILD: str = "/var/lib/boxcrane/docker/build"
+const CACHE: str = "/var/lib/boxcrane/docker/build/cache"
+/// New keys. In memory, so that none is there after a crash whose layer has lost data, see settle_cache().
+const FRESH: str = "/run/boxcrane/build-cache"
+/// Where this process mounts things, in its own namespace.
+const BENCH: str = "/run/boxcrane/build"
+/// An empty folder, and one with the places that every sandbox needs. Below an image these are not in its layers.
+const EMPTY: str = "/var/lib/boxcrane/docker/build/empty"
+const STUBS: str = "/var/lib/boxcrane/docker/build/places"
+/// The files that every sandbox of a build gets. The name of the machine is not one of them: that file belongs to the image.
+const PLACES: [str; 2] = ["/etc/hosts", "/etc/resolv.conf"]
+
+/// The result of a step, as the cache has it. No layer: it has changed nothing.
+@derive(std.Json)
+pub struct Made { layer: str = "", sum: str = "", size: u64 = 0, when: str = "" }
+
+/// Files that a client has sent, or the like.
+pub struct Folder { name: str, root: i32, leave_out: Vec<str> = [], sums: str = "", known: Known = Known {} }
+
+pub struct Build {
+    line: Line
+    voice: Voice
+    area: Area
+    place: Place
+    /// What the client asks for, by the names that BuildKit has for it.
+    attrs: Vec<(str, str)> = []
+    names: Vec<str> = []
+    entitlements: Vec<str> = []
+    /// A number of its own, the same in all its processes.
+    id: str = ""
+    /// Which folder on which machine it is, so that only what has changed is sent again.
+    shared: str = ""
+    file: Dockerfile = Dockerfile {}
+    source: str = ""
+    file_name: str = "Dockerfile"
+    done: Vec<Option<Draft>> = []
+    images: Vec<Image> = []
+    /// Who the client of the old builder is for registries, by their names.
+    logins: Vec<(str, Login)> = []
+    folders: Vec<Folder> = []
+    /// Images and stages that can be read here, by their layers.
+    views: Vec<(str, i32)> = []
+    spots: u64 = 0
+    /// Sandboxes and folders that are not cleared away yet.
+    open: Vec<str> = []
+    /// For the old builder: which step of how many.
+    step: u64 = 0
+    steps: u64 = 0
+}
+
+pub fn wish(b: Build, name: str) -> str { for (k, v) in b.attrs { if k == name { return v.clone() } }; "" }
+priv fn has_wish(b: Build, name: str) -> bool { b.attrs.any({ a => a.0 == name }) }
+
+priv fn at_step(why: str, step: Step) -> Wrong { Wrong { why: why.clone(), from: step.from, to: step.to } }
+
+// ---- Places
+
+/// A mount namespace of its own, and a place for mounts in it.
+priv fn begin_bench(mut a: Area) needs { Kernel, std.Unsafe, std.sys.Fs } fails { Wrong } {
+    for dir in [BUILD, CACHE, MARKS, EMPTY, STUBS, "$BUILD/mounts", "$BUILD/context", FRESH, BENCH, LAYERS, SUMS, "$STORE/containers"] { std.sys.Fs.make_dir_all(dir) ?? () }
+    for dir in ["proc", "sys", "dev", "etc"] { let _ = make_dir(mut a, "$STUBS/$dir") }
+    for file in PLACES { let fd = open_file(mut a, "$STUBS$file", 0x40, 0o644); close(mut fd) }
+    if ask(UNSHARE, 0x2_0000) < 0 || mount(mut a, "", "/", "", PRIVATE | RECURSIVE) < 0 || mount(mut a, "tmpfs", BENCH, "tmpfs", NO_SUID | NO_DEVICES, "mode=700") < 0 { fail Wrong { why: "cannot make a place for the build" } }
+}
+
+/// A new folder for a mount.
+priv fn spot(mut b: Build) -> str needs { Kernel, std.Unsafe } {
+    b.spots += 1
+    let path = "$BENCH/${b.spots}"
+    let _ = make_dir(mut b.area, path)
+    path
+}
+
+/// For overlayfs, the highest first, with one more folder at the bottom.
+priv fn lower_with(layers: Vec<str>, last: str) -> str {
+    let m = lower_of(Image { id: "", layers: layers.clone() })
+    if m.is_empty() { last.clone() } else { "$m:$last" }
+}
+
+/// All layers as one folder that nobody can write to. Stays until the end of the build.
+pub fn view_of_layers(mut b: Build, layers: Vec<str>) -> i32 needs { Kernel, std.Unsafe } fails { Wrong } {
+    let key = std.text.join(layers, ":")
+    for (k, fd) in b.views { if k == key { return fd } }
+    let path = spot(mut b)
+    let r = if layers.is_empty() { mount(mut b.area, EMPTY, path, "", BIND_MOUNT) } else { mount(mut b.area, "overlay", path, "overlay", READ_ONLY, "lowerdir=${lower_with(layers, EMPTY)}") }
+    if r < 0 { fail Wrong { why: "cannot read the layers of an image: ${error_name(-r)}" } }
+    let fd = open_file(mut b.area, path, AS_FOLDER)
+    if fd < 0 { fail Wrong { why: "cannot read the layers of an image: ${error_name(-fd.to_i64())}" } }
+    b.views.push((key, fd))
+    fd
+}
+
+/// The name of a sandbox or a folder of a build. No container has one like it.
+priv fn new_build_id(mut a: Area) -> str needs { Kernel, std.Unsafe } { let id = new_id(mut a); "build${id[5..64]}" }
+
+/// From here on the server clears it away if this process does not. The folder on top gets the owner and mode of the
+/// one below it, because it is what the root of the image looks like from then on.
+priv fn open_box(mut b: Build, layers: Vec<str> = []) -> str needs { Kernel, std.Unsafe } fails { Wrong } {
+    let id = new_build_id(mut b.area)
+    send_line(b.line, 'B', 0, std.bytes.of_str(id))
+    b.open.push(id.clone())
+    if !make_folders(mut b.area, id) { fail Wrong { why: "cannot make ${folder_of(id)}, is the disk full?" } }
+    if !layers.is_empty() {
+        let (below, top) = (open_file(mut b.area, "$LAYERS/${layers[layers.len() - 1]}", AS_FOLDER), open_file(mut b.area, "${folder_of(id)}/upper", AS_FOLDER))
+        if facts_at(mut b.area, below, []) is .Some(f) { let _ = ask(FCHOWN, arg(top), f.user, f.group); let _ = ask(FCHMOD, arg(top), f.mode) }
+        for fd in [below, top] { if fd >= 0 { let _ = Kernel.close(fd) } }
+    }
+    id
+}
+
+/// Its files go beside this process if that takes long. By a line of its own each time, because this process has children
+/// that must not hang on it.
+priv fn bury_box(mut a: Area, id: str, mounts: i32) needs { Kernel, std.Unsafe } {
+    let c = Clearing {}
+    bury(mut a, mut c, -1, id, mounts, true)
+    close(mut c.to)
+}
+
+priv fn close_box(mut b: Build, id: str, mounts: i32) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    bury_box(mut b.area, id, mounts)
+    b.open.retain { o => o != id }
+    send_line(b.line, 'D', 0, std.bytes.of_str(id))
+}
+
+/// Folders that are written to by this process itself.
+priv struct Canvas { id: str, path: str, root: i32 }
+
+priv fn begin_canvas(mut b: Build, layers: Vec<str>) -> Canvas needs { Kernel, std.Unsafe } fails { Wrong } {
+    let id = open_box(mut b, layers)?
+    let (dir, path) = (folder_of(id), spot(mut b))
+    // volatile: see enter(). All layers go to the disk together, before anybody relies on one.
+    let r = mount(mut b.area, "overlay", path, "overlay", 0, "lowerdir=${lower_with(layers, EMPTY)},upperdir=$dir/upper,workdir=$dir/work,index=off,metacopy=off,redirect_dir=off,volatile")
+    if r < 0 { fail Wrong { why: "cannot write a layer: ${error_name(-r)}" } }
+    let root = open_file(mut b.area, path, AS_FOLDER)
+    if root < 0 { fail Wrong { why: "cannot write a layer: ${error_name(-root.to_i64())}" } }
+    Canvas { id, path, root }
+}
+
+/// Makes what was written the next layer. Without `keep` it goes.
+priv fn end_canvas(mut b: Build, c: Canvas, keep: bool) -> Made needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    let _ = Kernel.close(c.root)
+    let _ = ask(UMOUNT, text(mut b.area, c.path), 2)
+    let made: Result<Made, Wrong> = if keep { try take_layer(mut b, c.id) } else { .Ok(Made {}) }
+    close_box(mut b, c.id, -1)
+    match made { .Ok(m) => m.clone(), .Err(w) => fail Wrong { why: w.why.clone() } }
+}
+
+/// The folder on top of a sandbox becomes a layer, with its checksum as name.
+priv fn take_layer(mut b: Build, id: str) -> Made needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    b.area.used = 0
+    let upper = "${folder_of(id)}/upper"
+    let fd = open_file(mut b.area, upper, AS_FOLDER)
+    let s = Bale {}
+    let seen = Map.new<str, Vec<u8>>()
+    let done = try pack_tree(mut b.area, mut s, fd, [], mut seen)
+    let empty = s.size + s.held.len() == 0
+    let files = s.files
+    let _ = Kernel.close(fd)
+    if done.err() is .Some(t) { fail Wrong { why: "cannot read what a step has written: ${t.why}" } }
+    if empty { return Made { when: stamp() } }
+    let sum = end_sink(mut s)
+    let name = layer_name(sum)
+    if note_by_name(name) is .Some(old) {
+        // One with the same name and another content can only be made on purpose.
+        if old.sum != sum { fail Wrong { why: "layer $name is there already and has another content" } }
+    } else {
+        // First, so that no layer is ever there without it.
+        std.sys.write_text("$SUMS/$name", std.json.encode(LayerNote { sum: sum.clone(), tar: s.size, size: files, lossy: true, ours: true })) catch { std.sys.IoError { .. } => fail Wrong { why: "cannot store a layer, is the disk full?" } }
+        std.sys.Fs.rename(upper, "$LAYERS/$name") catch { std.sys.IoError { .. } => if !(std.sys.Fs.exists("$LAYERS/$name") ?? false) { fail Wrong { why: "cannot store a layer, is the disk full?" } } }
+    }
+    Made { layer: name, sum, size: files, when: stamp() }
+}
+
+// ---- The cache
+
+/// Goes up whenever the same step makes other files than with an earlier version of this program. Then nobody gets the old
+/// ones out of the cache.
+const RULES: str = "1"
+
+/// The text of a key. As a list, so that no two different ones look the same.
+priv fn key_of(parts: Vec<str>) -> str { "$RULES${std.json.encode(parts)}" }
+
+/// --no-cache, or --no-cache-filter with some stages.
+priv fn wants_new(b: Build, stage: str) -> bool { let only = wish(b, "no-cache"); has_wish(b, "no-cache") && (only.is_empty() || std.text.lower(only).split(",").contains(stage)) }
+
+/// Keys are long texts. Their checksum is a name for a file.
+priv fn recall(b: Build, stage: str, key: str) -> Option<Made> needs { std.sys.Fs } {
+    if wants_new(b, stage) { return .None }
+    let name = text_sum(key)
+    for dir in [FRESH, CACHE] {
+        let text = std.sys.Fs.read_text("$dir/$name") ?? ""
+        if text.is_empty() { continue }
+        let m = std.json.decode<Made>(text) catch { std.json.Bad { .. } => continue }
+        if !m.layer.is_empty() && !(std.sys.Fs.exists("$LAYERS/${m.layer}") ?? false) { continue }
+        // Used just now, which counts when old ones go.
+        if dir == CACHE { std.sys.write_text("$FRESH/$name", text) ?? () }
+        return .Some(m)
+    }
+    .None
+}
+
+priv fn note_down(mut a: Area, key: str, m: Made) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    // In memory only for now. If the builder ends before settle_cache(), the engine deletes the layer, and the key means nothing.
+    let _ = put_file(mut a, "$FRESH/${text_sum(key)}.new", std.json.encode(m), 0o600)
+    std.sys.Fs.rename("$FRESH/${text_sum(key)}.new", "$FRESH/${text_sum(key)}") ?? ()
+}
+
+/// First everything goes to the disk, and only then the keys that stand for it, and the marks by which the engine keeps
+/// the layers. So whatever happens to the Mac, a key that is there has its whole layer, and a layer that may have lost
+/// something has no mark, and goes with the next start.
+pub fn settle_cache(mut a: Area) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let names: Vec<str> = [i.name.clone() for i in std.sys.Fs.list(FRESH) ?? [] if i.name.len() == 64]
+    let disk = open_file(mut a, STORE, AS_FOLDER)
+    let _ = ask(267, arg(disk)) // syncfs
+    close(mut disk)
+    for n in names {
+        let text = std.sys.Fs.read_text("$FRESH/$n") ?? ""
+        let m = std.json.decode<Made>(text) catch { std.json.Bad { .. } => continue }
+        // Not write_atomic(), which waits for the disk each time. Half a file is no JSON.
+        if put_file(mut a, "$CACHE/$n", text, 0o600) < 0 { continue }
+        if !m.layer.is_empty() { mark_layer(mut a, m.layer) }
+        std.sys.Fs.remove("$FRESH/$n") ?? ()
+    }
+}
+
+// ---- Which stages
+
+/// The stage that a name means, seen from the stage `from`. Numbers only count for --from.
+priv fn stage_named(d: Dockerfile, name: str, from: u64, numbers: bool) -> Option<u64> {
+    let wanted = std.text.lower(name)
+    for k in 0..from { let i = from - 1 - k; if d.stages[i].name == wanted { return .Some(i) } }
+    if numbers && is_number(name) { let n = std.num.parse_u64(name) ?? std.u64.MAX; if n < from { return .Some(n) } }
+    .None
+}
+
+/// What the client has set for a name with --build-context, or "". It also takes the place of a stage with that name, which
+/// can be meant by its number, and an image has several names. `before`: only stages before this one, as in stage_named().
+priv fn context_of(b: Build, name: str, before: u64, numbers: bool) -> str {
+    let names: Vec<str> = [name.clone()]
+    if stage_named(b.file, name, before, numbers) is .Some(i) { names.push(b.file.stages[i].name.clone()) }
+    if name_of(name) is .Some(n) { let s = short(n.full()); names.push(if s.ends_with(":latest") { s[0..s.len() - 7].clone() } else { s }) }
+    for n in names { if !n.is_empty() && has_wish(b, "context:$n") { return wish(b, "context:$n") } }
+    ""
+}
+
+/// What stands behind from= in a step.
+priv fn sources_named(step: Step) -> Vec<str> {
+    let out: Vec<str> = []
+    for (name, value) in step.flags {
+        if name == "from" { out.push(value.clone()) }
+        if name == "mount" { for part in value.split(",") { if part.starts_with("from=") { out.push(part[5..part.len()].clone()) } } }
+    }
+    out
+}
+
+/// ARG before the first FROM, with what the client has set.
+priv fn args_of_all(b: Build) -> Vec<(str, str)> fails { Wrong } {
+    let out = machine_args()
+    out.push(("TARGETSTAGE", target_name(b)))
+    for step in b.file.args {
+        for (name, value) in settings_of(step, b.file.escape)? {
+            if has_wish(b, "build-arg:$name") { out.push((name.clone(), wish(b, "build-arg:$name"))) } else if value is .Some(v) { let x = expand(v, out, b.file.escape)?; out.push((name.clone(), x)) }
+        }
+    }
+    out
+}
+
+/// How the wanted stage is called.
+priv fn target_name(b: Build) -> str {
+    let wanted = wish(b, "target")
+    if !wanted.is_empty() || b.file.stages.is_empty() { return wanted }
+    let last = b.file.stages[b.file.stages.len() - 1].name.clone()
+    if last.is_empty() { "default" } else { last }
+}
+
+/// Marks a stage as needed, and all that it needs. `bases` is what each is based on.
+priv fn need_stage(b: Build, i: u64, bases: Vec<str>, triggers: Vec<Vec<Step>>, mut out: Vec<bool>) { if out[i] { return }; out[i] = true; for n in needs_of(b, i, bases[i], triggers[i]) { need_stage(b, n, bases, triggers, mut out) } }
+
+/// ONBUILD of what a stage is based on, as steps.
+priv fn triggers_of(b: Build, i: u64, base: str, image: Option<Image>) -> Vec<Step> needs { Kernel, std.Unsafe } fails { Wrong } {
+    let texts: Vec<str> = []
+    if image is .Some(m) { texts = shape_from(config_of(m)).triggers.clone() } else if stage_named(b.file, base, i, false) is .Some(k) { for s in b.file.stages[k].steps { if s.word == "ONBUILD" { texts.push(trigger_text(s)) } } }
+    let from = b.file.stages[i].from
+    [trigger_step(t, b.file.escape, from)? for t in texts]
+}
+
+/// Files of the client that these stages want, if they are only a few. Empty: all may be wanted.
+priv fn wanted_files(b: Build, needed: Vec<bool>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..needed.len() {
+        if !needed[i] { continue }
+        for step in b.file.stages[i].steps {
+            if one_of(step.word, ["COPY", "ADD"]) && sources_named(step).is_empty() {
+                let words = if step.is_list { step.items.clone() } else { split_blank(step.rest) }
+                for raw in words.slice(0, words.len() - std.num.min(words.len(), 1)) {
+                    if raw.starts_with("<<") || raw.contains("://") { continue }
+                    if raw.contains("$$") { return [] }
+                    let w = expand(raw, [], b.file.escape) catch { Wrong { .. } => return [] }
+                    let p = clean_path(w)
+                    if p.is_empty() { return [] }
+                    out.push(p)
+                }
+                if step.flags.any({ f => f.0 == "exclude" || f.0 == "parents" }) { return [] }
+            }
+            // A trigger of the image below can want anything.
+            if step.word == "RUN" && step.flags.any({ f => f.0 == "mount" && !f.1.contains("type=cache") && !f.1.contains("type=secret") && !f.1.contains("type=tmpfs") && !f.1.contains("type=ssh") && !f.1.contains("from=") }) { return [] }
+        }
+    }
+    out
+}
+
+// ---- What a stage begins with
+
+priv fn check_platform(b: Build, wanted: str, step: Step) fails { Wrong } {
+    if !one_of(std.text.lower(wanted), ["", "linux", "arm64", "aarch64", "linux/arm64", "linux/arm64/v8", "linux/aarch64"]) { fail at_step("this engine builds for linux/arm64 and not for $wanted", step) }
+}
+
+/// An image of a registry, or one that is here already.
+priv fn image_named(mut b: Build, name: str, step: Step) -> Image needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Wrong } {
+    let .Some(n) = name_of(name) else { fail at_step("failed to parse stage name \"$name\": invalid reference format", step) }
+    let full = if n.digest.is_empty() { n.full() } else { "${n.host}/${n.path}${if n.tag.is_empty() { "" } else { ":${n.tag}" }}@${n.digest}" }
+    let x = begin_vertex(mut b.voice, b.line, "[internal] load metadata for $full")
+    // With a checksum it is that one, whatever has the tag now.
+    let here = find_image(b.images, if n.digest.is_empty() { name } else { "${n.repository()}@${n.digest}" })
+    let pull_all = one_of(wish(b, "image-resolve-mode"), ["pull", "forcepull"])
+    if here is .Some(i) && !pull_all { end_vertex(b.voice, b.line, x); return b.images[i].clone() }
+    // With a checksum the tag says nothing.
+    let from = if n.digest.is_empty() { n } else { Name { tag: "", ..n } }
+    let id = open_box(mut b)?
+    let (voice, line, since) = (b.voice.clone(), Line { fd: b.line.fd }, clock_now())
+    let classic = b.voice.classic
+    if classic { tell_json(mut b.voice, std.json.encode(Progress { status: "Pulling from ${from.path}", id: from.tag.clone() })) }
+    let login = login_for(mut b, from)
+    let work = "${folder_of(id)}/pull"
+    std.sys.Fs.make_dir_all(work) ?? ()
+    children_go(mut b.area, false)
+    let got = try pull(from, login, work, mut b.area) { p => if !classic && p.detail is .None { tell_progress(voice, line, x, "${p.status} ${p.id}".trim(), since, 0, 0, true) } }
+    children_go(mut b.area, true)
+    let _ = std.sys.Fs.make_dir_all(folder_of(id)) ?? ()
+    close_box(mut b, id, -1)
+    match got {
+        .Ok(m) => {
+            end_vertex(b.voice, b.line, x)
+            settle_cache(mut b.area)
+            let why = ask_line(mut b.line, 'I', std.bytes.of_str(std.json.encode(m)))
+            if !why.is_empty() { fail at_step(why, step) }
+            // It takes its name away from an older one.
+            add_image(mut b.images, m.clone())
+            m.clone()
+        },
+        .Err(r) => { let why = "$name: failed to resolve source metadata for $full: ${r.why}"; end_vertex(b.voice, b.line, x, why); fail at_step(why, step) },
+    }
+}
+
+/// Who the client is for the registry of an image. BuildKit's clients are asked for that, and those of the old builder have
+/// sent all they have with the build. Nothing of it stays: it is in the memory of this process, and in a file for curl that
+/// only root can read, until the download is done.
+priv fn login_for(mut b: Build, n: Name) -> Login needs { Kernel } {
+    if b.voice.classic {
+        let keys: Vec<str> = if n.host == "docker.io" { ["https://index.docker.io/v1/", "index.docker.io", "docker.io"] } else { [n.host.clone(), "https://${n.host}", "http://${n.host}"] }
+        for k in keys { for (host, login) in b.logins { if host == k { return login.clone() } } }
+        return Login {}
+    }
+    let question = std.bytes.Bytes.new()
+    put_text(mut question, 1, if n.host == "docker.io" { "registry-1.docker.io" } else { n.host })
+    // Without an answer it is a registry that wants to know nothing, or it says so itself.
+    let .Ok(said) = call_once(mut b.line, "/moby.filesync.v1.Auth/Credentials", question.view_of()) else { return Login {} }
+    let out = Login { serveraddress: n.host.clone() }
+    for f in fields(said) { let text = std.text.from_utf8_lossy(said.view_of()[f.from..f.to]); if f.number == 1 { out.username = text } else if f.number == 2 { out.password = text } }
+    // A secret without a name is a token that stands for both.
+    if out.username.is_empty() { out.identitytoken = out.password.clone(); out.password = "" }
+    out
+}
+
+/// The result of a build, for another one that begins with it.
+@derive(std.Json)
+pub struct Carry { layers: Vec<str>, sums: Vec<str>, size: u64, config: str }
+
+priv fn sums_in(config: str) -> Vec<str> { let whole = std.json.Value.parse(config) ?? std.json.Value.Null; if whole.get_view("rootfs") is .Some(f) { texts(f, "diff_ids") } else { [] } }
+
+/// Such a result as an image. The client only passes it on, but could have made it up. So each layer has to be one that is
+/// here, with that checksum: anything else would come into the cache under a wrong name.
+priv fn result_named(b: Build, name: str, step: Step) -> Image needs { std.sys.Fs } fails { Wrong } {
+    let r = std.json.decode<Carry>(wish(b, "input:$name")) catch { std.json.Bad { .. } => fail at_step("the client has not handed over what \"$name\" is", step) }
+    if r.layers.len() != r.sums.len() || r.layers.len() > MOST_LAYERS || sums_in(r.config) != r.sums { fail at_step("the result \"$name\" cannot be what the client says", step) }
+    for i in 0..r.layers.len() {
+        let l = r.layers[i].clone()
+        if l.len() != 24 || !std.enc.is_lower_hex(l) || !(std.sys.Fs.exists("$LAYERS/$l") ?? false) || !(note_of(r.sums[i]) is .Some(_)) || layer_name(r.sums[i]) != l { fail at_step("a layer of the result \"$name\" is not here any more. Build it again", step) }
+    }
+    Image { id: "sha256:${text_sum(r.config)}", layers: r.layers, size: r.size, config: r.config }
+}
+
+/// What --from=NAME can be read from: a stage, an image, or a folder of the client. The second is what stands for the
+/// files in there if nobody can change them, or "".
+priv fn root_named(mut b: Build, name: str, stage: u64, step: Step) -> (i32, str) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Wrong } {
+    if name.is_empty() { let f = client_folder(mut b, "context")?; return (b.folders[f].root, "") }
+    let to = context_of(b, name, stage, true)
+    if !to.is_empty() {
+        if to.starts_with("local:") { let folder = to[6..to.len()].clone(); let f = client_folder(mut b, folder)?; return (b.folders[f].root, "") }
+        if to.starts_with("docker-image://") { let m = image_named(mut b, to[15..to.len()], step)?; return (view_of_layers(mut b, m.layers)?, files_in(state_of_image(m))) }
+        if to.starts_with("input:") { let m = result_named(b, to[6..to.len()], step)?; return (view_of_layers(mut b, m.layers)?, files_in(state_of_image(m))) }
+        fail at_step("this engine does not know contexts like $to yet", step)
+    }
+    if stage_named(b.file, name, stage, true) is .Some(i) { let .Some(d) = b.done[i].clone() else { fail at_step("the stage $name is not there", step) }; return (view_of_layers(mut b, d.layers)?, files_in(d)) }
+    if stage_named(b.file, name, stage + 1, true) is .Some(i) { fail at_step("circular dependency detected on stage: ${if b.file.stages[i].name.is_empty() { "stage-$i" } else { b.file.stages[i].name }}", step) }
+    if std.text.lower(name) == "scratch" { return (view_of_layers(mut b, [])?, files_in(Draft {})) }
+    let m = image_named(mut b, name, step)?
+    (view_of_layers(mut b, m.layers)?, files_in(state_of_image(m)))
+}
+
+// ---- The build
+
+/// Builds all that is needed for the wanted stage. Answers its state.
+pub fn build_stages(mut b: Build) -> Draft needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Wrong } {
+    let syntax = if has_wish(b, "build-arg:BUILDKIT_SYNTAX") { wish(b, "build-arg:BUILDKIT_SYNTAX") } else { b.file.syntax.clone() }
+    // This engine reads Docker's own language by itself, in all versions.
+    let bare = if syntax.starts_with("docker.io/") { syntax[10..syntax.len()].clone() } else { syntax.clone() }
+    if !syntax.is_empty() && !bare.starts_with("docker/dockerfile:") && !bare.starts_with("docker/dockerfile@") && !one_of(bare, ["docker/dockerfile", "docker/dockerfile-upstream"]) && !bare.starts_with("docker/dockerfile-upstream:") {
+        fail Wrong { why: "this engine does not know the frontend $syntax. ${OWN}" }
+    }
+    let nothing = Step {}
+    check_platform(b, wish(b, "platform"), nothing)?
+    let last = b.file.stages.len() - 1
+    let target = wish(b, "target")
+    if !target.is_empty() {
+        let .Some(i) = stage_named(b.file, target, b.file.stages.len(), false) else { fail Wrong { why: "target stage \"$target\" could not be found" } }
+        last = i
+    }
+    let args = args_of_all(b)?
+    let count = b.file.stages.len()
+    b.done = [.None for _ in 0..count]
+    let bases: Vec<Option<Image>> = [.None for _ in 0..count]
+    let triggers_all: Vec<Vec<Step>> = [[] for _ in 0..count]
+    let texts: Vec<str> = []
+    for stage in b.file.stages { texts.push(expand(stage.base, args, b.file.escape) catch { Wrong { why, .. } => fail at_step(why, Step { word: "FROM", from: stage.from, to: stage.from }) }) }
+    // First all images, so that a wrong name is heard of at once. The triggers of one can need more stages.
+    let looked = Vec.filled<bool>(count, false)
+    let needed = Vec.filled<bool>(count, false)
+    loop {
+        needed = Vec.filled<bool>(count, false)
+        need_stage(b, last, texts, triggers_all, mut needed)
+        let some = false
+        for i in 0..count {
+            if !needed[i] || looked[i] { continue }
+            looked[i] = true
+            some = true
+            let (stage, base) = (b.file.stages[i].clone(), texts[i].clone())
+            let step = Step { word: "FROM", from: stage.from, to: stage.from }
+            if base.is_empty() { fail at_step("base name (${stage.base}) should not be blank", step) }
+            check_platform(b, expand(stage.platform, args, b.file.escape)?, step)?
+            let to = context_of(b, base, i, false)
+            if !to.is_empty() || base != "scratch" && stage_named(b.file, base, i, false) is .None {
+                if to.starts_with("input:") { bases[i] = .Some(result_named(b, to[6..to.len()], step)?) } else if !to.is_empty() && !to.starts_with("docker-image://") { fail at_step("this engine does not know a base like $to yet", step) }
+                else { bases[i] = .Some(image_named(mut b, if to.is_empty() { base } else { to[15..to.len()].clone() }, step)?) }
+            }
+            triggers_all[i] = triggers_of(b, i, base, bases[i])?
+        }
+        if !some { break }
+    }
+    let wanted = wanted_files(b, needed)
+    let plan: Vec<StagePlan> = []
+    for i in 0..needed.len() {
+        let triggers = !triggers_all[i].is_empty()
+        if triggers { wanted = [] }
+        plan.push(StagePlan { stage: i, needed: needed[i], base: texts[i].clone(), image: bases[i].clone(), needs: if needed[i] { needs_of(b, i, texts[i], triggers_all[i]) } else { [] }, triggers })
+        if needed[i] { b.steps += 1 + b.file.stages[i].steps.len() }
+    }
+    b.attrs.push(("wanted files", std.text.join(wanted, "\n")))
+    // The old builder tells of one step after the other.
+    if b.voice.classic || plan.filter({ p => p.needed }).len() == 1 { for p in plan { if p.needed { b.done[p.stage] = .Some(build_stage(mut b, p)?) } } } else { build_side_by_side(mut b, plan)? }
+    if b.voice.classic { tell_unused(mut b, needed, args)? }
+    b.done[last].clone() ?? Draft {}
+}
+
+/// SOURCE_DATE_EPOCH as an argument: the time that a new image and its new steps say they are from.
+priv fn epoch_of(b: Build) -> str fails { Wrong } {
+    let s = wish(b, "build-arg:SOURCE_DATE_EPOCH")
+    if s.is_empty() || b.voice.classic { return "" }
+    let n = std.num.parse_i64(s) catch { _ => fail Wrong { why: "invalid source-date-epoch: $s" } }
+    if n < 0 || n > 9_000_000_000 { fail Wrong { why: "invalid source-date-epoch: $s" } }
+    std.time.format_rfc3339(std.time.Timestamp { ns: n * 1_000_000_000 })
+}
+
+/// Arguments that nobody has asked for are mostly a mistake. The new clients say so themselves.
+priv fn tell_unused(mut b: Build, needed: Vec<bool>, args: Vec<(str, str)>) needs { Kernel } fails { Wrong } {
+    let known: Vec<str> = [a.0.clone() for a in args]
+    for p in PROXIES { known.push(p.clone()) }
+    for p in ["SOURCE_DATE_EPOCH", "BUILDKIT_SYNTAX"] { known.push(p.clone()) }
+    for i in 0..needed.len() { if needed[i] { for s in b.file.stages[i].steps { if s.word == "ARG" { for (name, _) in settings_of(s, b.file.escape)? { known.push(name.clone()) } } } } }
+    let unused: Vec<str> = []
+    for (k, _) in b.attrs { if k.starts_with("build-arg:") { let name = k[10..k.len()].clone(); if !known.contains(name) { unused.push(name) } } }
+    if !unused.is_empty() { tell_classic(mut b.voice, "[Warning] One or more build-args [${std.text.join(unused, " ")}] were not consumed\n") }
+}
+
+/// A stage, what it is based on, and the stages that have to be there before it.
+priv struct StagePlan { stage: u64, needed: bool, base: str, image: Option<Image>, needs: Vec<u64>, triggers: bool }
+
+priv fn build_stage(mut b: Build, p: StagePlan) -> Draft needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Wrong } {
+    let i = p.stage
+    let stage = b.file.stages[i].clone()
+    let below: Option<u64> = if p.image is .None && context_of(b, p.base, i, false).is_empty() { stage_named(b.file, p.base, i, false) } else { .None }
+    let d = if p.image is .Some(m) { state_of_image(m) } else if below is .Some(k) { b.done[k].clone() ?? Draft {} } else { state_of_nothing() }
+    if d.shape.cwd.is_empty() { d.shape.cwd = "/" }
+    // For the builder of old each stage has its own.
+    if b.voice.classic { d.args = []; d.late = [] }
+    d.shape.own_cmd = false
+    d.epoch = epoch_of(b)?
+    let label = if b.file.stages.len() == 1 { "" } else if stage.name.is_empty() { "stage-$i " } else { "${stage.name} " }
+    // ONBUILD of the image below comes first, and goes with that.
+    let steps: Vec<Step> = []
+    for t in std.mem.take(mut d.shape.triggers) { steps.push(trigger_step(t, b.file.escape, stage.from)?) }
+    b.steps += steps.len()
+    for s in stage.steps { steps.push(s.clone()) }
+    let total = 1 + steps.filter({ s => one_of(s.word, ["RUN", "COPY", "ADD", "WORKDIR"]) }).len()
+    begin_classic(mut b, "FROM ${p.base}${if stage.name.is_empty() { "" } else { " AS ${stage.name}" }}")
+    if below is .None {
+        let x = begin_vertex(mut b.voice, b.line, "[${label}1/$total] FROM ${if p.image is .Some(m) { long_name(p.base, m) } else { "scratch" }}")
+        x.cached = true
+        end_vertex(b.voice, b.line, x)
+    }
+    end_classic(mut b, d, false, if p.image is .Some(m) { m.id[7..19].clone() } else { "" })
+    let n: u64 = 1
+    for s in steps {
+        let counts = one_of(s.word, ["RUN", "COPY", "ADD", "WORKDIR"])
+        if counts { n += 1 }
+        begin_classic(mut b, s.text)
+        let used = do_step(mut b, mut d, s, i, stage.name, "[$label$n/$total] ${shown_step(s)}")?
+        if d.layers.len() > MOST_LAYERS { fail at_step("max depth exceeded: an image can have $MOST_LAYERS layers", s) }
+        end_classic(mut b, d, used)
+    }
+    d
+}
+
+priv fn long_name(name: str, m: Image) -> str {
+    let full = if name_of(name) is .Some(n) { n.full() } else { name.clone() }
+    if full.contains("@") { return full }
+    for d in m.digests { if (try d.find("@")) is .Ok(at) { return "$full${d[at..d.len()]}" } }
+    full
+}
+
+/// A step in one line.
+priv fn shown_step(s: Step) -> str {
+    let line = std.text.join(split_blank(s.text), " ")
+    if s.docs.is_empty() { line } else { "$line (${s.docs[0].text.split("\n")[0]}...)" }
+}
+
+priv fn begin_classic(mut b: Build, what: str) needs { Kernel } { b.step += 1; let (step, steps) = (b.step, b.steps); tell_classic(mut b.voice, "Step $step/$steps : $what\n") }
+
+priv fn end_classic(mut b: Build, d: Draft, used: bool, image: str = "") needs { Kernel } {
+    if !b.voice.classic { return }
+    if used { tell_classic(mut b.voice, " ---> Using cache\n") }
+    tell_classic(mut b.voice, " ---> ${if image.is_empty() { text_sum(config_text(d))[0..12].clone() } else { image.clone() }}\n")
+}
+
+/// Does one step. True if there was nothing to do because the cache had it.
+priv fn do_step(mut b: Build, mut d: Draft, step: Step, stage: u64, stage_name: str, name: str) -> bool needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Wrong } {
+    b.area.used = 0
+    if step.word == "ARG" { set_args(b, mut d, step)?; return false }
+    let said = change_shape(mut d, step, b.file.escape) catch { Wrong { why, .. } => fail at_step(why, step) }
+    if said is .Some(s) { let when = d.created.clone(); add_past(mut d, s, when, true); return false }
+    // A step without a vertex has failed before it began.
+    let x = Vertex {}
+    try {
+        match step.word { "RUN" => run_step(mut b, mut d, step, stage, stage_name, name, mut x)?, "WORKDIR" => work_step(mut b, mut d, step, stage_name, name, mut x)?, _ => copy_step(mut b, mut d, step, stage, stage_name, name, mut x)? }
+    } catch {
+        Wrong { why, from, to, code } => {
+            if x.id.is_empty() { x = begin_vertex(mut b.voice, b.line, name) }
+            end_vertex(b.voice, b.line, x, why)
+            fail Wrong { why, from: if from == 0 { step.from } else { from }, to: if to == 0 { step.to } else { to }, code }
+        },
+    }
+}
+
+/// ARG in a stage: what the client has set, or what stands here, or what an ARG before the first FROM has.
+priv fn set_args(b: Build, mut d: Draft, step: Step) fails { Wrong } {
+    for (name, value) in settings_of(step, b.file.escape)? {
+        let known = names_known(d)
+        let set: Option<str> = if has_wish(b, "build-arg:$name") { .Some(wish(b, "build-arg:$name")) } else if value is .Some(v) { .Some(expand(v, known, b.file.escape)?) } else { value_of(args_of_all(b)?, name) }
+        // A name alone leaves what an ARG or ENV before it has said. The builder of old forgets that of an ARG.
+        if set is .None && !b.voice.classic { let when = d.created.clone(); add_past(mut d, "ARG $name", when, true); continue }
+        d.args.retain { a => a.0 != name }
+        d.late.retain { l => l.0 != name }
+        let when = d.created.clone()
+        add_past(mut d, "ARG $name${if set is .Some(v) { "=$v" } else { "" }}", when, true)
+        if set is .Some(v) {
+            d.args.push((name.clone(), v.clone()))
+            // Of ARG and ENV the later one wins. For the builder of old it is always ENV.
+            if !b.voice.classic && d.shape.env.any({ e => e.starts_with("$name=") }) { d.late.push((name.clone(), v.clone())) }
+        }
+    }
+}
+
+/// Takes over the result of a step.
+priv fn add_made(mut d: Draft, key: str, m: Made, said: str) {
+    d.chain = text_sum("${d.chain} $key")
+    if !m.layer.is_empty() { d.layers.push(m.layer.clone()); d.sums.push(m.sum.clone()); d.size += m.size; d.created = m.when.clone() }
+    let when = if m.layer.is_empty() { d.created.clone() } else { m.when.clone() }
+    add_past(mut d, said, when, m.layer.is_empty())
+}
+
+// ---- WORKDIR
+
+priv fn work_step(mut b: Build, mut d: Draft, step: Step, stage: str, name: str, mut x: Vertex) -> bool needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock } fails { Wrong } {
+    let to = expand(step.rest, names_known(d), b.file.escape)?
+    if to.contains("\0") { fail at_step(ZERO, step) }
+    let path = clean_path(if to.starts_with("/") { to } else { "${d.shape.cwd}/$to" })
+    // The configuration has it as it was written, if it is whole.
+    d.shape.cwd = if to.starts_with("/") { to.clone() } else { "/$path" }
+    let key = key_of([begin_of(d), "WORKDIR", path.clone(), d.shape.user.clone()])
+    let said = "WORKDIR /$path"
+    x = begin_vertex(mut b.voice, b.line, name)
+    if recall(b, stage, key) is .Some(m) { x.cached = true; end_vertex(b.voice, b.line, x); add_made(mut d, key, m, said); return true }
+    let c = begin_canvas(mut b, d.layers)?
+    let done = try {
+        let (user, group) = owner_of(mut b.area, c.root, d.shape.user)
+        folder_in(mut b.area, c.root, std.bytes.of_str(path), true, user, group) catch { Broken { why } => fail Wrong { why } }
+    }
+    if done is .Ok(fd) { let _ = Kernel.close(fd) }
+    let m = end_canvas(mut b, c, done is .Ok(_))?
+    if done.err() is .Some(w) { fail at_step(w.why, step) }
+    note_down(mut b.area, key, m)
+    end_vertex(b.voice, b.line, x)
+    add_made(mut d, key, m, said)
+    false
+}
+
+/// USER or --chown by the files of an image: the numbers of a user and a group.
+priv fn owner_of(mut a: Area, root: i32, wanted: str) -> (u64, u64) needs { Kernel, std.Unsafe } {
+    if wanted.is_empty() { return (0, 0) }
+    let parts = wanted.split(":")
+    let files: Vec<str> = []
+    for f in ["etc/passwd", "etc/group"] { let fd = open_in(mut a, root, std.bytes.of_str(f), NONBLOCK); files.push(if fd >= 0 { read_whole(fd.to_i32()) } else { "" }) }
+    // A number alone is both. A name that is not there counts as root, as with BuildKit.
+    let known: Option<u32> = number(parts[0])
+    let user: (u64, u64) = if known is .Some(n) { (n.to_u64(), n.to_u64()) } else { match user_of(parts[0], [], files[0], "") { .Ok(u) => (u.id.to_u64(), u.group.to_u64()), .Err(_) => (0, 0) } }
+    if parts.len() < 2 || parts[1].is_empty() { return user }
+    if number(parts[1]) is .Some(n) { return (user.0, n.to_u64()) }
+    (user.0, match user_of("0:${parts[1]}", [], "", files[1]) { .Ok(u) => u.group.to_u64(), .Err(_) => user.1 })
+}

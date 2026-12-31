@@ -1,0 +1,145 @@
+/// The old way to build, POST /build: one connection with an archive in it and lines of JSON as the answer. The process of
+/// the build has that connection to itself, and the builder only waits for its end.
+namespace container
+
+/// Reads the body of a request, in chunks or with a length, and passes it on.
+priv fn pass_body(conn: i32, early: Vec<u8>, chunked: bool, length: u64, to: i32) needs { Kernel } {
+    let s = Source { fd: conn, held: std.bytes.Bytes.from_vec(early.clone()) }
+    let left = length
+    // Whoever sends does not listen before all is taken. So the rest is read, too, if nobody wants it any more.
+    let wanted = true
+    loop {
+        if chunked {
+            let (n, digits): (u64, u64) = (0, 0)
+            loop {
+                if !fill_source(mut s, 1) { return }
+                let c = s.held.byte(s.at)
+                s.at += 1
+                if c == '\n' { break }
+                let v = hex_value(c)
+                // After the number there can be more, which nobody uses.
+                if v < 16 && digits < 15 { n = n * 16 + v; digits += 1 } else { digits = 15 }
+            }
+            if n == 0 { return }
+            left = n
+        }
+        while left > 0 {
+            if !fill_source(mut s, 1) { return }
+            let n = std.num.min(left, s.held.len() - s.at)
+            if wanted && write_whole(to, s.held.view_range(s.at, s.at + n)) < 0 { wanted = false }
+            s.at += n
+            left -= n
+        }
+        if !chunked || !fill_source(mut s, 2) { return }
+        s.at += 2
+    }
+}
+
+priv fn number_or_none(s: str) -> i64 { std.num.parse_i64(s) ?? 0 }
+
+priv fn attrs_of(q: Request) -> Result<Vec<(str, str)>, str> {
+    let out: Vec<(str, str)> = []
+    for (k, v) in q.query {
+        match k {
+            "dockerfile" => out.push(("filename", v.clone())),
+            "target" => out.push(("target", v.clone())),
+            "platform" => out.push(("platform", v.clone())),
+            "networkmode" => if !one_of(v, ["", "default", "bridge"]) { out.push(("force-network-mode", v.clone())) },
+            "nocache" => if q.wants(k) { out.push(("no-cache", "")) },
+            "pull" => if q.wants(k) { out.push(("image-resolve-mode", "pull")) },
+            "extrahosts" => if !v.is_empty() { out.push(("add-hosts", v.clone())) },
+            "shmsize" => if !one_of(v, ["", "0"]) { out.push(("shm-size", v.clone())) },
+            "buildargs" | "labels" => {
+                if v.is_empty() { continue }
+                let all = std.json.Value.parse(v) catch { std.json.Bad { .. } => return .Err("invalid $k") }
+                if all is std.json.Value.Object { keys, values } { for i in 0..keys.len() { if values.get(i).as_str() is .Some(s) { out.push(("${if k == "labels" { "label" } else { "build-arg" }}:${keys.get(i)}", s)) } } }
+            },
+            // Nothing of this makes a difference here, or only to how it is done.
+            "t" | "q" | "rm" | "forcerm" | "version" | "cachefrom" | "buildid" | "isolation" | "session" => {},
+            "memory" => if number_or_none(v) > 0 { out.push(("limit:memory.max", "${number_or_none(v)}")); let swap = number_or_none(q.ask("memswap")); if swap >= number_or_none(v) { out.push(("limit:memory.swap.max", "${swap - number_or_none(v)}")) } },
+            // From 2 to 262144 onto 1 to 10000.
+            "cpushares" => if number_or_none(v) > 1 { out.push(("limit:cpu.weight", "${1 + (std.num.min(number_or_none(v), 262_144) - 2) * 9999 / 262_142}")) },
+            "cpuquota" => if number_or_none(v) > 0 { let period = number_or_none(q.ask("cpuperiod")); out.push(("limit:cpu.max", "${number_or_none(v)} ${if period > 0 { period } else { 100_000 }}")) },
+            "cpusetcpus" | "cpusetmems" => if !v.is_empty() { out.push((if k == "cpusetcpus" { "limit:cpuset.cpus" } else { "limit:cpuset.mems" }, v.clone())) },
+            "memswap" | "cpuperiod" => {},
+            "ulimits" => {
+                let all = std.json.Value.parse(v) ?? std.json.Value.Null
+                let each: Vec<str> = []
+                for i in 0..all.len() { if all.at_view(i) is .Some(u) { each.push("${txt(u, "Name")}=${num(u, "Soft")}:${num(u, "Hard")}") } }
+                if !each.is_empty() { out.push(("ulimit", std.text.join(each, ","))) }
+            },
+            "cgroupparent" | "securityopt" | "squash" | "remote" | "outputs" =>
+                if !one_of(v, ["", "0", "[]", "null", "client-session"]) { return .Err("this engine does not know $k for a build yet. BOXCRANE_DOCKER=moby starts the workspace with Docker's own engine") },
+            other => if !v.is_empty() { return .Err("this engine does not know $other for a build yet") },
+        }
+    }
+    if q.ask("version") == "2" { return .Err("BuildKit over /build is not known here. docker build with buildx, or DOCKER_BUILDKIT=0, works") }
+    .Ok(out)
+}
+
+@derive(std.Json)
+priv struct Coded { code: i64, message: str }
+@derive(std.Json)
+priv struct Fault { @std.Json(rename: "errorDetail") detail: Coded, error: str }
+
+/// X-Registry-Config: base64 of JSON, with a login for each registry.
+pub fn logins_of(header: str) -> Vec<(str, Login)> {
+    let data = std.enc.base64_decode_vec_with(header.replace("+", "-").replace("/", "_"), .Url, .Lenient) ?? []
+    let out: Vec<(str, Login)> = []
+    let all = std.json.Value.parse_bytes(data) ?? std.json.Value.Null
+    if all is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() { out.push((keys.get(i).clone(), std.json.decode<Login>(values.get(i).encode()) catch { std.json.Bad { .. } => continue })) }
+    }
+    out
+}
+
+priv fn build_for_old(mut l: Line, mut a: Area, conn: i32, h: Handed, early: Vec<u8>) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let _ = ask(FCNTL, arg(conn), 4, 2)
+    let q = Request { query: in_pairs(h.query) }
+    if head_named(h, "expect") == "100-continue" { let _ = write_whole(conn, std.bytes.of_str("HTTP/1.1 100 Continue\r\n\r\n")) }
+    let pipe = new_pipe(mut a)
+    if ask(220, 17) == 0 {
+        only_keep([conn, pipe.to, -1, -1, -1, -1, -1])
+        pass_body(conn, early, h.chunked, h.length, pipe.to)
+        Kernel.exit(0)
+    }
+    let _ = Kernel.close(pipe.to)
+    let voice = Voice { classic: true, conn, quiet: q.wants("q") }
+    let attrs = match attrs_of(q) { .Ok(x) => x.clone(), .Err(why) => { take_all(pipe.from); answer_old(conn, 400, std.json.encode(Message { message: why.clone() })); return } }
+    let names: Vec<str> = [v.clone() for (k, v) in q.query if k == "t" && !v.is_empty()]
+    let made = try new_build(l, mut a, voice, attrs, names)
+    let b = match made { .Ok(x) => x.clone(), .Err(w) => { take_all(pipe.from); answer_old(conn, 400, std.json.encode(Message { message: w.why.clone() })); return } }
+    b.logins = logins_of(head_named(h, "x-registry-config"))
+    let done: Result<Image, Wrong> = try {
+        let id = open_box(mut b)?
+        let root = open_file(mut b.area, "${folder_of(id)}/work", AS_FOLDER)
+        take_context(mut b.area, Source { fd: pipe.from }, root)?
+        let _ = write_whole(conn, std.bytes.of_str("HTTP/1.1 200 OK\r\n${COMMON}Content-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"))
+        b.voice.count = 1
+        let fd = open_in(mut b.area, root, std.bytes.of_str(".dockerignore"), NONBLOCK)
+        let rules = ignored_names(rule_file(mut b.area, fd, ".dockerignore")? ?? "")
+        if has_wish(b, "filename") { b.file_name = wish(b, "filename") }
+        // The client has left out all others. These two it always sends.
+        let hidden: Vec<str> = [n.clone() for n in [clean_path(b.file_name), ".dockerignore"] if is_ignored(rules, n)]
+        b.folders.push(Folder { name: "context", root, leave_out: hidden })
+        read_dockerfile_in(mut b, root)?
+        build_all(mut b, true)?
+    }
+    if b.voice.count == 0 { let _ = write_whole(conn, std.bytes.of_str("HTTP/1.1 200 OK\r\n${COMMON}Content-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")) }
+    match done {
+        .Ok(m) => {
+            tell_json(mut b.voice, "{\"aux\":{\"ID\":\"${m.id}\"}}")
+            if b.voice.quiet { tell_json(mut b.voice, std.json.encode(Printed { stream: "${m.id}\n" })) }
+            tell_classic(mut b.voice, "Successfully built ${m.id[7..19]}\n")
+            for n in b.names { tell_classic(mut b.voice, "Successfully tagged ${short(n)}\n") }
+        },
+        .Err(w) => { settle_cache(mut b.area); tell_json(mut b.voice, std.json.encode(Fault { detail: Coded { code: w.code, message: w.why.clone() }, error: w.why.clone() })) },
+    }
+    let _ = write_whole(conn, std.bytes.of_str("0\r\n\r\n"))
+    for id in b.open.clone() { close_box(mut b, id, -1) }
+    let _ = ask(210, arg(conn), 1)
+}
+
+priv fn take_all(fd: i32) needs { Kernel } { let s = Source { fd }; while fill_source(mut s, 1) { s.at = s.held.len() } }
+
+priv fn answer_old(conn: i32, code: u64, body: str) needs { Kernel } { let _ = write_whole(conn, std.bytes.of_str("HTTP/1.1 $code ${reason(code)}\r\n${COMMON}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")); let _ = ask(210, arg(conn), 1) }

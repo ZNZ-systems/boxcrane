@@ -31,7 +31,10 @@ if [[ ! -f musl/.alpine-3.25 ]]; then
 fi
 
 blood pkg fetch >/dev/null
-(cd guest && BLOOD_MUSL_SYSROOT="$PWD/../musl" blood build guest.main --target aarch64-unknown-linux-musl --opt z --lto full -o "$stage/init")
+# Not --opt z: that moves each piece of code which comes twice into a function of its own, out of the paths that have to be
+# fast as well. The more there is in this program, the slower they get. With s, `docker run` takes a fifth less, `docker exec`
+# a third less, and an idle workspace 3 MB more.
+(cd guest && BLOOD_MUSL_SYSROOT="$PWD/../musl" blood build guest.main --target aarch64-unknown-linux-musl --opt s --lto full -o "$stage/init")
 (cd "$stage" && echo init | cpio -o -H newc 2>/dev/null) > "$out/ramdisk"
 
 # Homebrew writes a longer install name into the library, so its header needs room.

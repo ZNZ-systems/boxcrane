@@ -42,6 +42,8 @@ pub struct Plan {
     /// From: how, to: where.
     pub tmpfs: Vec<Bind> = []
     pub shm: u64 = USUAL_SHM
+    /// Limits for each process, three numbers each: which one (RLIMIT_*), the usual and the highest value.
+    pub rlimits: Vec<u64> = []
     /// It has an input that is not empty.
     pub has_input: bool = false
     /// It is a command in a container that runs.
@@ -151,6 +153,8 @@ pub fn become_spare(network: i32, w: Wires, privileged: bool, guess: Guess, mut 
         // A sandbox that knew its image before is never for one with folders, volumes or its own /etc, see take_spare().
         if guess.lower.is_empty() { enter(Guess { lower: p.lower.clone(), throwaway: p.throwaway, dir: p.dir.clone(), binds: p.binds.clone(), tmpfs: p.tmpfs.clone() }, around, mut a)? }
         else { for t in p.tmpfs { mount_tmpfs(t, mut a)? } }
+        // For a build the working folder belongs to who works in it, if it is not there yet.
+        let new_cwd = guess.own_name && !p.cwd.is_empty() && ask(OPENAT, HERE, text(mut a, p.cwd), 0x20_0000 | CLOEXEC) == -2
         furnish(p, around, mut a)?
         if p.tty {
             let (terminal, boss) = open_terminal(p, mine, mut a)?
@@ -160,6 +164,7 @@ pub fn become_spare(network: i32, w: Wires, privileged: bool, guess: Guess, mut 
             mine = terminal
         }
         let who = find_user(p, mut a)?
+        if new_cwd && who.id != 0 { let _ = ask(54, HERE, text(mut a, p.cwd), who.id.to_u64(), who.group.to_u64(), 0) } // fchownat
         limit(p, who, mine, false, mut a)?
         wait_and_start(p, who, mine, mut a)?
     } catch { Trouble { what, code } => give_up(w, what, code) }
@@ -203,6 +208,8 @@ pub struct Guess {
     pub dir: str = ""
     pub binds: Vec<Bind> = []
     pub tmpfs: Vec<Bind> = []
+    /// The image's own /etc/hostname stays, because what happens to it is part of a new layer.
+    pub own_name: bool = false
 }
 
 /// Mounts that hang nowhere yet: /proc, /sys, /dev and three files of /etc. And the files themselves, open to
@@ -305,7 +312,7 @@ priv fn enter(g: Guess, around: Around, mut a: Area) needs { Kernel, std.Unsafe 
     for (_, memory, i) in all {
         if memory { if is_below(g.tmpfs[i].to) { mount_tmpfs(g.tmpfs[i], mut a)? } } else if is_below(g.binds[i].to) { attach(mut a, own[i], g.binds[i].to)?; theirs = true }
     }
-    for i in 0..3 { attach(mut a, around.files[i], FILES[i], theirs)? }
+    for i in 0..3 { if i == 1 && g.own_name { let _ = Kernel.close(around.files[i]) } else { attach(mut a, around.files[i], FILES[i], theirs)? } }
     // The others last, so that a user can put something else in place of any of these.
     for (_, memory, i) in all {
         if memory { if !is_below(g.tmpfs[i].to) { mount_tmpfs(g.tmpfs[i], mut a)? } } else if !is_below(g.binds[i].to) { attach(mut a, own[i], g.binds[i].to)? }
@@ -385,10 +392,20 @@ priv fn own_folder(mut a: Area, dir: str) needs { Kernel, std.Unsafe } fails { T
     close(mut fd)
 }
 
-priv fn make_path(mut a: Area, path: str) needs { Kernel, std.Unsafe } {
+priv fn make_path(mut a: Area, path: str, links: u64 = 0) needs { Kernel, std.Unsafe } {
     let at: u64 = 1
     while at <= path.len() {
-        if at == path.len() || path.byte(at) == '/' { let _ = make_dir(mut a, path[0..at]) }
+        if at == path.len() || path.byte(at) == '/' {
+            let part = path[0..at].clone()
+            if make_dir(mut a, part) == -17 && links < 40 {
+                // A link can lead to a place that is not there yet. O_PATH says so.
+                let there = ask(OPENAT, HERE, text(mut a, part), 0x20_0000 | CLOEXEC)
+                if there >= 0 { let _ = Kernel.close(there.to_i32()) } else if there == -2 {
+                    let to = std.text.from_utf8_lossy(link_text(mut a, -100, std.bytes.of_str(part)))
+                    if !to.is_empty() { make_path(mut a, if to.starts_with("/") { to } else { "${std.path.parent(part) ?? ""}/$to" }, links + 1) }
+                }
+            }
+        }
         at += 1
     }
 }
@@ -508,11 +525,14 @@ priv fn limit(p: Plan, who: User, w: Wires, narrowed: bool, mut a: Area) needs {
     // Open files: 1024, and up to 524288 for programs that ask, as with Docker.
     let files = words(mut a, [1024, 524_288])
     let _ = ask(PRLIMIT, 0, 7, files, 0)
+    for i in 0..p.rlimits.len() / 3 { let _ = must(ask(PRLIMIT, 0, p.rlimits[3 * i], words(mut a, [p.rlimits[3 * i + 1], p.rlimits[3 * i + 2]]), 0), "cannot set a limit")? }
     if p.no_new_rights { let _ = must(ask(PRCTL, 38, 1), "cannot give up new rights")? }
     if !narrowed { narrow(p.caps, p.filtered, p.rules, w.kit, mut a)? }
     let ids = std.bytes.Bytes.new()
     for g in who.others { ids.push_u32_le(g) }
-    let _ = must(ask(SETGROUPS, who.others.len(), bytes(mut a, ids.view_of())), "cannot set groups")?
+    // Its main group as well, as with Docker: or a program could give that up and reach what is closed to the group only.
+    if !who.others.contains(who.group) { ids.push_u32_le(who.group) }
+    let _ = must(ask(SETGROUPS, ids.len() / 4, bytes(mut a, ids.view_of())), "cannot set groups")?
     let _ = must(ask(SETGID, who.group.to_u64()), "cannot set the group")?
     let _ = must(ask(SETUID, who.id.to_u64()), "cannot set the user")?
     // Another user than root begins without any, but its programs may still get those of the container.

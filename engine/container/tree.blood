@@ -1,0 +1,641 @@
+/// Files below a folder whose content is hostile: an image, or what somebody has sent to be built.
+///
+/// Every name is looked up by Linux itself with openat2(), below a folder that is open already. So no link and no ".."
+/// leads out of it, also not if somebody changes the folder at that moment. Two ways: `open_in` treats the folder as
+/// the root, so that links in an image mean what they mean in a container, and `open_below` follows no links at all.
+///
+/// Names are bytes here. Not all that are on a disk are text.
+namespace container
+
+const COPY_RANGE: i64 = 285
+
+const AS_PATH: u64 = 0x20_0000
+const AS_FOLDER: u64 = 0x4000
+const NO_LINK: u64 = 0x8000
+
+const FILE_KIND: u64 = 0o100000
+const FOLDER_KIND: u64 = 0o040000
+const LINK_KIND: u64 = 0o120000
+const DEVICE_KIND: u64 = 0o020000
+
+/// Something with files has failed.
+pub struct Broken { why: str }
+
+@derive(Copy)
+pub struct FileFacts { kind: u64 = 0, mode: u64 = 0, user: u64 = 0, group: u64 = 0, size: u64 = 0, device: u64 = 0, when: i64 = 0, part: i64 = 0, disk: u64 = 0, inode: u64 = 0, links: u64 = 0, changed: i64 = 0, changed_part: i64 = 0 }
+
+/// A name as text, from which raw_name() makes the same bytes again. What is no text becomes letters that nobody uses,
+/// one for each byte (U+10F700 and up). One of those in a name goes the same way.
+pub fn shown_name(name: [u8]) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name[i]
+        let n: u64 = if b < 0x80 { 1 } else if b >= 0xC2 && b < 0xE0 { 2 } else if b >= 0xE0 && b < 0xF0 { 3 } else if b >= 0xF0 && b < 0xF5 { 4 } else { 0 }
+        let whole = n > 0 && i + n <= name.len() && !(n == 4 && name[i] == 0xF4 && name[i + 1] == 0x8F && name[i + 2] >= 0x9C && name[i + 2] < 0xA0)
+        let part = if whole { std.text.from_utf8_lossy(name[i..i + n]) } else { "" }
+        if whole && std.bytes.of_str(part).view_of() == name[i..i + n] { out.push(part); i += n } else { out.push(std.text.from_scalar(0x10F700 + b.to_u32())); i += 1 }
+    }
+    out
+}
+
+pub fn raw_name(name: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in std.text.chars(name) { let n = c.to_u64(); if n >= 0x10F700 && n < 0x10F800 { out.push((n - 0x10F700).to_u8()) } else { for b in std.bytes.of_str(std.text.from_scalar(c)) { out.push(b) } } }
+    out
+}
+
+/// Bytes as a name, with the 0 at the end.
+priv fn name_at(mut a: Area, name: [u8]) -> u64 needs { std.Unsafe } {
+    let at = room(mut a, name.len() + 1)
+    let to = std.ffi.MutPtr.from_raw<u8>(at)
+    for i in 0..name.len() { to.write_at(i, name[i]) }
+    to.write_at(name.len(), 0)
+    at
+}
+
+priv fn readable(name: [u8]) -> str { std.text.from_utf8_lossy(name) }
+
+/// openat2(). RESOLVE_NO_MAGICLINKS with RESOLVE_IN_ROOT, or with RESOLVE_BENEATH and RESOLVE_NO_SYMLINKS.
+priv fn open_how(mut a: Area, folder: i32, path: [u8], flags: u64, mode: u64, how: u64) -> i64 needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let name = if path.len() == 0 { text(mut a, ".") } else { name_at(mut a, path) }
+    let r: i64 = -11
+    // Linux asks to try again if something was moved meanwhile.
+    for _ in 0..100 {
+        r = ask(OPENAT2, arg(folder), name, words(mut a, [flags | CLOEXEC, mode, how]), 24)
+        if r != EAGAIN && r != EINTR { break }
+    }
+    a.used = before
+    r
+}
+
+pub fn open_in(mut a: Area, root: i32, path: [u8], flags: u64, mode: u64 = 0) -> i64 needs { Kernel, std.Unsafe } { open_how(mut a, root, path, flags, mode, 0x12) }
+pub fn open_below(mut a: Area, folder: i32, path: [u8], flags: u64, mode: u64 = 0) -> i64 needs { Kernel, std.Unsafe } { open_how(mut a, folder, path, flags, mode, 0x0E) }
+
+/// A file in a folder, or without a name the one that `from` stands for.
+priv fn open_file_at(mut a: Area, from: i32, name: [u8]) -> i64 needs { Kernel, std.Unsafe } { if name.len() == 0 { open_file(mut a, "/proc/self/fd/$from", NONBLOCK).to_i64() } else { open_below(mut a, from, name, NONBLOCK) } }
+
+/// struct stat, where arm64 has it.
+priv fn facts_from(at: u64) -> FileFacts needs { std.Unsafe } {
+    let mode = word(at + 16) & 0xFFFF_FFFF
+    FileFacts {
+        kind: mode & 0o170000, mode: mode & 0o7777, user: word(at + 24) & 0xFFFF_FFFF, group: word(at + 24) >> 32, size: word(at + 48), device: word(at + 32),
+        when: word(at + 88).to_i64(), part: word(at + 96).to_i64(), disk: word(at), inode: word(at + 8), links: word(at + 16) >> 32,
+        changed: word(at + 104).to_i64(), changed_part: word(at + 112).to_i64(),
+    }
+}
+
+/// About a name in a folder, and not about what it links to. Without a name: about the folder.
+pub fn facts_at(mut a: Area, folder: i32, name: [u8]) -> Option<FileFacts> needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let info = room(mut a, 144)
+    let r = ask(FSTATAT, arg(folder), name_at(mut a, name), info, if name.len() == 0 { 0x1000 } else { 0x100 })
+    let out: Option<FileFacts> = if r == 0 { .Some(facts_from(info)) } else { .None }
+    a.used = before
+    out
+}
+
+/// All names in an open folder, sorted, so that the same files always come in the same order.
+pub fn names_below(mut a: Area, folder: i32) -> Vec<Vec<u8>> needs { Kernel, std.Unsafe } fails { Broken } {
+    let before = a.used
+    let out: Vec<Vec<u8>> = []
+    let at = room(mut a, 65536)
+    let _ = ask(62, arg(folder), 0, 0) // lseek
+    loop {
+        let n = ask(GETDENTS, arg(folder), at, 65536)
+        if n < 0 { a.used = before; fail Broken { why: "cannot read a folder: ${error_name(-n)}" } }
+        if n == 0 { break }
+        let k: u64 = 0
+        while k < n.to_u64() {
+            // struct linux_dirent64: the length of the entry at 16, its name from 19 on.
+            let size = word(at + k + 16) & 0xFFFF
+            let raw = copy_out(at + k + 19, size - 19)
+            let end: u64 = 0
+            while end < raw.len() && raw[end] != 0 { end += 1 }
+            let name = raw.view_of()[0..end].to_vec()
+            if name.view_of() != b"." && name.view_of() != b".." { out.push(name) }
+            k += size
+        }
+    }
+    a.used = before
+    out.sort_by({ x, y => std.slice.cmp(x.view_of(), y.view_of()) })
+    out
+}
+
+priv fn link_text(mut a: Area, folder: i32, name: [u8]) -> Vec<u8> needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let at = room(mut a, 4096)
+    let n = ask(READLINKAT, arg(folder), name_at(mut a, name), at, 4096)
+    let out: Vec<u8> = if n > 0 { copy_out(at, n.to_u64()) } else { [] }
+    a.used = before
+    out
+}
+
+/// The attributes of an open file that belong to it wherever it goes: capabilities, and those of users.
+priv fn attributes_of(mut a: Area, fd: i32) -> Vec<(Vec<u8>, Vec<u8>)> needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let out: Vec<(Vec<u8>, Vec<u8>)> = []
+    let at = room(mut a, 65536)
+    let n = ask(FLISTXATTR, arg(fd), at, 65536)
+    if n > 0 {
+        let all = copy_out(at, n.to_u64())
+        let from: u64 = 0
+        for i in 0..all.len() {
+            if all[i] != 0 { continue }
+            let name = all.view_of()[from..i].to_vec()
+            from = i + 1
+            if !may_bring(name) { continue }
+            let inner = a.used
+            let to = room(mut a, 65536)
+            let size = ask(FGETXATTR, arg(fd), name_at(mut a, name), to, 65536)
+            if size >= 0 { out.push((name, copy_out(to, size.to_u64()))) }
+            a.used = inner
+        }
+        out.sort_by({ x, y => std.slice.cmp(x.0.view_of(), y.0.view_of()) })
+    }
+    a.used = before
+    out
+}
+
+priv fn set_attributes(mut a: Area, fd: i32, all: Vec<(Vec<u8>, Vec<u8>)>) needs { Kernel, std.Unsafe } fails { Broken } {
+    for (name, value) in all {
+        if !may_bring(name) { continue }
+        let before = a.used
+        let r = ask(FSETXATTR, arg(fd), name_at(mut a, name), bytes(mut a, value), value.len(), 0)
+        a.used = before
+        if r < 0 { fail Broken { why: "cannot set the attribute ${readable(name)}: ${error_name(-r)}" } }
+    }
+}
+
+/// Sets the time of a name in a folder, or of the folder itself.
+priv fn set_mtime(mut a: Area, folder: i32, name: [u8], when: i64, part: i64) needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let times = words(mut a, [when.to_u64(), part.to_u64(), when.to_u64(), part.to_u64()])
+    let _ = if name.len() == 0 { ask(UTIMENSAT, arg(folder), 0, times, 0) } else { ask(UTIMENSAT, arg(folder), name_at(mut a, name), times, 0x100) }
+    a.used = before
+}
+
+/// The mode of a file that cannot be opened. Never that of what a link leads to, which can be anywhere. After the owner,
+/// because a change of that takes some of the mode away.
+pub fn set_mode(mut a: Area, folder: i32, name: [u8], mode: u64) needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let _ = ask(452, arg(folder), name_at(mut a, name), mode, 0x100) // fchmodat2
+    a.used = before
+}
+
+priv fn unlink_at(mut a: Area, folder: i32, name: [u8], kind: u64 = 0) -> i64 needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let r = ask(UNLINKAT, arg(folder), name_at(mut a, name), kind)
+    a.used = before
+    r
+}
+
+/// Everything below a name, and the name. Never leaves the folder: what is a link is removed and not followed. A container
+/// can make folders in folders without end, so this neither calls itself nor uses long paths. Nobody else may change
+/// anything there meanwhile.
+pub fn remove_below(mut a: Area, folder: i32, name: [u8]) -> i64 needs { Kernel, std.Unsafe } {
+    let r = unlink_at(mut a, folder, name)
+    if r != -21 { return r } // EISDIR
+    let here = open_below(mut a, folder, name, AS_FOLDER).to_i32()
+    if here < 0 { return here.to_i64() }
+    // What is left to do in each folder on the way down, and what the folders are called.
+    let left: Vec<Vec<Vec<u8>>> = [names_below(mut a, here) ?? []]
+    let way: Vec<Vec<u8>> = []
+    loop {
+        let last = left.len() - 1
+        let one: Option<Vec<u8>> = try left[last].pop()
+        if one is .Some(n) {
+            if unlink_at(mut a, here, n) != -21 || unlink_at(mut a, here, n, 0x200) == 0 { continue }
+            let next = open_below(mut a, here, n, AS_FOLDER).to_i32()
+            if next < 0 { continue }
+            let _ = Kernel.close(here)
+            here = next
+            left.push(names_below(mut a, here) ?? [])
+            way.push(n.clone())
+            continue
+        }
+        let _ = left.pop() ?? []
+        if way.is_empty() { break }
+        let done = way.pop() ?? []
+        let up = open_at(mut a, here, b"..").to_i32()
+        let _ = Kernel.close(here)
+        here = up
+        if here < 0 { break }
+        let _ = unlink_at(mut a, here, done, 0x200)
+    }
+    if here >= 0 { let _ = Kernel.close(here) }
+    unlink_at(mut a, folder, name, 0x200)
+}
+
+/// A folder by its name in another one, also "..".
+priv fn open_at(mut a: Area, folder: i32, name: [u8]) -> i64 needs { Kernel, std.Unsafe } {
+    let before = a.used
+    let r = ask(OPENAT, arg(folder), name_at(mut a, name), AS_FOLDER | NO_LINK | CLOEXEC)
+    a.used = before
+    r
+}
+
+/// Longer than this no path can be in Linux. Whoever goes down a tree stops there, or the stack would end before that.
+const LONGEST_PATH: u64 = 4095
+const TOO_DEEP: str = "file name too long: there are too many folders in each other"
+
+/// The parts of a path. None if one of them is "..".
+priv fn parts_of(path: [u8]) -> Option<Vec<Vec<u8>>> {
+    let out: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    for i in 0..=path.len() {
+        if i < path.len() && path[i] != '/' { continue }
+        let part: [u8] = path[from..i]
+        from = i + 1
+        if part.len() == 0 || part.len() == 1 && part[0] == '.' { continue }
+        if part.len() == 2 && part[0] == '.' && part[1] == '.' { return .None }
+        out.push(part.to_vec())
+    }
+    .Some(out)
+}
+
+/// Opens a folder, and makes what is missing on the way. `links`: those in the root count, as in a container. New
+/// folders get this owner.
+pub fn folder_in(mut a: Area, root: i32, path: [u8], links: bool, user: u64 = 0, group: u64 = 0, mode: u64 = 0o755) -> i32 needs { Kernel, std.Unsafe } fails { Broken } {
+    let how: u64 = if links { 0x12 } else { 0x0E }
+    let whole = open_how(mut a, root, path, AS_FOLDER, 0, how)
+    if whole >= 0 { return whole.to_i32() }
+    if links { return folder_behind_links(mut a, root, path, user, group, mode)? }
+    let .Some(parts) = parts_of(path) else { fail Broken { why: "${readable(path)}: a path with .. in it" } }
+    let at = std.bytes.Bytes.new()
+    let here = must_open(open_how(mut a, root, [], AS_FOLDER, 0, how), path)?
+    for p in parts {
+        let above = here
+        at.push_bytes(p)
+        let next = open_how(mut a, root, at.view_of(), AS_FOLDER, 0, how)
+        if next == -2 {
+            let before = a.used
+            let r = ask(MKDIRAT, arg(above), name_at(mut a, p), mode)
+            a.used = before
+            next = open_how(mut a, root, at.view_of(), AS_FOLDER, 0, how)
+            if r == 0 && next >= 0 && (user != 0 || group != 0) { let _ = ask(FCHOWN, next.to_u64(), user, group) }
+        }
+        let _ = Kernel.close(above)
+        here = must_open(next, path)?
+        at.push_byte('/')
+    }
+    here
+}
+
+/// So many links may lead to each other.
+const MOST_LINKS: u64 = 255
+
+/// The same in an image, where a link can lead to something that is not there yet: that is made, too. `real` is the way so
+/// far without any link, so Linux can be told to follow none.
+priv fn folder_behind_links(mut a: Area, root: i32, path: [u8], user: u64, group: u64, mode: u64) -> i32 needs { Kernel, std.Unsafe } fails { Broken } {
+    let real: Vec<Vec<u8>> = []
+    // What is still to be walked, the next part last.
+    let left = parts_behind(path)
+    let links: u64 = 0
+    loop {
+        let here = must_open(open_below(mut a, root, as_path(real), AS_FOLDER), path)?
+        let one: Option<Vec<u8>> = try left.pop()
+        let .Some(p) = one else { return here }
+        if p.view_of() == b".." { let _ = Kernel.close(here); let _ = (try real.pop()) is .Ok(_); continue }
+        let facts = facts_at(mut a, here, p)
+        let trouble = ""
+        if facts is .None {
+            let before = a.used
+            let r = ask(MKDIRAT, arg(here), name_at(mut a, p), 0o755)
+            if r == 0 {
+                if mode != 0o755 { set_mode(mut a, here, p, mode) }
+                if user != 0 || group != 0 { let _ = ask(FCHOWNAT, arg(here), name_at(mut a, p), user, group, 0x100) }
+            } else { trouble = "${readable(path)}: ${file_error(-r)}" }
+            a.used = before
+            real.push(p.clone())
+        } else if facts is .Some(f) {
+            if f.kind == LINK_KIND {
+                links += 1
+                let to = link_text(mut a, here, p)
+                if links > MOST_LINKS { trouble = "too many links" }
+                if to.len() > 0 && to[0] == '/' { real = [] }
+                for x in parts_behind(to) { left.push(x.clone()) }
+            } else if f.kind == FOLDER_KIND { real.push(p.clone()) } else { trouble = "${readable(path)}: ${error_name(20)}" }
+        }
+        let _ = Kernel.close(here)
+        if !trouble.is_empty() { fail Broken { why: trouble } }
+    }
+}
+
+/// The parts of a path with the first one at the end, also "..".
+priv fn parts_behind(path: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    for i in 0..=path.len() {
+        if i < path.len() && path[i] != '/' { continue }
+        let part: [u8] = path[from..i]
+        from = i + 1
+        if part.len() > 0 && part != b"." { out.push(part.to_vec()) }
+    }
+    out.reverse()
+    out
+}
+
+priv fn as_path(parts: Vec<Vec<u8>>) -> Vec<u8> { let out: Vec<u8> = []; for p in parts { if !out.is_empty() { out.push('/') }; for x in p { out.push(x) } }; out }
+
+/// Where a path in an image really leads, which need not be there yet, and whether its last part is a link.
+pub fn way_of(mut a: Area, root: i32, path: str) -> (str, bool) needs { Kernel, std.Unsafe } fails { Broken } {
+    let real: Vec<Vec<u8>> = []
+    let left = parts_behind(raw_name(path))
+    let (links, last): (u64, bool) = (0, false)
+    loop {
+        let one: Option<Vec<u8>> = try left.pop()
+        let .Some(p) = one else { break }
+        if p.view_of() == b".." { let _ = (try real.pop()) is .Ok(_); continue }
+        let here = open_below(mut a, root, as_path(real), AS_FOLDER)
+        let facts: Option<FileFacts> = if here >= 0 { facts_at(mut a, here.to_i32(), p) } else { .None }
+        let kind = if facts is .Some(f) { f.kind } else { 0 }
+        let to: Vec<u8> = if kind == LINK_KIND { link_text(mut a, here.to_i32(), p) } else { [] }
+        if here >= 0 { let _ = Kernel.close(here.to_i32()) }
+        if kind != LINK_KIND { real.push(p.clone()); continue }
+        links += 1
+        if links > MOST_LINKS { fail Broken { why: "too many links" } }
+        if left.is_empty() { last = true }
+        if to.len() > 0 && to[0] == '/' { real = [] }
+        for x in parts_behind(to) { left.push(x.clone()) }
+    }
+    (shown_name(as_path(real)), last)
+}
+
+priv fn must_open(r: i64, path: [u8]) -> i32 fails { Broken } { if r < 0 { fail Broken { why: "${readable(path)}: ${file_error(-r)}" } }; r.to_i32() }
+
+priv fn file_error(code: i64) -> str { match code { 18 => "leads out of its folder", 40 => "leads through a link", 17 => "file exists", 30 => "read-only file system", 36 => "file name too long", 122 => "disk quota exceeded", n => error_name(n) } }
+
+priv fn must_do(r: i64, name: [u8]) fails { Broken } { if r < 0 { fail Broken { why: "${readable(name)}: ${file_error(-r)}" } } }
+
+// ---- Copies
+
+/// How files change on their way. An owner or mode of -1 stays as it is. `letters`: a mode like u=rwX,go-w, see mode_after().
+pub struct Changes { user: i64 = -1, group: i64 = -1, mode: i64 = -1, letters: str = "", leave_out: Vec<str> = [] }
+
+/// What becomes of the mode of a file or folder.
+pub fn mode_after(c: Changes, mode: u64, folder: bool) -> u64 { if c.mode >= 0 { c.mode.to_u64() } else if c.letters.is_empty() { mode } else { by_letters(c.letters, mode, folder) ?? mode } }
+
+/// A mode as `chmod` takes it in letters. None if it is none.
+pub fn by_letters(s: str, before: u64, folder: bool) -> Option<u64> {
+    let mode = before
+    for part in s.split(",") {
+        let b: [u8] = part
+        let (i, who): (u64, u64) = (0, 0)
+        while i < b.len() && (b[i] == 'u' || b[i] == 'g' || b[i] == 'o' || b[i] == 'a') { who = who | (if b[i] == 'u' { 0o700 } else if b[i] == 'g' { 0o070 } else if b[i] == 'o' { 0o007 } else { 0o777 }); i += 1 }
+        if who == 0 { who = 0o777 }
+        if i >= b.len() { return .None }
+        while i < b.len() {
+            let sign = b[i]
+            if sign != '+' && sign != '-' && sign != '=' { return .None }
+            i += 1
+            let (bits, special): (u64, u64) = (0, 0)
+            while i < b.len() && b[i] != '+' && b[i] != '-' && b[i] != '=' {
+                match b[i] {
+                    'r' => bits = bits | 0o444, 'w' => bits = bits | 0o222, 'x' => bits = bits | 0o111,
+                    // Only for what somebody can execute already.
+                    'X' => if folder || mode & 0o111 != 0 { bits = bits | 0o111 },
+                    's' => special = special | (if who & 0o700 != 0 { 0o4000 } else { 0 }) | (if who & 0o070 != 0 { 0o2000 } else { 0 }),
+                    't' => if who == 0o777 { special = special | 0o1000 },
+                    'u' => bits = bits | (mode >> 6 & 7) * 0o111, 'g' => bits = bits | (mode >> 3 & 7) * 0o111, 'o' => bits = bits | (mode & 7) * 0o111,
+                    _ => return .None,
+                }
+                i += 1
+            }
+            let set = bits & who | special
+            mode = match sign { '+' => mode | set, '-' => mode & ~set, _ => mode & ~who | set }
+        }
+    }
+    .Some(mode)
+}
+
+/// What is copied together: files with several names keep them. `root` is what the paths in `seen` begin at. Each thing to
+/// copy has its own, because what comes later can take the place of a file from before.
+pub struct Copy { root: i32, changes: Changes, seen: Map<str, Vec<u8>> = Map.new(), count: u64 = 0 }
+
+/// Copies the rest of one open file into another one.
+priv fn copy_bytes(from: i32, to: i32, size: u64) -> i64 needs { Kernel } {
+    let left = size
+    while left > 0 {
+        let n = ask(COPY_RANGE, arg(from), 0, arg(to), 0, std.num.min(left, 1 << 30), 0)
+        if n == EINTR { continue }
+        if n == 0 { return 0 }
+        if n < 0 { break }
+        left -= std.num.min(n.to_u64(), left)
+    }
+    if left == 0 { return 0 }
+    // Not every file system can do that.
+    let piece = Vec.filled<u8>(1_048_576, 0)
+    loop {
+        let n = Kernel.read(from, mut piece.items.slice_mut(0, 1_048_576), 1_048_576) catch { std.os.Errno { code } => { if code == 4 { continue }; return -code.to_i64() } }
+        if n == 0 { return 0 }
+        let r = write_whole(to, piece.view_of()[0..n.to_u64()])
+        if r < 0 { return r }
+    }
+}
+
+/// Writes all of it, or answers the error.
+priv fn write_whole(fd: i32, data: [u8]) -> i64 needs { Kernel } {
+    let done: u64 = 0
+    while done < data.len() {
+        let n = Kernel.write(fd, data[done..data.len()], data.len() - done) catch { std.os.Errno { code } => { if code == 4 { continue }; return -code.to_i64() } }
+        if n == 0 { return -28 }
+        done += n.to_u64()
+    }
+    0
+}
+
+/// Whether a folder that is left out has something that is not, because of a pattern with a ! in front.
+/// `links`: those on the way count, as in a container.
+pub fn keeps_some(mut a: Area, from: i32, name: [u8], patterns: Vec<str>, path: str, links: bool = false) -> bool needs { Kernel, std.Unsafe } fails { Broken } {
+    if !patterns.any({ p => p.starts_with("!") }) || path.len() > LONGEST_PATH { return false }
+    let fd = if links { open_in(mut a, from, name, AS_FOLDER | NO_LINK) } else { open_below(mut a, from, name, AS_FOLDER) }
+    if fd < 0 { return false }
+    let out = try { let some = false; for n in names_below(mut a, fd.to_i32())? { let part = "$path/${readable(n)}"; if !is_ignored(patterns, part) || keeps_some(mut a, fd.to_i32(), n, patterns, part)? { some = true; break } }; some }
+    let _ = Kernel.close(fd.to_i32())
+    match out { .Ok(some) => some, .Err(t) => fail Broken { why: t.why.clone() } }
+}
+
+/// Copies `name` in the folder `from` to `new` in the folder `to`, with all below it. `path` is where `to` is below
+/// c.root, and `inside` where `name` is below the folder that is copied, for patterns. `top`: a folder that is there
+/// already keeps its owner and mode.
+pub fn copy_tree(mut a: Area, mut c: Copy, from: i32, name: [u8], to: i32, new: [u8], path: [u8], inside: str, top: bool = false) needs { Kernel, std.Unsafe } fails { Broken } {
+    let .Some(f) = facts_at(mut a, from, name) else { fail Broken { why: "${readable(name)}: no such file or directory" } }
+    let user = if c.changes.user >= 0 { c.changes.user.to_u64() } else { f.user }
+    let group = if c.changes.group >= 0 { c.changes.group.to_u64() } else { f.group }
+    let mode = if f.kind != LINK_KIND { mode_after(c.changes, f.mode, f.kind == FOLDER_KIND) } else { f.mode }
+    let here = std.bytes.Bytes.new()
+    here.push_bytes(path)
+    if path.len() > 0 && new.len() > 0 { here.push_byte('/') }
+    here.push_bytes(new)
+    if here.len() > LONGEST_PATH { fail Broken { why: TOO_DEEP.clone() } }
+    c.count += 1
+    if f.kind == FOLDER_KIND {
+        let source = must_open(open_below(mut a, from, name, AS_FOLDER), name)?
+        let before = a.used
+        let made = new.len() > 0 && ask(MKDIRAT, arg(to), name_at(mut a, new), 0o755) == 0
+        a.used = before
+        // If something is there it has to be a folder. Only the first one may be a link that leads to one in this root.
+        let target = if new.len() == 0 { open_in(mut a, c.root, here.view_of(), AS_FOLDER) } else { open_below(mut a, to, new, AS_FOLDER) }
+        if target < 0 { let _ = Kernel.close(source); fail Broken { why: "cannot copy to non-directory: /${readable(here.view_of())}" } }
+        let fd = target.to_i32()
+        try {
+            for n in names_below(mut a, source)? {
+                let part = if inside.is_empty() { readable(n) } else { "$inside/${readable(n)}" }
+                if !c.changes.leave_out.is_empty() && is_ignored(c.changes.leave_out, part) && !keeps_some(mut a, source, n, c.changes.leave_out, part)? { continue }
+                copy_tree(mut a, mut c, source, n, fd, n, here.view_of(), part)?
+            }
+            if made || !top {
+                must_do(ask(FCHOWN, arg(fd), user, group), new)?
+                must_do(ask(FCHMOD, arg(fd), mode), new)?
+                set_attributes(mut a, fd, attributes_of(mut a, source))?
+                set_mtime(mut a, fd, [], f.when, f.part)
+            }
+        } catch { Broken { why } => { let _ = Kernel.close(source); let _ = Kernel.close(fd); fail Broken { why } } }
+        let _ = Kernel.close(source)
+        let _ = Kernel.close(fd)
+        return
+    }
+    // In a layer such a name says that another file is gone, so it can be no file itself.
+    if f.kind == FILE_KIND && new.len() > 4 && new[0..4] == b".wh." { let _ = remove_below(mut a, to, new[4..new.len()]); return }
+    let gone = unlink_at(mut a, to, new)
+    if gone == -21 { fail Broken { why: "cannot replace the folder /${readable(here.view_of())} with a file" } }
+    let before = a.used
+    let key = "${f.disk}:${f.inode}"
+    if f.links > 1 && f.kind == FILE_KIND && c.seen.get_view(key) is .Some(old) {
+        // What leads there can be a link of the image.
+        let file = open_in(mut a, c.root, old.view_of(), AS_PATH | NO_LINK)
+        let r = if file < 0 { file } else { ask(LINKAT, file.to_u64(), text(mut a, ""), arg(to), name_at(mut a, new), 0x1000) }
+        a.used = before
+        if file >= 0 { let _ = Kernel.close(file.to_i32()) }
+        if r == 0 { return }
+    }
+    match f.kind {
+        FILE_KIND => {
+            let source = must_open(open_file_at(mut a, from, name), name)?
+            let r = open_below(mut a, to, new, 2 | 0x40 | 0x80, 0o600)
+            if r < 0 { let _ = Kernel.close(source); must_do(r, new)? }
+            let fd = r.to_i32()
+            r = copy_bytes(source, fd, f.size)
+            if r == 0 { r = ask(FCHOWN, arg(fd), user, group) }
+            if r == 0 { r = ask(FCHMOD, arg(fd), mode) }
+            // After the owner, whose change takes capabilities away.
+            let trouble: Option<Broken> = if r == 0 { (try set_attributes(mut a, fd, attributes_of(mut a, source))).err() } else { .None }
+            if r == 0 { set_mtime(mut a, fd, [], f.when, f.part) }
+            let _ = Kernel.close(source)
+            let _ = Kernel.close(fd)
+            if trouble is .Some(t) { fail Broken { why: t.why.clone() } }
+            must_do(r, new)?
+            if f.links > 1 { c.seen.insert(key, here.view_of().to_vec()) }
+            return
+        },
+        LINK_KIND => { let text = link_text(mut a, from, name); must_do(ask(SYMLINKAT, name_at(mut a, text), arg(to), name_at(mut a, new)), new)? },
+        // A device can be made but not opened in a container, see confine.blood.
+        _ => must_do(ask(MKNODAT, arg(to), name_at(mut a, new), f.kind | mode, f.device), new)?,
+    }
+    let r = ask(FCHOWNAT, arg(to), name_at(mut a, new), user, group, 0x100)
+    a.used = before
+    must_do(r, new)?
+    if f.kind != LINK_KIND { set_mode(mut a, to, new, mode) }
+    set_mtime(mut a, to, new, f.when, f.part)
+}
+
+/// A folder of a copy that has to be there for what comes into it, with the owner, mode and attributes of the one that it
+/// stands for. One that is there already stays as it is. Without `from` it is a new one with this owner and mode.
+pub fn folder_like(mut a: Area, c: Changes, from: i32, root: i32, path: str) needs { Kernel, std.Unsafe } fails { Broken } {
+    let there = open_in(mut a, root, raw_name(path), AS_FOLDER)
+    if there >= 0 { let _ = Kernel.close(there.to_i32()); return }
+    let fd = folder_in(mut a, root, raw_name(path), true)?
+    let done = try {
+        if facts_at(mut a, from, []) is .Some(f) {
+            must_do(ask(FCHOWN, arg(fd), if c.user >= 0 { c.user.to_u64() } else { f.user }, if c.group >= 0 { c.group.to_u64() } else { f.group }), raw_name(path))?
+            must_do(ask(FCHMOD, arg(fd), mode_after(c, f.mode, true)), raw_name(path))?
+            set_attributes(mut a, fd, attributes_of(mut a, from))?
+        }
+    }
+    let _ = Kernel.close(fd)
+    if done.err() is .Some(t) { fail Broken { why: t.why.clone() } }
+}
+
+// ---- Checksums
+
+/// What is known about files that have not changed since: the checksum of each. A file is known by its place on this disk
+/// and by when Linux has last changed it, which nobody can set. The time that a client gives it can stay the same.
+///
+/// Such a checksum is of the content and of the attributes, and begins with one of these letters, for with and without any.
+pub struct Known { by: Map<str, str> = Map.new(), fresh: Map<str, str> = Map.new() }
+
+const WITH_ATTRIBUTES: str = "a"
+const WITHOUT: str = "-"
+
+/// How a file is called there.
+pub fn mark_for(path: str, f: FileFacts) -> str { "$path ${f.size} ${f.inode} ${f.changed}.${f.changed_part}" }
+
+priv fn hash_text(mut h: std.crypto.Sha256, s: [u8]) { let n = std.bytes.Bytes.new(); n.push_u64_le(s.len()); h.update(n.view_of()); h.update(s) }
+
+priv fn hash_file(fd: i32) -> str needs { Kernel } fails { Broken } {
+    let h = std.crypto.Sha256.new()
+    let piece = Vec.filled<u8>(262_144, 0)
+    loop {
+        let n = Kernel.read(fd, mut piece.items.slice_mut(0, 262_144), 262_144) catch { std.os.Errno { code } => { if code == 4 { continue }; fail Broken { why: "cannot read a file: ${error_name(code.to_i64())}" } } }
+        if n == 0 { break }
+        h.update(piece.view_of()[0..n.to_u64()])
+    }
+    std.enc.hex_32(h.finish())
+}
+
+/// Which names of a tree are one file. `first`: files with several names, by disk and number, and the place in the order of
+/// all files where each has come first.
+pub struct Twins { first: Map<str, u64> = Map.new(), count: u64 = 0 }
+
+/// Adds all that a copy of this would bring: names, kinds, owners, modes, contents. Not the times: a file that was only
+/// touched is the same. `bare`: of this folder only what is in it.
+pub fn hash_tree(mut a: Area, mut h: std.crypto.Sha256, mut known: Known, mut twins: Twins, from: i32, name: [u8], changes: Changes, inside: str, path: str, bare: bool = false) needs { Kernel, std.Unsafe } fails { Broken } {
+    let .Some(f) = facts_at(mut a, from, name) else { fail Broken { why: "${readable(name)}: no such file or directory" } }
+    if inside.len() > LONGEST_PATH { fail Broken { why: TOO_DEEP.clone() } }
+    let user = if changes.user >= 0 { changes.user.to_u64() } else { f.user }
+    let group = if changes.group >= 0 { changes.group.to_u64() } else { f.group }
+    let mode = if f.kind != LINK_KIND { mode_after(changes, f.mode, f.kind == FOLDER_KIND) } else { f.mode }
+    if bare && f.kind == FOLDER_KIND { mode = 0; user = 0; group = 0 }
+    hash_text(mut h, "$inside ${f.kind} $mode $user $group ${if f.kind == FOLDER_KIND || f.kind == FILE_KIND { 0 } else { f.device }}")
+    if f.kind == LINK_KIND { hash_text(mut h, link_text(mut a, from, name)); return }
+    if f.kind != FOLDER_KIND && f.kind != FILE_KIND { return }
+    if f.kind == FILE_KIND {
+        // A copy keeps that two names are one file, see copy_tree().
+        twins.count += 1
+        if f.links > 1 { let one = "${f.disk}:${f.inode}"; if twins.first.lookup(one) is .Some(k) { hash_text(mut h, "the same as file $k") } else { twins.first.insert(one, twins.count) } }
+    }
+    let mark = if f.kind == FILE_KIND && !path.is_empty() { mark_for(path, f) } else { "" }
+    // One that has not changed is not even opened.
+    let sum = if mark.is_empty() { "" } else { known.by.lookup(mark) ?? "" }
+    if !sum.is_empty() { hash_text(mut h, sum); known.fresh.insert(mark, sum); return }
+    let fd = must_open(if f.kind == FOLDER_KIND { open_below(mut a, from, name, AS_FOLDER) } else { open_file_at(mut a, from, name) }, name)?
+    let done = try {
+        let all = attributes_of(mut a, fd)
+        if f.kind == FILE_KIND {
+            sum = hash_file(fd)?
+            if !all.is_empty() {
+                let one = std.crypto.Sha256.new()
+                for (key, value) in all { hash_text(mut one, key); hash_text(mut one, value) }
+                hash_text(mut one, sum)
+                sum = std.enc.hex_32(one.finish())
+            }
+            sum = "${if all.is_empty() { WITHOUT } else { WITH_ATTRIBUTES }}$sum"
+            hash_text(mut h, sum)
+            if !mark.is_empty() { known.fresh.insert(mark, sum) }
+        } else {
+            if !bare { for (key, value) in all { hash_text(mut h, key); hash_text(mut h, value) } }
+            for n in names_below(mut a, fd)? {
+                let part = if inside.is_empty() { readable(n) } else { "$inside/${readable(n)}" }
+                if !changes.leave_out.is_empty() && is_ignored(changes.leave_out, part) && !keeps_some(mut a, fd, n, changes.leave_out, part)? { continue }
+                // `inside` is only a text, and two names can look the same in it.
+                hash_text(mut h, n)
+                hash_tree(mut a, mut h, mut known, mut twins, fd, n, changes, part, if path.is_empty() { "" } else { "$path/${readable(n)}" })?
+            }
+        }
+        ""
+    } catch { Broken { why } => why }
+    let _ = Kernel.close(fd)
+    if !done.is_empty() { fail Broken { why: done } }
+}
