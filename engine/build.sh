@@ -36,7 +36,9 @@ blood pkg fetch >/dev/null
 # fast as well. The more there is in this program, the slower they get. With s, `docker run` takes a fifth less, `docker exec`
 # a third less, and an idle workspace 3 MB more.
 (cd guest && BLOOD_MUSL_SYSROOT="$PWD/../musl" blood build guest.main --target aarch64-unknown-linux-musl --opt s --lto full -o "$stage/init")
-(cd "$stage" && echo init | cpio -o -H newc 2>/dev/null) > "$out/ramdisk"
+# Callers such as setup.sh set umask 077; init runs as --init inside non-root containers too.
+chmod 755 "$stage/init"
+(cd "$stage" && echo init | cpio -o -H newc -R 0:0 2>/dev/null) > "$out/ramdisk"
 [[ ! -f "$out/gpu/guest/glibc.so" ]] || gpu/ramdisk.sh
 
 # Homebrew writes a longer install name into the library, so its header needs room.
