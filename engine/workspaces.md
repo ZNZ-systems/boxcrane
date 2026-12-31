@@ -131,7 +131,6 @@ Images need nothing for it, whether they are made of Ubuntu, Debian or Alpine: t
 - **A container without `--gpus` cannot open the GPU,** also not with a device file that it makes itself. The exception is `--privileged`, which opens all devices of the workspace, as with Docker. In a workspace with `--gpu` such a container can use the GPU.
 - **A container that loses the GPU** ends with exit code 135 (`SIGBUS`). `docker logs` and `docker inspect` then say so, and `boot.log` of the workspace says why. Other containers go on.
 - **`docker run -m` does not count memory of the GPU.** The limit for that is `--gpu-memory` of the workspace, for all containers together.
-- A container with `--gpus` starts a few milliseconds later than others, because its sandbox is only made when it is asked for.
 
 ## Work on two approaches at once
 

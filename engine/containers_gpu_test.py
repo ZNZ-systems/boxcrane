@@ -64,10 +64,12 @@ class Gpu(compose.Compose):
             cls.docker("pull", "-q", image, timeout=280)
         if not cls.docker("images", "-q", with_tools(image)).strip():
             c = cls.docker("run", "-d", "--entrypoint", "sh", image, "-c", IMAGES[image]).strip()
-            code = cls.docker("wait", c, timeout=200).strip()
-            assert code == "0", (image, cls.docker("logs", c)[-2000:])
-            cls.docker("commit", c, with_tools(image))
-            cls.docker("rm", c)
+            try:
+                code = cls.docker("wait", c, timeout=200).strip()
+                assert code == "0", (image, cls.docker("logs", c)[-2000:])
+                cls.docker("commit", c, with_tools(image))
+            finally:
+                cls.docker("rm", "-f", c)
 
     @classmethod
     def machine(cls, verb, *args, **kw):
