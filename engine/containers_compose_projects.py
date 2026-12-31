@@ -532,7 +532,9 @@ configs:
         self.assertRegex(hosts, r"(?m)^[\d.]+\s+host\.docker\.internal\b")
         self.assertRegex(hosts, r"(?m)^10\.1\.2\.3\s+db\.example$")
         self.assertRegex(hosts, r"(?m)^::1\s+six$")
-        self.assertRegex(look("cat /etc/resolv.conf"), r"(?s)nameserver 127\.0\.0\.11.*search example\.com.*options.*ndots:2|search example\.com.*nameserver 127\.0\.0\.11.*ndots:2|nameserver 127\.0\.0\.11.*search example\.com.*ndots:2")
+        names = look("cat /etc/resolv.conf")
+        for line in (r"nameserver 127\.0\.0\.11", r"search example\.com", r"options .*\bndots:2\b.*"):
+            self.assertRegex(names, f"(?m)^{line}$")
         self.assertEqual(look("cat /proc/sys/net/core/somaxconn /proc/sys/net/ipv4/tcp_syncookies; ulimit -Sn; ulimit -Hn; ulimit -u; ulimit -c; cat /proc/self/oom_score_adj; grep Cpus_allowed_list /proc/self/status | cut -f2; nproc"), "999\n0\n1000\n2000\n500\n0\n300\n0-1\n2\n")
         shown = self.shown("told-all-1")
         self.assertEqual((shown["Config"]["Labels"]["with.equals"], shown["Config"]["Labels"]["empty"], shown["Config"]["StopSignal"]), ("a=b", "", "SIGINT"))
