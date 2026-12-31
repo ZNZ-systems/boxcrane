@@ -111,12 +111,29 @@ pub fn start_sandbox_vm(vm_bin: str, home: str, r: RunRequest, call: Call, halte
     } else if image == DEFAULT_IMAGE { image = "" }
     if !image.is_empty() { labels.insert(LABEL_IMAGE.clone(), r.image.clone()) }
 
-    if saved {
-        let copied = engine_call(vm_bin, ["fork", r.image.clone(), r.name.clone()], call, halted)?
-        if copied.code != 0 { return copied }
+    let stage = match r.labels.lookup(LABEL_CREATE) {
+        .Some(tok) => fork_stage_name(tok),
+        .None => "",
     }
-    // Before it runs, or a boxcrane that dies now would leave one behind that nobody deletes.
-    write_sandbox_labels(dir, labels)
+    if saved {
+        let dst = if !stage.is_empty() { stage.clone() } else { r.name.clone() }
+        let copied = engine_call(vm_bin, ["fork", r.image.clone(), dst.clone()], call, halted)?
+        if copied.code != 0 { return copied }
+        if !stage.is_empty() {
+            // Write ownership labels inside the attempt-private staging dir before atomically
+            // publishing into `dir`. POSIX rename fails with ENOTEMPTY if another creator
+            // already populated `dir`, sparing its disk and leaving zero unlabeled window.
+            write_sandbox_labels("$root/$stage", labels)
+            std.sys.Fs.rename("$root/$stage", dir) catch {
+                std.sys.IoError { .. } => return Ran { code: 1, err: "Error: ${r.name} already exists" },
+            }
+        } else {
+            write_sandbox_labels(dir, labels)
+        }
+    } else {
+        // Before it runs, or a boxcrane that dies now would leave one behind that nobody deletes.
+        write_sandbox_labels(dir, labels)
+    }
     let start: Vec<str> = ["start", r.name.clone()]
     if r.cpus > 0 { start.append_move(["--cpus", "${r.cpus}"]) }
     if r.memory > 0 { start.append_move(["--memory", "${r.memory}"]) }
@@ -279,16 +296,27 @@ priv fn remove_if_labeled(vm_bin: str, home: str, name: str, key: str, val: str,
     Ran { code: 0 }
 }
 
-/// Cleans up a failed creation while the creator still holds the exclusive same-name claim.
-/// Because the caller verified no disk existed under the claim before starting, an unlabeled disk
-/// that appeared during an interrupted snapshot fork belongs to this attempt and is rolled back.
+priv fn fork_stage_name(token: str) -> str {
+    if token.is_empty() { return "" }
+    let name = "sbx-$token"
+    if valid_vm_name(name) { name } else { "" }
+}
+
+/// Cleans up a failed creation while the creator still holds the exclusive same-name claim:
+/// removes this attempt's uniquely-named snapshot staging folder (if any), then delegates final
+/// destination cleanup strictly to `remove_if_labeled` (never deleting unlabeled disks or dropping
+/// `sandbox.json` when `machine rm` fails).
 priv fn remove_failed_creation(vm_bin: str, home: str, name: str, token: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
-    let dir = "${machines_root(home)}/$name"
-    let labels = read_sandbox_labels(dir)
-    if labels.lookup(LABEL_CREATE) != .Some(token.clone()) && !(labels.is_empty() && has_disk(dir)) { return }
-    if has_disk(dir) {
-        let _ = try run_program(vm_bin, Call { args: ["--machine", "stop", name.clone()], timeout_ms: 15_000 }, { => false })
-        let _ = try run_program(vm_bin, Call { args: ["--machine", "rm", name.clone(), "--yes"], timeout_ms: 15_000 }, { => false })
+    let root = machines_root(home)
+    let stage = fork_stage_name(token)
+    if !stage.is_empty() {
+        let sdir = "$root/$stage"
+        if has_disk(sdir) {
+            let r = try run_program(vm_bin, Call { args: ["--machine", "rm", stage.clone(), "--yes"], timeout_ms: 15_000 }, { => false })
+            if r is .Ok(ran) && ran.code == 0 { std.sys.Fs.remove_tree(sdir) ?? () }
+        } else if std.sys.Fs.exists(sdir) ?? false {
+            std.sys.Fs.remove_tree(sdir) ?? ()
+        }
     }
-    std.sys.Fs.remove("$dir/sandbox.json") ?? ()
+    let _ = try remove_if_labeled(vm_bin, home, name, LABEL_CREATE, token, true, { => false })
 }

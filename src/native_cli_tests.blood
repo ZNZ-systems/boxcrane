@@ -321,8 +321,9 @@ test "a sandbox gets its image and variables, and a snapshot starts others" {
             std.sys.Fs.close_quiet(move held)
             assert locked && saved? == "saved"
             let copy = create_sandbox(SandboxRequest { name: "b", image: "saved" }, "me")?
-            assert copy.image == "saved" && std.sys.Fs.read_text("$home/orders")?.contains("--machine fork saved b\n--machine start b --docker\n")
-            assert std.sys.Fs.read_text("$home/orders")?.contains("boxcrane-snapshot -c") && !std.sys.Fs.read_text("$home/orders")?.contains("pull")
+            let copy_orders = std.sys.Fs.read_text("$home/orders")?
+            assert copy.image == "saved" && copy_orders.contains("--machine fork saved sbx-") && copy_orders.contains("--machine start b --docker\n")
+            assert copy_orders.contains("boxcrane-snapshot -c") && !copy_orders.contains("pull")
             // No claim file is ever created inside $machines/NAME or left behind in $machines_root.
             for n in ["a", "b"] {
                 assert !(std.sys.Fs.exists("$root/$n/.sandbox-claim") ?? false)
@@ -576,13 +577,29 @@ test "interrupted snapshot fork after disk publication rolls back disk so same n
 
         provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
             assert (try create_sandbox(SandboxRequest { name: "trial", image: "saved" }, "me")).is_err()
-            // Disk published before failure was rolled back cleanly under the claim lock.
+            // Disk published in the attempt's staging dir before failure was rolled back cleanly.
             assert !has_disk("$root/trial")
             assert !(std.sys.Fs.exists("$root/.claim-trial") ?? false)
+            for item in std.sys.Fs.list(root) ?? [] { assert !item.name.starts_with("sbx-") }
 
+            // A concurrent unlabeled disk published into trial/ by a non-sandbox command (e.g. bx start)
+            // during fork causes atomic rename to fail and MUST survive untouched while sbx-* is cleaned up.
             std.sys.Fs.remove("$home/fail-fork")?
+            std.sys.write_text(engine, "#!/bin/bash\nm='$root'\ncase $$2 in\n  fork) mkdir -p \"$$m/$$4\" \"$$m/trial\"; echo snap >\"$$m/$$4/root.img\"; echo other >\"$$m/trial/root.img\" ;;\n  rm) rm -f \"$$m/$$3/root.img\" ;;\nesac\n")?
+            assert (try create_sandbox(SandboxRequest { name: "trial", image: "saved" }, "me")).is_err()
+            assert std.sys.Fs.read_text("$root/trial/root.img")? == "other\n"
+            for item in std.sys.Fs.list(root) ?? [] { assert !item.name.starts_with("sbx-") }
+
+            // Remove the competing disk, restore normal stub, and verify retry succeeds.
+            std.sys.Fs.remove_tree("$root/trial")?
+            std.sys.write_text(engine, "#!/bin/bash\nm='$root'\ncase $$2 in\n  fork) mkdir -p \"$$m/$$4\"; echo d >\"$$m/$$4/root.img\" ;;\n  start) mkdir -p \"$$m/$$3\"; echo d >\"$$m/$$3/root.img\" ;;\n  rm) rm -f \"$$m/$$3/root.img\" ;;\n  exec) cat >/dev/null ;;\nesac\n")?
             let retried = create_sandbox(SandboxRequest { name: "trial", image: "saved" }, "me")?
             assert retried.name == "trial" && has_disk("$root/trial")
+
+            // If --machine rm fails during cleanup, sandbox.json (and LABEL_CREATE) must NOT be deleted.
+            std.sys.write_text(engine, "#!/bin/bash\nm='$root'\ncase $$2 in\n  fork) mkdir -p \"$$m/$$4\"; echo d >\"$$m/$$4/root.img\" ;;\n  start) echo 'start failed' >&2; exit 1 ;;\n  rm) echo 'rm failed' >&2; exit 1 ;;\nesac\n")?
+            assert (try create_sandbox(SandboxRequest { name: "stuck", image: "saved" }, "me")).is_err()
+            assert has_disk("$root/stuck") && read_sandbox_labels("$root/stuck").contains(LABEL_CREATE)
         }
     }
 }
@@ -610,7 +627,7 @@ test "strict Compose listing fails when target workspace metadata is unreadable 
 }
 
 priv layer Reach.Always: Reach {
-    fn dials(address: str, port: u16) -> bool { true }
+    fn dials(address: str, port: u16, timeout_ms: u64) -> bool { true }
     fn get(address: str, port: u16, path: str) -> Option<str> { .Some("200 OK") }
 }
 

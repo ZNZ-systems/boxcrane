@@ -302,7 +302,7 @@ priv fn read_logs(request: LogsRequest) -> Logs needs { Cli, Halt } fails { Fail
 
 /// Whether something answers on a container's own address.
 pub shareable service Reach default Reach.Live {
-    fn dials(address: str, port: u16) -> bool;
+    fn dials(address: str, port: u16, timeout_ms: u64) -> bool;
     /// The status line of a GET, such as `200 OK`. Asked of the container itself:
     /// no proxy in between, and a redirect counts as an answer.
     fn get(address: str, port: u16, path: str) -> Option<str>;
@@ -311,9 +311,11 @@ pub shareable service Reach default Reach.Live {
 priv const SECOND: std.os.Timespec = std.os.Timespec { sec: 1, nsec: 0 }
 
 pub layer Reach.Live: Reach needs { std.sys.Net, std.sys.Poll } {
-    fn dials(address: str, port: u16) -> bool {
+    fn dials(address: str, port: u16, timeout_ms: u64) -> bool {
         let .Ok(to) = try std.sys.SocketAddr.parse_ip(address, port) else { return false }
-        let .Ok(fd) = try std.sys.Net.connect(to, .Some(SECOND)) else { return false }
+        let ms = std.num.min(std.num.max(timeout_ms, 1), 1_000)
+        let cap = std.os.Timespec { sec: (ms / 1000).to_i64(), nsec: ((ms % 1000) * 1_000_000).to_i64() }
+        let .Ok(fd) = try std.sys.Net.connect(to, .Some(cap)) else { return false }
         std.sys.Net.close_quiet(move fd)
         true
     }
@@ -552,12 +554,15 @@ priv fn reachable(
         cached_on_mac = mac
     }
     if http_path.is_empty() {
+        let probe_start = std.sys.Clock.now()
         if cached_on_mac {
             if !guest_accepts_tcp(request.name, cached_guest_port, remaining_ms) { return .None }
             if !cached_has_host_port { return .Some("${request.name}:$cached_guest_port") }
-            return if Reach.dials(cached_addr, cached_port) { .Some("$cached_addr:$cached_port") } else { .None }
+            let spent_ms = (std.sys.Clock.now() - probe_start) / 1_000_000
+            if spent_ms >= remaining_ms { return .None }
+            return if Reach.dials(cached_addr, cached_port, remaining_ms - spent_ms) { .Some("$cached_addr:$cached_port") } else { .None }
         }
-        return if Reach.dials(cached_addr, cached_port) { .Some("$cached_addr:$cached_port") } else { .None }
+        return if Reach.dials(cached_addr, cached_port, remaining_ms) { .Some("$cached_addr:$cached_port") } else { .None }
     }
     let answer = Reach.get(cached_addr, cached_port, http_path)?
     if (std.num.parse_u64(answer.split(" ")[0]) ?? 500) >= 500 { return .None }
@@ -614,9 +619,9 @@ pub fn diagnose(name: str) -> Diagnosis needs { Cli, Halt, std.sys.Clock, Reach,
             let guest_port = p.container.to_u16()
             dials.push_linear(fork {
                 if mac {
-                    guest_accepts_tcp(name, guest_port) && Reach.dials(addr, host_port)
+                    guest_accepts_tcp(name, guest_port) && Reach.dials(addr, host_port, 1_000)
                 } else {
-                    Reach.dials(addr, guest_port)
+                    Reach.dials(addr, guest_port, 1_000)
                 }
             })
         }
