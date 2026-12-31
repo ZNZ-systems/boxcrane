@@ -11,11 +11,13 @@ import os
 from pathlib import Path
 import select
 import shutil
+import socket
 import subprocess
 import tarfile
 import tempfile
 import time
 import unittest
+import urllib.parse
 
 import containers_test as base
 
@@ -357,6 +359,79 @@ class Compose(Projects, base.Containers):
         self.assertEqual(commit({"Healthcheck": {"Test": ["NONE"]}}, "&changes=HEALTHCHECK%20CMD%20changed")[0], 201)
         self.assertEqual(made()["Test"], ["CMD-SHELL", "changed"])
         self.assertEqual(commit({"Healthcheck": {"Interval": 5}})[0], 400)
+
+    @unittest.skipIf(MOBY, "needs a socket on the Mac")
+    def test_requests_that_mean_something_else(self):
+        """Each of these was once taken for something else without a word. Docker answers the same."""
+        def ask(method, path, body=None):
+            return self.api(method, path, body)[0]
+        self.docker("volume", "create", "seen")
+        self.addCleanup(self.run_docker, "volume", "rm", "seen")
+        for path in ("/events?since=0&until=%d" % (self.now() + 1), "/events?until=0"):
+            code, said = self.api("GET", path)
+            self.assertEqual(code, 200)
+            self.assertIn(b'"seen"', said)
+        for word in (".s", "s", "1h.m"):
+            self.assertEqual(ask("POST", '/images/prune?filters=%7B%22until%22%3A%5B%22' + word + '%22%5D%7D'), 400, word)
+            self.assertEqual(ask("POST", '/containers/prune?filters=%7B%22until%22%3A%5B%22' + word + '%22%5D%7D'), 400, word)
+        for wrong in ("a", []):
+            self.assertEqual(ask("POST", "/volumes/create", {"Name": "wrong", "DriverOpts": wrong}), 400)
+        self.assertEqual(ask("POST", "/containers/create", {"Image": ALPINE, "Cmd": ["true"], "HostConfig": {"Mounts": "x", "VolumesFrom": [self.container()]}}), 400)
+        c = self.container("--name", "Loud", "--log-driver", "local")
+        self.assertEqual(self.shown(c)["HostConfig"]["LogConfig"], {"Type": "local", "Config": {}})
+        named = lambda pattern: self.docker("ps", "--filter", f"name={pattern}", "--format", "{{.Names}}").split()
+        self.assertEqual((named("(?i)^loud$"), named("^loud$"), named("(?P<n>L)oud")), (["Loud"], [], ["Loud"]))
+
+    @unittest.skipIf(MOBY, "Docker only takes too long for that")
+    def test_compose_listens_before_anything_ends(self):
+        """`docker compose up` attaches, and then asks for events and for the first start at the same time. It would wait for ever for
+        the end of a container that is over before it listens. So the start waits for it, but not for long, and for nobody else."""
+        project = "com.docker.compose.project=early"
+
+        def made():
+            c = self.docker("create", "--label", project, ALPINE, "true").strip()
+            self.addCleanup(self.run_docker, "rm", "-f", c)
+            return c
+
+        def ask(method, path):
+            s = socket.socket(socket.AF_UNIX)
+            self.addCleanup(s.close)
+            s.settimeout(10)
+            s.connect(self.socket)
+            s.sendall(f"{method} {path} HTTP/1.1\r\nHost: docker\r\nContent-Length: 0\r\n\r\n".encode())
+            return s
+
+        def attach(c):
+            s = ask("POST", f"/containers/{c}/attach?stream=1&stdout=1")
+            self.assertIn(b"200 OK", s.recv(4096))
+
+        def start(c):
+            begin = time.time()
+            self.assertEqual(self.api("POST", f"/containers/{c}/start")[0], 204)
+            return time.time() - begin
+
+        c = made()
+        attach(c)
+        ask("POST", f"/containers/{c}/start")
+        time.sleep(.03)
+        listener, said = ask("GET", "/events?filters=" + urllib.parse.quote(json.dumps({"label": [project]}))), b""
+        while b'"Action":"die"' not in said:
+            said += listener.recv(65536) or self.fail(f"no word about the end: {said}")
+        self.assertIn(b'"Action":"start"', said)
+        listener.close()
+        # Another program that has attached never listens.
+        time.sleep(1.1)
+        c = made()
+        attach(c)
+        self.assertGreater(start(c), .1)
+        self.assertEqual(self.docker("wait", c), "0\n")
+        # Nobody has attached, or somebody who waits for the end in another way.
+        self.assertLess(min(start(made()) for _ in range(3)), .1)
+        all = [made() for _ in range(3)]
+        for c in all:
+            attach(c)
+            self.assertIn(b"200 OK", ask("POST", f"/containers/{c}/wait?condition=next-exit").recv(4096))
+        self.assertLess(min(start(c) for c in all), .1)
 
     @unittest.skipIf(MOBY, "about our own answers")
     def test_wrong_wishes_about_health(self):

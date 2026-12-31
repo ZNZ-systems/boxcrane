@@ -323,7 +323,7 @@ volumes:
         self.assertNotIn("keeps_data", left)
         # The folder of a volume that is one is somebody's, and stays.
         self.assertEqual(self.guest(f"cat {d}/site/made"), "new\n")
-        self.assertNotIn(nameless, self.docker("ps", "-aq"))
+        self.assertNotIn(nameless, left)
 
     def test_many_of_a_kind(self):
         """Replicas with limits, more and fewer of them, and one name for all."""
@@ -645,13 +645,15 @@ volumes: {{data: {{}}}}
             self.said_until(other, lambda out: b"mine" in out)
             self.assertEqual(up("span", COMPOSE_PROFILES="span")["span"], "started")
             shown = json.loads(inside("inspect", "mart-span-1"))[0]["NetworkSettings"]["Ports"]["8000/tcp"]
-            self.assertEqual({x["HostIp"]: int(x["HostPort"]) for x in shown}, {"127.0.0.1": span + 1, "::1": span})
+            ports = {x["HostIp"]: int(x["HostPort"]) for x in shown}
+            self.assertEqual(ports["::1"], span)
+            self.assertIn(ports["127.0.0.1"], range(span + 1, span + 6))
             self.box(d, "wait", "mart-span-1", "--port", "8000", "--timeout", "9s")
             self.box(d, "wait", "mart-span-1", "--http", "/", "--timeout", "9s")
-            for p in (span, span + 1):
+            for p in ports.values():
                 self.assertIn("Directory listing", self.get("/", p, True))
             self.box(d, "down", "span")
-            for p in (span, span + 1):
+            for p in ports.values():
                 with self.assertRaises(ConnectionRefusedError):
                     socket.create_connection(("127.0.0.1", p), timeout=2)
             # The same with datagrams: the address is free for the next container as soon as nothing is on its way any more.

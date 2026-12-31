@@ -290,7 +290,7 @@ class Containers(More, unittest.TestCase):
         r = c.getresponse()
         text = r.read()
         c.close()
-        return r.status, json.loads(text) if text[:1] in b"{[" and text else text
+        return r.status, json.loads(text) if text[:1] in b"{[" and text and not path.startswith("/events") else text
 
     def container(self, *args, image=ALPINE, command=("sleep", "9999")):
         c = self.docker("run", "-d", *args, image, *command).strip()

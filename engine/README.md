@@ -143,6 +143,7 @@ A health check is a command in the container, like one of `docker exec`: it has 
 
 `docker compose` with version 2.40 in the workspace and 5.8 on the Mac: `depends_on` with all three conditions, several networks with aliases and addresses, `network_mode` of all kinds, replicas and `--scale`, profiles, `build`, secrets and configs, named volumes and those that are a folder (`driver_opts` with `o: bind`), `links`, `ulimits`, `sysctls`, `up --wait`, `--exit-code-from`, `run`, `exec`, `cp`, `logs -f`, `top`, and changed or orphaned services.
 
+- **`docker compose up` listens first.** It asks for events and for its first start at the same time, and waits for ever if a container has ended before it listens. Here that takes a millisecond, so the start waits until Compose listens, for 0.2 s at most.
 - **`docker compose` on the Mac** sends paths of the Mac, and the workspace has none of them. A folder that a project mounts is empty there. `boxcrane up` copies what the project needs, and `docker compose` in the workspace works on files that are in there.
 - **The ports of a project that `boxcrane up` has started are only for this Mac,** also without `127.0.0.1:` in the file. With `docker compose up` they are open for your network, as with Docker.
 - **On the usual network,** a `--link` is a line in `/etc/hosts` with the address that the other container has at that moment.
