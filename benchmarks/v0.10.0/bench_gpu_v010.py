@@ -60,22 +60,23 @@ def main():
         rt_gpu.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(['cp', '-Rc', str(BOX_OUT / 'gpu'), str(rt_gpu)], check=True)
 
+    bx_cmd = [BOX_OUT / 'bx'] if (BOX_OUT / 'bx').exists() else [BOX_OUT / 'boxcrane', 'machine']
     print('Starting v0.10.0 --gpu --docker workspace (default native engine, NO BOXCRANE_DOCKER)...', flush=True)
-    K.quiet(BOX_OUT / 'bx', 'start', 'gpuws', '--cpus', '12', '--memory', '12288', '--docker', '--gpu', env=env)
     try:
+        K.quiet(*bx_cmd, 'start', 'gpuws', '--cpus', '12', '--memory', '12288', '--docker', '--gpu', env=env)
         if not K.sh(DOCKER, 'images', '-q', 'ubuntu:24.04', env=cli).strip():
             K.sh(DOCKER, 'pull', '-q', 'ubuntu:24.04', env=cli)
 
         # Copy arm64 Linux llama-bench + libvulkan.so.1 + GGUF models onto the 64 GiB ext4 disk (not tmpfs /tmp)
-        K.sh(BOX_OUT / 'bx', 'exec', 'gpuws', '--', 'sh', '-c', 'mkdir -p /home/agent/llama /home/agent/models', env=env)
+        K.sh(*bx_cmd, 'exec', 'gpuws', '--', 'sh', '-c', 'mkdir -p /home/agent/llama /home/agent/models', env=env)
         for fname in ('llama-bench', 'libvulkan.so.1'):
             with open(LINUX_LLAMA_DIR / fname, 'rb') as f:
-                subprocess.run([str(BOX_OUT / 'bx'), 'exec', 'gpuws', '--', 'sh', '-c', f'cat > /home/agent/llama/{fname} && chmod +x /home/agent/llama/{fname}'],
+                subprocess.run([*map(str, bx_cmd), 'exec', 'gpuws', '--', 'sh', '-c', f'cat > /home/agent/llama/{fname} && chmod +x /home/agent/llama/{fname}'],
                                input=f.read(), env=env, check=True)
         for _, mpath in model_files:
             print(f'Copying {mpath.name} into workspace ext4 disk...', flush=True)
             with open(mpath, 'rb') as f:
-                subprocess.run([str(BOX_OUT / 'bx'), 'exec', 'gpuws', '--', 'sh', '-c', f'cat > /home/agent/models/{mpath.name}'],
+                subprocess.run([*map(str, bx_cmd), 'exec', 'gpuws', '--', 'sh', '-c', f'cat > /home/agent/models/{mpath.name}'],
                                input=f.read(), env=env, check=True)
 
         # Verify --gpus all sees Apple M6 Venus inside ubuntu:24.04 container
@@ -84,13 +85,14 @@ def main():
         print('Container --gpus all devices:\n' + devs, flush=True)
         res['container_devices'] = devs.strip()
 
-        # Measure cold docker run --rm --gpus all --list-devices startup (n=5)
-        startup = []
-        for _ in range(5):
-            t0 = time.perf_counter()
-            K.sh(DOCKER, 'run', '--rm', '--gpus', 'all', '-v', '/home/agent/llama:/llama:ro', '-e', 'LD_LIBRARY_PATH=/llama',
-                 'ubuntu:24.04', '/llama/llama-bench', '--list-devices', env=cli)
-            startup.append((time.perf_counter() - t0) * 1000.0)
+        # Measure cold docker run --rm --gpus all --list-devices startup (n=5, blocking waitpid)
+        startup = [
+            K.timed(lambda: K.exact(
+                DOCKER, 'run', '--rm', '--gpus', 'all', '-v', '/home/agent/llama:/llama:ro', '-e', 'LD_LIBRARY_PATH=/llama',
+                'ubuntu:24.04', '/llama/llama-bench', '--list-devices', env=cli,
+            ))
+            for _ in range(5)
+        ]
         res['cold_gpu_container_init_ms'] = K.summary(startup)
 
         for label, mpath in model_files:
@@ -116,7 +118,10 @@ def main():
             res['models'][label] = mres
             OUT.write_text(json.dumps(res, indent=2) + '\n')
     finally:
-        K.quiet(BOX_OUT / 'bx', 'stop', 'gpuws', env=env)
+        try:
+            K.quiet(*bx_cmd, 'stop', 'gpuws', env=env)
+        except Exception:
+            pass
 
     # (3) Native macOS Vulkan (same MoltenVK) & (4) Native macOS Metal — VM is stopped so 100% quiet M6!
     vk_env = {**os.environ, 'VK_DRIVER_FILES': str(MAC_MVK_ICD)}

@@ -57,7 +57,8 @@ class ExactBoxcrane:
 
     def __init__(self, o):
         self.dir = Path(o.boxcrane_out).resolve()
-        self.bx = self.dir / 'bx'
+        bx_bin = self.dir / 'bx'
+        self.bx_cmd = [bx_bin] if bx_bin.exists() else [self.dir / 'boxcrane', 'machine']
         self.home = Path(o.work) / 'bx'
         self.home.mkdir(parents=True, exist_ok=True)
         self.env = {**os.environ, 'HOME': str(self.home), 'BOXCRANE_NO_AUTO_INIT': '1'}
@@ -74,26 +75,33 @@ class ExactBoxcrane:
 
     def up(self, ws, docker=False):
         args = ['start', ws, '--cpus', '4', '--memory', '4096', '--docker' if docker else '--no-docker']
-        K.exact(self.bx, *args, env=self.env)
+        K.exact(*self.bx_cmd, *args, env=self.env)
 
-    def off(self, ws):
-        K.exact(self.bx, 'stop', ws, env=self.env)
+    def off(self, ws, check=True):
+        if check:
+            K.exact(*self.bx_cmd, 'stop', ws, env=self.env)
+        else:
+            K.sh(*self.bx_cmd, 'stop', ws, env=self.env, check=False)
 
     def vm(self):
         K.exact(self.dir / 'boxcrane', 'vm', '--', 'true', env=self.env)
 
     def true(self):
-        K.exact(self.bx, 'exec', 'work', '--', 'true', env=self.env)
+        K.exact(*self.bx_cmd, 'exec', 'work', '--', 'true', env=self.env)
 
     def start(self):
-        self.up('dock', docker=True)
-        for image in (K.IMAGE, K.UBUNTU):
-            if not K.sh(DOCKER, 'images', '-q', image, env=self.cli_env).strip():
-                K.sh(DOCKER, 'pull', '-q', image, env=self.cli_env)
-        self.run()
+        try:
+            self.up('dock', docker=True)
+            for image in (K.IMAGE, K.UBUNTU):
+                if not K.sh(DOCKER, 'images', '-q', image, env=self.cli_env).strip():
+                    K.sh(DOCKER, 'pull', '-q', image, env=self.cli_env)
+            self.run()
+        except Exception:
+            self.off('dock', check=False)
+            raise
 
     def stop(self):
-        self.off('dock')
+        self.off('dock', check=False)
 
     def run(self, network='bridge'):
         K.exact(DOCKER, 'run', '--rm', '--network', network, K.IMAGE, 'true', env=self.cli_env)
@@ -127,8 +135,8 @@ def run_warm(bx, engines, runs, busy_limit):
         order = engines if b == 0 else engines[::-1]
         for e in order:
             busy_before = K.gate(busy_limit)
-            e.start()
             try:
+                e.start()
                 sizes[e.name] = e.size()
                 add = lambda k, v: warm_data.setdefault(k, {}).setdefault(e.name, []).extend(v)
                 for net in ('none', 'bridge'):
@@ -141,11 +149,11 @@ def run_warm(bx, engines, runs, busy_limit):
                 add('cli_exec', K.several(lambda: e.execute(c), runs))
                 e.end(c)
                 if e.name == 'boxcrane':
-                    bx.up('work', docker=False)
                     try:
+                        bx.up('work', docker=False)
                         add('workspace_exec', K.several(bx.true, runs))
                     finally:
-                        bx.off('work')
+                        bx.off('work', check=False)
                     add('own_vm', K.several(bx.vm, runs))
                     add('own_vm_paused', K.several(bx.vm, 20, 0.25))
             finally:
@@ -158,20 +166,22 @@ def run_warm(bx, engines, runs, busy_limit):
 
 def run_cold(bx, kvz, khv, rounds, busy_limit):
     cold_data, cold_loads = {}, []
-    kvz.start()
-    khv.start()
 
     def bx_ws_cold():
-        t = K.timed(lambda: bx.up('work', docker=False), bx.true)
-        time.sleep(1.5)
-        bx.off('work')
-        return t
+        try:
+            t = K.timed(lambda: bx.up('work', docker=False), bx.true)
+            time.sleep(1.5)
+            return t
+        finally:
+            bx.off('work', check=False)
 
     def bx_dkr_cold():
-        t = K.timed(lambda: bx.up('dock', docker=True), bx.run)
-        time.sleep(1.5)
-        bx.off('dock')
-        return t
+        try:
+            t = K.timed(lambda: bx.up('dock', docker=True), bx.run)
+            time.sleep(1.5)
+            return t
+        finally:
+            bx.off('dock', check=False)
 
     def kiri_asleep(k):
         k.sleep()
@@ -192,6 +202,8 @@ def run_cold(bx, kvz, khv, rounds, busy_limit):
         ('kiri-hvf_no_daemon', lambda: kiri_nothing(khv)),
     ]
     try:
+        kvz.start()
+        khv.start()
         for r in range(rounds):
             cold_loads.append(K.gate(busy_limit))
             for key, fn in (subjects if r % 2 == 0 else subjects[::-1]):
@@ -208,16 +220,16 @@ def run_cold(bx, kvz, khv, rounds, busy_limit):
 def run_memory(bx, kvz, khv, busy_limit):
     mem = {'boxcrane_stopped': {'mb': 0.0, 'processes': []}}
     K.gate(busy_limit)
-    bx.up('work', docker=False)
     try:
+        bx.up('work', docker=False)
         time.sleep(60)
         mem['boxcrane_workspace_no_docker'] = K.footprint(bx.pids('work'))
     finally:
-        bx.off('work')
+        bx.off('work', check=False)
 
     K.gate(busy_limit)
-    bx.up('dock', docker=True)
     try:
+        bx.up('dock', docker=True)
         c = bx.container()
         time.sleep(60)
         pids = bx.pids('dock')
@@ -227,12 +239,12 @@ def run_memory(bx, kvz, khv, busy_limit):
         mem['boxcrane_vz_helpers'] = len(vz_helpers)
         bx.end(c)
     finally:
-        bx.off('dock')
+        bx.off('dock', check=False)
 
     for k in (kvz, khv):
         K.gate(busy_limit)
-        k.start()
         try:
+            k.start()
             k.sleep()
             time.sleep(10)
             mem[f'{k.name}_idle_no_container'] = K.footprint(k.pids())
@@ -268,8 +280,8 @@ def run_build(engines, work, busy_limit):
 
     out = {}
     for e in engines:
-        e.start()
         try:
+            e.start()
             e_res = {}
             for name, ctx, nocache in (
                 ('one_run', d1, True),

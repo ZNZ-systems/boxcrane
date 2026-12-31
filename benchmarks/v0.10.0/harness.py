@@ -169,11 +169,15 @@ class Kiri:
         raise RuntimeError('the Kiri daemon did not answer')
 
     def start(self):
-        self.daemon()
-        for image in (IMAGE, UBUNTU):
-            if not sh(self.docker, 'images', '-q', image, env=self.env).strip():
-                sh(self.docker, 'pull', '-q', image, env=self.env)
-        self.run()
+        try:
+            self.daemon()
+            for image in (IMAGE, UBUNTU):
+                if not sh(self.docker, 'images', '-q', image, env=self.env).strip():
+                    sh(self.docker, 'pull', '-q', image, env=self.env)
+            self.run()
+        except Exception:
+            self.stop()
+            raise
 
     def stop(self):
         if self.p:
