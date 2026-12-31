@@ -111,23 +111,38 @@ pub fn start_sandbox_vm(vm_bin: str, home: str, r: RunRequest, call: Call, halte
     } else if image == DEFAULT_IMAGE { image = "" }
     if !image.is_empty() { labels.insert(LABEL_IMAGE.clone(), r.image.clone()) }
 
-    let stage = match r.labels.lookup(LABEL_CREATE) {
-        .Some(tok) => fork_stage_name(tok),
-        .None => "",
-    }
     if saved {
-        let dst = if !stage.is_empty() { stage.clone() } else { r.name.clone() }
-        let copied = engine_call(vm_bin, ["fork", r.image.clone(), dst.clone()], call, halted)?
-        if copied.code != 0 { return copied }
+        let stage = match r.labels.lookup(LABEL_CREATE) {
+            .Some(tok) => {
+                let s = fork_stage_name(tok)
+                if s.is_empty() { return Ran { code: 1, err: "Error: invalid creation token" } }
+                s
+            },
+            .None => "",
+        }
         if !stage.is_empty() {
-            // Write ownership labels inside the attempt-private staging dir before atomically
-            // publishing into `dir`. POSIX rename fails with ENOTEMPTY if another creator
-            // already populated `dir`, sparing its disk and leaving zero unlabeled window.
-            write_sandbox_labels("$root/$stage", labels)
-            std.sys.Fs.rename("$root/$stage", dir) catch {
-                std.sys.IoError { .. } => return Ran { code: 1, err: "Error: ${r.name} already exists" },
+            let sdir = "$root/$stage"
+            if has_disk(sdir) || misses_disk(home, stage) || (std.sys.Fs.exists(sdir) ?? true) {
+                return Ran { code: 1, err: "Error: cannot stage snapshot for ${r.name}" }
+            }
+            let copied = try engine_call(vm_bin, ["fork", r.image.clone(), stage.clone()], call, halted)
+            let fork_ok = match copied { .Ok(ran) => ran.code == 0, .Err(_) => false }
+            if !fork_ok {
+                cleanup_stage(vm_bin, home, stage)
+                return copied?
+            }
+            if !write_sandbox_labels_checked(sdir, labels) {
+                cleanup_stage(vm_bin, home, stage)
+                return Ran { code: 1, err: "Error: cannot write sandbox labels for ${r.name}" }
+            }
+            if (try std.sys.Fs.rename(sdir, dir)).is_err() {
+                cleanup_stage(vm_bin, home, stage)
+                let collision = has_disk(dir) || misses_disk(home, r.name) || (std.sys.Fs.exists(dir) ?? false)
+                return Ran { code: 1, err: if collision { "Error: ${r.name} already exists" } else { "Error: cannot publish sandbox ${r.name}" } }
             }
         } else {
+            let copied = engine_call(vm_bin, ["fork", r.image.clone(), r.name.clone()], call, halted)?
+            if copied.code != 0 { return copied }
             write_sandbox_labels(dir, labels)
         }
     } else {
@@ -302,21 +317,20 @@ priv fn fork_stage_name(token: str) -> str {
     if valid_vm_name(name) { name } else { "" }
 }
 
-/// Cleans up a failed creation while the creator still holds the exclusive same-name claim:
-/// removes this attempt's uniquely-named snapshot staging folder (if any), then delegates final
-/// destination cleanup strictly to `remove_if_labeled` (never deleting unlabeled disks or dropping
-/// `sandbox.json` when `machine rm` fails).
-priv fn remove_failed_creation(vm_bin: str, home: str, name: str, token: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
-    let root = machines_root(home)
-    let stage = fork_stage_name(token)
-    if !stage.is_empty() {
-        let sdir = "$root/$stage"
-        if has_disk(sdir) {
-            let r = try run_program(vm_bin, Call { args: ["--machine", "rm", stage.clone(), "--yes"], timeout_ms: 15_000 }, { => false })
-            if r is .Ok(ran) && ran.code == 0 { std.sys.Fs.remove_tree(sdir) ?? () }
-        } else if std.sys.Fs.exists(sdir) ?? false {
-            std.sys.Fs.remove_tree(sdir) ?? ()
-        }
+priv fn write_sandbox_labels_checked(dir: str, labels: Map<str, str>) -> bool needs { std.sys.Fs } {
+    if labels.is_empty() { return true }
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    (try std.sys.write_text("$dir/sandbox.json", std.json.encode(labels))).is_ok()
+}
+
+/// Cleans up a staging directory created by this attempt's snapshot fork (caller already verified
+/// the staging path was absent before invoking `fork`).
+priv fn cleanup_stage(vm_bin: str, home: str, stage: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let sdir = "${machines_root(home)}/$stage"
+    if has_disk(sdir) {
+        let r = try run_program(vm_bin, Call { args: ["--machine", "rm", stage.clone(), "--yes"], timeout_ms: 15_000 }, { => false })
+        if r is .Ok(ran) && ran.code == 0 { std.sys.Fs.remove_tree(sdir) ?? () }
+    } else if std.sys.Fs.exists(sdir) ?? false {
+        std.sys.Fs.remove_tree(sdir) ?? ()
     }
-    let _ = try remove_if_labeled(vm_bin, home, name, LABEL_CREATE, token, true, { => false })
 }
