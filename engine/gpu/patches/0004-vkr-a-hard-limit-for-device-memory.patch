@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: boxcrane <boxcrane@localhost>
+Date: Thu, 31 Dec 2026 00:47:23 +0000
+Subject: [PATCH 4/7] vkr: a hard limit for device memory
+
+---
+ src/venus/vkr_device_memory.c   | 51 +++++++++++++++++++++++++++++++--
+ src/venus/vkr_device_memory.h   |  6 ++++
+ src/venus/vkr_physical_device.c |  8 ++++++
+ 3 files changed, 62 insertions(+), 3 deletions(-)
+
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 162255e5..f9cde52f 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -642,11 +642,34 @@ vkr_fix_mappable_info(struct vkr_device *dev,
+    return VK_SUCCESS;
+ }
+ 
++/* What all live VkDeviceMemory of this process hold. VKR_MEMORY_LIMIT is in bytes. */
++static atomic_ullong vkr_memory_used;
++
++uint64_t
++vkr_device_memory_limit(void)
++{
++   const char *text = getenv("VKR_MEMORY_LIMIT");
++   const uint64_t value = text ? strtoull(text, NULL, 10) : 0;
++   return value ? value : UINT64_MAX;
++}
++
++static bool
++vkr_memory_take(uint64_t size)
++{
++   const uint64_t limit = vkr_device_memory_limit();
++   uint64_t used = atomic_load(&vkr_memory_used);
++   do {
++      if (size > limit || used > limit - size)
++         return false;
++   } while (!atomic_compare_exchange_weak(&vkr_memory_used, &used, used + size));
++   return true;
++}
++
+ static void
+-vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+-                              struct vn_command_vkAllocateMemory *args)
++vkr_allocate_memory(struct vn_dispatch_context *dispatch,
++                    struct vn_command_vkAllocateMemory *args,
++                    uint64_t counted)
+ {
+-   TRACE_FUNC();
+    struct vkr_context *ctx = dispatch->data;
+    struct vkr_device *dev = vkr_device_from_handle(args->device);
+    struct vkr_physical_device *physical_dev = dev->physical_device;
+@@ -731,9 +754,30 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    mem->shm = blob_info.shm;
+    mem->ahb = blob_info.ahb.buffer;
+    mem->allocation_size = alloc_info->allocationSize;
++   mem->counted = counted;
+    mem->memory_type_index = alloc_info->memoryTypeIndex;
+ }
+ 
++static void
++vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
++                              struct vn_command_vkAllocateMemory *args)
++{
++   TRACE_FUNC();
++   /* An import maps memory that has been counted already */
++   const bool is_import = vkr_find_struct(
++      args->pAllocateInfo->pNext, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
++   const uint64_t size = args->pAllocateInfo->allocationSize;
++   const uint64_t counted = is_import ? 0 : size > UINT64_MAX / 2 ? size : align64(size, getpagesize());
++   if (!vkr_memory_take(counted)) {
++      args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      return;
++   }
++
++   vkr_allocate_memory(dispatch, args, counted);
++   if (args->ret != VK_SUCCESS)
++      atomic_fetch_sub(&vkr_memory_used, counted);
++}
++
+ static void
+ vkr_dispatch_vkFreeMemory(struct vn_dispatch_context *dispatch,
+                           struct vn_command_vkFreeMemory *args)
+@@ -896,6 +940,7 @@ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx)
+ void
+ vkr_device_memory_release(struct vkr_device_memory *mem)
+ {
++   atomic_fetch_sub(&vkr_memory_used, mem->counted);
+    if (mem->ahb)
+       vkr_ahb_release(mem->ahb);
+    vkr_shm_destroy(mem->shm);
+diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
+index f791a191..8e8033c0 100644
+--- a/src/venus/vkr_device_memory.h
++++ b/src/venus/vkr_device_memory.h
+@@ -34,6 +34,8 @@ struct vkr_device_memory {
+    struct AHardwareBuffer *ahb;
+ 
+    uint64_t allocation_size;
++   /* what this allocation holds of VKR_MEMORY_LIMIT */
++   uint64_t counted;
+    uint32_t memory_type_index;
+ 
+    bool exported;
+@@ -52,4 +54,8 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+                               uint32_t blob_flags,
+                               struct virgl_context_blob *out_blob);
+ 
++/* What VKR_MEMORY_LIMIT says, or UINT64_MAX */
++uint64_t
++vkr_device_memory_limit(void);
++
+ #endif /* VKR_DEVICE_MEMORY_H */
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index 7a2ab7e2..4cf13a4f 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -5,6 +5,8 @@
+ 
+ #include "vkr_physical_device.h"
+ 
++#include "vkr_device_memory.h"
++
+ #include <fcntl.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+@@ -276,6 +278,12 @@ vkr_physical_device_init_memory_properties(struct vkr_physical_device *physical_
+    VkPhysicalDevice handle = physical_dev->base.handle.physical_device;
+    vk->GetPhysicalDeviceMemoryProperties(handle, &physical_dev->memory_properties);
+ 
++   /* Programs decide by this how much they put on the GPU */
++   for (uint32_t i = 0; i < physical_dev->memory_properties.memoryHeapCount; i++) {
++      VkMemoryHeap *heap = &physical_dev->memory_properties.memoryHeaps[i];
++      heap->size = MIN2(heap->size, vkr_device_memory_limit());
++   }
++
+    if (!VKR_DEBUG(NO_MEM_TYPE_SPOOF)) {
+       VkPhysicalDeviceMemoryProperties *p = &physical_dev->memory_properties;
+       const VkMemoryPropertyFlags flags =

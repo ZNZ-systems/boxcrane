@@ -62,6 +62,22 @@ struct Resources {
     cpus: u64 = 4
     memory: u64 = 8192
     docker: bool = false
+    /// Without a GPU the file looks as before there was any. The limit is in MiB, or 0 for the usual one.
+    @std.Json(omit_empty) gpu: Option<u64> = .None
+}
+
+/// Whether a start with these arguments gives the workspace a GPU, and then with which limit.
+priv fn wanted_gpu(args: Vec<str>, saved: Option<u64>) -> Option<u64> {
+    let gpu = saved
+    for i in 3..args.len() {
+        match args[i] {
+            "--gpu" => gpu = .Some(gpu ?? 0),
+            "--no-gpu" => gpu = .None,
+            "--gpu-memory" => if i + 1 < args.len() { gpu = .Some(std.num.parse_u64(args[i + 1]) ?? 1) },
+            _ => {},
+        }
+    }
+    gpu
 }
 
 priv fn settings(dir: str) -> Resources needs { std.sys.Fs } fails { Failure } {
@@ -95,13 +111,16 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>, own: O
         let key = args[i].clone()
         i += 1
         if key == "--docker" || key == "--no-docker" { docker = key == "--docker"; continue }
+        if key == "--gpu" || key == "--no-gpu" { continue }
         if i == args.len() { fail Failure { message: "missing value for $key" } }
         let n = std.num.parse_u64(args[i]) ?? 0
         i += 1
-        if key == "--cpus" { cpus = n } else if key == "--memory" { memory = n } else { fail Failure { message: "unknown option $key" } }
+        if key == "--cpus" { cpus = n } else if key == "--memory" { memory = n } else if key != "--gpu-memory" { fail Failure { message: "unknown option $key" } }
     }
     if cpus == 0 || cpus > 128 || memory < 512 || memory > 524288 { fail Failure { message: "expected 1–128 CPUs and 512–524288 MiB" } }
     let engine = docker_engine(docker)?
+    let wanted_limit = wanted_gpu(args, limits.gpu)
+    let gpu = if wanted_limit is .Some(limit) { Option<Gpu>.Some(find_gpu(folder, limit, false)?) } else { Option<Gpu>.None }
     let disk = "$dir/root.img"
     if !saved_disk(disk)? {
         if !saved_disk("$folder/ubuntu.img")? { fail Failure { message: "run engine/agents.sh once to prepare Ubuntu" } }
@@ -125,7 +144,7 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>, own: O
     if first && own is .None { known = sure_addresses(mac) }
     // ext4 replays its journal after an unexpected end of this process.
     let m = Machine {
-        kernel: "$folder/kernel", ramdisk: "$folder/ramdisk", disk, ssh: true, containers: engine == "containers",
+        kernel: if gpu is .Some(g) { "${g.pack}/kernel-gpu" } else { "$folder/kernel" }, ramdisk: if gpu is .Some(g) { "${g.pack}/ramdisk-gpu" } else { "$folder/ramdisk" }, disk, gpu, ssh: true, containers: engine == "containers",
         network: true, mac: mac.clone(), save: true, cpus, memory: memory * 1048576, own, arrival,
     }
     let vm = power_on(m)?
@@ -150,12 +169,13 @@ priv fn run_machine(dir: str, folder: str, args: Vec<str>, env: Vec<str>, own: O
     let vars = env.clone()
     vars.push("BX_HOST_KEY=${host_key(dir)?.trim()}")
     if first { vars.push("BX_ADDRESSES=${std.text.join(known, " ")}") }
+    if m.gpu.is_some() { vars.push("BX_GPU=${std.text.join(driver_settings(), " ")}") }
     let request = wire.Request {
         args: ["/usr/bin/tini", "-s", "--", "/bin/bash", "-c", script, "boxcrane", name, public.trim().clone(), engine.clone()],
         env: vars, network: true, publish: 22, save: true, containers: engine == "containers",
     }
     // Most starts keep the settings. Then there is nothing to save.
-    let wanted = std.json.encode(Resources { cpus, memory, docker })
+    let wanted = std.json.encode(Resources { cpus, memory, docker, gpu: wanted_limit })
     if (std.sys.Fs.read_text("$dir/settings.json") ?? "") == wanted {
         std.sys.Fs.remove("$dir/pending") ?? ()
     } else { save("$dir/pending", wanted)? }
@@ -429,8 +449,10 @@ priv fn tell_network(dir: str) needs { std.sys.Fs, std.sys.Stdio } {
     if !text.is_empty() && (try std.sys.Fs.remove("$dir/no-network")) is .Ok(_) { std.sys.Stdio.eprintln(text) }
 }
 
-priv fn launch_machine(dir: str, name: str, args: Vec<str>) needs { Mac, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { Failure } {
+priv fn launch_machine(dir: str, name: str, folder: str, args: Vec<str>) needs { Mac, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { Failure } {
     if active(dir) { fail Failure { message: "$name is already running" } }
+    // The process that runs the VM checks it too. Here the user hears of it at once.
+    if wanted_gpu(args, settings(dir)?.gpu) is .Some(limit) { let _ = find_gpu(folder, limit, false)? }
     // It has run before. A new, empty disk would look as if all its files were gone.
     if !saved_disk("$dir/root.img")? && (std.sys.Fs.exists("$dir/settings.json") ?? false) {
         fail Failure { message: "the disk of $name is missing: $dir/root.img. Put it back, or run boxcrane machine rm $name --yes to begin with a new one" }
@@ -582,7 +604,7 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>, own: Optio
             if item.kind != .Dir || !valid_name(item.name) || !saved_disk("$d/root.img")? { continue }
             let state = if active(d) { "running" } else { "stopped" }
             let r = settings(d)?
-            let engine = if r.docker { "  docker" } else { "" }
+            let engine = "${if r.docker { "  docker" } else { "" }}${if r.gpu.is_some() { "  gpu" } else { "" }}"
             if json {
                 rows.push("{\"name\":\"${item.name}\",\"state\":\"$state\",\"settings\":${std.json.encode(r)}}")
             } else {
@@ -610,7 +632,7 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>, own: Optio
     if args[1] == "start" { std.sys.Fs.create_dir_mode(dir, 448) ?? () }
     let .Ok(info) = try std.sys.Fs.stat(dir) else { fail Failure { message: "no machine named $name" } }
     if info.kind != .Dir { fail Failure { message: "not a machine directory" } }
-    if args[1] == "start" { launch_machine(dir, name, args)?; return 0 }
+    if args[1] == "start" { launch_machine(dir, name, folder, args)?; return 0 }
     if args[1] == "rm" {
         if args.len() != 4 || args[3] != "--yes" { fail Failure { message: "use boxcrane machine rm $name --yes to delete $name and its disk" } }
         let code = manage(root, args.slice(1, args.len()))?

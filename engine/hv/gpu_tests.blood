@@ -1,0 +1,525 @@
+/// The device with all its threads, a driver that plays Linux or means harm, and workers that
+/// answer, lie or die. Real sockets and real shared memory, but no hypervisor and no GPU.
+namespace hv.gpu
+
+const BASE: u64 = 0x7000_0000
+const RAM_SIZE: u64 = 0x400_0000
+/// Descriptors, available and used ring of the queue for commands, then tables, commands and answers.
+const TABLE: u64 = BASE
+const AVAILABLE: u64 = BASE + 0x1_0000
+const USED: u64 = BASE + 0x2_0000
+const TABLES: u64 = BASE + 0x10_0000
+const SAYS: u64 = BASE + 0x20_0000
+const HEARS: u64 = BASE + 0x30_0000
+/// For one long command.
+const LARGE: u64 = BASE + 0x40_0000
+const WINDOW: hv.Window = hv.Window { at: 0x8_0000_0000, n: 0x1_0000_0000 }
+const MOST: u64 = 67_108_864
+
+priv shareable extern service Far {
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket";
+    fn bind(fd: i32, @ptr address: [u8], n: u32) -> i32 = "bind";
+    fn listen(fd: i32, waiting: i32) -> i32 = "listen";
+    fn accept(fd: i32, address: u64, n: u64) -> i32 = "accept";
+    fn connect(fd: i32, @ptr address: [u8], n: u32) -> i32 = "connect";
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
+}
+
+/// struct sockaddr_un
+priv fn address_of(path: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([106, 1])
+    b.push_str(path)
+    while b.len() < 106 { b.push_byte(0) }
+    b
+}
+
+/// Hires threads of the test: each waits at a socket for somebody who needs a worker. A process that is
+/// ended does not say anything more, so to end one is to cut its line.
+layer Workers.Played: Workers needs { Posix, Far } {
+    fn hire(shop: Shop, number: u64) -> Option<Hired> {
+        let line = Far.socket(1, 1, 0)
+        if line < 0 { return .None }
+        if Far.connect(line, address_of(shop.program).view_of(), 106) != 0 { let _ = Posix.close(line); return .None }
+        let _ = Posix.control(line, std.os.F_SETFL, std.os.O_NONBLOCK)
+        let _ = Posix.control(line, 73, 1)
+        let quiet: [i32; 2] = [-1, -1]
+        let _ = Posix.pipe(mut quiet)
+        let _ = Posix.control(quiet[0], std.os.F_SETFL, std.os.O_NONBLOCK)
+        let _ = Posix.write(quiet[1], "one\n", 4) ?? 0
+        let _ = Posix.close(quiet[1])
+        .Some(Hired { pid: line, line, complaints: quiet[0] })
+    }
+    // Mostly small. The largest of them all is too much once in a while.
+    fn size(pid: i32) -> u64 { 1_048_576 }
+    fn fire(pid: i32) { let _ = Far.shutdown(pid, 2) }
+    fn is_gone(pid: i32) -> bool { true }
+    fn clean_up(number: u64) {}
+}
+
+/// What the guest finds in the window. Every mapping has to be right, and none may lie over another.
+priv struct Mapped { at: Vec<(u64, u64)> = [], wrong: str = "", ever: u64 = 0 }
+
+layer hv.Stage.Checked(move s: Shared<Mutex<Mapped>>): hv.Stage {
+    fn set(host: u64, at: u64, n: u64, rights: u64) -> bool {
+        s.with_mutex { mut m =>
+            if n == 0 || n % hv.PAGE != 0 || at % hv.PAGE != 0 || host % hv.PAGE != 0 || at < WINDOW.at || at + n > WINDOW.at + WINDOW.n { m.wrong = "a mapping of $n at $at" }
+            if rights != hv.READ_WRITE { m.wrong = "a mapping with the rights $rights" }
+            for (from, size) in m.at { if at < from + size && from < at + n { m.wrong = "two at $at" } }
+            m.at.push((at, n))
+            m.ever += 1
+            true
+        }
+    }
+    fn clear(at: u64, n: u64) {
+        s.with_mutex { mut m =>
+            let left = m.at.filter({ x => x.0 != at || x.1 != n })
+            if left.len() + 1 != m.at.len() { m.wrong = "nothing of $n is at $at" }
+            m.at = left
+        }
+    }
+}
+
+/// How the played workers behave. Of a hundred answers, so many are lies.
+@derive(Copy)
+priv struct Habit { lies: u64 = 0, seed: u64 = 1, sleepy: bool = false }
+
+priv struct Scene { gpu: Gpu, virtio: hv.Virtio, listener: i32, habit: Habit, over: Atomic<bool> }
+priv struct Role { scene: Shared<Scene>, mapped: Shared<Mutex<Mapped>>, part: u64 }
+
+/// Parts from here on are workers. The others are the threads of the device.
+const PLAYED: u64 = 100
+
+priv fn play(move r: Role) needs { hv.Mac, hv.Memory, hv.Lines, Posix, Far, std.sys.Stdio } {
+    let Role { scene, mapped, part } = move r
+    provide { Workers.Played, hv.Stage.Checked(mapped.share()) } {
+        Shared.with(scene) { s => if part == 0 { s.gpu.serve(s.virtio) } else if part == 1 { s.gpu.watch(s.virtio) } else if part < PLAYED { s.gpu.attend(s.virtio, part - 2) } else { work(s, part) } }
+    }
+    Shared.release_mutex(move mapped)
+    Shared.release_with(move scene) { move s => tear_down(move s) }
+}
+
+priv fn tear_down(move s: Scene) needs { hv.Memory, Posix } {
+    let Scene { gpu, virtio, listener, habit, over } = move s
+    gpu.drop()
+    virtio.drop()
+    let _ = Posix.close(listener)
+}
+
+/// A thread that is one worker after the other.
+priv fn work(s: Scene, part: u64) needs { hv.Mac, hv.Memory, Posix, Far } {
+    let desk = make_desk()
+    let r = std.rand.seeded(s.habit.seed * 1000 + part)
+    loop {
+        let fd = Far.accept(s.listener, 0, 0)
+        if fd < 0 || is_set(s.over) { let _ = Posix.close(fd); break }
+        let _ = Posix.control(fd, std.os.F_SETFL, std.os.O_NONBLOCK)
+        let _ = Posix.control(fd, 73, 1)
+        let mine: Vec<i32> = []
+        let _ = try serve_one(Line { fd, desk }, s.habit, mut r, mut mine)
+        for f in mine { let _ = Posix.close(f) }
+        let _ = Posix.close(fd)
+    }
+    clear_desk(desk)
+}
+
+/// As render_context.c does it. `mine` gets the descriptors that come with the first message.
+priv fn serve_one(l: Line, habit: Habit, mut r: std.rand.Rng, mut mine: Vec<i32>) needs { hv.Mac, hv.Memory, Posix } fails { Lost } {
+    let counters: u64 = 0
+    defer if counters != 0 { let _ = hv.Memory.unmap(counters, PAGE) }
+    while l.fd >= 0 {
+        let length: [u8; 4] = [0; 4]
+        l.await_word()?
+        l.take(mut length, mut mine)?
+        let n = (length[2].to_u64() << 8) | length[3].to_u64()
+        let b = Vec.filled<u8>(n, 0)
+        l.take(mut b.items.slice_mut(0, n), mut mine)?
+        match word(b, 0) {
+            INIT => {
+                assert mine.len() == 2 && n == 16
+                // PROT_READ | PROT_WRITE, MAP_SHARED
+                counters = hv.Memory.map(0, PAGE, 3, 1, mine[0], 0)
+                let _ = Posix.control(mine[1], 73, 1)
+            },
+            CREATE => {
+                assert n == 32
+                let lie = if r.below(100) < habit.lies { 1 + r.below(7) } else { 0 }
+                let size = long(b, 16)
+                // The program has no such memory.
+                if lie == 0 && word(b, 8) == 0xBAD { l.send(reply(255).view_of())?; continue }
+                let memory = nameless(if lie == 1 { hv.PAGE / 2 } else { size })
+                defer { let _ = Posix.close(memory) }
+                match lie {
+                    2 => l.send_with(reply(2).view_of(), [memory, memory])?,
+                    3 => l.send(reply(2).view_of())?,
+                    4 => l.send_with(reply(2, 65).view_of(), [memory])?,
+                    5 => l.send_with(reply(2).view_of(), [mine[1]])?,
+                    6 => { l.send_with(reply(2).view_of(), [memory])?; l.send(reply(255).view_of())? },
+                    7 => fail Lost { why: "it goes" },
+                    _ => l.send_with(reply(2).view_of(), [memory])?,
+                }
+            },
+            SUBMIT => {
+                assert n == 264
+                let all = word(b, 4).to_u64()
+                let rest = Vec.filled<u8>(all.saturating_sub(INLINE), 0)
+                if all > INLINE {
+                    l.take(mut length, mut mine)?
+                    let more = (length[0].to_u64() << 24) | (length[1].to_u64() << 16) | (length[2].to_u64() << 8) | length[3].to_u64()
+                    assert more == all - INLINE
+                    l.take(mut rest.items.slice_mut(0, more), mut mine)?
+                }
+                // A program that a worker cannot stand.
+                if all >= 4 && word(b, 8) == 0xDEAD { fail Lost { why: "it dies" } }
+            },
+            FENCE => {
+                assert n == 16
+                if habit.sleepy { continue }
+                hv.Memory.store32(counters + 4 * word(b, 8).to_u64(), word(b, 12), 3)
+                let _ = Posix.write(mine[1], [1, 0, 0, 0, 0, 0, 0, 0], 8) ?? 0
+            },
+            DESTROY => assert n == 8,
+            _ => assert false,
+        }
+    }
+}
+
+/// A worker waits for its next word as long as it takes.
+priv fn Line.await_word(l: Line) needs { Posix } fails { Lost } {
+    let fds: [u64; 1] = [l.fd.to_u64() | (1 << 32)]
+    while Posix.poll(mut fds, 1, 10_000) <= 0 {}
+}
+
+/// Plays Linux. Commands go out in tables of their own, so each takes one place.
+priv struct Guest {
+    ram: hv.Ram
+    scene: Shared<Scene>
+    sent: u16 = 0
+    seen: u16 = 0
+    free: Vec<u16> = []
+    /// What the answer to each command was, by its place. 0 while there is none.
+    answers: Vec<u32>
+    done: u64 = 0
+}
+
+const STEP: u64 = 512
+
+priv fn Guest.start(mut g: Guest) needs { hv.Memory, hv.Lines, std.sys.Stdio } {
+    let features: u64 = 0x1_1000_0019
+    Shared.with(g.scene) { s =>
+        for status in [0u64, 1, 3] { s.gpu.tell(s.virtio.write(0x70, 4, status)) }
+        for half in 0u64..2 { let _ = s.virtio.write(0x24, 4, half); let _ = s.virtio.write(0x20, 4, (features >> (32 * half)) & 0xFFFF_FFFF) }
+        let _ = s.virtio.write(0x70, 4, 11)
+        let _ = s.virtio.write(0x30, 4, 0)
+        let _ = s.virtio.write(0x38, 4, PLACES.to_u64())
+        for (at, value) in [(0x80u64, TABLE), (0x90, AVAILABLE), (0xA0, USED)] { let _ = s.virtio.write(at, 4, value); let _ = s.virtio.write(at + 4, 4, 0) }
+        g.ram.store32(AVAILABLE, 0) ?? ()
+        g.ram.store32(USED, 0) ?? ()
+        let _ = s.virtio.write(0x44, 4, 1)
+        s.gpu.tell(s.virtio.write(0x70, 4, 15))
+    }
+    g.sent = 0
+    g.seen = 0
+    g.free = [i.to_u16() for i in 0..PLACES.to_u64()]
+}
+
+/// Sends a command, and answers its place. `tail` comes from somewhere else in its RAM.
+priv fn Guest.say(mut g: Guest, bytes: [u8], tail: u64 = 0, room: u64 = 200) -> u16 needs { hv.Memory, hv.Lines, std.sys.Stdio } {
+    while g.free.len() == 0 { g.hear() }
+    let place = g.free.pop() ?? 0
+    let i = place.to_u64()
+    g.answers[i] = 0
+    g.ram.write(SAYS + STEP * i, bytes) ?? ()
+    let table = TABLES + 64 * i
+    let parts: Vec<(u64, u64, u64)> = [(SAYS + STEP * i, bytes.len(), 0)]
+    if tail > 0 { parts.push((LARGE, tail, 0)) }
+    parts.push((HEARS + STEP * i, room, 2))
+    for k in 0..parts.len() {
+        let (at, n, flags) = parts[k]
+        let more = if k + 1 < parts.len() { 1u64 } else { 0 }
+        g.ram.store64(table + 16 * k, at) ?? ()
+        g.ram.store64(table + 16 * k + 8, n | ((flags | more) << 32) | ((k + 1) << 48)) ?? ()
+    }
+    g.ram.store64(TABLE + 16 * i, table) ?? ()
+    g.ram.store64(TABLE + 16 * i + 8, 16 * parts.len() | (4 << 32)) ?? ()
+    g.ram.store16(AVAILABLE + 4 + 2 * (g.sent.to_u64() % PLACES.to_u64()), place) ?? ()
+    g.sent = g.sent.wrapping_add(1)
+    g.ram.store16(AVAILABLE + 2, g.sent) ?? ()
+    Shared.with(g.scene) { s => s.gpu.tell(.Ring(0)) }
+    place
+}
+
+/// Takes in all answers that are there.
+priv fn Guest.hear(mut g: Guest) needs { hv.Memory } {
+    let now = g.ram.load16(USED + 2) ?? 0
+    while g.seen != now {
+        let place = (g.ram.load32(USED + 4 + 8 * (g.seen.to_u64() % PLACES.to_u64())) ?? 0).to_u16()
+        assert g.answers[place] == 0
+        g.answers[place] = g.ram.load32(HEARS + STEP * place.to_u64()) ?? 0
+        g.free.push(place)
+        g.seen = g.seen.wrapping_add(1)
+        g.done += 1
+    }
+}
+
+/// Waits for the answer to a command, and says what it is. 0 if there is none for so many milliseconds.
+priv fn Guest.wait(mut g: Guest, place: u16, ms: u64 = 9000) -> u32 needs { hv.Mac, hv.Memory } {
+    let end = hv.Mac.ticks() + ms * 24_000
+    while g.answers[place] == 0 && hv.Mac.ticks() < end { g.hear(); let _ = hv.Mac.give_way() }
+    g.answers[place]
+}
+
+/// A command as Linux writes it.
+priv fn command(kind: u32, context: u32, words: [u32], fence: u64 = 0, ring: u8 = 0) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(kind)
+    b.push_u32_le(if fence > 0 { 3 } else { 0 })
+    b.push_u64_le(fence)
+    b.push_u32_le(context)
+    b.push_u32_le(ring.to_u32())
+    for w in words { b.push_u32_le(w) }
+    b.into_vec()
+}
+
+priv fn begin_words() -> [u32; 18] {
+    let w: [u32; 18] = [0; 18]
+    w[0] = 4
+    w[1] = VENUS
+    w[2] = 0x7473_6574
+    w
+}
+
+priv fn create_words(id: u32, blob: u64, size: u64, flags: u32 = 1, kind: u32 = 2, entries: u32 = 0) -> [u32; 8] { [id, kind, flags, entries, low(blob), high(blob), low(size), high(size)] }
+
+priv fn leftovers(g: Gpu, mapped: Shared<Mutex<Mapped>>) -> u64 {
+    mapped.with_mutex({ mut m => m.at.len() }) + g.book.with({ mut k => k.blobs.len() + k.bytes + k.open })
+}
+
+/// Runs a scene: the threads of the device, `hands` workers, and `act` as the guest. Afterwards nothing
+/// of it may be left: no mapping, no descriptor, no count.
+priv fn stage(habit: Habit, hands: u64, act: (mut Guest) -> ()) -> u64 needs { hv.Mac, hv.Memory, hv.Lines, Posix, Far, Workers, std.sys.Threads, std.sys.Fs, std.sys.Stdio } {
+    let before = open_files()
+    // Too long names do not fit into the address of a socket.
+    let path = "/tmp/bx-gpu-${hv.Mac.pid()}-${habit.seed}-${hv.Mac.ticks() % 1_000_000}"
+    let listener = Far.socket(1, 1, 0)
+    assert Far.bind(listener, address_of(path).view_of(), 106) == 0 && Far.listen(listener, 64) == 0
+    let ram = hv.Ram.reserve(BASE, RAM_SIZE) ?? hv.Ram.of([1, 0, 0])
+    let plan = Plan { capset: Vec.filled<u8>(CAPSET, 7), shop: Shop { program: path.clone(), most: MOST } }
+    let .Some(gpu) = Gpu.new(plan, WINDOW) else { assert false; return 0 }
+    let virtio = hv.Virtio.new(ram, gpu.kind(), 0)
+    let scene = Shared.new(Scene { gpu: move gpu, virtio: move virtio, listener, habit, over: Atomic.new(false) })
+    let mapped = Shared.new_mutex<Mapped>(Mapped {})
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    let parts = [i for i in 0..2 + SEATS]
+    for i in 0..hands { parts.push(PLAYED + i) }
+    for part in parts {
+        match move std.sys.Thread.spawn(Role { scene: scene.share(), mapped: mapped.share(), part }, { move r => play(move r) }) {
+            .Ok(t) => threads.push_linear(move t),
+            .Err(e) => { let std.sys.Thread.SpawnError { arg, error } = move e; play(move arg) },
+        }
+    }
+    let g = Guest { ram, scene: scene.share(), answers: Vec.filled<u32>(PLACES.to_u64(), 0) }
+    g.start()
+    act(mut g)
+    // The reset ends every context and every mapping.
+    let stuck = Shared.with(scene) { s =>
+        s.gpu.tell(s.virtio.write(0x70, 4, 0))
+        let end = hv.Mac.ticks() + 8000 * 24_000
+        while leftovers(s.gpu, mapped) != 0 && hv.Mac.ticks() < end { let _ = hv.Mac.give_way() }
+        let stuck = leftovers(s.gpu, mapped)
+        s.gpu.stop()
+        // Wakes those that wait for work.
+        set(s.over, true)
+        for _ in 0..hands { let fd = Far.socket(1, 1, 0); let _ = Far.connect(fd, address_of(path).view_of(), 106); let _ = Posix.close(fd) }
+        stuck
+    }
+    let Guest { ram: _, scene: mine, sent: _, seen: _, free: _, answers: _, done: _ } = move g
+    Shared.release_with(move mine) { move s => tear_down(move s) }
+    std.sys.Fs.remove(path) ?? ()
+    Shared.release_with(move scene) { move s => tear_down(move s) }
+    Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+    let (wrong, ever) = mapped.with_mutex { mut m => (m.wrong.clone(), m.ever) }
+    Shared.release_mutex(move mapped)
+    assert wrong == "" && stuck == 0
+    assert open_files() == before
+    ever
+}
+
+test "gpu: Linux learns what it is, and all other commands are refused" {
+    provide { std.sys.Host } { provide { hv.Mac, hv.Memory, hv.Lines.Loose, Posix, Far, Workers.Played, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        let _ = stage(Habit {}, 1) { mut g =>
+            let info = g.say(command(CAPSET_INFO, 0, [0, 0]))
+            assert g.wait(info) == OK_CAPSET_INFO
+            assert (g.ram.load32(HEARS + STEP * info.to_u64() + 24) ?? 0) == VENUS && (g.ram.load32(HEARS + STEP * info.to_u64() + 32) ?? 0) == 160
+            let set = g.say(command(GET_CAPSET, 0, [VENUS, 0]))
+            assert g.wait(set) == OK_CAPSET
+            assert (g.ram.load32(HEARS + STEP * set.to_u64() + 24 + 156) ?? 0) == 0x0707_0707
+            for (kind, words, wanted) in [
+                (CAPSET_INFO, [1u32, 0], WRONG), (GET_CAPSET, [2, 0], WRONG), (GET_CAPSET, [VENUS, 1], WRONG), (0x100, [0, 0], REFUSED), (0x101, [0, 0], REFUSED), (0x106, [0, 0], REFUSED),
+                (0x10D, [0, 0], REFUSED), (0x204, [0, 0], REFUSED), (0, [0, 0], REFUSED), (0xFFFF_FFFF, [0, 0], REFUSED), (UNREF, [1, 0], NO_BLOB), (UNMAP, [1, 0], NO_BLOB),
+                (END, [0, 0], NO_CONTEXT), (RUN, [0, 0], NO_CONTEXT), (ATTACH, [1, 0], NO_CONTEXT), (BEGIN, [0, 0], WRONG), (MAP, [1, 0], WRONG), (CREATE_BLOB, [1, 2], WRONG),
+            ] {
+                let place = g.say(command(kind, 0, words, 77))
+                assert g.wait(place) == wanted
+                // The fence comes back whatever happens, or Linux waits for it.
+                assert (g.ram.load32(HEARS + STEP * place.to_u64() + 4) ?? 0) == 3 && (g.ram.load64(HEARS + STEP * place.to_u64() + 8) ?? 0) == 77
+            }
+        }
+    } }
+}
+
+test "gpu: a program works, maps memory and gives it back" {
+    provide { std.sys.Host } { provide { hv.Mac, hv.Memory, hv.Lines.Loose, Posix, Far, Workers.Played, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        let ever = stage(Habit {}, 2) { mut g =>
+            for context in [1u32, 9] { let p = g.say(command(BEGIN, context, begin_words())); assert g.wait(p) == OK }
+            let again = g.say(command(BEGIN, 9, begin_words()))
+            assert g.wait(again) == WRONG
+            let steps: Vec<(Vec<u8>, u32)> = [
+                (command(CREATE_BLOB, 1, create_words(5, 77, 65536)), OK), (command(CREATE_BLOB, 1, create_words(5, 77, 65536)), NO_BLOB),
+                (command(CREATE_BLOB, 1, create_words(6, 0xBAD, 65536)), REFUSED), (command(MAP, 0, [6, 0, 0, 0]), REFUSED),
+                (command(CREATE_BLOB, 1, create_words(7, 1, 65536, 0)), OK), (command(MAP, 0, [7, 0, 0, 0]), REFUSED),
+                (command(MAP, 0, [5, 0, 16384, 0]), OK_MAP), (command(MAP, 0, [5, 0, 0x10_0000, 0]), WRONG),
+                (command(CREATE_BLOB, 9, create_words(8, 0, 16384)), OK),
+                // Over the other one, not aligned, and behind the end of the window.
+                (command(MAP, 0, [8, 0, 65536, 0]), WRONG), (command(MAP, 0, [8, 0, 8192, 0]), WRONG), (command(MAP, 0, [8, 0, 0, 1]), WRONG), (command(MAP, 0, [8, 0, 0xFFFF_C000, 0xFFFF_FFFF]), WRONG),
+                (command(MAP, 0, [8, 0, 81920, 0]), OK_MAP),
+                (command(ATTACH, 1, [5, 0]), OK), (command(ATTACH, 9, [5, 0]), REFUSED), (command(ATTACH, 9, [55, 0]), NO_BLOB), (command(DETACH, 1, [5, 0]), OK),
+                (command(RUN, 1, [4, 0, 1], 100, 63), OK), (command(RUN, 1, [8, 0, 1], 101, 1), WRONG), (command(RUN, 1, [0, 0], 102, 64), WRONG), (command(RUN, 3, [0, 0], 103), NO_CONTEXT),
+                (command(UNMAP, 0, [5, 0]), OK), (command(UNMAP, 0, [5, 0]), WRONG), (command(MAP, 0, [5, 0, 0, 0]), REFUSED), (command(UNREF, 0, [5, 0]), OK), (command(UNREF, 0, [5, 0]), NO_BLOB),
+                // What was never made can be given up, and mapped memory outlives its context.
+                (command(UNREF, 0, [6, 0]), OK), (command(END, 9, []), OK), (command(END, 9, []), NO_CONTEXT), (command(UNREF, 0, [8, 0]), OK),
+                // No memory of the guest, no list of it, no size, not a whole page, too much.
+                (command(CREATE_BLOB, 1, create_words(9, 0, 16384, 1, 1)), WRONG), (command(CREATE_BLOB, 1, create_words(9, 0, 16384, 1, 3)), WRONG), (command(CREATE_BLOB, 1, create_words(9, 0, 16384, 1, 2, 1)), WRONG),
+                (command(CREATE_BLOB, 1, create_words(9, 0, 0)), WRONG), (command(CREATE_BLOB, 1, create_words(9, 0, 4096)), WRONG), (command(CREATE_BLOB, 1, create_words(9, 0, 1 << 63)), NO_MEMORY),
+                (command(CREATE_BLOB, 1, create_words(9, 0, MOST)), NO_MEMORY), (command(CREATE_BLOB, 1, create_words(0, 0, 16384)), WRONG), (command(CREATE_BLOB, 1, create_words(9, 0, 16384, 8)), WRONG),
+                (command(CREATE_BLOB, 1, create_words(9, 0, MOST - 65536)), OK),
+            ]
+            for (bytes, wanted) in steps { let p = g.say(bytes); let got = g.wait(p); assert got == wanted }
+            // A long command, in two pieces.
+            let p = g.say(command(RUN, 1, [1_000_000, 0], 104, 2), 1_000_000)
+            assert g.wait(p) == OK
+        }
+        assert ever == 2
+    } }
+}
+
+test "gpu: who loses the worker has no memory left when Linux hears of it" {
+    provide { std.sys.Host } { provide { hv.Mac, hv.Memory, hv.Lines.Loose, Posix, Far, Workers.Played, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        // These workers never finish anything.
+        let _ = stage(Habit { sleepy: true }, 2) { mut g =>
+            for context in [1u32, 2] {
+                let _ = g.say(command(BEGIN, context, begin_words()))
+                let _ = g.say(command(CREATE_BLOB, context, create_words(context, 0, 65536)))
+                let p = g.say(command(MAP, 0, [context, 0, context * 65536, 0]))
+                assert g.wait(p) == OK_MAP
+            }
+            let first = g.say(command(RUN, 1, [4, 0, 1], 10, 1))
+            let other = g.say(command(RUN, 2, [4, 0, 1], 11, 1))
+            assert g.wait(first, 50) == 0
+            // Its worker dies of this one, which needs no fence.
+            let _ = g.say(command(RUN, 1, [4, 0, 0xDEAD]))
+            assert g.wait(first) == REFUSED
+            let there = Shared.with(g.scene) { s => s.gpu.book.with { mut k => [k.blobs.lookup(1) is .Some(b) && b.there, k.blobs.lookup(2) is .Some(b) && b.there] } }
+            assert there == [false, true]
+            assert g.wait(other, 50) == 0
+            // Its place is still taken, until Linux gives it back.
+            let _ = g.say(command(CREATE_BLOB, 2, create_words(3, 0, 16384)))
+            let p = g.say(command(MAP, 0, [3, 0, 65536, 0]))
+            assert g.wait(p) == WRONG
+            let p = g.say(command(UNMAP, 0, [1, 0]))
+            assert g.wait(p) == OK
+            let p = g.say(command(MAP, 0, [3, 0, 65536, 0]))
+            assert g.wait(p) == OK_MAP
+            // The end of a program ends its wait too.
+            let _ = g.say(command(END, 2, []))
+            assert g.wait(other) == OK
+        }
+    } }
+}
+
+test "gpu: work without an end does not keep others from the GPU" {
+    provide { std.sys.Host } { provide { hv.Mac, hv.Memory, hv.Lines.Loose, Posix, Far, Workers.Played, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        let _ = stage(Habit { sleepy: true }, 3) { mut g =>
+            for context in [1u32, 2] { let _ = g.say(command(BEGIN, context, begin_words())) }
+            let quiet = g.say(command(RUN, 2, [4, 0, 1], 1, 1))
+            // Linux would wait for a free place long before all of these are answered.
+            for i in 0..CROWDED + 200 { let _ = g.say(command(RUN, 1, [4, 0, 1], i + 2, 1)) }
+            let p = g.say(command(BEGIN, 3, begin_words()))
+            assert g.wait(p) == OK
+            // Only the one with too much has lost it.
+            assert g.wait(quiet, 50) == 0
+            let lost = Shared.with(g.scene) { s => [i for i in 0..SEATS].filter({ i => s.gpu.seats[i].state.with { mut t => t.turn > 0 && t.lost } }).len() }
+            assert lost == 1
+        }
+    } }
+}
+
+test "gpu: a reset does not wait for work without an end" {
+    provide { std.sys.Host } { provide { hv.Mac, hv.Memory, hv.Lines.Loose, Posix, Far, Workers.Played, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        let _ = stage(Habit { sleepy: true }, 2) { mut g =>
+            for round in 0u64..5 {
+                let _ = g.say(command(BEGIN, 1, begin_words()))
+                let _ = g.say(command(CREATE_BLOB, 1, create_words(1, 0, 65536)))
+                let p = g.say(command(MAP, 0, [1, 0, 0, 0]))
+                assert g.wait(p) == OK_MAP
+                let held = g.say(command(RUN, 1, [4, 0, 1], 10, 1))
+                assert g.wait(held, 5) == 0
+                let begin = hv.Mac.ticks()
+                g.start()
+                assert (hv.Mac.ticks() - begin) / 24_000 < 1000
+                // Nothing of before is answered into the new queue.
+                let p = g.say(command(CAPSET_INFO, 0, [0, 0]))
+                assert g.wait(p) == OK_CAPSET_INFO && g.done == round * 3 + round + 4
+            }
+        }
+    } }
+}
+
+/// Anything a driver could send, most of it nearly right.
+priv fn random_command(mut r: std.rand.Rng) -> (Vec<u8>, u64, u64) {
+    let kinds: [u32; 14] = [BEGIN, BEGIN, END, CREATE_BLOB, CREATE_BLOB, MAP, MAP, UNMAP, UNREF, ATTACH, RUN, RUN, RUN, GET_CAPSET]
+    let kind = if r.below(40) == 0 { r.below(0x400).to_u32() } else { kinds[r.below(14)] }
+    let context = r.below(20).to_u32()
+    let id = r.below(30).to_u32()
+    let odd = r.below(12) == 0
+    let words: Vec<u32> = match kind {
+        BEGIN => begin_words().to_vec(),
+        CREATE_BLOB => create_words(id, if r.below(5) == 0 { 0xBAD } else { r.below(3) }, if odd { r.below(std.u64.MAX) >> r.below(64) } else { hv.PAGE << r.below(10) }, r.below(9).to_u32(), 2 + (r.below(20) / 19).to_u32(), (r.below(20) / 19).to_u32()).to_vec(),
+        MAP => { let to = if odd { r.below(std.u64.MAX) >> r.below(64) } else { hv.PAGE * r.below(4000) }; [id, 0, low(to), high(to)] },
+        RUN => [if odd { r.below(std.u64.MAX).to_u32() } else { 4 }, 0, if r.below(60) == 0 { 0xDEAD } else { 1 }],
+        END => [],
+        _ => [id, 0],
+    }
+    let bytes = command(kind, context, words, if r.below(2) == 0 { r.below(1000) } else { 0 }, r.below(if odd { 256 } else { 64 }).to_u8())
+    // Now and then a part of it is missing, or something is changed.
+    if r.below(50) == 0 { bytes.truncate(24 + r.below(bytes.len() - 23)) }
+    if r.below(20) == 0 { bytes[r.below(bytes.len())] = r.below(256).to_u8() }
+    let tail = if r.below(30) == 0 { r.below(300_000) } else { 0 }
+    (bytes, tail, if r.below(30) == 0 { 24 + r.below(200) } else { 200 })
+}
+
+test "gpu: random commands of a hostile guest, and workers that lie" (seed: u64) {
+    provide { std.sys.Host } { provide { hv.Mac, hv.Memory, hv.Lines.Loose, Posix, Far, Workers.Played, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        let r = std.rand.seeded(seed)
+        let habit = Habit { lies: [0u64, 5, 30][r.below(3)], seed: seed % 1_000_000 }
+        let _ = stage(habit, 18) { mut g =>
+            for _ in 0..3 {
+                let places: Vec<u16> = []
+                for _ in 0..600 {
+                    let (bytes, tail, room) = random_command(mut r)
+                    places.push(g.say(bytes, tail, room))
+                    if r.below(8) == 0 { g.hear() }
+                }
+                // Each one is answered, whatever it was.
+                let end = hv.Mac.ticks() + 9000 * 24_000
+                while g.free.len() < PLACES.to_u64() && hv.Mac.ticks() < end { g.hear(); let _ = hv.Mac.give_way() }
+                assert g.free.len() == PLACES.to_u64()
+                if r.below(2) == 0 { g.start() }
+            }
+            // And it still works.
+            for context in 0u32..20 { let _ = g.say(command(END, context, [])) }
+            let p = g.say(command(BEGIN, 100, begin_words()))
+            assert g.wait(p) == OK
+        }
+    } }
+}

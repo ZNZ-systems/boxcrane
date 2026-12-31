@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: boxcrane <boxcrane@localhost>
+Date: Thu, 31 Dec 2026 01:53:03 +0000
+Subject: [PATCH 3/7] server: enter a macOS sandbox before the first message
+
+---
+ server/main.c | 88 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 88 insertions(+)
+
+diff --git a/server/main.c b/server/main.c
+index 3ef5a937..28c5242c 100644
+--- a/server/main.c
++++ b/server/main.c
+@@ -6,6 +6,80 @@
+ #include "render_context.h"
+ #include "render_server.h"
+ 
++#ifdef __APPLE__
++#include <errno.h>
++#include <fcntl.h>
++#include <limits.h>
++#include <mach-o/dyld.h>
++#include <mach/mach.h>
++#include <removefile.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++/* Not in a public header. Chromium and WebKit rely on them. */
++extern int sandbox_init_with_parameters(const char *profile, uint64_t flags,
++                                        const char *const parameters[], char **error);
++extern bool _set_user_dir_suffix(const char *suffix);
++
++/* Enters the sandbox of the profile RENDER_SERVER_SANDBOX, before anything of the guest is
++ * read and before the Vulkan driver is loaded. There is no way to go on without one.
++ *
++ * RENDER_SERVER_CACHE names a folder in the user's cache folder below /var/folders. It is for
++ * this process alone: Metal keeps its compiled shaders there, and whoever could write to the
++ * folder of another worker could put GPU code into its programs.
++ */
++static char cache_real[PATH_MAX];
++
++static bool
++enter_sandbox(void)
++{
++   static char profile[65536], path[PATH_MAX], self[PATH_MAX], self_dir[PATH_MAX];
++   static char driver[PATH_MAX], cache[PATH_MAX];
++   const char *file = getenv("RENDER_SERVER_SANDBOX");
++   const char *cache_name = getenv("RENDER_SERVER_CACHE");
++   const char *lib = getenv("VKR_VULKAN_LIBRARY");
++   if (!file || !cache_name || !*cache_name || strchr(cache_name, '/') || !lib) {
++      render_log("no sandbox, cache folder or driver was named");
++      return false;
++   }
++
++   const int fd = open(file, O_RDONLY | O_CLOEXEC);
++   const ssize_t n = fd < 0 ? -1 : read(fd, profile, sizeof(profile) - 1);
++   if (fd >= 0)
++      close(fd);
++   uint32_t size = sizeof(path);
++   if (n <= 0 || n == sizeof(profile) - 1 || _NSGetExecutablePath(path, &size) ||
++       !realpath(path, self) || !realpath(lib, driver) || !_set_user_dir_suffix(cache_name) ||
++       !confstr(_CS_DARWIN_USER_CACHE_DIR, cache, sizeof(cache)) || !realpath(cache, cache_real)) {
++      render_log("cannot prepare the sandbox: %s", strerror(errno));
++      return false;
++   }
++   strcpy(self_dir, self);
++   *strrchr(self_dir, '/') = 0;
++
++   /* When the VMM ends, nobody reads what is logged any more. Its folder still has to go then. */
++   signal(SIGPIPE, SIG_IGN);
++
++   /* A guest can make this process crash as often as it likes. That is no news for the user,
++    * and each report would stay on the disk.
++    */
++   task_set_exception_ports(mach_task_self(), EXC_MASK_CRASH | EXC_MASK_CORPSE_NOTIFY,
++                            MACH_PORT_NULL, EXCEPTION_DEFAULT, THREAD_STATE_NONE);
++
++   const char *const parameters[] = { "SELF",   self,   "SELFDIR", self_dir,
++                                      "DRIVER", driver, "CACHE",   cache_real, NULL };
++   char *error = NULL;
++   if (chdir("/") || sandbox_init_with_parameters(profile, 0, parameters, &error)) {
++      render_log("cannot enter the sandbox: %s", error ? error : strerror(errno));
++      return false;
++   }
++   return true;
++}
++#endif
++
+ /* The main process is the server process.  It enters render_server_main and
+  * never returns except on fatal errors.
+  *
+@@ -32,6 +106,11 @@ main(int argc, char **argv)
+ {
+    render_log_init();
+ 
++#ifdef __APPLE__
++   if (!enter_sandbox())
++      return 1;
++#endif
++
+    struct render_context_args ctx_args;
+    bool ok = render_server_main(argc, argv, &ctx_args);
+ 
+@@ -39,5 +118,14 @@ main(int argc, char **argv)
+    if (ok && ctx_args.valid)
+       ok = render_context_main(&ctx_args);
+ 
++#ifdef __APPLE__
++   /* Usually the VMM ends this process and removes its folder. But if the VMM itself has ended,
++    * nobody else does.
++    */
++   if (*cache_real)
++      removefile(cache_real, NULL, REMOVEFILE_RECURSIVE);
++   _exit(ok ? 0 : 1);
++#endif
++
+    return ok ? 0 : -1;
+ }

@@ -1,19 +1,19 @@
 # Releasing
 
-`bx init` downloads the Linux kernel, the Ubuntu image and the Alpine image of `boxcrane vm` from the release with its own version. So a release without them breaks every new install. Begin with a draft that has them, because nobody sees a draft:
+`bx init` downloads the Linux kernel, the Ubuntu image and the Alpine image of `boxcrane vm` from the release with its own version. So a release without them breaks every new install. The first start with `--gpu` does the same with the GPU pack. Begin with a draft that has them, because nobody sees a draft:
 
 ```sh
 gh release create v0.9.2 --draft --title v0.9.2 --notes-file notes.md
-gh release upload v0.9.2 kernel ubuntu.img.zst alpine.img.zst SHA256SUMS
+gh release upload v0.9.2 kernel ubuntu.img.zst alpine.img.zst boxcrane-gpu-darwin-arm64.tar.gz SHA256SUMS
 ```
 
-If this prints nothing, the engine is that of the last release. Then take the four files from there with `gh release download` (v0.9.1 and older have no `alpine.img.zst`):
+If this prints nothing, the engine is that of the last release. Then take the kernel and the two images from there with `gh release download` (v0.9.1 and older have no `alpine.img.zst`). The GPU pack has to be made again, because it only fits the version that is in it:
 
 ```sh
 git diff --stat v0.9.1 -- engine ':!engine/install-skills*'
 ```
 
-Otherwise make them on an Apple silicon Mac with `engine/agents.sh && engine/release-images.sh`, which puts them in `dist/images`.
+Otherwise make them on an Apple silicon Mac with `engine/agents.sh && engine/release-images.sh`, which puts them in `dist/images`. Raise the version in `src/version.blood` before that, and have Xcode there: `release-images.sh` also makes the GPU pack.
 
 Test on a real Mac, see [CONTRIBUTING.md](../CONTRIBUTING.md). Then merge the pull request that raises the version, and build:
 
@@ -33,7 +33,7 @@ The release workflow (`.depot/workflows/release.yml`) runs on Apple silicon with
 1. checks the tag and its access to the Homebrew tap, before changing anything,
 2. runs `blood check && blood test` and builds the release `boxcrane` CLI (with `bx` as a second name of the same file), signed `boxcrane-vm` host and its `libboxcrane.dylib`, arm64 Linux `ramdisk`, and bundled agent skills,
 3. adds the archive and its checksum to the GitHub release, and makes a public one if there is none,
-4. points the formula in [pzep1/homebrew-tap](https://github.com/pzep1/homebrew-tap) at that archive, if this is the latest release and has the kernel and both images.
+4. points the formula in [pzep1/homebrew-tap](https://github.com/pzep1/homebrew-tap) at that archive, if this is the latest release and has the kernel, both images and the GPU pack.
 
 The published release then starts the workflow *MCP registry* on GitHub, which adds `boxcrane.mcpb` to it and lists it in the [MCP registry](https://registry.modelcontextprotocol.io) as `io.github.ZNZ-systems/boxcrane`.
 

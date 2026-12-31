@@ -1,0 +1,72 @@
+/// A GPU for a VM: who can have one, and what it needs. The device is ../hv/gpu.blood.
+///
+/// Everything for it is in a folder of its own, the GPU pack: another kernel, another ramdisk, and
+/// the program that works for the VM on the Mac. It is a download of its own, which `boxcrane` gets
+/// when it is first needed. Without --gpu nobody looks at that folder.
+namespace engine
+
+/// What a VM with a GPU was asked for.
+pub struct Gpu {
+    /// The folder of the pack.
+    pub pack: str
+    /// The Vulkan driver on the Mac.
+    pub driver: str
+    /// The most memory for it, in bytes.
+    pub memory: u64
+}
+
+const MIB: u64 = 1_048_576
+
+/// How programs in the VM find the drivers that init has put there. The loader of Vulkan skips the one
+/// for the other C library. Those before 1.3.207 only know the second name.
+const DRIVERS: str = "/dev/boxcrane-gpu/glibc.json:/dev/boxcrane-gpu/musl.json"
+
+/// The last one is for Mesa: a program shall hear at once if there is no memory for it. Usually it is told
+/// that all is well before anybody has tried.
+pub fn driver_settings() -> Vec<str> { ["VK_DRIVER_FILES=$DRIVERS", "VK_ICD_FILENAMES=$DRIVERS", "VN_PERF=no_async_mem_alloc"] }
+
+/// Why there can be no GPU, or "". Only our own VMs have one. Apple's framework must not take over
+/// without a word, or the GPU would just be missing.
+pub fn no_gpu(wish: str, share: bool, macos: u64) -> str {
+    if share { return "a VM with a shared folder is one of Apple's framework, and that has no GPU for Linux. Leave out --share or --gpu" }
+    if wish == "vz" { return "BOXCRANE_VM=vz asks for a VM of Apple's framework, and that has no GPU for Linux. Unset BOXCRANE_VM, or leave out --gpu" }
+    if macos < TESTED { return "a GPU needs macOS $TESTED or later" }
+    ""
+}
+
+/// How much memory of the GPU a VM may take, in bytes: `wanted` in MiB, or 0 for the usual limit. Metal
+/// recommends to stay below 74% of the Mac's memory (seen with 24 GB), and this is three quarters of that. When
+/// Metal had no memory left, macOS 26 has panicked.
+pub fn gpu_limit(wanted: u64, ram: u64) -> u64 fails { Failure } {
+    let usual = ram / MIB * 5 / 9 * MIB
+    let most = ram / MIB * 3 / 4
+    if wanted == 0 { return usual }
+    if wanted < 256 || wanted > most { fail Failure { message: "--gpu-memory can be 256 to $most MiB on this Mac" } }
+    wanted * MIB
+}
+
+/// The names of what has to be in the pack.
+const PACK: [str; 6] = ["kernel-gpu", "ramdisk-gpu", "capset", "worker.sb", "libMoltenVK.dylib", "worker/boxcrane-gpu"]
+
+/// Everything is there, or the user hears what is missing. BOXCRANE_GPU_DRIVER names another Vulkan
+/// driver for the Mac, for tests.
+pub fn find_gpu(folder: str, wanted: u64, share: bool) -> Gpu needs { Mac, std.sys.Env, std.sys.Fs } fails { Failure } {
+    let why = no_gpu(std.sys.Env.var("BOXCRANE_VM") ?? "", share, macos())
+    if !why.is_empty() { fail Failure { message: why } }
+    // Not by way of a link. This VM shall go on with these files if `bx gpu install` puts others there.
+    let pack = std.sys.Fs.resolve("$folder/gpu") ?? "$folder/gpu"
+    for name in PACK {
+        if !(std.sys.Fs.exists("$pack/$name") ?? false) { fail Failure { message: "the GPU pack is not complete: $pack/$name is missing. Run: bx gpu install" } }
+    }
+    let driver = std.sys.Env.var("BOXCRANE_GPU_DRIVER") ?? ""
+    if driver.is_empty() { driver = "$pack/libMoltenVK.dylib" }
+    if !driver.starts_with("/") || !(std.sys.Fs.exists(driver) ?? false) { fail Failure { message: "BOXCRANE_GPU_DRIVER is \"$driver\". Use the absolute path of a Vulkan driver for the Mac" } }
+    Gpu { pack, driver, memory: gpu_limit(wanted, ram())? }
+}
+
+/// What the device has to know. The capability set was read from the program that is in the pack.
+priv fn plan_of(pack: str, driver: str, memory: u64) -> hv.gpu.Plan needs { std.sys.Fs } fails { hv.Failed } {
+    let capset = std.sys.Fs.read("$pack/capset") ?? []
+    if capset.len() != hv.gpu.CAPSET { fail hv.Failed { why: "the GPU pack is damaged: $pack/capset" } }
+    hv.gpu.Plan { capset, shop: hv.gpu.Shop { program: "$pack/worker/boxcrane-gpu", driver: driver.clone(), profile: "$pack/worker.sb", most: memory } }
+}

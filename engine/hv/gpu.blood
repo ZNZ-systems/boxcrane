@@ -1,0 +1,496 @@
+/// A GPU for Linux: [virtio 1.2] 5.7. It has no screen and knows no OpenGL. It offers what Mesa's
+/// Vulkan driver for VMs needs (Venus), and refuses all other commands.
+///
+/// Each program in the guest that opens the GPU has a context, and each context a process of its
+/// own on the Mac, see render.blood. That process makes all memory of the GPU. We put it into a
+/// window of addresses, so that the program, the process and the GPU use the same pages. Nobody of
+/// us ever reads what is in there, or in the commands for Vulkan.
+///
+/// Threads: one reads the commands (serve), each context has one for all that can take a while
+/// (context.blood), and one waits for finished work (watch, in the same file). No CPU of the guest
+/// waits for any of them, and no context for another.
+///
+/// The guest is hostile. A request stays with us for as long as its shader runs, perhaps for ever,
+/// and a reset must not wait for that. So the memory of a request is only touched with the lock
+/// of the queue, and only if the guest has not reset the device since. See Gpu.answer().
+namespace hv.gpu
+
+/// What Linux calls the protocol: VIRTIO_GPU_CAPSET_VENUS, and the size of what it says about it.
+pub const VENUS: u32 = 4
+pub const CAPSET: u64 = 160
+
+/// Features. Linux allows contexts only with the first one, although we have no OpenGL.
+const VIRGL: u64 = 0x1
+const BLOBS: u64 = 0x8
+const CONTEXTS: u64 = 0x10
+
+const COMMANDS: u64 = 0
+const CURSOR: u64 = 1
+
+/// Commands.
+const UNREF: u32 = 0x102
+const CAPSET_INFO: u32 = 0x108
+const GET_CAPSET: u32 = 0x109
+const CREATE_BLOB: u32 = 0x10C
+const BEGIN: u32 = 0x200
+const END: u32 = 0x201
+const ATTACH: u32 = 0x202
+const DETACH: u32 = 0x203
+const RUN: u32 = 0x207
+const MAP: u32 = 0x208
+const UNMAP: u32 = 0x209
+
+/// Answers.
+pub const OK: u32 = 0x1100
+const OK_CAPSET_INFO: u32 = 0x1102
+const OK_CAPSET: u32 = 0x1103
+const OK_MAP: u32 = 0x1106
+pub const REFUSED: u32 = 0x1200
+const NO_MEMORY: u32 = 0x1201
+const NO_BLOB: u32 = 0x1203
+const NO_CONTEXT: u32 = 0x1204
+const WRONG: u32 = 0x1205
+
+/// Flags of a command: the answer shall wait until the work is done, and on which ring.
+const FENCED: u32 = 1
+const ON_RING: u32 = 2
+
+/// Contexts at once, each with a process on the Mac.
+pub const SEATS: u64 = 16
+/// Pieces of memory at once, and those of them that wait to be mapped: each has a descriptor.
+const MOST_BLOBS: u64 = 4096
+const MOST_OPEN: u64 = 256
+/// The longest command. Mesa sends much less, as it has a ring in shared memory.
+const LONGEST: u64 = 1_048_576 + 64
+/// Places for commands, and how many of them may be taken before somebody has to go, see
+/// Gpu.make_room(). The same for the bytes of commands that wait.
+const PLACES: u32 = 2048
+const CROWDED: u64 = 1536
+const MOST_BYTES: u64 = 67_108_864
+/// Memory that the program may map.
+const MAPPABLE: u32 = 1
+/// Only memory that the process on the Mac makes, never that of the guest.
+const OF_THE_HOST: u32 = 2
+/// Linux shall map it as usual memory. That is how the Mac has it, and two ways for the same page
+/// would not see each other's changes.
+const CACHED: u32 = 1
+const NOWHERE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// The first bytes of every command, and of every answer.
+@derive(Copy, Eq, Show)
+pub struct Head { pub kind: u32 = 0, pub flags: u32 = 0, pub fence: u64 = 0, pub context: u32 = 0, pub ring: u32 = 0 }
+
+const HEAD: u64 = 24
+
+priv fn word(b: [u8], at: u64) -> u32 {
+    let n: u32 = 0
+    for i in 0..4 { n |= b[at + i].to_u32() << (8 * i).to_u32() }
+    n
+}
+priv fn long(b: [u8], at: u64) -> u64 { word(b, at).to_u64() | (word(b, at + 4).to_u64() << 32) }
+
+pub fn Head.read(b: [u8]) -> Head { Head { kind: word(b, 0), flags: word(b, 4), fence: long(b, 8), context: word(b, 16), ring: b[20].to_u32() } }
+
+/// A command that has no answer yet.
+pub struct Held {
+    priv ticket: hv.Ticket
+    priv room: Vec<hv.Piece>
+    pub head: Head
+    /// How often the guest had opened the queue by then.
+    priv round: u64
+}
+
+/// Memory of the GPU, by the number that Linux gave it.
+@derive(Copy)
+priv struct Blob {
+    /// Whose it is: the thread that sees to it, and the context, which may be gone by now.
+    seat: u64
+    turn: u64
+    size: u64
+    /// Until it is mapped, if it may be. -1 before and after that.
+    fd: i32 = -1
+    /// The place in the window that Linux has given it, and whether it is there.
+    at: u64 = NOWHERE
+    there: bool = false
+    /// Its thread is about to take it from there. Only then may it get another place.
+    going: bool = false
+    /// The guest has given it up. Its number is free once this entry is gone.
+    leaving: bool = false
+}
+
+/// All that several threads look at. Nobody waits for anything while holding it.
+priv struct Book {
+    blobs: Map<u32, Blob> = Map.new()
+    /// The sizes of all blobs, and how many of them have a descriptor or will.
+    bytes: u64 = 0
+    open: u64 = 0
+    /// Which context sits where. 0 is no context.
+    contexts: [u32; 16] = [0; 16]
+    turns: [u64; 16] = [0; 16]
+    /// How many contexts there have ever been.
+    turn: u64 = 0
+}
+
+pub struct Gpu {
+    priv window: hv.Window
+    priv capset: Vec<u8>
+    priv shop: Shop
+    /// In bytes, for all contexts together.
+    priv most: u64
+    priv book: Mutex<Book>
+    priv seats: Vec<Seat>
+    /// Something in here: the guest has rung or has reset the device. One is enough.
+    priv calls: std.sync.Channel<()>
+    /// The guest has reset the device, and nothing of before shall be left.
+    priv reset: Atomic<bool>
+    /// Changes only with the lock of the queue.
+    priv round: Atomic<u64>
+    priv held: Atomic<u64>
+    priv over: Atomic<bool>
+    /// A pipe that wakes watch().
+    priv wake: [i32; 2]
+    /// Given by each thread of a context when it has cleared its place.
+    priv cleared: std.sync.Semaphore
+    /// Lines in the log so far. The guest can cause any number of them.
+    priv said: Atomic<u64>
+}
+
+/// What a VM with a GPU gets.
+pub struct Plan {
+    /// What the guest reads as the capability set, from the build of boxcrane-gpu.
+    pub capset: Vec<u8>
+    /// The process to start. Its limit counts for each program, and for the whole VM.
+    pub shop: Shop
+}
+
+pub fn Gpu.new(plan: Plan, window: hv.Window) -> Option<Gpu> needs { hv.Memory, Posix } {
+    let wake: [i32; 2] = [-1, -1]
+    if Posix.pipe(mut wake) != 0 { return .None }
+    for fd in wake { let _ = Posix.control(fd, std.os.F_SETFL, std.os.O_NONBLOCK); let _ = Posix.control(fd, std.os.F_SETFD, 1) }
+    let seats: Vec<Seat> = Vec.new_linear<Seat>()
+    for _ in 0..SEATS { seats.push_linear(Seat.new()) }
+    .Some(Gpu {
+        window, capset: plan.capset.clone(), shop: plan.shop.clone(), most: plan.shop.most, book: Mutex.new(Book {}), seats, calls: std.sync.Channel.new(1), reset: Atomic.new(false), round: Atomic.new(0u64),
+        held: Atomic.new(0u64), over: Atomic.new(false), wake, cleared: std.sync.Semaphore.new(0), said: Atomic.new(0u64),
+    })
+}
+
+pub fn Gpu.drop(move g: Gpu) needs { hv.Memory, Posix } {
+    let Gpu { window, capset, shop, most, book, seats, calls, reset, round, held, over, wake, cleared, said } = move g
+    let book = Mutex.into_inner(move book)
+    book.blobs.for_each { id, b => if b.fd >= 0 { let _ = Posix.close(b.fd) } }
+    Vec.drain_with(move seats) { move s => s.drop() }
+    std.sync.Channel.release(move calls)
+    for fd in wake { let _ = Posix.close(fd) }
+}
+
+/// What the registers have to say about the device. No screens, and one capability set.
+pub fn Gpu.kind(g: Gpu) -> hv.Kind {
+    let config = std.bytes.Bytes.new()
+    for n in [0u32, 0, 0, 1] { config.push_u32_le(n) }
+    // VIRTIO_GPU_SHM_ID_HOST_VISIBLE
+    hv.Kind { id: 16, features: VIRGL | BLOBS | CONTEXTS, config: config.into_vec(), queues: [PLACES, 16], shared: [hv.Region { id: 1, at: g.window.at, n: g.window.n }] }
+}
+
+/// The guest wrote to a register. It does not wait for us.
+pub fn Gpu.tell(g: Gpu, e: hv.Event) {
+    if e is .Reset { set(g.reset, true) }
+    if e != hv.Event.Nothing { let _ = g.calls.try_send(()) }
+}
+
+/// When no CPU of the guest runs any more. All threads end soon after.
+pub fn Gpu.stop(g: Gpu) needs { Posix } {
+    set(g.over, true)
+    std.sync.Channel.close(g.calls)
+    for i in 0..SEATS { g.seats[i].hang_up(); g.seats[i].close() }
+    g.poke()
+}
+
+priv fn is_set(flag: Atomic<bool>) -> bool { flag.load(std.sync.Ordering.SeqCst) }
+priv fn set(flag: Atomic<bool>, value: bool) { flag.store(value, std.sync.Ordering.SeqCst) }
+priv fn count(n: Atomic<u64>) -> u64 { n.load(std.sync.Ordering.SeqCst) }
+priv fn change(n: Atomic<u64>, value: u64) { n.store(value, std.sync.Ordering.SeqCst) }
+
+/// Wakes watch(), which then looks at everything again.
+pub fn Gpu.poke(g: Gpu) needs { Posix } { let _ = Posix.write(g.wake[1], [0], 1) ?? 0 }
+
+/// For whoever wonders why a program has lost the GPU.
+pub fn Gpu.note(g: Gpu, what: str) needs { std.sys.Stdio } {
+    let before = g.said.fetch_add(1, std.sync.Ordering.SeqCst)
+    if before < 20 { std.sys.Stdio.eprintln("boxcrane-vm: GPU: $what") }
+}
+
+// ---- The queue. Whoever gets it with this knows whether the guest has begun anew. ----
+
+priv fn Gpu.look(g: Gpu, mut q: hv.Queue) {
+    if q.is_new() { change(g.round, count(g.round) + 1); change(g.held, 0) }
+}
+
+/// Answers a command, from any thread.
+pub fn Gpu.answer(g: Gpu, v: hv.Virtio, move h: Held, kind: u32) needs { hv.Memory, hv.Lines, std.sys.Stdio } { g.answer_with(v, move h, kind, []) }
+
+/// The same. `more` is what comes behind the head.
+pub fn Gpu.answer_with(g: Gpu, v: hv.Virtio, move h: Held, kind: u32, more: [u8]) needs { hv.Memory, hv.Lines, std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(HEAD + more.len())
+    b.push_u32_le(kind)
+    // Linux finds the fence by this, whatever the answer is.
+    b.push_u32_le(h.head.flags & (FENCED | ON_RING))
+    b.push_u64_le(h.head.fence)
+    b.push_u32_le(h.head.context)
+    b.push_u32_le(h.head.ring)
+    b.push_bytes(more)
+    try {
+        v.queue(COMMANDS).with { mut q =>
+            g.look(mut q)
+            // What was lent before a reset is no longer ours.
+            if h.round != count(g.round) || !q.is_open() { return }
+            change(g.held, count(g.held) - 1)
+            let written = hv.fill(h.room, b.view_of())
+            q.redeem(h.ticket, written)?
+            if q.publish()? { v.raise(hv.QUEUES) }
+        }
+    } catch { hv.Broken { why } => v.complain("queue 0: $why") }
+}
+
+/// The next command, with all its bytes behind the head. They are our copy.
+priv fn Gpu.next(g: Gpu, v: hv.Virtio, mut r: hv.Request) -> Option<(Held, Vec<u8>)> needs { hv.Memory } fails { hv.Broken } {
+    v.queue(COMMANDS).with { mut q =>
+        loop {
+            g.look(mut q)
+            if q.next(mut r)? { break }
+            if !q.rest()? { return .None }
+        }
+        errdefer q.close()
+        // As Virtio.borrow() has it: a right driver never has more under way than there are places.
+        if count(g.held) >= q.places() { fail hv.Broken { why: "more commands than it has places" } }
+        let n = hv.length(r.sent)
+        if n < HEAD || n > LONGEST { fail hv.Broken { why: "a command of $n bytes" } }
+        if hv.length(r.room) < HEAD { fail hv.Broken { why: "a command without room for an answer" } }
+        let bytes = Vec.filled<u8>(n, 0)
+        let _ = hv.take(mut r.sent, mut bytes.items.slice_mut(0, n))
+        change(g.held, count(g.held) + 1)
+        .Some((Held { ticket: r.ticket(), room: r.room.clone(), head: Head.read(bytes), round: count(g.round) }, bytes))
+    }
+}
+
+/// The thread for all commands, until the VM ends.
+pub fn Gpu.serve(g: Gpu, v: hv.Virtio) needs { hv.Mac, hv.Memory, hv.Lines, Posix, Workers, std.sys.Stdio } {
+    let r = hv.Request.empty()
+    let round: u64 = 0
+    while (try g.calls.recv()) is .Ok(_) {
+        // Nobody moves the pointer of a mouse here, and nobody waits for an answer.
+        v.work_off(CURSOR) { mut r => 0 }
+        loop {
+            let next = try g.next(v, mut r)
+            let now = count(g.round)
+            if is_set(g.over) { return }
+            if is_set(g.reset) || now != round {
+                // Before any command of the new time.
+                set(g.reset, false)
+                g.clear()
+                round = now
+            }
+            match move next {
+                .Ok(found) => {
+                    let .Some((held, bytes)) = move found else { break }
+                    g.obey(v, move held, move bytes)
+                },
+                .Err(e) => { v.complain("queue 0: ${e.why}"); break },
+            }
+        }
+    }
+}
+
+/// Ends all contexts, and waits until nothing of them is left.
+priv fn Gpu.clear(g: Gpu) needs { Posix } {
+    g.book.with { mut b => b.contexts = [0; 16] }
+    for i in 0..SEATS { g.seats[i].hang_up(); g.seats[i].give(.Clear) }
+    for _ in 0..SEATS {
+        // The threads end with the VM, and then nobody clears anything.
+        while !g.cleared.acquire_timeout(1, std.time.millis(100)) { if is_set(g.over) { return } }
+    }
+}
+
+priv fn seat_of(b: Book, context: u32) -> Option<u64> {
+    if context == 0 { return .None }
+    for i in 0..SEATS { if b.contexts[i] == context { return .Some(i) } }
+    .None
+}
+
+/// The entry of a blob that the guest may still use.
+priv fn blob_of(b: Book, id: u32) -> Option<Blob> {
+    let .Some(blob) = b.blobs.lookup(id) else { return .None }
+    if blob.leaving { .None } else { .Some(blob) }
+}
+
+/// Checks a command, and answers it or gives it to the thread of its context. `b` is all of it.
+priv fn Gpu.obey(g: Gpu, v: hv.Virtio, move h: Held, move b: Vec<u8>) needs { hv.Memory, hv.Lines, Posix, Workers, std.sys.Stdio } {
+    let kind = h.head.kind
+    // Bytes behind the head. Linux always sends all of them.
+    let needs: u64 = match kind {
+        CAPSET_INFO | GET_CAPSET | UNREF | ATTACH | DETACH | RUN | UNMAP => 8,
+        MAP => 16,
+        CREATE_BLOB => 32,
+        BEGIN => 72,
+        END => 0,
+        _ => { g.answer(v, move h, REFUSED); return },
+    }
+    if b.len() < HEAD + needs || (h.head.flags & ON_RING) != 0 && h.head.ring.to_u64() >= RINGS { g.answer(v, move h, WRONG); return }
+    let id = if needs > 0 { word(b, HEAD) } else { 0 }
+    match kind {
+        CAPSET_INFO => {
+            if id != 0 { g.answer(v, move h, WRONG); return }
+            let more = std.bytes.Bytes.new()
+            for n in [VENUS, 0, g.capset.len().to_u32(), 0] { more.push_u32_le(n) }
+            g.answer_with(v, move h, OK_CAPSET_INFO, more.view_of())
+        },
+        GET_CAPSET => if id == VENUS && word(b, HEAD + 4) == 0 { g.answer_with(v, move h, OK_CAPSET, g.capset) } else { g.answer(v, move h, WRONG) },
+        BEGIN => g.begin(v, move h, b),
+        END => {
+            let seat = g.book.with { mut k =>
+                let seat = seat_of(k, h.head.context)
+                if seat is .Some(i) { k.contexts[i] = 0 }
+                seat
+            }
+            let .Some(i) = seat else { g.answer(v, move h, NO_CONTEXT); return }
+            g.seats[i].hang_up()
+            g.seats[i].give(.End)
+            g.answer(v, move h, OK)
+        },
+        ATTACH | DETACH => {
+            // Memory belongs to the context that has asked for it. No other one gets it: that would be
+            // for programs that draw together.
+            let known = g.book.with { mut k => (seat_of(k, h.head.context), blob_of(k, id)) }
+            let .Some(i) = known.0 else { g.answer(v, move h, NO_CONTEXT); return }
+            let .Some(blob) = known.1 else { g.answer(v, move h, NO_BLOB); return }
+            let own = blob.seat == i && g.book.with { mut k => k.turns[i] == blob.turn }
+            g.answer(v, move h, if own { OK } else { REFUSED })
+        },
+        RUN => {
+            let size = id.to_u64()
+            if size > b.len() - HEAD - 8 { g.answer(v, move h, WRONG); return }
+            let .Some(i) = g.book.with({ mut k => seat_of(k, h.head.context) }) else { g.answer(v, move h, NO_CONTEXT); return }
+            g.seats[i].count_in(size)
+            if count(g.held) > CROWDED || g.bytes_waiting() > MOST_BYTES { g.make_room() }
+            g.seats[i].give(.Run { held: move h, bytes: move b, from: HEAD + 8, size })
+        },
+        CREATE_BLOB => g.create(v, move h, b),
+        MAP => {
+            let to = long(b, HEAD + 8)
+            let answer = g.book.with { mut k => reserve(mut k, id, to, g.window.n) }
+            match answer {
+                .Ok(seat) => g.seats[seat].give(.Map { held: move h, id }),
+                .Err(kind) => g.answer(v, move h, kind),
+            }
+        },
+        UNMAP => {
+            let found = g.book.with { mut k =>
+                let found = blob_of(k, id)
+                if found is .Some(blob) && blob.at != NOWHERE { k.blobs.insert(id, Blob { going: true, ..blob }) }
+                found
+            }
+            let .Some(blob) = found else { g.answer(v, move h, NO_BLOB); return }
+            if blob.at == NOWHERE || blob.going { g.answer(v, move h, WRONG); return }
+            g.seats[blob.seat].give(.Unmap { held: move h, id })
+        },
+        _ => {
+            // UNREF. From here on no other command may name it.
+            let found = g.book.with { mut k =>
+                let found = blob_of(k, id)
+                if found is .Some(blob) { k.blobs.insert(id, Blob { leaving: true, ..blob }) }
+                found
+            }
+            let .Some(blob) = found else { g.answer(v, move h, NO_BLOB); return }
+            g.seats[blob.seat].give(.Forget { held: move h, id })
+        },
+    }
+}
+
+priv fn Gpu.bytes_waiting(g: Gpu) -> u64 {
+    let sum: u64 = 0
+    for i in 0..SEATS { sum += g.seats[i].load().1 }
+    sum
+}
+
+/// A program can have as much work under way as it likes, until the others need the places. A shader
+/// without an end holds all that came after it, and Linux lets everybody wait for a free place. So
+/// whoever has the most loses the GPU.
+priv fn Gpu.make_room(g: Gpu) needs { Workers, std.sys.Stdio } {
+    let (most, seat) = (0u64, 0u64)
+    for i in 0..SEATS {
+        // A command counts as much as 32 KB. If the one with the most has lost it already, that is enough.
+        let (commands, bytes) = g.seats[i].load()
+        if commands + bytes / 32768 > most { most = commands + bytes / 32768; seat = i }
+    }
+    g.lose(seat, g.book.with({ mut k => k.turns[seat] }), "it has too much unfinished work")
+}
+
+priv fn Gpu.begin(g: Gpu, v: hv.Virtio, move h: Held, b: Vec<u8>) needs { hv.Memory, hv.Lines, std.sys.Stdio } {
+    // Which protocol the context speaks. A program that wants OpenGL is refused here.
+    if h.head.context == 0 || (word(b, HEAD + 4) & 0xFF) != VENUS { g.answer(v, move h, WRONG); return }
+    let context = h.head.context
+    let seat = g.book.with { mut k =>
+        if seat_of(k, context).is_some() { return Result<(u64, u64), u32>.Err(WRONG) }
+        for i in 0..SEATS {
+            if k.contexts[i] != 0 { continue }
+            k.turn += 1
+            k.contexts[i] = context
+            k.turns[i] = k.turn
+            return .Ok((i, k.turn))
+        }
+        Result<(u64, u64), u32>.Err(NO_MEMORY)
+    }
+    match seat {
+        .Ok((i, turn)) => {
+            // The end of the one before may still be under way there. Then this comes after it.
+            g.seats[i].give(.Begin { turn, name: name_of(b.view_of()[HEAD + 8..HEAD + 72]) })
+            g.answer(v, move h, OK)
+        },
+        .Err(kind) => g.answer(v, move h, kind),
+    }
+}
+
+/// What Linux calls the program, for our log. It can hold anything.
+priv fn name_of(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in b {
+        if c == 0 || out.len() == 32 { break }
+        out.push_byte(if c > ' ' && c < 127 { c } else { '?' })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn Gpu.create(g: Gpu, v: hv.Virtio, move h: Held, b: Vec<u8>) needs { hv.Memory, hv.Lines, std.sys.Stdio } {
+    let id = word(b, HEAD)
+    let flags = word(b, HEAD + 8)
+    let size = long(b, HEAD + 24)
+    if id == 0 || flags > 7 || word(b, HEAD + 4) != OF_THE_HOST || word(b, HEAD + 12) != 0 || size == 0 || size % hv.PAGE != 0 { g.answer(v, move h, WRONG); return }
+    let mappable = (flags & MAPPABLE) != 0
+    let context = h.head.context
+    let seat = g.book.with { mut k =>
+        let .Some(i) = seat_of(k, context) else { return Result<u64, u32>.Err(NO_CONTEXT) }
+        if k.blobs.contains(id) { return .Err(NO_BLOB) }
+        if size > g.most || k.bytes > g.most - size || k.blobs.len() >= MOST_BLOBS || mappable && k.open >= MOST_OPEN { return .Err(NO_MEMORY) }
+        k.bytes += size
+        if mappable { k.open += 1 }
+        k.blobs.insert(id, Blob { seat: i, turn: k.turns[i], size })
+        .Ok(i)
+    }
+    match seat {
+        .Ok(i) => g.seats[i].give(.Make { held: move h, id, blob: long(b, HEAD + 16), size, flags }),
+        .Err(kind) => g.answer(v, move h, kind),
+    }
+}
+
+/// A place in the window that Linux has chosen, for a blob that has none. Answers its seat.
+///
+/// macOS says yes if we unmap what is not mapped, so this list is what counts.
+priv fn reserve(mut k: Book, id: u32, to: u64, window: u64) -> Result<u64, u32> {
+    let .Some(blob) = blob_of(k, id) else { return .Err(NO_BLOB) }
+    if blob.at != NOWHERE || blob.going || to % hv.PAGE != 0 || blob.size > window || to > window - blob.size { return .Err(WRONG) }
+    let free = true
+    k.blobs.for_each { _, other => if other.at != NOWHERE && to < other.at + other.size && other.at < to + blob.size { free = false } }
+    if !free { return .Err(WRONG) }
+    k.blobs.insert(id, Blob { at: to, ..blob })
+    .Ok(blob.seat)
+}

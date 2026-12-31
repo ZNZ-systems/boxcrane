@@ -1,0 +1,98 @@
+/// The GPU pack: all that a VM with a GPU needs besides the rest of Boxcrane, see engine/gpu/build.sh.
+/// It is a file of its own at each release, because most people never ask for a GPU. The first start
+/// with --gpu gets it, and `bx gpu install` does so ahead of time.
+namespace boxcrane
+
+pub const GPU_PACK: str = "boxcrane-gpu-darwin-arm64.tar.gz"
+
+pub fn gpu_help() -> str {
+    "Usage: bx gpu install [--release-url URL] [--force]\n\nDownload and SHA-256 verify what VMs with a GPU need (about 12 MB): another Linux kernel, Vulkan\ndrivers, and the sandboxed program that works for them on the Mac. The first start with --gpu does\nthe same.\n\n  bx start NAME --gpu       an Ubuntu workspace with the GPU of this Mac, for any Vulkan program\n  bx start NAME --no-gpu    and without it again\n  boxcrane vm --gpu         the same for a throwaway VM\n  --gpu-memory MiB          the most memory for it. Usually a little more than half of the Mac's\n\nOptions:\n  --release-url URL   override release download base URL (or BOXCRANE_RELEASE_URL)\n  --force             download it again\n"
+}
+
+/// Whether these arguments of `boxcrane vm` or `bx start` ask for a GPU. `saved` is the settings.json of
+/// the workspace: a GPU stays until --no-gpu. What is behind "--" belongs to the program in the VM.
+pub fn asks_for_gpu(args: Vec<str>, saved: str = "") -> bool {
+    let wanted = (std.json.decode<SavedGpu>(saved) ?? SavedGpu {}).gpu.is_some()
+    for a in args {
+        if a == "--" { break }
+        if a == "--gpu" || a == "--gpu-memory" { wanted = true }
+        if a == "--no-gpu" { wanted = false }
+    }
+    wanted
+}
+
+@derive(std.Json)
+priv struct SavedGpu { @std.Json(omit_empty) gpu: Option<u64> = .None }
+
+/// The version of Boxcrane that the pack in this folder is for, or "" if there is none.
+priv fn pack_version(runtime: str) -> str needs { std.sys.Fs } { (std.sys.Fs.read_text("$runtime/gpu/VERSION") ?? "").trim() }
+
+/// Before a VM with a GPU starts. A pack of another version does not fit: the program in its ramdisk
+/// and boxcrane-vm have to know each other.
+pub fn need_gpu_pack(runtime: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    if pack_version(runtime) == VERSION { return }
+    // The engine refuses such a start on an older macOS, and says why. So get nothing for it.
+    let macos = (run_cmd("/usr/bin/sw_vers", ["-productVersion"]) ?? "").split(".")
+    if (std.num.parse_u64(macos[0].trim()) ?? 0) < 27 { return }
+    install_gpu_pack(runtime, std.sys.Env.var("BOXCRANE_RELEASE_URL") ?? "") catch {
+        Failure { message, .. } => fail Failure { code: "failed", message: "cannot get the GPU pack: $message", hint: "Try again with: bx gpu install. Or start without --gpu" }
+    }
+}
+
+/// Puts the pack beside the kernel and the images. `gpu` is a link to a folder that belongs to this very
+/// archive. A VM that runs goes on with the one that it has begun with, so that one stays. Those before
+/// it go.
+priv fn install_gpu_pack(runtime: str, release_url: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    let stage = "$runtime/.gpu-${std.sys.Process.pid()}"
+    std.sys.Fs.remove_tree(stage) ?? ()
+    std.sys.Fs.make_dir_all(stage) catch { std.sys.IoError { .. } => fail failed("cannot create $stage") }
+    defer { std.sys.Fs.remove_tree(stage) ?? () }
+    let base = if release_url.is_empty() { "https://github.com/ZNZ-systems/boxcrane/releases/download/v$VERSION" } else { release_url.clone() }
+    let _ = run_cmd("/usr/bin/curl", ["-fsSL", "--retry", "3", "-o", "$stage/SHA256SUMS", "$base/SHA256SUMS"])?
+    let sums = parse_sha256sums(std.sys.Fs.read_text("$stage/SHA256SUMS") ?? "")
+    let .Some(want) = sums.lookup(GPU_PACK) else { fail failed("this release has no $GPU_PACK") }
+    std.sys.Stdio.eprintln("Downloading the GPU pack...")
+    let _ = run_cmd("/usr/bin/curl", ["-fsSL", "--retry", "3", "-o", "$stage/$GPU_PACK", "$base/$GPU_PACK"])?
+    let got = sha256_file("$stage/$GPU_PACK")?
+    if got != want { fail failed("$GPU_PACK checksum mismatch (expected $want, got $got)") }
+    let _ = run_cmd("/usr/bin/tar", ["-xzf", "$stage/$GPU_PACK", "-C", stage.clone()])?
+    let version = pack_version(stage)
+    if version != VERSION { fail failed("the GPU pack is for Boxcrane $version, and this is $VERSION") }
+    let folder = "gpu-$VERSION-${want[0..12]}"
+    let before = std.sys.Fs.read_link("$runtime/gpu") ?? ""
+    for item in std.sys.Fs.list("$stage/gpu") ?? [] { if item.kind == .File { put_on_drive("$stage/gpu/${item.name}")? } }
+    put_on_drive("$stage/gpu/worker/boxcrane-gpu")?
+    // If it is there already, something in it may be damaged. A VM that uses it finds the same files again.
+    std.sys.Fs.rename("$runtime/$folder", "$stage/same") ?? ()
+    std.sys.Fs.rename("$stage/gpu", "$runtime/$folder") catch { std.sys.IoError { .. } => fail failed("cannot install $runtime/$folder") }
+    std.sys.Fs.symlink(folder, "$stage/link") catch { std.sys.IoError { .. } => fail failed("cannot install $runtime/gpu") }
+    std.sys.Fs.rename("$stage/link", "$runtime/gpu") catch { std.sys.IoError { .. } => fail failed("cannot install $runtime/gpu") }
+    for item in std.sys.Fs.list(runtime) ?? [] {
+        if item.kind == .Dir && item.name.starts_with("gpu-") && item.name != folder && item.name != before { std.sys.Fs.remove_tree("$runtime/${item.name}") ?? () }
+    }
+}
+
+/// `bx gpu ...`. `runtime` is where the kernel and the images are.
+pub fn run_gpu(args: Vec<str>, runtime: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args.contains("--help") { say(gpu_help())?; return 0 }
+    if args[0] != "install" { fail invalid("unknown command \"${args[0]}\"", "See: bx gpu --help") }
+    let url = std.sys.Env.var("BOXCRANE_RELEASE_URL") ?? ""
+    let force = false
+    let i: u64 = 1
+    while i < args.len() {
+        match args[i] {
+            "--force" => force = true,
+            "--release-url" => {
+                i += 1
+                if i >= args.len() { fail invalid("--release-url requires a URL") }
+                url = args[i].clone()
+            },
+            other => fail invalid("unknown option $other", "See: bx gpu --help"),
+        }
+        i += 1
+    }
+    if !(std.sys.Fs.exists("$runtime/boxcrane-vm") ?? false) { fail Failure { code: "failed", message: "there is no kernel and no image on this Mac yet", hint: "Run: bx init" } }
+    if force || pack_version(runtime) != VERSION { install_gpu_pack(runtime, url)? }
+    say("GPU pack ready: $runtime/gpu\nStart a workspace with it: bx start dev --gpu\n")?
+    0
+}

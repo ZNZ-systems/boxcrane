@@ -103,6 +103,30 @@ Two things differ between the two. If you pause `boxcrane-vm`, for example with 
 
 **Network.** A VM gets an interface of macOS's vmnet with NAT (`wire.blood`), and Linux sees a virtio network card (`net.blood`). As with Apple's framework, VMs reach the Mac and the internet but not each other. This needs macOS 26, because before that only root or a program with a permission from Apple gets an interface. macOS needs 7 ms for an interface if another VM has one, 0.1 s for the first, and 0.2 s if no VM had a network for a minute. So it is asked for first, Linux starts meanwhile, and packets wait until the interface is there.
 
+## A GPU for Linux
+
+```sh
+bx start dev --gpu                 # an Ubuntu workspace, --no-gpu takes it away again
+boxcrane vm --gpu --net            # a throwaway VM
+apt install vulkan-tools && vulkaninfo --summary      # in the workspace, with sudo
+```
+
+Any program that uses Vulkan, compute or graphics without a window, runs on the GPU of the Mac. Linux gets a `/dev/dri/renderD128`, and in `/dev/boxcrane-gpu` a Vulkan driver for glibc from 2.28 on and one for musl. The variables `VK_DRIVER_FILES` and `VK_ICD_FILENAMES` name them. There is no CUDA, no OpenGL and no screen. It needs macOS 27 and our own VM program: `--share` and `BOXCRANE_VM=vz` are refused together with `--gpu`, and Apple's framework never takes over.
+
+**It is a download of its own.** The first start with `--gpu` gets the GPU pack, or `bx gpu install` does. Nobody else has any of it: without `--gpu` a VM has the same kernel as before, `boxcrane-vm` loads no other library, and there is no other process. To build it yourself, run `engine/gpu/build.sh`, which needs Xcode.
+
+**How it works.** `hv/gpu.blood` is a virtio GPU that speaks only what Mesa's Venus driver needs. Each program that opens the GPU gets a process of its own on the Mac, `boxcrane-gpu`: upstream's virglrenderer with a few patches (`gpu/patches`), and MoltenVK, which turns Vulkan into Metal. Memory of the GPU is mapped into the VM, so nothing is copied.
+
+**What it can do to your Mac.** A program in a VM with `--gpu` can use your Mac's GPU. It runs in a VM, and its GPU work in a process with a sandbox (`gpu/worker.sb`) that has no network, cannot read your files and cannot start programs. But its shaders do reach Apple's graphics driver, which is part of macOS. **Do not give a GPU to code that you would not open in a browser.** `boxcrane-vm` never looks into what a program says to the GPU or into its memory. It passes both on.
+
+- **When a program loses the GPU,** because its process on the Mac crashed or was ended, it gets a `SIGBUS` as soon as it touches memory of the GPU. Linux has no way to tell it that work has failed, and without this it would take old numbers for results. Other programs and the VM go on. `boot.log` says why, for `boxcrane vm` the terminal.
+- **Work without an end:** macOS lets a shader run for as long as it likes, and everything else on the screen gets slow. So who finishes nothing for 30 s loses the GPU.
+- **Memory:** all programs of a VM together get 5/9 of the Mac's memory, or what `--gpu-memory MiB` says. Vulkan answers `VK_ERROR_OUT_OF_DEVICE_MEMORY` beyond that. It is not part of the VM's own memory. If several programs exceed the limit together, the largest one loses the GPU.
+- **At most 16 programs at once.** They cannot share memory of the GPU with each other.
+- **No buffer device addresses.** MoltenVK computes wrong results with them ([issue 2876](https://github.com/KhronosGroup/MoltenVK/issues/2876)), so programs do not see that feature. `BOXCRANE_GPU_DRIVER=/path/to/libvulkan_kosmickrisp.dylib` tries another Vulkan driver for the Mac.
+
+`gpu_test.py` tests all that in real VMs.
+
 ## Who runs the containers
 
 `bx start NAME --docker` starts Docker's own engine in the workspace. There is also an engine of our own, `container/`. It is not finished, so it only runs if you ask for it:

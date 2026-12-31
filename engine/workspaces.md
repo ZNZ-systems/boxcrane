@@ -105,6 +105,16 @@ Containers with a restart policy and Swarm services start `dockerd` together wit
 
 If `dockerd` cannot start, the workspace still opens, and Docker commands say what is wrong. The log is `/var/log/boxcrane-docker.log` in the guest. After you have fixed the cause, the next command that comes at least 3 seconds after the failure tries again. A `dockerd` that ends later is started again by the next Docker command, which stops containers that kept running without it and applies restart policies, as on any Linux host. `sudo pkill dockerd` is therefore enough to load a changed `daemon.json`, unless you add `hosts`, `group` or `data-root`: those need a restart of the workspace.
 
+## Use the GPU of the Mac
+
+```sh
+bx start dev --gpu                 # needs macOS 27. The first time it downloads 11 MB
+bx exec dev -- sudo apt-get install -y vulkan-tools
+bx exec dev -- vulkaninfo --summary
+```
+
+Programs that use Vulkan then run on the GPU of the Mac, for example `llama.cpp` built with `-DGGML_VULKAN=ON`. Every program of the user `agent` finds the driver by itself. The GPU stays until a start with `--no-gpu`. Containers do not get it yet. See [A GPU for Linux](README.md#a-gpu-for-linux) for its limits, and read there what it means for the safety of your Mac before you run code of others with it.
+
 ## Work on two approaches at once
 
 ```sh

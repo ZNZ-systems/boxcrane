@@ -1,0 +1,80 @@
+namespace boxcrane
+
+test "gpu: only who asks for a GPU gets one, and a workspace keeps it" {
+    let cases: Vec<(Vec<str>, str, bool)> = [
+        (["dev"], "", false), (["dev", "--gpu"], "", true), (["dev", "--gpu-memory", "4096"], "", true), (["dev", "--no-gpu"], "", false), (["dev", "--gpu", "--no-gpu"], "", false),
+        (["dev"], "{\"cpus\":4,\"memory\":8192,\"docker\":false}", false), (["dev"], "{\"cpus\":4,\"memory\":8192,\"docker\":false,\"gpu\":0}", true), (["dev"], "{\"gpu\":4096}", true),
+        (["dev", "--no-gpu"], "{\"gpu\":4096}", false), (["dev", "--docker"], "damaged", false),
+        // That is for the program in the VM.
+        (["--net", "--", "tool", "--gpu"], "", false), (["--gpu", "--", "tool", "--no-gpu"], "", true),
+    ]
+    for (args, saved, wanted) in cases { assert asks_for_gpu(args, saved) == wanted }
+}
+
+test "gpu: boxcrane vm passes the options on" {
+    provide { std.sys.Host, Account.Fake } {
+        assert vm_args(["--gpu", "--gpu-memory", "2048", "--", "x"])? == ["--vm", "--gpu", "--gpu-memory", "2048", "--", "x"]
+        assert (try vm_args(["--gpu-memory"])) is .Err(_)
+        assert validate_machine_args(["gpu", "--help"], true)? == .None
+    }
+}
+
+/// A release with a GPU pack of this version, and `mark` in its files.
+priv fn make_pack(root: str, version: str, mark: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Failure } {
+    std.sys.Fs.remove_tree("$root/pack") ?? ()
+    std.sys.Fs.make_dir_all("$root/pack/gpu/worker")?
+    std.sys.Fs.make_dir_all("$root/release")?
+    std.sys.write_text("$root/pack/gpu/VERSION", "$version\n")?
+    std.sys.write_text("$root/pack/gpu/worker/boxcrane-gpu", mark)?
+    let _ = run_cmd("/usr/bin/tar", ["-czf", "$root/release/$GPU_PACK", "-C", "$root/pack", "gpu"])?
+    std.sys.write_text("$root/release/SHA256SUMS", "${sha256_file("$root/release/$GPU_PACK")?}  $GPU_PACK\n")?
+}
+
+test "gpu: the pack is checked, installed as a whole, and an old one stays for the VM that uses it" {
+    provide { std.sys.Host } {
+        let root = "/tmp/boxcrane-gpu-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let runtime = "$root/runtime"
+        std.sys.Fs.make_dir_all(runtime)?
+        let args: Vec<str> = ["install", "--release-url", "file://$root/release"]
+        let why = ""
+        if (try run_gpu(args, runtime)) is .Err(f) { why = f.message.clone() }
+        assert why == "there is no kernel and no image on this Mac yet"
+        std.sys.write_text("$runtime/boxcrane-vm", "engine")?
+
+        make_pack(root, VERSION, "first")?
+        assert run_gpu(args, runtime)? == 0
+        assert std.sys.Fs.read_text("$runtime/gpu/worker/boxcrane-gpu")? == "first"
+        let first = std.sys.Fs.resolve("$runtime/gpu")?
+        // It is there, so nobody asks the release for anything.
+        std.sys.Fs.remove("$root/release/SHA256SUMS")?
+        assert run_gpu(args, runtime)? == 0
+
+        args.push("--force")
+        for (name, wanted) in [("second", "second"), ("third", "third")] {
+            make_pack(root, VERSION, name)?
+            assert run_gpu(args, runtime)? == 0
+            assert std.sys.Fs.read_text("$runtime/gpu/worker/boxcrane-gpu")? == wanted
+            // The one before is still there, for a VM that has begun with it. Those before that one are gone.
+            assert (std.sys.Fs.exists(first) ?? false) == (name == "second")
+        }
+        // The same one again repairs it.
+        std.sys.write_text("$runtime/gpu/worker/boxcrane-gpu", "damaged")?
+        assert run_gpu(args, runtime)? == 0
+        assert std.sys.Fs.read_text("$runtime/gpu/worker/boxcrane-gpu")? == "third"
+
+        // Nothing of what is wrong gets there.
+        make_pack(root, "0.0.1", "older")?
+        if (try run_gpu(args, runtime)) is .Err(f) { why = f.message.clone() }
+        assert why == "the GPU pack is for Boxcrane 0.0.1, and this is $VERSION"
+        make_pack(root, VERSION, "fourth")?
+        std.sys.write_text("$root/release/$GPU_PACK", "damaged")?
+        if (try run_gpu(args, runtime)) is .Err(f) { why = f.message.clone() }
+        assert why.starts_with("$GPU_PACK checksum mismatch")
+        std.sys.write_text("$root/release/SHA256SUMS", "\n")?
+        if (try run_gpu(args, runtime)) is .Err(f) { why = f.message.clone() }
+        assert why == "this release has no $GPU_PACK"
+        assert std.sys.Fs.read_text("$runtime/gpu/worker/boxcrane-gpu")? == "third"
+        assert std.sys.Fs.list(runtime)?.filter({ e => e.name.starts_with(".gpu") }).is_empty()
+    }
+}
