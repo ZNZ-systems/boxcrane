@@ -151,8 +151,9 @@ class Gpu(smoke.Case):
         self.assertIn("bufferDeviceAddress = 0\n", s.said)
         paths = "/dev/boxcrane-gpu/glibc.json:/dev/boxcrane-gpu/musl.json"
         self.assertTrue(s.said.endswith(f"c\n6.18.71\nVK_DRIVER_FILES={paths}\nVK_ICD_FILENAMES={paths}\nprotected\n"), s.said)
-        # The program sees the limit, not what the Mac has: 5/9 of its memory.
-        self.assertEqual(int(re.search(r"heap = (\d+) MiB", s.said)[1]), (int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"])) >> 20) // 1 * 5 // 9)
+        # The program sees the limit, not what the Mac has: 5/9 of its memory, and at most 256 GiB.
+        memory = int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "hw.memsize"])) >> 20
+        self.assertEqual(int(re.search(r"heap = (\d+) MiB", s.said)[1]), min(memory * 5 // 9, 256 << 10))
         self.assertEqual(s.errors, b"")
 
     def test_results(self):
@@ -434,6 +435,14 @@ class GpuWorkspace(smoke.Case):
         self.machine("start", "dev", "--no-gpu")
         self.assertNotIn(b"gpu", self.machine("list", "--json"))
         self.assertEqual(self.guest("sh", "-c", "echo [$VK_DRIVER_FILES$VK_ICD_FILENAMES]; ls -d /dev/dri /dev/boxcrane-gpu 2>/dev/null; grep -c boxcrane /etc/environment; true"), b"[]\n0\n")
+        # What the user has written stays, and counts more than ours. So does our block if it is damaged.
+        for own in ("A=1\n  export VK_DRIVER_FILES=/mine\n\nB=2\n", "A=1\n# boxcrane --gpu\nVK_DRIVER_FILES=/mine\n", "A=1\n# boxcrane --gpu\nVK_DRIVER_FILES=/mine\nB=2\n"):
+            with self.subTest(own=own):
+                self.guest("sudo", "tee", "/etc/environment", data=own.encode())
+                for gpu, more in (("--gpu", f"# boxcrane --gpu\nVK_ICD_FILENAMES={where}\nVN_PERF=no_async_mem_alloc\n# end of boxcrane --gpu\n"), ("--no-gpu", "")):
+                    self.machine("stop", "dev")
+                    self.machine("start", "dev", gpu)
+                    self.assertEqual(self.guest("cat", "/etc/environment").decode(), own + more)
 
 
 if __name__ == "__main__":

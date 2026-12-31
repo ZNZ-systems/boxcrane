@@ -321,6 +321,7 @@ int main(int argc, char **argv) {
             if ((r = make_buffer(&b, size, shared_type, 1))) break;
             for (uint64_t i = 0; i < size / 4; i += 4096) b.at[i] = 1;
             if ((child[n] = fork()) == 0) { pause(); _exit(0); }
+            if (child[n] < 0) { perror("fork"); break; }
             VK(vkDestroyBuffer)(device, b.buffer, NULL);
             VK(vkFreeMemory)(device, b.memory, NULL);
         }
