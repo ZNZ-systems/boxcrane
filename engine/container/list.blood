@@ -1,0 +1,179 @@
+/// GET /containers/json: which containers there are, and which of them a client means.
+namespace container
+
+const STATES: [str; 7] = ["created", "running", "paused", "restarting", "removing", "exited", "dead"]
+const VITALS: [str; 4] = ["none", "starting", "healthy", "unhealthy"]
+
+/// {"name":{"x":true}}, or a list of them from older clients
+priv fn filter_words(filters: std.json.Value, key: str) -> Vec<str> {
+    let .Some(v) = filters.get_view(key) else { return [] }
+    if v is std.json.Value.Object { keys, .. } { return [keys.get(k).clone() for k in 0..keys.len()] }
+    texts(filters, key)
+}
+
+/// What is wrong with a filter that knows only some words, as Docker says it.
+priv fn wrong_word(filters: std.json.Value, key: str, what: str, known: [str]) -> Option<str> {
+    for w in filter_words(filters, key) { if !known.any({ k => k == w }) { return .Some("invalid filter '$key=$w': invalid value for $what ($w): must be one of ${std.text.join([k.clone() for k in known], ", ")}") } }
+    .None
+}
+
+/// Yes or no, or none if nobody has asked. What is neither is an error.
+priv fn asked_yes(filters: std.json.Value, key: str) -> Result<Option<bool>, str> {
+    let all = filter_words(filters, key)
+    if all.is_empty() { return .Ok(.None) }
+    for w in all { if !is_yes(w) && !one_of(w, ["false", "0", "False", "FALSE", "f", "F"]) { return .Err("invalid filter '$key=$w': the value must be true or false") } }
+    // Both at once is no wish at all.
+    if all.len() > 1 && all.any({ w => is_yes(w) }) && all.any({ w => !is_yes(w) }) { return .Ok(.None) }
+    .Ok(.Some(is_yes(all[0])))
+}
+
+/// When something was made, in nanoseconds since 1970. 0 if nobody knows.
+priv fn made_at(when: str) -> i64 { (std.time.parse_rfc3339(when) catch { _ => std.time.Timestamp { ns: 0 } }).ns }
+
+/// A port or some of them that a filter names: 80, 80/tcp, 8000-8010/udp
+pub fn ports_meant(s: str) -> Option<(u16, u16, bool)> {
+    let p = s.split("/")
+    if p.len() > 2 || p.len() == 2 && p[1] != "tcp" && p[1] != "udp" { return .None }
+    let .Some((first, last)) = ports_between(p[0]) else { return .None }
+    if first == 0 { .None } else { .Some((first, last, p.len() == 2 && p[1] == "udp")) }
+}
+
+/// What all containers in a list have to be.
+priv struct Wanted {
+    names: Names = Names {}
+    ids: Vec<str> = []
+    states: Vec<str> = []
+    labels: Vec<str> = []
+    vitals: Vec<str> = []
+    codes: Vec<i64> = []
+    /// The layers of images that they are made of, as overlayfs has them. `images`: somebody has asked for that at all.
+    images: bool = false
+    lowers: Vec<str> = []
+    networks: Vec<str> = []
+    volumes: Vec<str> = []
+    published: Vec<(u16, u16, bool)> = []
+    exposed: Vec<(u16, u16, bool)> = []
+    /// Made before and after this, as nanoseconds. 0: no matter.
+    before: i64 = 0
+    since: i64 = 0
+    nobody: bool = false
+}
+
+priv fn wanted_from(e: Engine, f: std.json.Value) -> Result<Wanted, Refusal> {
+    if wrong_word(f, "status", "state", STATES) is .Some(why) { return .Err(Refusal { code: 400, why }) }
+    if wrong_word(f, "health", "health", VITALS) is .Some(why) { return .Err(Refusal { code: 400, why }) }
+    let w = Wanted {
+        names: names_from(filter_words(f, "name")), ids: filter_words(f, "id"), states: filter_words(f, "status"), labels: filter_words(f, "label"), vitals: filter_words(f, "health"),
+        networks: filter_words(f, "network"), volumes: filter_words(f, "volume"),
+    }
+    for x in filter_words(f, "exited") { let .Some(n): Option<i64> = try std.num.parse_i64(x) else { return .Err(Refusal { code: 400, why: "invalid filter 'exited=$x': it must be a number" }) }; w.codes.push(n) }
+    for x in filter_words(f, "ancestor") { w.images = true; if find_image(e.images, x) is .Some(m) { w.lowers.push(lower_of(e.images[m])) } }
+    for key in ["publish", "expose"] { for x in filter_words(f, key) {
+        let .Some(p) = ports_meant(x) else { return .Err(Refusal { code: 400, why: "invalid filter '$key=$x': it must be a port, such as 80 or 8000-8010/udp" }) }
+        if key == "publish" { w.published.push(p) } else { w.exposed.push(p) }
+    } }
+    for key in ["before", "since"] { for x in filter_words(f, key) {
+        let .Some(c) = find_container(e, x) else { return .Err(Refusal { code: 404, why: "No such container: $x" }) }
+        if key == "before" { w.before = made_at(e.boxes[c].created) } else { w.since = made_at(e.boxes[c].created) }
+    } }
+    // Nothing here belongs to a swarm.
+    match asked_yes(f, "is-task") { .Ok(x) => if x is .Some(yes) && yes { w.nobody = true }, .Err(why) => return .Err(Refusal { code: 400, why: why.clone() }) }
+    .Ok(w)
+}
+
+/// Whether a container has a mount that a filter means: by the name of a volume, or by a place here or in there. What
+/// --tmpfs makes does not count, as with Docker.
+priv fn has_mount(e: Engine, c: u64, wanted: str) -> bool {
+    let b: view Container = e.boxes[c]
+    let s: view Setup = e.tasks[b.task].setup
+    b.extra.kept.any({ k => k.name == wanted }) || s.plan.binds.any({ m => m.to == wanted || m.from == wanted }) || s.plan.tmpfs.any({ t => t.to == wanted && !s.plain_tmpfs.contains(t.to) })
+}
+
+priv fn is_wanted_box(e: Engine, c: u64, w: Wanted) -> bool {
+    let b: view Container = e.boxes[c]
+    let s: view Setup = e.tasks[b.task].setup
+    if w.nobody { return false }
+    if (!w.names.patterns.is_empty() || !w.names.plain.is_empty()) && !is_named(w.names, b.name) && !is_named(w.names, "/${b.name}") { return false }
+    if !w.ids.is_empty() && !w.ids.any({ x => b.id.starts_with(x) }) { return false }
+    if !w.states.is_empty() && !w.states.contains(state_word(b)) { return false }
+    if !w.labels.all({ x => has_label(s.labels, x) }) { return false }
+    if !w.vitals.is_empty() && !w.vitals.contains(health_word(e, c)) { return false }
+    if !w.codes.is_empty() && (b.state != State.Exited || is_returning(b) || !w.codes.contains(b.code)) { return false }
+    // Made of the image itself, or of one that is built on it: the lowest layers are at the end.
+    if w.images && !w.lowers.any({ l => b.lower == l || b.lower.ends_with(":$l") }) { return false }
+    if !w.networks.is_empty() {
+        let names = network_names(e, c)
+        if !w.networks.any({ x => names.any({ n => n.0 == x || n.1 == x || x.len() >= 12 && n.1.starts_with(x) }) }) { return false }
+    }
+    if !w.volumes.is_empty() && !w.volumes.any({ x => has_mount(e, c, x) }) { return false }
+    if !w.published.is_empty() && !(b.state == State.Running && b.extra.opened.any({ o => w.published.any({ p => o.udp == p.2 && o.port >= p.0 && o.port <= p.1 }) })) { return false }
+    if !w.exposed.is_empty() && !s.exposed.any({ x => if port_from(x) is .Some((port, udp)) { w.exposed.any({ p => udp == p.2 && port >= p.0 && port <= p.1 }) } else { false } }) { return false }
+    let at = if w.before != 0 || w.since != 0 { made_at(b.created) } else { 0 }
+    (w.before == 0 || at < w.before) && (w.since == 0 || at > w.since)
+}
+
+/// The words of a command as `docker ps` shows them: one with a blank in it has marks around it.
+pub fn shown_command(args: Vec<str>) -> str { std.text.join([if a.contains(" ") { "'$a'" } else { a.clone() } for a in args], " ") }
+
+priv fn list_containers(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Clock } {
+    let .Some(filters) = filters_of(mut e, i, r, ["name", "id", "status", "label", "health", "exited", "ancestor", "network", "volume", "publish", "expose", "before", "since", "is-task", "isolation"]) else { return }
+    let wanted = match wanted_from(e, filters) { .Ok(w) => w.clone(), .Err(x) => { let (code, why) = (x.code, x.why.clone()); refuse(mut e, i, code, why); return } }
+    let limit = if r.ask("limit").is_empty() { 0i64 } else { std.num.parse_i64(r.ask("limit")) catch { _ => { refuse(mut e, i, 400, "invalid limit: ${r.ask("limit")}"); return } } }
+    // Whoever asks for the last few means all of them, and whoever asks for a state means that.
+    let every = r.wants("all") || limit > 0 || !wanted.states.is_empty() || !wanted.codes.is_empty()
+    let found: Vec<(i64, u64)> = []
+    for c in 0..e.boxes.len() {
+        let b: view Container = e.boxes[c]
+        if !b.used || b.gone || !every && b.state != State.Running && !is_returning(b) || !is_wanted_box(e, c, wanted) { continue }
+        found.push((made_at(b.created), c))
+    }
+    // The newest one first.
+    found.sort_by({ x, y => y.0.cmp(x.0) })
+    if limit > 0 && found.len() > limit.to_u64() { found = found.slice(0, limit.to_u64()) }
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for (created, c) in found { w.object() { mut w => describe_box(e, c, created, mut w) } }
+    w.end_array()
+    respond(mut e, i, 200, w.finish())
+}
+
+priv fn describe_box(e: Engine, c: u64, created: i64, mut w: std.json.Writer) needs { std.sys.Clock } {
+    let b: view Container = e.boxes[c]
+    let t: view Task = e.tasks[b.task]
+    let status = match b.state {
+        .Created => "Created",
+        .Running => "Up ${how_long((std.perf.now_ns() - b.start_time) / 1_000_000_000)}${if b.paused { " (Paused)" } else { health_note(e, c) }}",
+        .Exited => "${if is_returning(b) { "Restarting" } else { "Exited" }} (${b.code}) ${how_long(seconds_since(b.finished))} ago",
+    }
+    w.field_str("Id", b.id)
+    w.field("Names", one("/${b.name}"))
+    w.field_str("Image", b.image)
+    w.field_str("ImageID", b.image_id)
+    w.field_str("Command", shown_command(t.setup.plan.args))
+    w.field_i64("Created", created / 1_000_000_000)
+    w.field_array("Ports") { mut w => list_ports(e, c, mut w) }
+    w.field_object("Labels") { mut w => for (k, v) in t.setup.labels { w.field_str(k, v) } }
+    w.field_str("State", state_word(b))
+    w.field_str("Status", status)
+    w.field_object("HostConfig") { mut w => w.field_str("NetworkMode", network_mode(t.setup)) }
+    w.field_object("Health") { mut w => w.field_str("Status", health_word(e, c)); w.field_u64("FailingStreak", if has_health(e, c) { b.health.streak } else { 0 }) }
+    w.field_object("NetworkSettings") { mut w => w.field_object("Networks") { mut w => describe_links(e, c, mut w) } }
+    w.field_array("Mounts") { mut w => describe_mounts(e, c, mut w) }
+}
+
+/// The time that has gone by, as people say it.
+priv fn seconds_since(when: str) -> u64 needs { std.sys.Clock } {
+    let then = made_at(when)
+    if then == 0 { return 0 }
+    std.num.max(std.sys.Clock.wall().ns - then, 0).to_u64() / 1_000_000_000
+}
+
+priv fn how_long(s: u64) -> str {
+    if s < 1 { "Less than a second" } else if s == 1 { "1 second" } else if s < 60 { "$s seconds" } else if s < 120 { "About a minute" } else if s < 3600 { "${s / 60} minutes" }
+    else if s < 7200 { "About an hour" } else if s < 172_800 { "${s / 3600} hours" } else { "${s / 86400} days" }
+}
+
+priv fn network_mode(s: Setup) -> str {
+    let host = std.json.Value.parse(s.host_config) catch { std.json.Bad { .. } => return "default" }
+    if txt(host, "NetworkMode").is_empty() { "default" } else { txt(host, "NetworkMode") }
+}

@@ -1319,7 +1319,7 @@ print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders
         self.docker("network", "connect", "--alias", "bridgehead", "fixed", "both")
         self.assertEqual((self.address("db", "fixed"), self.address("both", "fixed")), ("10.81.0.9", "10.81.0.64"))
         one = json.loads(self.docker("network", "inspect", "fixed"))[0]
-        self.assertEqual(one["IPAM"]["Config"], [{"Subnet": "10.81.0.0/24", "Gateway": "10.81.0.254"}])
+        self.assertEqual(one["IPAM"]["Config"], [{"Subnet": "10.81.0.0/24", "IPRange": "10.81.0.64/26", "Gateway": "10.81.0.254"}])
         self.assertEqual(sorted((c["Name"], c["IPv4Address"]) for c in one["Containers"].values()), [("both", "10.81.0.64/24"), ("db", "10.81.0.9/24")])
         # Both directions, by every name, and the short number.
         short = self.docker("inspect", "-f", "{{.Id}}", "web")[:12]
@@ -2824,8 +2824,13 @@ except PermissionError: pass
         self.docker("volume", "rm", "told")
         until = self.guest("date +%s.%N").strip()
         seen = lambda kind: self.docker("events", "--since", since, "--until", until, "--filter", f"type={kind}", "--format", "{{.Action}} {{.Actor.Attributes.name}} {{.Actor.Attributes.container}}").splitlines()
-        self.assertEqual(seen("network"), ["create told <no value>", f"connect told {c}", f"disconnect told {c}", "destroy told <no value>"])
+        self.assertEqual(seen("network"), ["create told <no value>", f"connect bridge {c}", f"connect told {c}", f"disconnect told {c}", "destroy told <no value>"])
         self.assertEqual([x.split()[0] for x in seen("volume")], ["create", "destroy"])
+        since = self.guest("date +%s.%N").strip()
+        self.docker("run", "--rm", "--name", "uses", "--network", "none", "-v", "told:/a:ro", ALPINE, "true")
+        until = self.guest("date +%s.%N").strip()
+        self.assertEqual(self.docker("events", "--since", since, "--until", until, "--filter", "type=volume", "--format", '{{.Action}} {{.Actor.ID}} {{index .Actor.Attributes "destination"}} {{index .Actor.Attributes "read/write"}}').split(), ["create", "told", "mount", "told", "/a", "false", "unmount", "told"])
+        self.docker("volume", "rm", "told")
 
     def test_networks_volumes_and_ports_after_a_restart(self):
         self.network("lasting", "--subnet", "10.96.0.0/24")

@@ -9,7 +9,7 @@ namespace container
 const NOTES: str = "/run/boxcrane/containers"
 
 /// The state of a container. `lower` and `request` are all that it takes to start it again.
-priv fn state_of(b: Container) -> str {
+priv fn state_of(b: Container, healthy: bool) -> str {
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_str("id", b.id)
@@ -30,6 +30,7 @@ priv fn state_of(b: Container) -> str {
     w.field_bool("paused", b.paused)
     w.field_u64("restarts", b.restarts)
     w.field_bool("returns", b.return_at > 0)
+    if healthy { w.field_object("health") { mut w => write_health(b.health, mut w) } }
     w.field_str("request", b.request)
     w.end_object()
     w.finish()
@@ -52,7 +53,7 @@ pub fn last_lines(text: str) -> Map<str, str> {
 }
 
 /// Adds the state of a container to the notes.
-priv fn jot(mut e: Engine, c: u64) needs { Kernel } { jot_line(mut e, state_of(e.boxes[c])) }
+priv fn jot(mut e: Engine, c: u64) needs { Kernel } { jot_line(mut e, state_of(e.boxes[c], has_health(e, c))) }
 
 priv fn jot_end(mut e: Engine, id: str) needs { Kernel } { jot_line(mut e, "{\"id\":\"$id\",\"gone\":true}") }
 
@@ -126,13 +127,14 @@ priv fn load_containers(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs, s
         if settle_volumes(mut e, mut setup, mut extra.kept) is .Some(why) { note_trouble("container ${item.name}: $why") }
         if extra.left { setup.net = .Alone }
         let sweeps = setup.remove
-        if setup.plan.hostname.is_empty() { setup.plan.hostname = "${item.name[0..12]}" }
+        if setup.plan.hostname.is_empty() { setup.plan.hostname = usual_hostname(mut e, setup.net, item.name) }
         let kept = !setup.remove
         let t = new_task(mut e, move setup, c, item.name, false)
         e.boxes.push(Container {
             used: true, id: item.name.clone(), name: txt(v, "name"), image: txt(v, "image"), image_id: txt(v, "image_id"), lower: txt(v, "lower"), request: txt(v, "request"),
             created: txt(v, "created"), started: txt(v, "started"), finished: txt(v, "finished"), state: if flag(v, "ran") { .Exited } else { .Created }, host: num(v, "host").to_u32(),
             code: num(v, "code"), error: txt(v, "error"), task: t, lost: flag(v, "running"), by_hand: flag(v, "by_hand"), paused: flag(v, "running") && flag(v, "paused"), restarts: std.num.max(num(v, "restarts"), 0).to_u64(), return_at: if flag(v, "returns") { 1 } else { 0 }, filed: std.sys.Fs.exists("$dir/state.json") ?? false, kept, extra, sweeps,
+            health: if v.get_view("health") is .Some(h) { health_from(h) } else { Health {} },
         })
         // The last engine may not have got around to write it down.
         if kept && !notes.get_view(item.name).is_none() { remember(mut e, c) }
@@ -173,6 +175,7 @@ priv fn take_over(mut e: Engine, all: Vec<Held>) needs { Kernel, std.Unsafe, std
         e.boxes[c].paused = false
         if e.tasks[e.boxes[c].task].setup.remove { remove_container(mut e, c); continue }
         e.boxes[c].code = 137
+        e.boxes[c].health.vital = .Unhealthy
         e.boxes[c].finished = stamp()
         remember(mut e, c)
     }
@@ -200,6 +203,7 @@ priv fn go_on_with(mut e: Engine, c: u64, h: Held) needs { Kernel, std.Unsafe, s
     let ago = seconds_since(e.boxes[c].started) * 1_000_000_000
     let now = std.perf.now_ns()
     e.boxes[c].start_time = now - std.num.min(ago, now)
+    if e.tasks[t].setup.check.on { end_old_checks(mut e.area, h.id); if !e.boxes[c].paused { begin_checks(mut e, c, false) } }
     for (end, kind) in [(e.tasks[t].output, OUTPUT), (e.tasks[t].errors, ERRORS), (e.tasks[t].input, INPUT), (h.fds[0], ENDED)] {
         if end >= 0 { watch(mut e.area, e.epoll, end, (if kind == INPUT { WRITABLE } else if kind == OUTPUT && tty { READABLE | WRITABLE } else { READABLE }) | ONCE, tag(kind, turn, t)) }
     }

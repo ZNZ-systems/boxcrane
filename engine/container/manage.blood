@@ -37,6 +37,7 @@ priv fn pause(mut e: Engine, i: u64, c: u64, still: bool) needs { Kernel, std.Un
     let r = freeze(mut e.area, name, still)
     if r < 0 { refuse(mut e, i, 500, "Cannot ${if still { "pause" } else { "unpause" }} container $name: ${error_name(-r)}"); return }
     e.boxes[c].paused = still
+    if still { end_checks(mut e, c) } else { begin_checks(mut e, c, false) }
     jot(mut e, c)
     note_box(mut e, c, if still { "pause" } else { "unpause" }, [])
     if still && !is_frozen(mut e.area, name) { let me = (ticket(e, i), c, e.boxes[c].turn, std.perf.now_ns() + SLOW_TO_FREEZE); e.pauses.push(me); return }
@@ -45,7 +46,7 @@ priv fn pause(mut e: Engine, i: u64, c: u64, still: bool) needs { Kernel, std.Un
 
 /// The request of a container with other limits. Only what the client names changes. What is wrong, or the new request.
 pub fn with_changes(request: str, body: std.json.Value) -> Result<str, str> {
-    let known = ["Memory", "MemorySwap", "MemoryReservation", "NanoCpus", "CpuQuota", "CpuPeriod", "CpuShares", "PidsLimit", "RestartPolicy"]
+    let known = ["Memory", "MemorySwap", "MemoryReservation", "NanoCpus", "CpuQuota", "CpuPeriod", "CpuShares", "PidsLimit", "RestartPolicy", "CpusetCpus", "CpusetMems"]
     if unknown_wish(body, KNOWN_UPDATE) is .Some(key) { return .Err(not_known("$key of docker update")) }
     let old = std.json.Value.parse(request) ?? std.json.Value.Null
     let new: Vec<(str, str)> = []
@@ -74,10 +75,10 @@ pub fn with_changes(request: str, body: std.json.Value) -> Result<str, str> {
     .Ok(w.finish())
 }
 
-const KNOWN_UPDATE: [str; 9] = ["Memory", "MemorySwap", "MemoryReservation", "NanoCpus", "CpuQuota", "CpuPeriod", "CpuShares", "PidsLimit", "RestartPolicy"]
+const KNOWN_UPDATE: [str; 11] = ["Memory", "MemorySwap", "MemoryReservation", "NanoCpus", "CpuQuota", "CpuPeriod", "CpuShares", "PidsLimit", "RestartPolicy", "CpusetCpus", "CpusetMems"]
 
 /// What Linux has in these files if there is no limit.
-priv fn no_limit(file: str) -> str { match file { "cpu.weight" => "100", "memory.low" => "0", "cpu.max" => "max 100000", _ => "max" } }
+priv fn no_limit(file: str) -> str { match file { "cpu.weight" => "100", "memory.low" => "0", "cpu.max" => "max 100000", "cpuset.cpus" | "cpuset.mems" => "\n", _ => "max" } }
 
 /// What to write so that one set of limits becomes the other.
 pub fn steps_between(old: Vec<(str, str)>, new: Vec<(str, str)>) -> Vec<(str, str)> {
@@ -96,6 +97,7 @@ priv fn update(mut e: Engine, i: u64, c: u64, r: Request) needs { Kernel, std.Un
     let config = config_by_id(mut e, e.boxes[c].image_id.clone())
     let request = match with_changes(e.boxes[c].request, body) { .Ok(x) => x.clone(), .Err(why) => { refuse(mut e, i, if why.contains(" yet") { 501 } else { 400 }, why); return } }
     let new = match setup_of(std.json.Value.parse(request) ?? std.json.Value.Null, config) { .Ok(s) => s.clone(), .Err(why) => { refuse(mut e, i, if why.contains(" yet") { 501 } else { 400 }, why); return } }
+    if lacks_cpus(mut e.area, new.limits) is .Some(why) { refuse(mut e, i, 400, why); return }
     let before = e.tasks[t].setup.limits.clone()
     // A sandbox that waits for its start has the old ones.
     if is_made(e.tasks[t]) && !e.tasks[t].begun { undo(mut e, t) }
@@ -128,13 +130,14 @@ priv fn is_idle(e: Engine, c: u64) -> bool { let b: view Container = e.boxes[c];
 /// POST /containers/prune. How much that frees takes a while to find out, so an errand does it first.
 priv fn prune_containers(mut e: Engine, i: u64, r: Request) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let .Some(f) = filters_of(mut e, i, r, ["until", "label", "label!"]) else { return }
-    let (until, labels, without) = (filter_words(f, "until"), filter_words(f, "label"), filter_words(f, "label!"))
+    let (labels, without) = (filter_words(f, "label"), filter_words(f, "label!"))
+    let until = match until_meant(f, wall(mut e.area)) { .Ok(x) => x, .Err(why) => { refuse(mut e, i, 400, why); return } }
     let all: Vec<str> = []
     for c in 0..e.boxes.len() {
         if !is_idle(e, c) { continue }
         let own = e.tasks[e.boxes[c].task].setup.labels.clone()
         let created = seconds_of(e.boxes[c].created)
-        if until.all({ x => created < moment_of(x) / 1_000_000_000 }) && labels.all({ x => has_label(own, x) }) && !without.any({ x => has_label(own, x) }) { all.push(e.boxes[c].id.clone()) }
+        if created < until / 1_000_000_000 && labels.all({ x => has_label(own, x) }) && !without.any({ x => has_label(own, x) }) { all.push(e.boxes[c].id.clone()) }
     }
     if all.is_empty() { happened(mut e, "container", "prune", "", [("reclaimed", "0")]); respond(mut e, i, 200, "{\"ContainersDeleted\":null,\"SpaceReclaimed\":0}"); return }
     let _ = send_out(mut e, i, r, Errand {}, -1) { mut t, mut a =>

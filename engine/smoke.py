@@ -27,7 +27,7 @@ import unittest
 BOX = Path(__file__).resolve().parent / "out" / "boxcrane"
 # Who runs the VMs: BOXCRANE_VM=vz for Apple's framework, hv for our own program and nothing
 # else. Without it Boxcrane chooses, as for its users: our own from macOS 27 on.
-CHOICE = {name: value for name, value in os.environ.items() if name == "BOXCRANE_VM"}
+CHOICE = {name: value for name, value in os.environ.items() if name in ("BOXCRANE_VM", "BOXCRANE_DOCKER")}
 MACOS = int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.osproductversion"], text=True).split(".")[0])
 USUAL = "hv" if MACOS >= 27 else "vz"
 APPLE = CHOICE.get("BOXCRANE_VM", USUAL) == "vz"

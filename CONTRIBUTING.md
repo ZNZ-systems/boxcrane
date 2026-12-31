@@ -30,7 +30,7 @@ done
 
 Each round uses about 40 of the 253 network addresses that macOS lends to VMs for an hour.
 
-After a change to `engine/container`, also run `containers_test.py`, `containers_fuzz.py` and `containers_stress.py` in `engine/` with both VM programs. They need a `docker` command, see [Who runs the containers](engine/README.md#who-runs-the-containers).
+After a change to `engine/container`, also run `containers_test.py`, `containers_compose_test.py`, `containers_build_test.py`, `containers_fuzz.py` and `containers_stress.py` in `engine/` with both VM programs, and `machine_test.py Workspace.test_compose Workspace.test_compose_project` with `BOXCRANE_DOCKER=native`. They need a `docker` command, see [Who runs the containers](engine/README.md#who-runs-the-containers).
 
 ## Where things are
 

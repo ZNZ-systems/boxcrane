@@ -1,0 +1,220 @@
+/// Regular expressions, for filters by name: `docker ps --filter name=^/web$`.
+///
+/// A pattern becomes a list of steps, and a name goes through all ways in it at the same time. So the time that takes grows with
+/// the length of both and not faster: a client that sends a bad one does not hold up the engine. There are no references back,
+/// as in Go's own, which Docker uses.
+namespace container
+
+/// One letter out of some, or a place between letters, or a way that divides.
+priv enum Hop { Letter { ranges: Vec<(u8, u8)>, not: bool }, Begin, End, Edge { is: bool }, Fork { a: i64, b: i64 }, Jump { by: i64 } }
+
+pub struct Pattern { steps: Vec<Hop> = [] }
+
+const MOST_HOPS: u64 = 1000
+const MOST_DEPTH: u64 = 50
+
+priv struct PatternText { text: Vec<u8>, at: u64 = 0, depth: u64 = 0 }
+
+priv fn peek(r: PatternText) -> u8 { if r.at < r.text.len() { r.text[r.at] } else { 0 } }
+
+/// None if it is no pattern, or too large a one.
+pub fn pattern_of(s: str) -> Option<Pattern> {
+    if s.len() > MOST_HOPS || s.contains("\0") { return .None }
+    let r = PatternText { text: std.bytes.of_str(s) }
+    let steps = read_choice(mut r)?
+    if r.at < r.text.len() || steps.len() > MOST_HOPS { .None } else { .Some(Pattern { steps }) }
+}
+
+priv fn joined_steps(a: Vec<Hop>, b: Vec<Hop>) -> Vec<Hop> { let all = a.clone(); for x in b { all.push(x.clone()) }; all }
+
+/// a|b
+priv fn read_choice(mut r: PatternText) -> Option<Vec<Hop>> {
+    if r.depth >= MOST_DEPTH { return .None }
+    r.depth += 1
+    let all = read_row(mut r)?
+    while peek(r) == '|' {
+        r.at += 1
+        let other = read_row(mut r)?
+        let both = joined_steps([Hop.Fork { a: 1, b: all.len().to_i64() + 2 }], all)
+        both.push(.Jump { by: other.len().to_i64() + 1 })
+        all = joined_steps(both, other)
+        if all.len() > MOST_HOPS { return .None }
+    }
+    r.depth -= 1
+    .Some(all)
+}
+
+priv fn read_row(mut r: PatternText) -> Option<Vec<Hop>> {
+    let all: Vec<Hop> = []
+    while r.at < r.text.len() && peek(r) != '|' && peek(r) != ')' {
+        let one = read_one(mut r)?
+        loop {
+            let (least, most): (u64, u64) = match peek(r) {
+                '*' => (0u64, std.u64.MAX),
+                '+' => (1u64, std.u64.MAX),
+                '?' => (0u64, 1u64),
+                '{' => { let .Some(x) = read_count(mut r) else { break }; x },
+                _ => break,
+            }
+            r.at += 1
+            // Whether as much or as little as possible makes no difference for a yes or no.
+            if peek(r) == '?' { r.at += 1 }
+            one = repeated(one, least, most)?
+        }
+        all = joined_steps(all, one)
+        if all.len() > MOST_HOPS { return .None }
+    }
+    .Some(all)
+}
+
+priv fn repeated(one: Vec<Hop>, least: u64, most: u64) -> Option<Vec<Hop>> {
+    let n = one.len().to_i64()
+    let all: Vec<Hop> = []
+    if (std.num.max(least, if most == std.u64.MAX { 1 } else { most })) * (one.len() + 2) > MOST_HOPS { return .None }
+    for _ in 0..least { all = joined_steps(all, one) }
+    if most == std.u64.MAX {
+        all.push(.Fork { a: 1, b: n + 2 })
+        all = joined_steps(all, one)
+        all.push(.Jump { by: -(n + 1) })
+    } else { for _ in least..most { all.push(.Fork { a: 1, b: n + 1 }); all = joined_steps(all, one) } }
+    .Some(all)
+}
+
+/// {2}, {2,} or {2,5}. None if it is none of these, and then it stands for itself. Ends at the last letter of it.
+priv fn read_count(mut r: PatternText) -> Option<(u64, u64)> {
+    let end = r.at
+    while end < r.text.len() && r.text[end] != '}' { end += 1 }
+    if end >= r.text.len() { return .None }
+    let parts = std.text.from_utf8_lossy(r.text.view_of()[r.at + 1..end]).split(",")
+    if parts.len() > 2 || !is_number(parts[0]) || parts.len() == 2 && !parts[1].is_empty() && !is_number(parts[1]) { return .None }
+    let least = std.num.parse_u64(parts[0]) ?? MOST_HOPS
+    let most = if parts.len() == 1 { least } else if parts[1].is_empty() { std.u64.MAX } else { std.num.parse_u64(parts[1]) ?? MOST_HOPS }
+    if least > MOST_HOPS || most < least || most != std.u64.MAX && most > MOST_HOPS { return .None }
+    r.at = end
+    .Some((least, most))
+}
+
+priv fn letter(b: u8) -> Vec<Hop> { [.Letter { ranges: [(b, b)], not: false }] }
+
+/// \d, \w and \s
+priv fn kind_of_letter(b: u8) -> Option<Vec<(u8, u8)>> {
+    match b {
+        'd' => .Some([('0', '9')]),
+        'w' => .Some([('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')]),
+        's' => .Some([('\t', '\n'), (12, '\r'), (' ', ' ')]),
+        _ => .None,
+    }
+}
+
+priv fn read_one(mut r: PatternText) -> Option<Vec<Hop>> {
+    let b = peek(r)
+    r.at += 1
+    match b {
+        '.' => .Some([.Letter { ranges: [('\n', '\n')], not: true }]),
+        '^' => .Some([.Begin]),
+        '$' => .Some([.End]),
+        '*' | '+' | '?' => .None,
+        '(' => {
+            if peek(r) == '?' { if r.at + 1 < r.text.len() && r.text[r.at + 1] == ':' { r.at += 2 } else { return .None } }
+            let inner = read_choice(mut r)?
+            if peek(r) != ')' { return .None }
+            r.at += 1
+            .Some(inner)
+        },
+        '[' => read_set(mut r),
+        '\\' => {
+            if r.at >= r.text.len() { return .None }
+            let x = peek(r)
+            r.at += 1
+            if kind_of_letter(x) is .Some(ranges) { return .Some([.Letter { ranges: ranges.clone(), not: false }]) }
+            if x >= 'A' && x <= 'Z' { if kind_of_letter(x + 32) is .Some(ranges) { return .Some([.Letter { ranges: ranges.clone(), not: true }]) } }
+            if x == 'b' || x == 'B' { return .Some([.Edge { is: x == 'b' }]) }
+            // Other letters mean something that nobody here knows.
+            if x >= 'a' && x <= 'z' || x >= 'A' && x <= 'Z' || x >= '0' && x <= '9' { .None } else { .Some(letter(x)) }
+        },
+        _ => .Some(letter(b)),
+    }
+}
+
+/// [a-z_], [^/]
+priv fn read_set(mut r: PatternText) -> Option<Vec<Hop>> {
+    let not = peek(r) == '^'
+    if not { r.at += 1 }
+    let ranges: Vec<(u8, u8)> = []
+    let first = true
+    while first || peek(r) != ']' {
+        if r.at >= r.text.len() { return .None }
+        first = false
+        let from = peek(r)
+        r.at += 1
+        // [:alpha:] and the like
+        if from == '[' && peek(r) == ':' { return .None }
+        if from == '\\' {
+            if r.at >= r.text.len() { return .None }
+            from = peek(r)
+            r.at += 1
+            if kind_of_letter(from) is .Some(more) { for x in more { ranges.push(x) }; continue }
+            if from >= 'a' && from <= 'z' || from >= 'A' && from <= 'Z' || from >= '0' && from <= '9' { return .None }
+        }
+        let to = from
+        if peek(r) == '-' && r.at + 1 < r.text.len() && r.text[r.at + 1] != ']' {
+            r.at += 1
+            if peek(r) == '\\' { r.at += 1 }
+            to = peek(r)
+            r.at += 1
+            if to < from { return .None }
+        }
+        ranges.push((from, to))
+    }
+    r.at += 1
+    .Some([.Letter { ranges, not }])
+}
+
+priv fn is_word_letter(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' || b == '_' || b >= 'a' && b <= 'z' }
+
+/// Whether it fits anywhere in a text.
+pub fn finds(p: Pattern, s: str) -> bool {
+    let data: [u8] = s
+    let n = p.steps.len()
+    let here: Vec<u64> = []
+    // In which turn a step was reached last, so that none is looked at twice in one.
+    let seen = Vec.filled<u64>(n + 1, 0)
+    for at in 0..=data.len() {
+        let turn = at + 1
+        // From each place it can begin anew.
+        here.push(0)
+        let k: u64 = 0
+        let next: Vec<u64> = []
+        while k < here.len() {
+            let i = here[k]
+            k += 1
+            if seen[i] == turn { continue }
+            seen[i] = turn
+            if i == n { return true }
+            match p.steps[i] {
+                .Letter { ranges, not } => { if at < data.len() && ranges.any({ x => data[at] >= x.0 && data[at] <= x.1 }) != not { next.push(i + 1) } },
+                .Begin => if at == 0 { here.push(i + 1) },
+                .End => if at == data.len() { here.push(i + 1) },
+                .Edge { is } => { let edge = (at > 0 && is_word_letter(data[at - 1])) != (at < data.len() && is_word_letter(data[at])); if edge == is { here.push(i + 1) } },
+                .Fork { a, b } => { here.push((i.to_i64() + a).to_u64()); here.push((i.to_i64() + b).to_u64()) },
+                .Jump { by } => here.push((i.to_i64() + by).to_u64()),
+            }
+        }
+        here = next
+    }
+    false
+}
+
+/// Filters by name. What is no pattern counts as it stands, and all of the name has to be that.
+pub struct Names { patterns: Vec<Pattern> = [], plain: Vec<str> = [] }
+
+pub fn names_from(wanted: Vec<str>) -> Names {
+    let n = Names {}
+    let steps: u64 = 0
+    for w in wanted {
+        match pattern_of(w) { .Some(p) => { steps += p.steps.len(); if steps <= 4 * MOST_HOPS { n.patterns.push(p.clone()) } else { n.plain.push(w.clone()) } }, .None => n.plain.push(w.clone()) }
+    }
+    n
+}
+
+pub fn is_named(n: Names, name: str) -> bool { n.patterns.any({ p => finds(p, name) }) || n.plain.contains(name) }

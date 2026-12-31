@@ -791,7 +791,7 @@ print({c.recv(12) for c in clients})
         of = lambda name, key="name": [e["Action"].split(":")[0] for e in all if e["Type"] == "container" and e["Actor"]["Attributes"].get(key) == name]
         self.assertEqual(of("seen"), ["create", "attach", "start", "die", "destroy"])
         self.assertEqual(of("lives"), ["create", "start", "exec_create", "exec_start", "exec_die", "pause", "unpause"])
-        self.assertEqual(of("renamed"), ["rename", "kill", "kill", "die", "stop", "start", "restart", "kill", "die", "stop", "destroy"])
+        self.assertEqual(of("renamed"), ["rename", "kill", "kill", "stop", "die", "start", "restart", "kill", "stop", "die", "destroy"])
         self.assertEqual([e["Action"] for e in all if e["Type"] == "image"], ["import", "tag", "untag", "untag", "delete"])
         died = [e for e in all if e["Action"] == "die"][0]
         self.assertEqual((died["Actor"]["Attributes"]["exitCode"], died["Actor"]["Attributes"]["a"], died["Actor"]["Attributes"]["image"], died["scope"]), ("3", "b", ALPINE, "local"))
@@ -804,7 +804,8 @@ print({c.recv(12) for c in clients})
         self.docker("events", "--until", f"{there + .6:.3f}")
         took = time.time() - t
         self.assertTrue(.4 < took < 2, took)
-        self.assertEqual(self.api("GET", "/events?filters=" + "%7B%22what%22%3A%5B%22x%22%5D%7D")[0], 501)
+        for bad in ("filters=" + "%7B%22what%22%3A%5B%22x%22%5D%7D", "since=x", "until=soon", "since=1700000009&until=1700000000"):
+            self.assertEqual(self.api("GET", "/events?" + bad)[0], 400, bad)
 
     # ---- Numbers, and other limits
 
@@ -894,7 +895,10 @@ print({c.recv(12) for c in clients})
         self.docker("update", "--pids-limit", "-1", "--restart", "always", c)
         self.assertEqual(look(), ["209715200", "250000", "100000", "max"])
         self.assertIn("6MB", self.run_docker("update", "--memory", "1m", c).stderr.decode())
-        self.assertEqual(self.api("POST", f"/containers/{c}/update", {"CpusetCpus": "0"})[0], 501)
+        self.assertEqual(self.api("POST", f"/containers/{c}/update", {"BlkioWeight": 5})[0], 501)
+        self.docker("update", "--cpuset-cpus", "0,2-3", c)
+        self.assertEqual(self.docker("exec", c, "sh", "-c", "nproc; grep Cpus_allowed_list /proc/1/status | cut -f2"), "3\n0,2-3\n")
+        self.assertIn("not available - requested 0-99, available: 0-3", self.run_docker("update", "--cpuset-cpus", "0-99", c).stderr.decode())
         # All of that is still so after its next start, and for the next engine.
         self.end("docker")
         self.docker("restart", "-t", "0", c)

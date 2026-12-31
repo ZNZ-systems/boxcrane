@@ -1,0 +1,81 @@
+/// Filters by name, and what Compose files ask for besides the usual.
+namespace container
+
+priv fn fits_name(pattern: str, name: str) -> bool { is_named(names_from([pattern.clone()]), name) }
+
+test "names by pattern" {
+    for (p, s) in [("web", "a-web-1"), ("^web$", "web"), ("^/web$", "/web"), ("w.b", "wxb"), ("u.*l", "usual"), ("a|b$", "xb"), ("^(a|bc)+$", "abca"), ("^a{2,3}$", "aaa"), ("^a{2}b?$", "aa"), ("[a-c_]x", "_x"), ("[^a-c]x", "dx"),
+        ("\\d+$", "web-12"), ("^\\w+\\.x$", "ab.x"), ("^$", ""), ("", "anything"), ("(?:ab)*c", "c"), ("a+?b", "aab"), ("[]a]", "]"), ("[a-]", "-"), ("\\bweb\\b", "my-web-1"), ("x{,2}", "x{,2}"), ("^web-[0-9]+$", "web-7")] { assert fits_name(p, s) }
+    for (p, s) in [("^web$", "webs"), ("^eb", "web"), ("w.b", "wb"), ("^(a|bc)+$", "abcb"), ("^a{2,3}$", "aaaa"), ("[^a-c]x", "ax"), ("\\D", "12"), ("^\\w+$", "a-b"), ("\\bweb\\b", "cobweb"), ("a.b", "a\nb")] { assert !fits_name(p, s) }
+    // What is no pattern counts as it stands.
+    for bad in ["[", "(", ")", "*", "\\", "\\q", "[z-a]", "[[:alpha:]]", "(?=a)", "(a{100}){100}"] { assert pattern_of(bad) is .None }
+    assert fits_name("[", "[") && !fits_name("[", "x[")
+}
+
+test "no pattern takes long" {
+    let long = ""
+    for _ in 0..250 { long.push("a") }
+    let began = std.perf.now_ns()
+    // Whoever tries one way after the other never comes to an end with these.
+    for p in ["(a*)*b", "(a|aa)+$$b", "(a?){200}a{200}b", "^(([a-z])+.)+[A-Z]([a-z])+$"] { assert !fits_name(p, long) }
+    assert std.perf.now_ns() - began < 2_000_000_000
+    let deep = ""
+    for _ in 0..500 { deep = "($deep" }
+    assert pattern_of(deep) is .None
+}
+
+test "ports that a filter means" {
+    assert ports_meant("80") == .Some((80, 80, false)) && ports_meant("8000-8010/udp") == .Some((8000, 8010, true)) && ports_meant("80/tcp") == .Some((80, 80, false))
+    for bad in ["", "x", "0", "80/x", "9-8", "70000", "80/tcp/udp"] { assert ports_meant(bad) is .None }
+}
+
+test "a command as lists show it" { assert shown_command(["sh", "-c", "exit 3", "", "a\"b"]) == "sh -c 'exit 3'  a\"b" }
+
+test "limits for each process" {
+    let of = json_of("{\"Ulimits\":[{\"Name\":\"nofile\",\"Soft\":5,\"Hard\":10},{\"Name\":\"core\",\"Soft\":0,\"Hard\":-1},{\"Name\":\"memlock\",\"Soft\":-1,\"Hard\":-1}]}")
+    assert ulimits_from(of) == .Ok([7, 5, 10, 4, 0, std.u64.MAX, 8, std.u64.MAX, std.u64.MAX])
+    assert ulimits_from(json_of("{\"Ulimits\":null}")) == .Ok([])
+    for bad in ["{\"Ulimits\":{}}", "{\"Ulimits\":[{\"Name\":\"what\"}]}", "{\"Ulimits\":[{\"Name\":\"nofile\",\"Soft\":5,\"Hard\":1}]}", "{\"Ulimits\":[{\"Name\":\"nofile\",\"Soft\":-1,\"Hard\":1}]}"] { assert ulimits_from(json_of(bad)) is .Err(_) }
+}
+
+test "settings of Linux" {
+    assert sysctls_from(json_of("{\"Sysctls\":{\"net.core.somaxconn\":\"9\",\"kernel.shmmax\":\"1\"}}"), .Bridge) == .Ok([("/proc/sys/net/core/somaxconn", "9"), ("/proc/sys/kernel/shmmax", "1")])
+    // Neither what is the whole workspace's, nor a way there.
+    for bad in ["kernel.core_pattern", "vm.swappiness", "net/../kernel/core_pattern", "net...kernel.core_pattern", "net.", "net.a/b", "fs.mqueue", "", "kernel.shmmax.", "net.ipv4.conf.\u{e4}"] { assert sysctls_from(json_of("{\"Sysctls\":{${std.json.encode(bad)}:\"1\"}}"), .Bridge) is .Err(_) }
+    assert sysctls_from(json_of("{\"Sysctls\":{\"net.core.somaxconn\":\"9\"}}"), .Host) is .Err(_) && sysctls_from(json_of("{\"Sysctls\":{\"kernel.sem\":\"9\"}}"), .Host) is .Ok(_)
+    assert sysctls_from(json_of("{\"Sysctls\":{\"kernel.sem\":9}}"), .Bridge) is .Err(_)
+}
+
+test "lists of CPUs" {
+    assert numbers_in("0-3,5") == .Some([(0, 3), (5, 5)]) && numbers_in("7") == .Some([(7, 7)])
+    for bad in ["", "1-0", "x", "1,,2", "1-2-3", "-1", "999999"] { assert numbers_in(bad) is .None }
+}
+
+test "names for other containers" {
+    assert other_name("web:www") == .Some(("web", "www")) && other_name("web") == .Some(("web", "web")) && other_name("/web:/mine/www") == .Some(("web", "www"))
+    for bad in ["", ":x", "a:b:c", "web:", "web:a b"] { assert other_name(bad) is .None }
+    assert own_names("a", "") == "a" && own_names("a", "b.c") == "a.b.c a" && own_names("a.b", "") == "a.b a"
+}
+
+test "volumes that are somebody's folder" {
+    assert device_of(json_of("{\"type\":\"none\",\"o\":\"bind\",\"device\":\"/data\"}")) == .Ok("/data") && device_of(json_of("{}")) == .Ok("") && device_of(json_of("null")) == .Ok("")
+    for bad in ["{\"type\":\"nfs\",\"o\":\"addr=1.2.3.4\",\"device\":\":/x\"}", "{\"type\":\"tmpfs\",\"device\":\"tmpfs\"}", "{\"o\":\"bind\",\"device\":\"data\"}", "{\"o\":\"bind\",\"device\":\"/a/../..\"}", "{\"o\":\"bind,ro\",\"device\":\"/a\"}", "{\"size\":\"1\"}"] { assert device_of(json_of(bad)) is .Err(_) }
+}
+
+const NOW: i64 = 1_800_000_000_000_000_000
+
+priv fn of(s: str) -> Result<i64, str> { until_meant(json_of("{\"until\":{$s}}"), NOW) }
+
+test "until when something was made" {
+    let now = NOW
+    assert of("") == .Ok(std.i64.MAX) && of("\"24h\":true") == .Ok(now - 86_400_000_000_000) && of("\"1700000000\":true") == .Ok(1_700_000_000_000_000_000)
+    assert of("\"24h\":true,\"1700000000\":true") == .Ok(1_700_000_000_000_000_000) && of("\"soon\":true") is .Err(_)
+}
+
+test "HEALTHCHECK as a change of an image" {
+    let s = Shape {}
+    assert apply_changes(mut s, ["HEALTHCHECK --interval=9s --retries=2 CMD exit 0"]) is .None
+    assert s.others == [("Healthcheck", "{\"Test\":[\"CMD-SHELL\",\"exit 0\"],\"Interval\":9000000000,\"Retries\":2}")]
+    assert apply_changes(mut s, ["HEALTHCHECK NONE"]) is .None && s.others == [("Healthcheck", "{\"Test\":[\"NONE\"]}")]
+    for bad in ["HEALTHCHECK", "HEALTHCHECK --interval=9s", "HEALTHCHECK --interval 9s CMD x", "HEALTHCHECK WHAT", "HEALTHCHECK --what=1 CMD x"] { assert apply_changes(mut s, [bad.clone()]) is .Some(_) }
+}

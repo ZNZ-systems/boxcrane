@@ -1,0 +1,69 @@
+/// Health: what is wanted, and what the exit codes of checks make of that.
+namespace container
+
+priv fn json_of(s: str) -> std.json.Value { std.json.Value.parse(s) ?? std.json.Value.Null }
+
+priv fn check_in(own: str, image: str = "{}") -> Check { match check_from(json_of(own), json_of(image)) { .Ok(c) => c.clone(), .Err(why) => Check { shown: why.clone() } } }
+
+test "what is wanted of checks" {
+    let c = check_in("{\"Healthcheck\":{\"Test\":[\"CMD-SHELL\",\"true && x\"],\"Interval\":2000000,\"Retries\":7}}")
+    assert c.on && c.args == ["/bin/sh", "-c", "true && x"] && c.pace == 2_000_000 && c.limit == 30_000_000_000 && c.grace == 0 && c.grace_pace == 5_000_000_000 && c.most == 7
+    assert c.shown == "{\"Test\":[\"CMD-SHELL\",\"true && x\"],\"Interval\":2000000,\"Retries\":7}"
+    assert check_in("{\"Healthcheck\":{\"Test\":[\"CMD\",\"a\",\"b c\"]}}").args == ["a", "b c"]
+    for none in ["{}", "{\"Healthcheck\":null}", "{\"Healthcheck\":{}}", "{\"Healthcheck\":{\"Test\":[\"NONE\"]}}", "{\"Healthcheck\":{\"Test\":[]}}", "{\"Healthcheck\":{\"Test\":[\"\"]}}", "{\"Healthcheck\":{\"Interval\":5000000}}"] { assert !check_in(none).on }
+    assert check_in("{}").shown == "" && check_in("{\"Healthcheck\":{}}").shown == "{}"
+}
+
+test "what the image says counts field by field" {
+    let image = "{\"Healthcheck\":{\"Test\":[\"CMD\",\"look\"],\"Interval\":1000000000,\"Timeout\":2000000000,\"StartPeriod\":3000000000,\"StartInterval\":4000000,\"Retries\":4}}"
+    let c = check_in("{}", image)
+    assert c.on && c.args == ["look"] && c.pace == 1_000_000_000 && c.limit == 2_000_000_000 && c.grace == 3_000_000_000 && c.grace_pace == 4_000_000 && c.most == 4
+    let c = check_in("{\"Healthcheck\":{\"Timeout\":9000000000}}", image)
+    assert c.on && c.args == ["look"] && c.limit == 9_000_000_000 && c.pace == 1_000_000_000 && c.most == 4
+    let c = check_in("{\"Healthcheck\":{\"Test\":[\"NONE\"]}}", image)
+    assert !c.on && c.shown.contains("NONE") && c.shown.contains("\"Retries\":4")
+    // An image can say anything.
+    assert check_in("{}", "{\"Healthcheck\":{\"Test\":[\"CMD\",\"x\"],\"Interval\":-5,\"Retries\":-1}}").pace == 30_000_000_000
+}
+
+test "wrong wishes about checks" {
+    for (bad, why) in [
+        ("[]", "must be an object"), ("{\"Test\":\"x\"}", "must be a list"), ("{\"Test\":[1]}", "list of strings"), ("{\"Interval\":-1}", "Interval in Healthcheck cannot be less than 1ms"), ("{\"Timeout\":999999}", "Timeout in Healthcheck cannot be less than 1ms"),
+        ("{\"StartPeriod\":5}", "StartPeriod"), ("{\"StartInterval\":5}", "StartInterval"), ("{\"Retries\":-1}", "cannot be negative"), ("{\"Interval\":\"1s\"}", "whole number"), ("{\"Often\":true}", "Often"),
+    ] { assert check_in("{\"Healthcheck\":$bad}").shown.contains(why) }
+}
+
+test "times as people read them" {
+    for (ns, text) in [(1_000_000_000u64, "1s"), (1_500_000_000, "1.5s"), (300_000_000, "300ms"), (1_050_000, "1.05ms"), (1500, "1.5µs"), (7, "7ns"), (90_000_000_000, "1m30s"), (3_600_000_000_000, "1h0m0s"), (60_000_000_001, "1m0.000000001s")] { assert time_text(ns) == text }
+}
+
+priv fn after(codes: Vec<i64>, most: u64, counts: bool, begin: Health = Health {}) -> Health {
+    let h = Health { vital: begin.vital, streak: begin.streak, log: begin.log.clone() }
+    for c in codes { count_check(mut h, Checked { code: c }, most, counts) }
+    h
+}
+
+test "from starting to healthy, unhealthy and back" {
+    let h = after([1, 1], 3, true)
+    assert h.vital == Vital.Starting && h.streak == 2 && h.log.len() == 2
+    assert after([1, 1, -1], 3, true).vital == Vital.Unhealthy && after([1, 0, 1, 1], 3, true).vital == Vital.Healthy
+    let h = after([1, 1, 1, 1, 1, 1, 1], 3, true)
+    assert h.vital == Vital.Unhealthy && h.streak == 7 && h.log.len() == 5
+    let h = after([0], 3, true, h)
+    assert h.vital == Vital.Healthy && h.streak == 0
+    // Before the time for its start is over, a failure counts for nothing. Once it was well, it does.
+    let h = after([1, 1, 1, 1], 3, false)
+    assert h.vital == Vital.Starting && h.streak == 0 && h.log.len() == 4
+    assert after([0, 1, 1, 1], 3, false).vital == Vital.Unhealthy
+}
+
+test "health in the notes for the next engine" {
+    let h = Health { vital: .Healthy, streak: 1, log: [Checked { start: "a", end: "b", code: -1, output: "x\0\"\n" }] }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    write_health(h, mut w)
+    w.end_object()
+    let back = health_from(json_of(w.finish()))
+    assert back.vital == Vital.Healthy && back.streak == 1 && back.log == h.log && back.due == 0
+    assert health_from(json_of("{\"Status\":\"what\",\"FailingStreak\":-4,\"Log\":7}")).vital == Vital.Unhealthy
+}

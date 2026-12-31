@@ -12,6 +12,10 @@
 ///              open KEY tcp|udp ADDRESS FIRST LAST IP PORT    a port of the Mac, any of these. 0 0: any at all. * is every address.
 ///                                                             IP 0.0.0.0: nobody is there. If KEY is open, it leads there from now on
 ///              shut KEY                                       nobody can connect any more once this is answered
+///
+/// The workspace of a project that `boxcrane up` has started is only for this Mac: whatever address its containers name, they
+/// get 127.0.0.1. What macOS keeps for root there, the ports below 1024, is open in the workspace alone, and `up` says so.
+///
 ///     Mac      open KEY PORT 4|6|46                           with IPv4, IPv6 or both
 ///              fail KEY taken|denied|address|full
 ///              shut KEY
@@ -70,12 +74,12 @@ priv struct Door {
 priv struct EngineLine { fd: i32 = -1, from: std.bytes.Bytes = std.bytes.Bytes.new(), open: bool = false, again: u64 = 0, pause: u64 = 0 }
 
 /// What all of this needs.
-priv struct House { vm: Vm, shared: Shared, book: i32, qos: Obj, office: Office, doors: Vec<Door> = [], line: EngineLine = EngineLine {}, ids: u64 = 0, starved: bool = false, next: u64 = 0, looked: u64 = 0 }
+priv struct House { vm: Vm, shared: Shared, book: i32, qos: Obj, office: Office, doors: Vec<Door> = [], line: EngineLine = EngineLine {}, ids: u64 = 0, starved: bool = false, next: u64 = 0, looked: u64 = 0, private: bool = false }
 
-pub fn serve_containers(vm: Vm, shared: Shared, book: i32) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
+pub fn serve_containers(vm: Vm, shared: Shared, book: i32, private: bool) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
     let qos = Mac.queue_attr_qos(.None, 0x21, 0)
     let office = open_office(vm, qos)
-    let work = Mac.once() { keep_doors(House { vm, shared, book, qos, office }) }
+    let work = Mac.once() { keep_doors(House { vm, shared, book, qos, office, private }) }
     Mac.submit(Mac.queue(c"boxcrane.containers", .Some(qos)), work)
     objc.once_block_release(move work)
 }
@@ -538,16 +542,20 @@ priv fn obey_engine(mut h: House, words: Vec<str>) needs { std.Unsafe, Mac, std.
     }
 }
 
+/// The address for a port that shall only be open for this Mac.
+pub fn at_home(address: str) -> str { if address.starts_with("127.") || address == "::1" { address.clone() } else if address.contains(":") { "::1" } else { "127.0.0.1" } }
+
 /// Opens a port. Answers the place of its door, or why there is none.
 priv fn open_door(mut h: House, key: str, words: Vec<str>) -> Result<u64, str> needs { std.Unsafe, Mac, std.sys.Clock } {
-    let (udp, address, first, last, ip, guest) = (words[2] == "udp", words[3].clone(), small_number(words[4]), small_number(words[5]), ip_number(words[6]), small_number(words[7]))
+    let (udp, address, first, last, ip, guest) = (words[2] == "udp", if h.private { at_home(words[3]) } else { words[3].clone() }, small_number(words[4]), small_number(words[5]), ip_number(words[6]), small_number(words[7]))
     if h.doors.len() >= DOORS || guest == 0 || udp && h.office.tell < 0 { return .Err("full") }
     let ends: [i32; 2] = match find_port(h.doors, h.book, udp, address, first, last) {
         .Ok(x) => x,
-        .Err(code) => return .Err(if code == IN_USE { "taken" } else if code == DENIED { "denied" } else if code == NOT_HERE { "address" } else { "full" }),
+        .Err(code) => if h.private && code == DENIED && first > 0 { [-1, -1] } else { return .Err(if code == IN_USE { "taken" } else if code == DENIED { "denied" } else if code == NOT_HERE { "address" } else { "full" }) },
     }
+    let nowhere = ends[0] < 0 && ends[1] < 0
     h.ids += 1
-    let d = Door { key: key.clone(), id: h.ids, udp, address, ends, port: port_of(if ends[0] >= 0 { ends[0] } else { ends[1] }), four: ends[0] >= 0, six: ends[1] >= 0, ip, guest }
+    let d = Door { key: key.clone(), id: h.ids, udp, address, ends, port: if nowhere { first } else { port_of(if ends[0] >= 0 { ends[0] } else { ends[1] }) }, four: nowhere || ends[0] >= 0, six: ends[1] >= 0, ip, guest }
     if udp {
         d.ends = [-1, -1]
         order_office(h.office, POST_UP, d.id, ends, ip, guest)
