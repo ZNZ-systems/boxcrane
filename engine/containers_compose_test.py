@@ -388,7 +388,7 @@ class Compose(Projects, base.Containers):
         the end of a container that is over before it listens. So the start waits for it, but not for long, and for nobody else."""
         project = "com.docker.compose.project=early"
 
-        def made():
+        def made(project=project):
             c = self.docker("create", "--label", project, ALPINE, "true").strip()
             self.addCleanup(self.run_docker, "rm", "-f", c)
             return c
@@ -425,13 +425,23 @@ class Compose(Projects, base.Containers):
         attach(c)
         self.assertGreater(start(c), .1)
         self.assertEqual(self.docker("wait", c), "0\n")
+        # Each has its own time, also if another project comes in between.
+        since = self.now()
+        both = [made(f"com.docker.compose.project={p}") for p in ("one", "two")]
+        for c in both:
+            attach(c)
+            ask("POST", f"/containers/{c}/start")
+            time.sleep(.15)
+        self.wait_for(lambda: all(self.shown(c)["State"]["Status"] == "exited" for c in both))
+        first, second = [self.events("--filter", "event=start", "--filter", f"container={c}", since=since)[0]["timeNano"] for c in both]
+        self.assertGreater(second - first, 100_000_000)
         # Nobody has attached, or somebody who waits for the end in another way.
         self.assertLess(min(start(made()) for _ in range(3)), .1)
-        all = [made() for _ in range(3)]
-        for c in all:
+        rest = [made() for _ in range(3)]
+        for c in rest:
             attach(c)
             self.assertIn(b"200 OK", ask("POST", f"/containers/{c}/wait?condition=next-exit").recv(4096))
-        self.assertLess(min(start(c) for c in all), .1)
+        self.assertLess(min(start(c) for c in rest), .1)
 
     @unittest.skipIf(MOBY, "about our own answers")
     def test_wrong_wishes_about_health(self):

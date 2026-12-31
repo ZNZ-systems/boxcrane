@@ -304,7 +304,12 @@ volumes:
         kinds = {m["Destination"]: (m["Type"], m["RW"]) for m in self.shown("keeps-one-1")["Mounts"]}
         self.assertEqual({k: kinds[k] for k in ("/data", "/site", "/index", "/out", "/nameless")}, {"/data": ("volume", True), "/site": ("bind", False), "/index": ("bind", False), "/out": ("volume", True), "/nameless": ("volume", True)})
         self.assertEqual([(m["Type"], m["Destination"], m["RW"]) for m in self.shown("keeps-three-1")["Mounts"]], [("tmpfs", "/mem", True)])
-        nameless = next(m["Name"] for m in self.shown("keeps-one-1")["Mounts"] if m["Destination"] == "/nameless")
+
+        def nameless():
+            return next(m["Name"] for m in self.shown("keeps-one-1")["Mounts"] if m["Destination"] == "/nameless")
+
+        first = nameless()
+        self.addCleanup(self.run_docker, "volume", "rm", first)
         volume = json.loads(self.docker("volume", "inspect", "keeps_data"))[0]
         self.assertEqual((volume["Labels"]["kind"], volume["Labels"]["com.docker.compose.volume"]), ("kept", "data"))
         # A new container has the same volumes, also the one without a name.
@@ -317,13 +322,17 @@ volumes:
         self.assertEqual(self.docker("volume", "ls", "-q", "--filter", "name=keeps").split(), ["keeps_data", "keeps_folder"])
         up("up", "-d")
         self.assertEqual(self.docker("exec", "keeps-one-1", "cat", "/data/f"), "kept\n")
+        # `down` without -v has left the one from before, and only the one of now goes with -v.
+        second = nameless()
+        self.assertNotEqual(second, first)
         up("down", "-v", "-t", "0")
         left = self.docker("volume", "ls", "-q").split()
         self.assertIn("from-elsewhere", left)
         self.assertNotIn("keeps_data", left)
         # The folder of a volume that is one is somebody's, and stays.
         self.assertEqual(self.guest(f"cat {d}/site/made"), "new\n")
-        self.assertNotIn(nameless, left)
+        self.assertNotIn(second, left)
+        self.assertIn(first, left)
 
     def test_many_of_a_kind(self):
         """Replicas with limits, more and fewer of them, and one name for all."""
