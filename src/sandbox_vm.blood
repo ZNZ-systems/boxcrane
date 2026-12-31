@@ -121,7 +121,7 @@ pub fn start_sandbox_vm(vm_bin: str, home: str, r: RunRequest, call: Call, halte
             .None => "sbx-${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000_000}",
         }
         let sdir = "$root/$stage"
-        if has_disk(sdir) || misses_disk(home, stage) || (std.sys.Fs.exists(sdir) ?? true) {
+        if stage == r.name || has_disk(sdir) || misses_disk(home, stage) || (std.sys.Fs.exists(sdir) ?? true) {
             return Ran { code: 1, err: "Error: cannot stage snapshot for ${r.name}" }
         }
         let copied = try engine_call(vm_bin, ["fork", r.image.clone(), stage.clone()], call, halted)
@@ -307,6 +307,33 @@ priv fn fork_stage_name(token: str) -> str {
     if valid_vm_name(name) { name } else { "" }
 }
 
+/// Acquires an exclusive flock on a directory, failing immediately when another process holds
+/// an exclusive lock (e.g. a running VM) while retrying briefly when only transient shared
+/// inventory readers (`is_running` / `active`, `LOCK_SH | LOCK_NB`) hold it.
+priv fn lock_dir_exclusive(path: str, timeout_ms: u64 = 2_000) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let raw = fd.borrow().raw_fd()
+    let end = deadline_from_ms(timeout_ms)
+    loop {
+        // LOCK_EX | LOCK_NB (6)
+        if (try std.os.Libc.flock(raw, 6)).is_ok() { return .Some(move fd) }
+        // LOCK_SH | LOCK_NB (5): fails immediately if an exclusive owner holds the directory.
+        if (try std.os.Libc.flock(raw, 5)).is_err() {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        }
+        // Only transient shared readers hold it: release probe lock (`LOCK_UN` = 8) and retry.
+        let _ = try std.os.Libc.flock(raw, 8)
+        if std.sys.Clock.now() >= end {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
 /// Removes a locked staging directory's own unlabeled `root.img` (if still present) and the
 /// empty directory itself, never touching directories that carry workspace settings or labels.
 priv fn discard_locked_stage(sdir: str) needs { std.sys.Fs } {
@@ -318,20 +345,18 @@ priv fn discard_locked_stage(sdir: str) needs { std.sys.Fs } {
 
 /// Publishes `$root/$stage/root.img` and `labels` into `$root/$name` while preserving the inode
 /// (and thus `mac_of` guest MAC address) of an existing empty `$root/$name` directory.
-/// Holds non-blocking `flock`s on both `$root/$stage` and `$root/$name`, verifies `$root/$name`
-/// is empty, writes `sandbox.json` before moving `root.img`, and removes only the now-empty
-/// staging directory while still holding its lock (never touching any later workspace reusing that name).
-priv fn publish_staged_snapshot(home: str, stage: str, name: str, labels: Map<str, str>) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+/// Acquires exclusive `flock`s on both `$root/$stage` and `$root/$name` (tolerating transient
+/// shared inventory readers while failing fast on exclusive owners), verifies `$root/$name` is
+/// empty, writes `sandbox.json` before moving `root.img`, and removes only the now-empty staging
+/// directory while still holding its lock.
+priv fn publish_staged_snapshot(home: str, stage: str, name: str, labels: Map<str, str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let root = machines_root(home)
     let sdir = "$root/$stage"
     let dir = "$root/$name"
-    let slock = std.sys.Fs.open(sdir, .ReadNonBlockNoFollow) catch {
-        std.sys.IoError { .. } => return .Some("Error: cannot publish sandbox $name"),
-    }
-    defer std.sys.Fs.close_quiet(move slock)
-    if (try std.os.Libc.flock(slock.borrow().raw_fd(), 6)).is_err() {
+    let .Some(slock) = lock_dir_exclusive(sdir) else {
         return .Some("Error: cannot publish sandbox $name")
     }
+    defer std.sys.Fs.close_quiet(move slock)
     if !has_disk(sdir) || !read_sandbox_labels(sdir).is_empty() || (std.sys.Fs.exists("$sdir/settings.json") ?? true) {
         return .Some("Error: cannot publish sandbox $name")
     }
@@ -343,13 +368,10 @@ priv fn publish_staged_snapshot(home: str, stage: str, name: str, labels: Map<st
         let collision = std.sys.Fs.exists(dir) ?? false
         return .Some(if collision { "Error: $name already exists" } else { "Error: cannot create $dir" })
     }
-    let lock = std.sys.Fs.open(dir, .ReadNonBlockNoFollow) catch {
-        std.sys.IoError { .. } => return .Some("Error: $name already exists"),
-    }
-    defer std.sys.Fs.close_quiet(move lock)
-    if (try std.os.Libc.flock(lock.borrow().raw_fd(), 6)).is_err() {
+    let .Some(lock) = lock_dir_exclusive(dir) else {
         return .Some("Error: $name already exists")
     }
+    defer std.sys.Fs.close_quiet(move lock)
     if !((try std.sys.Fs.list(dir)) is .Ok(files) && files.is_empty()) {
         return .Some("Error: $name already exists")
     }
@@ -364,12 +386,11 @@ priv fn publish_staged_snapshot(home: str, stage: str, name: str, labels: Map<st
     .None
 }
 
-/// Cleans up a failed snapshot fork's staging directory under its directory lock.
-priv fn cleanup_stage(home: str, stage: str) needs { std.sys.Fs, std.os.Libc } {
+/// Cleans up a failed snapshot fork's staging directory under its exclusive directory lock.
+priv fn cleanup_stage(home: str, stage: str) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let sdir = "${machines_root(home)}/$stage"
-    let slock = std.sys.Fs.open(sdir, .ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => return }
-    if (try std.os.Libc.flock(slock.borrow().raw_fd(), 6)).is_ok() {
+    if lock_dir_exclusive(sdir) is .Some(slock) {
         discard_locked_stage(sdir)
+        std.sys.Fs.close_quiet(move slock)
     }
-    std.sys.Fs.close_quiet(move slock)
 }
