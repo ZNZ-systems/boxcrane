@@ -2287,6 +2287,9 @@ regions = [mmap.mmap(-1, mmap.PAGESIZE, private, i % 2 + 1) for i in range(10000
                 self.assertTrue(s.recv(64).startswith(b"SSH-2.0-"))
         self.assertEqual(self.guest("echo", "alive"), b"alive\n")
 
+    def until_ready(self, name, times=1):
+        self.guest("sh", "-c", f"until [ $(docker logs {name} | grep -c ready) = {times} ]; do sleep .05; done")
+
     def begin_to_stop(self):
         """A workspace with a container that never hears its stop signal, and three that take a second for it. Answers
         what tells how they are, and what stops the workspace and says how long that took."""
@@ -2296,11 +2299,14 @@ regions = [mmap.mmap(-1, mmap.PAGESIZE, private, i % 2 + 1) for i in range(10000
             run() { name=$1; shift; docker run -d --network none -v /usr:/usr:ro --name $name "$@"; }
             run plain --restart always guest /usr/local/bin/node -e 'setInterval(() => {}, 1000)'
             run once guest /usr/local/bin/node -e '
-                process.once("SIGTERM", () => setTimeout(() => process.exit(3), 1000)); setInterval(() => {}, 1000)'
-            run init --init guest sh -c 'trap "sleep 1; exit 4" TERM; while :; do sleep .1; done'
+                process.once("SIGTERM", () => setTimeout(() => process.exit(3), 1000)); setInterval(() => {}, 1000); console.log("ready")'
+            run init --init guest sh -c 'trap "sleep 1; exit 4" TERM; echo ready; while :; do sleep .1; done'
             run saves --restart unless-stopped -v "$HOME:/data" guest sh -c '
-                trap "sleep 1; echo saved >> /data/log; exit 0" TERM; while :; do sleep .1; done'
+                trap "sleep 1; echo saved >> /data/log; exit 0" TERM; echo ready; while :; do sleep .1; done'
         """)
+        # Before that they cannot hear the signal either.
+        for name in ("once", "init", "saves"):
+            self.until_ready(name)
 
         def containers():
             out = self.guest("docker", "inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}",
@@ -2334,6 +2340,7 @@ print(time.monotonic() - began)"""))
         self.assertLess(took, 2)
         self.assertEqual(containers()[0], "false 137")
         self.guest("docker", "start", "plain")
+        self.until_ready("saves", 2)
         # Also if the engine has just been killed. Another one takes over, and the containers do not notice.
         self.guest("sudo", "pkill", "-KILL", "-x", "boxcrane-docker")
         self.assertLess(stop(), 6)
@@ -2782,7 +2789,8 @@ volumes: {{data: {{}}}}
         self.assertEqual(self.guest("curl", "-s", "localhost:8000/file", name=name), b"one")
         box("snapshot", name, "saved")
         self.assertEqual(box("run", "--image", "saved", "--env", "WORD=c", "--", "sh", "-c", "cat /made/it; echo $WORD; ls /workspace"), "textc\n")
-        self.assertIn("does not exist", box("run", "--image", "nope/does-not-exist:1", "--", "true", code=1))
+        why = box("run", "--image", "nope/does-not-exist:1", "--", "true", code=1)
+        self.assertIn("does not exist" if MOBY else "the registry says 401 for nope/does-not-exist:1: authentication required", why)
         self.assertNotIn(b"sbx-", self.machine("list").replace(name.encode(), b""))
         box("rm", name)
 

@@ -148,20 +148,21 @@ Docker's own engine (Moby) is in the workspace too. Which one runs is decided at
 
 What is on the disk decides, and not a setting, so a fork goes on as its original does. Before the Mac chooses, the first process in the VM looks into `/var/lib/docker`, and where `data-root` in `/etc/docker/daemon.json` says, also at what `userns-remap` has put there (`has_moby_data` in `guest/docker.blood`). It does not count that Docker's engine has merely run there.
 
-**To move a workspace to our own engine,** take the images along. Containers have to be made anew.
+**To move a workspace to our own engine,** take images and volumes along. Containers have to be made anew. First stop those that write to a volume.
 
 ```sh
 bx exec dev -- sh -c 'docker save -o images.tar $(docker images --format "{{.Repository}}:{{.Tag}}")'
+# Each volume, here db:
+bx exec dev -- sh -c 'docker run --rm -v db:/from ubuntu tar -C /from --numeric-owner -c . >db.tar'
+
 bx stop dev && BOXCRANE_DOCKER=native bx start dev
 bx exec dev -- docker load -i images.tar
-# For each volume:
-bx exec dev -- docker volume create db
-bx exec dev -- sudo cp -a /var/lib/docker/volumes/db/_data/. /var/lib/boxcrane/docker/volumes/db/_data/
+bx exec dev -- sh -c 'docker run --rm -i -v db:/to ubuntu tar -C /to --numeric-owner -x <db.tar'
 ```
 
-`/var/lib/docker` is the usual place. Before you switch, `docker info -f '{{.DockerRootDir}}'` says whether yours is another one, as with `data-root` or `userns-remap`. Then take that folder here and below.
+Do not copy the folders of volumes themselves. With `userns-remap`, Docker's engine keeps other owners on the disk than its containers see, and ours would show those.
 
-The old data stays, and as long as it does, a start without `BOXCRANE_DOCKER` goes back to Docker's engine. Once you miss nothing, `sudo rm -rf /var/lib/docker` in the workspace deletes it for good.
+The old data stays, and as long as it does, a start without `BOXCRANE_DOCKER` goes back to Docker's engine. Once you miss nothing, `sudo rm -rf /var/lib/docker` in the workspace deletes it for good. If `data-root` in `/etc/docker/daemon.json` names another folder, it is that one.
 
 About our own engine:
 
