@@ -151,7 +151,8 @@ What is on the disk decides, and not a setting, so a fork goes on as its origina
 **To move a workspace to our own engine,** take images and volumes along. Containers have to be made anew. First stop those that write to a volume.
 
 ```sh
-bx exec dev -- sh -c 'docker save -o images.tar $(docker images --format "{{.Repository}}:{{.Tag}}")'
+# All images that have a name. If there are none, leave out this line and the one with `docker load`.
+bx exec dev -- sh -c 'docker save -o images.tar $(docker images --format "{{.Repository}}:{{.Tag}}" | grep -v "<none>")'
 # Each volume, here db:
 bx exec dev -- sh -c 'docker run --rm -v db:/from ubuntu tar -C /from --numeric-owner -c . >db.tar'
 

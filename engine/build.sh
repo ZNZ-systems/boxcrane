@@ -13,7 +13,8 @@ stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 source ./fetch.sh
 
-if [[ ! -f musl/.alpine-3.25 ]]; then
+# The mark has the version in its name, so that a new one also replaces what an older checkout has.
+if [[ ! -f musl/.musl-dev-1.2.6-r9 ]]; then
   repo=https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64
   fetch musl-dev-1.2.6-r9.apk "$repo/musl-dev-1.2.6-r9.apk" 27fa499db0309fe7e44be2e60491fcd70b4011b52c4ec3dc92714c7e043c511c
   fetch gcc-15.2.0-r9.apk "$repo/gcc-15.2.0-r9.apk" 74eaab24cd8cc657bb1294db398c3e4848503e575caf3cd6d4b794823fcc48dc
@@ -27,7 +28,7 @@ if [[ ! -f musl/.alpine-3.25 ]]; then
   done
   cp "$stage"/usr/lib/*.o "$stage"/usr/lib/*.a "$gcc"/libgcc*.a "$gcc"/crt*.o "$lib/"
   cp -R "$stage/usr/include/." musl/usr/include/
-  touch musl/.alpine-3.25
+  touch musl/.musl-dev-1.2.6-r9
 fi
 
 blood pkg fetch >/dev/null
