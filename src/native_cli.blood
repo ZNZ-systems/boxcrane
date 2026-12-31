@@ -156,21 +156,47 @@ pub fn parse_forward_file(text: str) -> Option<(i64, i32)> {
     .Some((guest.to_i64(), pid))
 }
 
-priv fn load_active_forwards(dir: str) -> Vec<RawPort> needs { std.sys.Fs, std.sys.ProcSys } {
+/// Parses `127.0.0.1:HOST -> GUEST[  over SSH]` lines printed by `boxcrane-vm --machine forward NAME --list`.
+pub fn parse_forward_list(text: str) -> Vec<RawPort> {
     let out: Vec<RawPort> = []
-    for item in std.sys.Fs.list(dir) ?? [] {
-        if !item.name.starts_with("forward-") { continue }
-        let host = std.num.parse_u64(item.name[8..item.name.len()]) ?? 0
-        if host == 0 || host > 65535 { continue }
-        let .Some((guest, pid)) = parse_forward_file(std.sys.Fs.read_text("$dir/${item.name}") ?? "") else { continue }
-        if std.sys.ProcSys.kill(pid, 0) != 0 { continue }
-        out.push(RawPort { container_port: guest, host_port: host.to_i64(), proto: "tcp" })
+    for raw in text.lines() {
+        let line = raw.trim()
+        if !line.starts_with("127.0.0.1:") { continue }
+        let rest = line[10..line.len()]
+        let .Ok(arrow) = try rest.find(" -> ") else { continue }
+        let host = std.num.parse_u64(rest[0..arrow].trim()) ?? 0
+        let after = rest[arrow + 4..rest.len()].trim()
+        let sp = after.find(" ") ?? after.len()
+        let guest = std.num.parse_u64(after[0..sp]) ?? 0
+        if host == 0 || host > 65535 || guest == 0 || guest > 65535 { continue }
+        out.push(RawPort { container_port: guest.to_i64(), host_port: host.to_i64(), proto: "tcp" })
     }
     out.sort_by { a, b => a.host_port.cmp(b.host_port) }
     out
 }
 
-priv fn load_native_containers(home: str) -> Vec<RawContainer> needs { std.sys.Fs, std.sys.ProcSys, std.os.Libc } {
+/// Fast pre-check so workspaces with no live forward PIDs never spawn `boxcrane-vm`.
+priv fn has_live_forward_candidate(dir: str) -> bool needs { std.sys.Fs, std.sys.ProcSys } {
+    for item in std.sys.Fs.list(dir) ?? [] {
+        if !item.name.starts_with("forward-") { continue }
+        let host = std.num.parse_u64(item.name[8..item.name.len()]) ?? 0
+        if host == 0 || host > 65535 { continue }
+        let .Some((_, pid)) = parse_forward_file(std.sys.Fs.read_text("$dir/${item.name}") ?? "") else { continue }
+        if std.sys.ProcSys.kill(pid, 0) == 0 { return true }
+    }
+    false
+}
+
+/// Delegates liveness to `boxcrane-vm --machine forward NAME --list` (which verifies `BEGAN` via
+/// macOS `proc_pidinfo`) only when a `forward-*` file points at a live PID.
+priv fn load_active_forwards(vm_bin: str, name: str, dir: str, halted: () -> bool) -> Vec<RawPort> needs { std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Clock } {
+    if vm_bin.is_empty() || !has_live_forward_candidate(dir) { return [] }
+    let r = try run_program(vm_bin, Call { args: ["--machine", "forward", name.clone(), "--list"], timeout_ms: 5_000 }, halted)
+    if r is .Ok(ran) && ran.code == 0 { return parse_forward_list(ran.out) }
+    []
+}
+
+priv fn load_native_containers(vm_bin: str, home: str, halted: () -> bool) -> Vec<RawContainer> needs { std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let entries = load_native_entries(home)
     let mroot = machines_root(home)
     let out: Vec<RawContainer> = Vec.with_capacity(entries.len())
@@ -189,7 +215,7 @@ priv fn load_native_containers(home: str) -> Vec<RawContainer> needs { std.sys.F
             if port > 0 {
                 ports.push(RawPort { container_port: 22, host_port: port, proto: "tcp" })
             }
-            for fwd in load_active_forwards(dir) {
+            for fwd in load_active_forwards(vm_bin, e.name, dir, halted) {
                 if !ports.any({ p => p.host_port == fwd.host_port && p.container_port == fwd.container_port }) {
                     ports.push(fwd.clone())
                 }
@@ -483,11 +509,62 @@ priv fn handle_native_exec(vm_bin: str, home: str, call: Call, halted: () -> boo
     }
 }
 
+priv fn sandbox_claim_path(home: str, name: str) -> str {
+    "${machines_root(home)}/.claim-$name"
+}
+
+/// Acquires a non-blocking exclusive flock on `$machines_root/.claim-$name` — outside
+/// `$machines/$name` so engine `copy_as` (`bx fork`, snapshot sandboxes) sees an empty or absent
+/// target folder. Verifies inode identity after locking so unlinking on release cannot split locks.
+priv fn acquire_sandbox_claim(home: str, name: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc } {
+    let _ = try std.sys.Fs.make_dir_all(machines_root(home))
+    let path = sandbox_claim_path(home, name)
+    for _ in 0..32 {
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch { std.sys.IoError { .. } => return .None }
+        // LOCK_EX | LOCK_NB (6)
+        if (try std.os.Libc.flock(fd.borrow().raw_fd(), 6)).is_err() {
+            std.sys.Fs.close_quiet(move fd)
+            return .None
+        }
+        let same = match (try fd.fstat(), try std.os.lstat(path)) {
+            (.Ok(a), .Ok(b)) => std.sys.stat_ino(a) == std.sys.stat_ino(b) && std.sys.stat_dev(a) == std.sys.stat_dev(b),
+            _ => false,
+        }
+        if same { return .Some(move fd) }
+        std.sys.Fs.close_quiet(move fd)
+    }
+    .None
+}
+
+priv fn release_sandbox_claim(home: str, name: str, move fd: std.os.Fd) needs { std.sys.Fs } {
+    std.sys.Fs.remove(sandbox_claim_path(home, name)) ?? ()
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Removes a sandbox workspace and its `sandbox.json` only when its `sandbox.json` carries
+/// `key == val`. Callers must hold the same-name claim lock.
+priv fn remove_if_labeled(vm_bin: str, home: str, name: str, key: str, val: str, force: bool, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let dir = "${machines_root(home)}/$name"
+    if read_sandbox_labels(dir).lookup(key) != .Some(val.clone()) { return Ran { code: 0 } }
+    if has_disk(dir) {
+        if force {
+            let _ = try run_program(vm_bin, Call { args: ["--machine", "stop", name.clone()], timeout_ms: 15_000 }, halted)
+        }
+        let r = run_program(vm_bin, Call { args: ["--machine", "rm", name.clone(), "--yes"], timeout_ms: 15_000 }, halted) catch {
+            std.sys.IoError { .. } => fail failed("cannot remove $name")
+        }
+        if r.code != 0 { return r }
+    }
+    std.sys.Fs.remove("$dir/sandbox.json") ?? ()
+    Ran { code: 0 }
+}
+
 priv fn handle_native_run(vm_bin: str, home: str, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { Failure } {
     let (r, wrong) = read_run(call.args)
     if !wrong.is_empty() { return Ran { code: 1, err: "Error: $wrong" } }
     if r.name.is_empty() { r.name = "vm-${std.sys.Clock.now() % 1_000_000}" }
     let name = r.name.clone()
+    if !valid_vm_name(name) { return Ran { code: 1, err: "Error: invalid workspace name $name" } }
     let boxed = r.labels.contains(LABEL_SANDBOX)
     if !boxed {
         // This makes an ordinary workspace, which has no container for them.
@@ -503,23 +580,22 @@ priv fn handle_native_run(vm_bin: str, home: str, call: Call, halted: () -> bool
         return Ran { code: 1, err: "Error: $name already exists" }
     }
     if boxed {
-        let _ = try std.sys.Fs.make_dir_all(mdir)
-        let claim_path = "$mdir/.sandbox-claim"
-        let claim = std.sys.Fs.open(claim_path, .ReadWriteCreate) catch {
-            std.sys.IoError { .. } => return Ran { code: 1, err: "Error: cannot claim sandbox $name" }
-        }
-        // LOCK_EX | LOCK_NB (6): serializes concurrent same-name creators across threads and processes.
-        if (try std.os.Libc.flock(claim.borrow().raw_fd(), 6)).is_err() {
-            std.sys.Fs.close_quiet(move claim)
+        let .Some(claim) = acquire_sandbox_claim(home, name) else {
             return Ran { code: 1, err: "Error: $name already exists" }
         }
         if has_disk(mdir) || misses_disk(home, name) || has_disk("${vms_root(home)}/$name") {
-            std.sys.Fs.close_quiet(move claim)
+            release_sandbox_claim(home, name, move claim)
             return Ran { code: 1, err: "Error: $name already exists" }
         }
         forget_labels(home, name)
         let res = try start_sandbox_vm(vm_bin, home, r, call, halted)
-        std.sys.Fs.close_quiet(move claim)
+        let failed_run = match res { .Ok(ran) => ran.code != 0, .Err(_) => true }
+        if failed_run {
+            if r.labels.lookup(LABEL_CREATE) is .Some(tok) {
+                let _ = try remove_if_labeled(vm_bin, home, name, LABEL_CREATE, tok, true, { => false })
+            }
+        }
+        release_sandbox_claim(home, name, move claim)
         return res?
     }
     forget_labels(home, name)
@@ -618,7 +694,7 @@ pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs 
             }
         },
         "list" => {
-            let all = load_native_containers(home)
+            let all = load_native_containers(vm_bin, home, halted)
             let strict_ws = ""
             for j in 1..args.len() {
                 if args[j] == "--strict" {
@@ -667,7 +743,7 @@ pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs 
         },
         "inspect" => {
             let target = args[args.len() - 1].clone()
-            let all = load_native_containers(home)
+            let all = load_native_containers(vm_bin, home, halted)
             for c in all {
                 if c.id == target { return Ran { code: 0, out: std.json.encode_pretty(c) } }
             }
@@ -717,20 +793,14 @@ pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs 
             let vroot = vms_root(home)
             for t in targets {
                 if !if_label_key.is_empty() {
-                    // Ownership-checked cleanup: only delete a workspace whose sandbox.json carries the matching label.
+                    // Ownership-checked cleanup: take the same-name claim non-blockingly so a
+                    // stale discard never blocks on or races an active creator.
                     if !valid_vm_name(t) { continue }
-                    let labels = read_sandbox_labels("$mroot/$t")
-                    if labels.lookup(if_label_key) != .Some(if_label_val.clone()) { continue }
-                    if has_disk("$mroot/$t") {
-                        if force {
-                            let _ = try run_program(vm_bin, Call { args: ["--machine", "stop", t.clone()], timeout_ms: 15_000 }, halted)
-                        }
-                        let r = run_program(vm_bin, Call { args: ["--machine", "rm", t.clone(), "--yes"], timeout_ms: 15_000 }, halted) catch {
-                            std.sys.IoError { .. } => fail failed("cannot remove $t")
-                        }
-                        if r.code != 0 { return r }
-                    }
-                    std.sys.Fs.remove("$mroot/$t/sandbox.json") ?? ()
+                    let .Some(claim) = acquire_sandbox_claim(home, t) else { continue }
+                    let done = try remove_if_labeled(vm_bin, home, t, if_label_key, if_label_val, force, halted)
+                    release_sandbox_claim(home, t, move claim)
+                    let r = done?
+                    if r.code != 0 { return r }
                     continue
                 }
                 if find_inside(vm_bin, home, t, halted) is .Some(c) {
