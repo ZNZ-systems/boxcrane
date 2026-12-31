@@ -305,12 +305,10 @@ pub shareable service Reach default Reach.Live {
     fn dials(address: str, port: u16, timeout_ms: u64) -> bool;
     /// The status line of a GET, such as `200 OK`. Asked of the container itself:
     /// no proxy in between, and a redirect counts as an answer.
-    fn get(address: str, port: u16, path: str) -> Option<str>;
+    fn get(address: str, port: u16, path: str, timeout_ms: u64) -> Option<str>;
 }
 
-priv const SECOND: std.os.Timespec = std.os.Timespec { sec: 1, nsec: 0 }
-
-pub layer Reach.Live: Reach needs { std.sys.Net, std.sys.Poll } {
+pub layer Reach.Live: Reach needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     fn dials(address: str, port: u16, timeout_ms: u64) -> bool {
         let .Ok(to) = try std.sys.SocketAddr.parse_ip(address, port) else { return false }
         let ms = std.num.min(std.num.max(timeout_ms, 1), 1_000)
@@ -319,8 +317,8 @@ pub layer Reach.Live: Reach needs { std.sys.Net, std.sys.Poll } {
         std.sys.Net.close_quiet(move fd)
         true
     }
-    fn get(address: str, port: u16, path: str) -> Option<str> {
-        let answer: Option<str> = try first_line(address, port, path)
+    fn get(address: str, port: u16, path: str, timeout_ms: u64) -> Option<str> {
+        let answer: Option<str> = try first_line(address, port, path, timeout_ms)
         let line = answer?
         let parts = line.split(" ")
         if parts.len() < 2 || !line.starts_with("HTTP/") { return .None }
@@ -328,14 +326,18 @@ pub layer Reach.Live: Reach needs { std.sys.Net, std.sys.Poll } {
     }
 }
 
-/// Sends a GET and reads until the end of the first line. A server that stays
-/// silent for 3 seconds counts as not answering.
-priv fn first_line(address: str, port: u16, path: str) -> str needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.Malformed } {
-    let fd = std.sys.Net.connect(std.sys.SocketAddr.parse_ip(address, port)?, .Some(SECOND))?
+/// Sends a GET and reads until the end of the first line within `timeout_ms` (capped at 3 s).
+priv fn first_line(address: str, port: u16, path: str, timeout_ms: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let budget_ms = std.num.min(std.num.max(timeout_ms, 1), 3_000)
+    let deadline_ns = deadline_from_ms(budget_ms)
+    let conn_ms = std.num.min(budget_ms, 1_000)
+    let cap = std.os.Timespec { sec: (conn_ms / 1000).to_i64(), nsec: ((conn_ms % 1000) * 1_000_000).to_i64() }
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.parse_ip(address, port)?, .Some(cap))?
     defer std.sys.Net.close_quiet(move fd)
+    if std.sys.Clock.now() >= deadline_ns { return "" }
     std.sys.Net.send(fd, "GET $path HTTP/1.1\r\nHost: $address:$port\r\nUser-Agent: boxcrane\r\nAccept: */*\r\nConnection: close\r\n\r\n")?
     let poll = std.sys.Poll.open()?
-    let line = try { wait_line(mut poll, fd)? } catch {
+    let line = try { wait_line(mut poll, fd, deadline_ns)? } catch {
         e => {
             std.sys.Poll.close(mut poll) ?? ()
             fail e
@@ -345,7 +347,7 @@ priv fn first_line(address: str, port: u16, path: str) -> str needs { std.sys.Ne
     std.text.from_utf8(line)?
 }
 
-priv fn wait_line(mut poll: std.sys.Poller, fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+priv fn wait_line(mut poll: std.sys.Poller, fd: std.os.Fd, deadline_ns: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
     std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
     let got = std.bytes.Bytes.new()
     let ready: Vec<std.sys.PollEvent> = []
@@ -353,8 +355,13 @@ priv fn wait_line(mut poll: std.sys.Poller, fd: std.os.Fd) -> Vec<u8> needs { st
         for i in 0..got.len() {
             if got.view_of()[i] == '\r' || got.view_of()[i] == '\n' { return got.view_of()[0..i].to_vec() }
         }
+        let rem_ns = deadline_ns.saturating_sub(std.sys.Clock.now())
+        if rem_ns == 0 { return [] }
         ready.clear()
-        if std.sys.Poll.wait(mut poll, mut ready, .Some(3_000_000_000))? == 0 { return [] }
+        if std.sys.Poll.wait(mut poll, mut ready, .Some(rem_ns))? == 0 {
+            if poll.was_interrupted() { continue }
+            return []
+        }
         if std.sys.Net.recv(fd, mut got)? == 0 { return [] }
     }
     []
@@ -392,9 +399,12 @@ priv fn wait_timeout_failure(name: str, condition: str, timeout: u64) -> Failure
 }
 
 priv fn wait_log(name: str, matcher: regex.Matcher, timeout: u64, started: u64, move out: Waited) -> Waited needs { Cli, Halt, std.sys.Clock } fails { Failure } {
-    // Verify existence up front so missing containers fail with `not_found`.
-    let _ = find(name)?
-    let deadline = if timeout > (std.u64.MAX - started) / 1_000_000 { std.u64.MAX } else { started + timeout * 1_000_000 }
+    let deadline = deadline_from(started, timeout)
+    // Verify existence up front within the wait budget so missing containers fail with `not_found`.
+    let .Some(find_ms) = remaining_budget_ms(deadline) else { fail wait_timeout_failure(name, out.condition, timeout) }
+    let _ = find(name, find_ms, false) catch {
+        f => if f.code == "timeout" || std.sys.Clock.now() >= deadline { fail wait_timeout_failure(name, out.condition, timeout) } else { fail f },
+    }
     let poll_ms: u64 = 25
     loop {
         if Halt.asked() { fail failed("cancelled") }
@@ -461,12 +471,11 @@ pub fn wait(request: WaitRequest) -> Waited needs { Cli, Halt, std.sys.Clock, Re
     let http_path = if request.http.is_empty() { "" }
         else if request.http.starts_with("/") { request.http.clone() }
         else { "/${request.http}" }
+    let deadline_ns = deadline_from(started, timeout)
     let poll_ms: u64 = 25
     loop {
-        let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000
-        let remaining_ms = if elapsed_ms >= timeout { 1 } else { timeout - elapsed_ms }
-        let met: Option<str> = if !state.is_empty() { in_state(request.name, state)? }
-            else { reachable(request, mut cached_addr, mut cached_port, mut cached_guest_port, mut cached_on_mac, mut cached_has_host_port, http_path, remaining_ms)? }
+        let met: Option<str> = if !state.is_empty() { in_state(request.name, state, deadline_ns)? }
+            else { reachable(request, mut cached_addr, mut cached_port, mut cached_guest_port, mut cached_on_mac, mut cached_has_host_port, http_path, deadline_ns)? }
         let took = (std.sys.Clock.now() - started) / 1_000_000
         if Halt.asked() { fail failed("cancelled") }
         if took >= timeout { fail wait_timeout_failure(request.name, out.condition, timeout) }
@@ -500,10 +509,13 @@ pub fn duration(ms: u64) -> str {
     out
 }
 
-priv fn in_state(name: str, state: str) -> Option<str> needs { Cli, Halt, std.sys.Clock } fails { Failure } {
-    let c = find(name) catch {
+priv fn in_state(name: str, state: str, deadline_ns: u64) -> Option<str> needs { Cli, Halt, std.sys.Clock } fails { Failure } {
+    let .Some(find_ms) = remaining_budget_ms(deadline_ns) else { return .None }
+    let c = find(name, find_ms, false) catch {
         // A container that removes itself has certainly stopped.
-        f => if state == "stopped" && f.code == "not_found" { return .Some("removed") } else { fail f },
+        f => if state == "stopped" && f.code == "not_found" { return .Some("removed") }
+            else if f.code == "timeout" || std.sys.Clock.now() >= deadline_ns { return .None }
+            else { fail f },
     }
     let now = c.summary().state
     if now == state { .Some(now) } else { .None }
@@ -515,6 +527,11 @@ priv fn guest_accepts_tcp(name: str, port: u16, timeout_ms: u64 = 5_000) -> bool
     (try Cli.run(Call { args: ["probe", name.clone(), "$port"], timeout_ms: budget })) is .Ok(ran) && ran.code == 0
 }
 
+priv fn remaining_budget_ms(deadline_ns: u64) -> Option<u64> needs { std.sys.Clock } {
+    let rem = remaining_ms(deadline_ns, QUICK_MS)
+    if rem == 0 { .None } else { .Some(rem) }
+}
+
 priv fn reachable(
     request: WaitRequest,
     mut cached_addr: str,
@@ -523,10 +540,13 @@ priv fn reachable(
     mut cached_on_mac: bool,
     mut cached_has_host_port: bool,
     http_path: str,
-    remaining_ms: u64,
+    deadline_ns: u64,
 ) -> Option<str> needs { Cli, Halt, std.sys.Clock, Reach } fails { Failure } {
     if cached_addr.is_empty() && cached_guest_port == 0 {
-        let c = find(request.name)?
+        let .Some(find_ms) = remaining_budget_ms(deadline_ns) else { return .None }
+        let c = find(request.name, find_ms, false) catch {
+            f => if f.code == "timeout" || std.sys.Clock.now() >= deadline_ns { return .None } else { fail f },
+        }
         let address = c.address()
         if address.is_empty() { return .None }
         let guest_port = request.port
@@ -554,17 +574,18 @@ priv fn reachable(
         cached_on_mac = mac
     }
     if http_path.is_empty() {
-        let probe_start = std.sys.Clock.now()
         if cached_on_mac {
-            if !guest_accepts_tcp(request.name, cached_guest_port, remaining_ms) { return .None }
+            let .Some(probe_ms) = remaining_budget_ms(deadline_ns) else { return .None }
+            if !guest_accepts_tcp(request.name, cached_guest_port, probe_ms) { return .None }
             if !cached_has_host_port { return .Some("${request.name}:$cached_guest_port") }
-            let spent_ms = (std.sys.Clock.now() - probe_start) / 1_000_000
-            if spent_ms >= remaining_ms { return .None }
-            return if Reach.dials(cached_addr, cached_port, remaining_ms - spent_ms) { .Some("$cached_addr:$cached_port") } else { .None }
+            let .Some(dial_ms) = remaining_budget_ms(deadline_ns) else { return .None }
+            return if Reach.dials(cached_addr, cached_port, dial_ms) { .Some("$cached_addr:$cached_port") } else { .None }
         }
-        return if Reach.dials(cached_addr, cached_port, remaining_ms) { .Some("$cached_addr:$cached_port") } else { .None }
+        let .Some(dial_ms) = remaining_budget_ms(deadline_ns) else { return .None }
+        return if Reach.dials(cached_addr, cached_port, dial_ms) { .Some("$cached_addr:$cached_port") } else { .None }
     }
-    let answer = Reach.get(cached_addr, cached_port, http_path)?
+    let .Some(http_ms) = remaining_budget_ms(deadline_ns) else { return .None }
+    let answer = Reach.get(cached_addr, cached_port, http_path, http_ms)?
     if (std.num.parse_u64(answer.split(" ")[0]) ?? 500) >= 500 { return .None }
     .Some("http://$cached_addr:$cached_port$http_path answered $answer")
 }

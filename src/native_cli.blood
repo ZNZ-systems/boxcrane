@@ -99,10 +99,10 @@ priv fn read_sandbox_labels(dir: str) -> Map<str, str> needs { std.sys.Fs } {
     std.json.decode<Map<str, str>>(text) ?? Map.new()
 }
 
-priv fn write_sandbox_labels(dir: str, labels: Map<str, str>) needs { std.sys.Fs } {
-    if labels.is_empty() { return }
-    let _ = try std.sys.Fs.make_dir_all(dir)
-    let _ = try std.sys.write_text("$dir/sandbox.json", std.json.encode(labels))
+priv fn write_sandbox_labels(dir: str, labels: Map<str, str>) -> bool needs { std.sys.Fs } {
+    if labels.is_empty() { return true }
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    (try std.sys.write_text("$dir/sandbox.json", std.json.encode(labels))).is_ok()
 }
 
 /// The workspaces of this Mac, as `boxcrane-vm --machine list --json` names them. Starting
@@ -189,18 +189,21 @@ priv fn has_live_forward_candidate(dir: str) -> bool needs { std.sys.Fs, std.sys
 
 /// Delegates liveness to `boxcrane-vm --machine forward NAME --list` (which verifies `BEGAN` via
 /// macOS `proc_pidinfo`) only when a `forward-*` file points at a live PID.
-priv fn load_active_forwards(vm_bin: str, name: str, dir: str, halted: () -> bool) -> Vec<RawPort> needs { std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Clock } {
+priv fn load_active_forwards(vm_bin: str, name: str, dir: str, halted: () -> bool, deadline_ns: u64 = 0) -> Vec<RawPort> needs { std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Clock } {
     if vm_bin.is_empty() || !has_live_forward_candidate(dir) { return [] }
-    let r = try run_program(vm_bin, Call { args: ["--machine", "forward", name.clone(), "--list"], timeout_ms: 5_000 }, halted)
+    let budget = if deadline_ns > 0 { remaining_ms(deadline_ns, 5_000) } else { 5_000 }
+    if budget == 0 { return [] }
+    let r = try run_program(vm_bin, Call { args: ["--machine", "forward", name.clone(), "--list"], timeout_ms: budget }, halted)
     if r is .Ok(ran) && ran.code == 0 { return parse_forward_list(ran.out) }
     []
 }
 
-priv fn load_native_containers(vm_bin: str, home: str, halted: () -> bool) -> Vec<RawContainer> needs { std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.os.Libc } {
+priv fn load_native_containers(vm_bin: str, home: str, halted: () -> bool, deadline_ns: u64 = 0) -> Vec<RawContainer> needs { std.sys.Fs, std.sys.ProcSys, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let entries = load_native_entries(home)
     let mroot = machines_root(home)
     let out: Vec<RawContainer> = Vec.with_capacity(entries.len())
     for e in entries {
+        if deadline_ns > 0 && std.sys.Clock.now() >= deadline_ns { break }
         let dir = "$mroot/${e.name}"
         let running = e.state == "running"
         let labels = read_sandbox_labels(dir)
@@ -215,7 +218,7 @@ priv fn load_native_containers(vm_bin: str, home: str, halted: () -> bool) -> Ve
             if port > 0 {
                 ports.push(RawPort { container_port: 22, host_port: port, proto: "tcp" })
             }
-            for fwd in load_active_forwards(vm_bin, e.name, dir, halted) {
+            for fwd in load_active_forwards(vm_bin, e.name, dir, halted, deadline_ns) {
                 if !ports.any({ p => p.host_port == fwd.host_port && p.container_port == fwd.container_port }) {
                     ports.push(fwd.clone())
                 }
@@ -556,7 +559,7 @@ priv fn handle_native_run(vm_bin: str, home: str, call: Call, halted: () -> bool
         std.sys.IoError { .. } => fail failed("cannot start $vm_bin")
     }
     if start_res.code != 0 { return start_res }
-    write_sandbox_labels("${machines_root(home)}/$name", r.labels)
+    let _ = write_sandbox_labels("${machines_root(home)}/$name", r.labels)
     if r.detach || r.command.is_empty() { return Ran { code: 0, out: "$name\n" } }
     let exec_args: Vec<str> = ["--machine", "exec", name.clone(), "--"]
     exec_args.append_cloned(r.command)
@@ -644,7 +647,12 @@ pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs 
             }
         },
         "list" => {
-            let all = load_native_containers(vm_bin, home, halted)
+            let list_deadline = deadline_from_ms(call.timeout_ms)
+            let all = load_native_containers(vm_bin, home, halted, list_deadline)
+            if halted() { return Ran { code: 124, halted: true } }
+            if list_deadline > 0 && std.sys.Clock.now() >= list_deadline {
+                return Ran { code: 124, timed_out: true, err: "Error: timed out listing containers" }
+            }
             let strict_ws = ""
             for j in 1..args.len() {
                 if args[j] == "--strict" {
@@ -652,14 +660,16 @@ pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs 
                     break
                 }
             }
-            if !strict_ws.is_empty() {
-                match (try inside_containers_strict(vm_bin, home, strict_ws, halted)) {
-                    .Ok(found) => for one in found { all.push(one.raw.clone()) },
-                    .Err(f) => return Ran { code: 1, err: "Error: ${f.message}" },
-                }
+            let inside = if !strict_ws.is_empty() {
+                try inside_containers_strict(vm_bin, home, strict_ws, halted, list_deadline)
             } else {
-                for one in inside_containers(vm_bin, home, halted) { all.push(one.raw.clone()) }
+                try inside_containers_within(vm_bin, home, list_deadline, halted)
             }
+            match inside {
+                .Ok(found) => for one in found { all.push(one.raw.clone()) },
+                .Err(f) => return Ran { code: if f.code == "timeout" { 124 } else { 1 }, timed_out: f.code == "timeout", err: "Error: ${f.message}" },
+            }
+            if halted() { return Ran { code: 124, halted: true } }
             Ran { code: 0, out: std.json.encode(all) }
         },
         "probe" => {

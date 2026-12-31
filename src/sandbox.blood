@@ -240,8 +240,9 @@ const DELETE_BATCH: u64 = 64
 
 /// Removes overdue sandboxes from an already-decoded listing, batching deletes
 /// into chunks of up to 64 IDs (falling back per-ID on batch failure).
+/// When `deadline_ns` is non-zero, stops issuing deletes once that monotonic deadline is reached.
 /// Returns `(kept, pruned_count)`.
-pub fn prune_overdue(move raw: Vec<RawContainer>) -> (Vec<RawContainer>, u64) needs { Cli, Halt, std.sys.Clock } {
+pub fn prune_overdue(move raw: Vec<RawContainer>, deadline_ns: u64 = 0) -> (Vec<RawContainer>, u64) needs { Cli, Halt, std.sys.Clock } {
     let now = std.sys.Clock.wall()
     let overdue_ids: Vec<str> = []
     for c in raw {
@@ -251,16 +252,26 @@ pub fn prune_overdue(move raw: Vec<RawContainer>) -> (Vec<RawContainer>, u64) ne
     let removed: Set<str> = Set.new()
     let pos: u64 = 0
     while pos < overdue_ids.len() {
+        let budget = if deadline_ns > 0 {
+            let rem = remaining_ms(deadline_ns, QUICK_MS)
+            if rem == 0 { break }
+            rem
+        } else { QUICK_MS }
         let end = std.num.min(pos + DELETE_BATCH, overdue_ids.len())
         let args = Vec.with_capacity<str>(2 + (end - pos))
         args.push("delete")
         args.push("--force")
         for i in pos..end { args.push(overdue_ids[i].clone()) }
-        if (try ask(Call { args, timeout_ms: QUICK_MS })).is_ok() {
+        if (try ask(Call { args, timeout_ms: budget })).is_ok() {
             for i in pos..end { let _ = removed.insert(overdue_ids[i].clone()) }
         } else if end - pos > 1 {
             for i in pos..end {
-                if (try ask(Call { args: ["delete", "--force", overdue_ids[i].clone()], timeout_ms: QUICK_MS })).is_ok() {
+                let item_budget = if deadline_ns > 0 {
+                    let rem = remaining_ms(deadline_ns, QUICK_MS)
+                    if rem == 0 { break }
+                    rem
+                } else { QUICK_MS }
+                if (try ask(Call { args: ["delete", "--force", overdue_ids[i].clone()], timeout_ms: item_budget })).is_ok() {
                     let _ = removed.insert(overdue_ids[i].clone())
                 }
             }
@@ -277,18 +288,20 @@ pub fn prune_overdue(move raw: Vec<RawContainer>) -> (Vec<RawContainer>, u64) ne
     (move kept, pruned)
 }
 
-/// Every container as Apple's CLI describes it, without overdue sandboxes.
-pub fn containers() -> Vec<RawContainer> needs { Cli, Halt, std.sys.Clock } fails { Failure } {
-    let raw = ask_json<Vec<RawContainer>>(["list", "--all", "--format", "json"])?
-    let (kept, _) = prune_overdue(move raw)
+/// Every container as Apple's CLI describes it, optionally pruning overdue sandboxes within `timeout_ms`.
+pub fn containers(timeout_ms: u64 = QUICK_MS, prune: bool = true) -> Vec<RawContainer> needs { Cli, Halt, std.sys.Clock } fails { Failure } {
+    let deadline = if prune { deadline_from_ms(timeout_ms) } else { 0 }
+    let raw = ask_json<Vec<RawContainer>>(["list", "--all", "--format", "json"], timeout_ms)?
+    if !prune { return raw }
+    let (kept, _) = prune_overdue(move raw, deadline)
     kept
 }
 
 /// The container with exactly this name.
-pub fn find(name: str) -> RawContainer needs { Cli, Halt, std.sys.Clock } fails { Failure } {
+pub fn find(name: str, timeout_ms: u64 = QUICK_MS, prune: bool = true) -> RawContainer needs { Cli, Halt, std.sys.Clock } fails { Failure } {
     if name.trim().is_empty() { fail invalid("a container name is required") }
     let names: Vec<str> = []
-    for c in move containers()? {
+    for c in move containers(timeout_ms, prune)? {
         if c.name() == name { return c }
         names.push(c.name())
     }

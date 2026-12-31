@@ -103,17 +103,13 @@ pub fn decode_containers(text: str, workspace: str, project: str, strict: bool =
     }
     let out: Vec<(i64, Inside)> = []
     for c in found {
-        if (c.labels.lookup(LABEL_PROJECT) ?? "") != project { continue }
-        if c.names.is_empty() {
-            if strict { fail failed("invalid container entry without name in $workspace") }
-            continue
-        }
-        let name = c.names[0].clone()
+        let name = if c.names.is_empty() { "" } else { c.names[0].clone() }
         if name.starts_with("/") { name = name[1..name.len()].clone() }
-        if name.trim().is_empty() {
-            if strict { fail failed("invalid container entry without name in $workspace") }
-            continue
+        let usable_name = !name.trim().is_empty()
+        if strict && (c.id.trim().is_empty() || !usable_name) {
+            fail failed("invalid container entry in $workspace")
         }
+        if !usable_name || (c.labels.lookup(LABEL_PROJECT) ?? "") != project { continue }
         // Once for IPv4 and once for IPv6.
         let ports: Vec<RawPort> = []
         for p in c.ports {
@@ -241,30 +237,33 @@ priv fn api_words(paths: Vec<str>) -> Vec<str> {
 /// Fails on transport error, timeout, cancellation or non-zero exit so strict callers never confuse errors with empty output.
 priv fn ask_workspace_checked(vm_bin: str, home: str, name: str, words: Vec<str>, halted: () -> bool, timeout_ms: u64 = 10_000) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc } fails { Failure } {
     if halted() { fail failed("cancelled") }
-    let start_ns = std.sys.Clock.now()
-    let budget_ns = std.num.max(timeout_ms, 1) * 1_000_000
-    if ask_inside(home, name, shell_line("exec", words), budget_ns) is .Some(call) {
-        let rem_ns = budget_ns.saturating_sub(std.sys.Clock.now().saturating_sub(start_ns))
+    let budget = std.num.max(timeout_ms, 1)
+    let deadline = deadline_from_ms(budget)
+    let init_ns = deadline.saturating_sub(std.sys.Clock.now())
+    if ask_inside(home, name, shell_line("exec", words), init_ns) is .Some(call) {
+        let rem_ns = deadline.saturating_sub(std.sys.Clock.now())
         if halted() {
             std.sys.Net.close_quiet(move call)
             fail failed("cancelled")
         }
         if rem_ns == 0 {
             std.sys.Net.close_quiet(move call)
-            fail failed("timed out querying $name")
+            fail Failure { code: "timeout", message: "timed out querying $name" }
         }
         if read_inside_checked(move call, rem_ns, halted) is .Some(out) { return out }
         if halted() { fail failed("cancelled") }
-        fail failed("timed out querying $name")
+        fail Failure { code: "timeout", message: "timed out querying $name" }
     }
     if halted() { fail failed("cancelled") }
-    let rem_ns = budget_ns.saturating_sub(std.sys.Clock.now().saturating_sub(start_ns))
-    if rem_ns == 0 { fail failed("timed out querying $name") }
+    let rem_ms = remaining_ms(deadline, budget)
+    if rem_ms == 0 { fail Failure { code: "timeout", message: "timed out querying $name" } }
     let args: Vec<str> = ["--machine", "exec", name.clone(), "--"]
     args.append_cloned(words)
-    let ran = run_program(vm_bin, Call { args, timeout_ms: std.num.max(rem_ns / 1_000_000, 1) }, halted) catch {
+    let ran = run_program(vm_bin, Call { args, timeout_ms: rem_ms }, halted) catch {
         std.sys.IoError { .. } => fail failed("cannot run $vm_bin to query $name")
     }
+    if ran.halted { fail failed("cancelled") }
+    if ran.timed_out { fail Failure { code: "timeout", message: "timed out querying $name" } }
     if ran.code == 0 { ran.out.clone() } else { fail failed("failed querying $name") }
 }
 
@@ -288,7 +287,9 @@ priv fn collect_inside_containers(vm_bin: str, home: str, strict_ws: str, halted
     }
     let checked_target = false
     for i in 0..workspaces {
-        if deadline_ns > 0 && std.sys.Clock.now() >= deadline_ns { break }
+        if deadline_ns > 0 && std.sys.Clock.now() >= deadline_ns {
+            fail Failure { code: "timeout", message: "timed out listing containers" }
+        }
         let workspace = taken[i].clone()
         let named_strict = !strict_ws.is_empty() && strict_ws != "*" && strict_ws == workspace
         let strict = strict_ws == "*" || named_strict
@@ -300,13 +301,21 @@ priv fn collect_inside_containers(vm_bin: str, home: str, strict_ws: str, halted
             if named_strict { fail failed("workspace $workspace is not running") }
             continue
         }
+        let budget = if deadline_ns > 0 {
+            let rem = remaining_ms(deadline_ns, 10_000)
+            if rem == 0 { fail Failure { code: "timeout", message: "timed out listing containers" } }
+            rem
+        } else { 10_000 }
         let items = if strict {
-            let raw_json = ask_workspace_checked(vm_bin, home, workspace, api_words(["containers/json?all=1"]), halted)?
+            let raw_json = ask_workspace_checked(vm_bin, home, workspace, api_words(["containers/json?all=1"]), halted, budget)?
             if named_strict { checked_target = true }
             decode_containers(raw_json, workspace, note.project, true)?
         } else {
-            let budget = if deadline_ns > 0 { std.num.min(std.num.max(deadline_ns.saturating_sub(std.sys.Clock.now()) / 1_000_000, 1), 10_000) } else { 10_000 }
-            read_containers(ask_workspace(vm_bin, home, workspace, api_words(["containers/json?all=1"]), halted, budget), workspace, note.project)
+            let raw_json = ask_workspace(vm_bin, home, workspace, api_words(["containers/json?all=1"]), halted, budget)
+            if deadline_ns > 0 && std.sys.Clock.now() >= deadline_ns {
+                fail Failure { code: "timeout", message: "timed out listing containers" }
+            }
+            read_containers(raw_json, workspace, note.project)
         }
         for one in items {
             // Docker knows nothing of the names of workspaces, Alpine VMs, or other projects.
@@ -327,9 +336,14 @@ pub fn inside_containers(vm_bin: str, home: str, halted: () -> bool) -> Vec<Insi
     collect_inside_containers(vm_bin, home, "", halted) ?? []
 }
 
+/// Like `inside_containers`, failing with `timeout` if `deadline_ns` expires before completion.
+pub fn inside_containers_within(vm_bin: str, home: str, deadline_ns: u64, halted: () -> bool) -> Vec<Inside> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } fails { Failure } {
+    collect_inside_containers(vm_bin, home, "", halted, deadline_ns)?
+}
+
 /// All containers of the projects whose workspaces run, failing if `strict_ws` (or `"*"`) inventory cannot be read.
-pub fn inside_containers_strict(vm_bin: str, home: str, strict_ws: str, halted: () -> bool) -> Vec<Inside> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } fails { Failure } {
-    collect_inside_containers(vm_bin, home, strict_ws, halted)?
+pub fn inside_containers_strict(vm_bin: str, home: str, strict_ws: str, halted: () -> bool, deadline_ns: u64 = 0) -> Vec<Inside> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } fails { Failure } {
+    collect_inside_containers(vm_bin, home, strict_ws, halted, deadline_ns)?
 }
 
 /// The container with this name, unless it is a workspace or saved Alpine VM.
@@ -375,18 +389,18 @@ pub fn probe_guest_tcp(vm_bin: str, home: str, workspace: str, ips: Vec<str>, po
 /// inside Linux within `timeout_ms`, sharing one wall-clock deadline across discovery and connect.
 pub fn probe_target(vm_bin: str, home: str, target: str, port: u16, timeout_ms: u64, halted: () -> bool) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } {
     let budget = if timeout_ms > 0 { timeout_ms } else { 5_000 }
-    let deadline = std.sys.Clock.now() + budget * 1_000_000
+    let deadline = deadline_from_ms(budget)
     if find_inside_within(vm_bin, home, target, deadline, halted) is .Some(c) {
         if !c.raw.running() { return false }
-        let rem_ns = deadline.saturating_sub(std.sys.Clock.now())
-        if rem_ns == 0 { return false }
-        return probe_guest_tcp(vm_bin, home, c.workspace, c.guest_ips, port, std.num.max(rem_ns / 1_000_000, 1), halted)
+        let rem = remaining_ms(deadline, budget)
+        if rem == 0 { return false }
+        return probe_guest_tcp(vm_bin, home, c.workspace, c.guest_ips, port, rem, halted)
     }
     let mdir = "${machines_root(home)}/$target"
     if valid_vm_name(target) && has_disk(mdir) && is_running(mdir) {
-        let rem_ns = deadline.saturating_sub(std.sys.Clock.now())
-        if rem_ns == 0 { return false }
-        return probe_guest_tcp(vm_bin, home, target, ["127.0.0.1"], port, std.num.max(rem_ns / 1_000_000, 1), halted)
+        let rem = remaining_ms(deadline, budget)
+        if rem == 0 { return false }
+        return probe_guest_tcp(vm_bin, home, target, ["127.0.0.1"], port, rem, halted)
     }
     false
 }
