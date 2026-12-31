@@ -10,7 +10,7 @@ Every CLI and cold-start timer uses `os.posix_spawn` + blocking `os.waitpid(pid,
 - [`buildx-vs-kiri.json`](buildx-vs-kiri.json) — real BuildKit (`docker buildx build --load`, `buildx v0.39.1`, `n=5`).
 - [`ports-boxcrane-docker-p.json`](ports-boxcrane-docker-p.json), [`ports-hvf.json`](ports-hvf.json), [`ports-vz.json`](ports-vz.json) — 4.29 GB × 10 byte-verified TCP streams each way + 64-byte RTT (`5 × 2,000`).
 - [`gpu-bench.json`](gpu-bench.json) — `Qwen3-8B-Q4_K_M.gguf` and `llama-2-7b.Q4_0.gguf` (`-p 512 -n 128 -fa 1 -r 5`) across Boxcrane `docker run --rm --gpus all` (Vulkan Venus), CPU-only container (`-ngl 0`), native macOS Vulkan (same MoltenVK), and native macOS Metal (`MTL0`).
-- [`harness.py`](harness.py), [`bench_kiri_vs_v010.py`](bench_kiri_vs_v010.py), [`bench_ports_v010.py`](bench_ports_v010.py), [`bench_gpu_v010.py`](bench_gpu_v010.py) — self-contained measurement harness and scripts (`DOCKER_BIN`, `DOCKER_CLI_PLUGINS`, `BOXCRANE_OUT`, `KIRI_APP`, `MAC_LLAMA_BENCH`, `MAC_MVK_ICD`, `LINUX_LLAMA_DIR`, `MODELS_DIR` override tool paths).
+- [`harness.py`](harness.py), [`api.py`](api.py), [`bench_kiri_vs_v010.py`](bench_kiri_vs_v010.py), [`bench_ports_v010.py`](bench_ports_v010.py), [`bench_gpu_v010.py`](bench_gpu_v010.py) — self-contained measurement harness and scripts (`DOCKER_BIN`, `DOCKER_CLI_PLUGINS`, `BOXCRANE_OUT`, `KIRI_APP`, `MAC_LLAMA_BENCH`, `MAC_MVK_ICD`, `LINUX_LLAMA_DIR`, `MODELS_DIR` override tool paths).
 
 ## Why the earlier Kiri baseline inflated short CLI rows
 

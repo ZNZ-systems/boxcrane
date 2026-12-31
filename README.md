@@ -44,7 +44,7 @@ Or run unmodified Linux GPU containers straight on your Apple silicon GPU (macOS
 
 ```sh
 bx start dev --docker --gpu  # downloads the 11 MB GPU pack on first use
-bx run dev -- docker run --rm --gpus all ghcr.io/ggml-org/llama.cpp:full-vulkan --list-devices
+bx run dev -- docker run --rm --gpus all ghcr.io/ggml-org/llama.cpp:full-vulkan --bench --list-devices
 ```
 
 Or let your agent do it. `bx init` teaches Claude Code, Codex, Cursor and Gemini CLI how to use boxcrane:
@@ -80,7 +80,7 @@ Your editor, your logins and your Git history stay on the Mac. Installs, builds,
 | Try a second idea in a copy of the VM | `bx fork dev idea-2` and `bx start idea-2` |
 | Give several agents one VM | `bx ws import dev agent-a .` and `bx ws fork dev agent-a agent-b` |
 | Use your Mac's GPU in Linux or Docker | `bx start dev --docker --gpu` and `docker run --rm --gpus all …` |
-| Point macOS `docker` CLI directly at a workspace | `eval "$(bx docker-env dev)"` |
+| Point macOS `docker` CLI directly at a workspace | `export DOCKER_HOST="unix://$HOME/Library/Application Support/boxcrane/machines/dev/docker.sock"` |
 | Open a server from Linux on my Mac | `bx forward dev 8080:3000` |
 | Run the `compose.yaml` in this folder, with its ports on my Mac | `boxcrane up` ([more](docs/compose.md)) |
 | Use Docker Compose, in a workspace started with `--docker` | `bx run dev -- docker compose up -d` |

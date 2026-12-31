@@ -119,7 +119,7 @@ def main():
         K.quiet(BOX_OUT / 'bx', 'stop', 'gpuws', env=env)
 
     # (3) Native macOS Vulkan (same MoltenVK) & (4) Native macOS Metal — VM is stopped so 100% quiet M6!
-    vk_env = {**os.environ, 'VK_DRIVER_FILES': str(MAC_MVK_ICD), 'R5_AS_VENUS': '1', 'R5_NO_BDA': '1'}
+    vk_env = {**os.environ, 'VK_DRIVER_FILES': str(MAC_MVK_ICD)}
     for label, mpath in model_files:
         K.gate(1.0)
         print(f'[{label}] 3/4 Native macOS Vulkan (MoltenVK, -dev Vulkan0 -ngl 99 -fa 1 -p 512 -n 128 -r 5)...', flush=True)
