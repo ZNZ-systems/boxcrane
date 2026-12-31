@@ -94,15 +94,20 @@ pub struct Inside {
 }
 
 /// Turns Docker's answer into the containers of one project, oldest first.
-/// Fails on empty or malformed JSON so callers requiring a verified inventory never confuse an error with empty.
-pub fn decode_containers(text: str, workspace: str, project: str) -> Vec<Inside> fails { Failure } {
+/// Fails on empty or malformed JSON (and, when `strict` is true, on project-labeled entries
+/// missing a usable name) so callers requiring a verified inventory never confuse errors with empty.
+pub fn decode_containers(text: str, workspace: str, project: str, strict: bool = false) -> Vec<Inside> fails { Failure } {
     if text.trim().is_empty() { fail failed("empty container inventory from $workspace") }
     let found = std.json.decode<Vec<ApiContainer>>(text) catch {
         std.json.Bad { .. } => fail failed("invalid container inventory from $workspace")
     }
     let out: Vec<(i64, Inside)> = []
     for c in found {
-        if c.names.is_empty() || (c.labels.lookup(LABEL_PROJECT) ?? "") != project { continue }
+        if (c.labels.lookup(LABEL_PROJECT) ?? "") != project { continue }
+        if c.names.is_empty() || c.names[0].trim().is_empty() {
+            if strict { fail failed("invalid container entry without name in $workspace") }
+            continue
+        }
         let name = c.names[0].clone()
         if name.starts_with("/") { name = name[1..name.len()].clone() }
         // Once for IPv4 and once for IPv6.
@@ -232,7 +237,7 @@ priv fn api_words(paths: Vec<str>) -> Vec<str> {
 /// Fails on transport error, timeout, cancellation or non-zero exit so strict callers never confuse errors with empty output.
 priv fn ask_workspace_checked(vm_bin: str, home: str, name: str, words: Vec<str>, halted: () -> bool, timeout_ms: u64 = 10_000) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc } fails { Failure } {
     if halted() { fail failed("cancelled") }
-    let budget = std.num.max(timeout_ms, 100)
+    let budget = std.num.max(timeout_ms, 1)
     if ask_inside(home, name, shell_line("exec", words)) is .Some(call) {
         if read_inside_checked(move call, budget * 1_000_000, halted) is .Some(out) { return out }
         fail failed("timed out querying $name")
@@ -251,9 +256,10 @@ priv fn ask_workspace(vm_bin: str, home: str, name: str, words: Vec<str>, halted
 }
 
 /// Collects Compose containers from running workspaces, qualifying any name that collides with
-/// a workspace, a saved Alpine VM disk, or another container. When `strict_ws` is `"*"` or matches
-/// a workspace name, any inventory transport or decode failure for that workspace fails instead of returning empty.
-priv fn collect_inside_containers(vm_bin: str, home: str, strict_ws: str, halted: () -> bool) -> Vec<Inside> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } fails { Failure } {
+/// a workspace, a saved Alpine VM disk, or another container. When `strict_ws` names a specific
+/// workspace, that workspace MUST have readable Compose metadata, be running, and return valid
+/// container inventory; otherwise the call fails instead of silently returning empty.
+priv fn collect_inside_containers(vm_bin: str, home: str, strict_ws: str, halted: () -> bool, deadline_ns: u64 = 0) -> Vec<Inside> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } fails { Failure } {
     let out: Vec<Inside> = []
     let root = machines_root(home)
     let taken = saved_disks(root)
@@ -262,16 +268,27 @@ priv fn collect_inside_containers(vm_bin: str, home: str, strict_ws: str, halted
     for vname in saved_disks(vms_root(home)) {
         if !taken.contains(vname) { taken.push(vname.clone()) }
     }
+    let checked_target = false
     for i in 0..workspaces {
+        if deadline_ns > 0 && std.sys.Clock.now() >= deadline_ns { break }
         let workspace = taken[i].clone()
-        let .Some(note) = read_note("$root/$workspace") else { continue }
-        if !is_running("$root/$workspace") { continue }
-        let strict = strict_ws == "*" || strict_ws == workspace
+        let named_strict = !strict_ws.is_empty() && strict_ws != "*" && strict_ws == workspace
+        let strict = strict_ws == "*" || named_strict
+        let .Some(note) = read_note("$root/$workspace") else {
+            if named_strict { fail failed("cannot read Compose metadata for $workspace") }
+            continue
+        }
+        if !is_running("$root/$workspace") {
+            if named_strict { fail failed("workspace $workspace is not running") }
+            continue
+        }
         let items = if strict {
             let raw_json = ask_workspace_checked(vm_bin, home, workspace, api_words(["containers/json?all=1"]), halted)?
-            decode_containers(raw_json, workspace, note.project)?
+            if named_strict { checked_target = true }
+            decode_containers(raw_json, workspace, note.project, true)?
         } else {
-            read_containers(ask_workspace(vm_bin, home, workspace, api_words(["containers/json?all=1"]), halted), workspace, note.project)
+            let budget = if deadline_ns > 0 { std.num.max(deadline_ns.saturating_sub(std.sys.Clock.now()) / 1_000_000, 1) } else { 10_000 }
+            read_containers(ask_workspace(vm_bin, home, workspace, api_words(["containers/json?all=1"]), halted, budget), workspace, note.project)
         }
         for one in items {
             // Docker knows nothing of the names of workspaces, Alpine VMs, or other projects.
@@ -280,6 +297,9 @@ priv fn collect_inside_containers(vm_bin: str, home: str, strict_ws: str, halted
             taken.push(c.raw.id.clone())
             out.push(move c)
         }
+    }
+    if !strict_ws.is_empty() && strict_ws != "*" && !checked_target {
+        fail failed("cannot verify Compose workspace $strict_ws")
     }
     out
 }
@@ -296,8 +316,15 @@ pub fn inside_containers_strict(vm_bin: str, home: str, strict_ws: str, halted: 
 
 /// The container with this name, unless it is a workspace or saved Alpine VM.
 pub fn find_inside(vm_bin: str, home: str, name: str, halted: () -> bool) -> Option<Inside> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } {
+    find_inside_within(vm_bin, home, name, 0, halted)
+}
+
+/// Like `find_inside`, bounded by a monotonic `deadline_ns` (0 for default per-workspace budget).
+pub fn find_inside_within(vm_bin: str, home: str, name: str, deadline_ns: u64, halted: () -> bool) -> Option<Inside> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } {
     if valid_vm_name(name) && (has_disk("${machines_root(home)}/$name") || has_disk("${vms_root(home)}/$name")) { return .None }
-    for one in inside_containers(vm_bin, home, halted) { if one.raw.id == name { return .Some(one.clone()) } }
+    for one in collect_inside_containers(vm_bin, home, "", halted, deadline_ns) ?? [] {
+        if one.raw.id == name { return .Some(one.clone()) }
+    }
     .None
 }
 
@@ -319,11 +346,31 @@ sys.exit(1)
 /// Returns false immediately when a container has no reachable guest IP (e.g. `--network none`).
 pub fn probe_guest_tcp(vm_bin: str, home: str, workspace: str, ips: Vec<str>, port: u16, timeout_ms: u64, halted: () -> bool) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc } {
     if ips.is_empty() { return false }
-    let per_ip = std.num.max(timeout_ms / (ips.len() * 2), 50)
+    let per_ip = std.num.max(timeout_ms / (ips.len() * 2), 20)
     let sock_ms = std.num.min(per_ip, 1_000)
     let words: Vec<str> = ["python3", "-c", GUEST_TCP_PROBE.clone(), "$port", "$sock_ms"]
     for ip in ips { words.push(ip.clone()) }
     ask_workspace(vm_bin, home, workspace, words, halted, timeout_ms).trim() == "OPEN"
+}
+
+/// Verifies that `target` (a running Compose container or workspace) accepts TCP on `port`
+/// inside Linux within `timeout_ms`, sharing one wall-clock deadline across discovery and connect.
+pub fn probe_target(vm_bin: str, home: str, target: str, port: u16, timeout_ms: u64, halted: () -> bool) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } {
+    let budget = if timeout_ms > 0 { timeout_ms } else { 5_000 }
+    let deadline = std.sys.Clock.now() + budget * 1_000_000
+    if find_inside_within(vm_bin, home, target, deadline, halted) is .Some(c) {
+        if !c.raw.running() { return false }
+        let rem_ns = deadline.saturating_sub(std.sys.Clock.now())
+        if rem_ns == 0 { return false }
+        return probe_guest_tcp(vm_bin, home, c.workspace, c.guest_ips, port, std.num.max(rem_ns / 1_000_000, 1), halted)
+    }
+    let mdir = "${machines_root(home)}/$target"
+    if valid_vm_name(target) && has_disk(mdir) && is_running(mdir) {
+        let rem_ns = deadline.saturating_sub(std.sys.Clock.now())
+        if rem_ns == 0 { return false }
+        return probe_guest_tcp(vm_bin, home, target, ["127.0.0.1"], port, std.num.max(rem_ns / 1_000_000, 1), halted)
+    }
+    false
 }
 
 /// The load of the running containers, or of one.

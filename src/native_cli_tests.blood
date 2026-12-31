@@ -556,3 +556,90 @@ test "active bx forward files verify start-time via engine --list and skip spawn
         assert locked && ok?
     }
 }
+
+test "interrupted snapshot fork after disk publication rolls back disk so same name can be retried" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let home = "/tmp/boxcrane-q2-pub-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let root = machines_root(home)
+        let engine = "$home/.local/share/boxcrane/agents/boxcrane-vm"
+        std.sys.Fs.make_dir_all(std.path.parent(engine) ?? "")?
+        std.sys.Fs.make_dir_all("$root/saved")?
+        std.sys.write_text("$root/saved/root.img", "snap")?
+        std.sys.write_text("$root/saved/sandbox.json", "{\"$LABEL_SNAPSHOT\":\"true\"}")?
+        std.sys.write_text("$home/fail-fork", "1")?
+        // Stub publishes root.img on fork and then fails (like cancellation or secure() failure after rename).
+        std.sys.write_text(engine, "#!/bin/bash\nm='$root'\ncase $$2 in\n  fork)\n    mkdir -p \"$$m/$$4\"; echo d >\"$$m/$$4/root.img\"\n    if [ -f '$home/fail-fork' ]; then echo 'interrupted after rename' >&2; exit 1; fi ;;\n  start) mkdir -p \"$$m/$$3\"; echo d >\"$$m/$$3/root.img\" ;;\n  rm) rm -f \"$$m/$$3/root.img\" ;;\n  exec) cat >/dev/null ;;\nesac\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["+x", engine.clone()]
+        assert std.sys.Process.run_status(chmod)?.status is .Code { code: 0 }
+
+        provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+            assert (try create_sandbox(SandboxRequest { name: "trial", image: "saved" }, "me")).is_err()
+            // Disk published before failure was rolled back cleanly under the claim lock.
+            assert !has_disk("$root/trial")
+            assert !(std.sys.Fs.exists("$root/.claim-trial") ?? false)
+
+            std.sys.Fs.remove("$home/fail-fork")?
+            let retried = create_sandbox(SandboxRequest { name: "trial", image: "saved" }, "me")?
+            assert retried.name == "trial" && has_disk("$root/trial")
+        }
+    }
+}
+
+test "strict Compose listing fails when target workspace metadata is unreadable or workspace is not running" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let home = "/tmp/boxcrane-q3-strict-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let _ = engine_stub(home)?
+        let ws_dir = "${machines_root(home)}/compose-shop"
+        std.sys.Fs.make_dir_all(ws_dir)?
+        std.sys.write_text("$ws_dir/root.img", "ws")?
+        std.sys.write_text("$ws_dir/compose.json", "{corrupt json")?
+
+        provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+            // Corrupt compose.json must fail strict listing instead of silently returning empty.
+            assert Cli.run(Call { args: ["list", "--strict", "compose-shop"], timeout_ms: 5000 })?.code != 0
+            // Missing target workspace must fail strict listing too.
+            assert Cli.run(Call { args: ["list", "--strict", "compose-missing"], timeout_ms: 5000 })?.code != 0
+            // Valid compose.json on a stopped workspace fails strict listing.
+            std.sys.write_text("$ws_dir/compose.json", "{\"project\":\"shop\",\"ports\":[]}")?
+            assert Cli.run(Call { args: ["list", "--strict", "compose-shop"], timeout_ms: 5000 })?.code != 0
+        }
+    }
+}
+
+priv layer Reach.Always: Reach {
+    fn dials(address: str, port: u16) -> bool { true }
+    fn get(address: str, port: u16, path: str) -> Option<str> { .Some("200 OK") }
+}
+
+test "wait enforces its deadline across delayed Compose inventory discovery during guest TCP probe" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let home = "/tmp/boxcrane-s10-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let engine = "$home/.local/share/boxcrane/agents/boxcrane-vm"
+        let ws_dir = "${machines_root(home)}/compose-shop"
+        for d in [std.path.parent(engine) ?? "", ws_dir.clone()] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("$ws_dir/root.img", "ws")?
+        std.sys.write_text("$ws_dir/compose.json", "{\"project\":\"shop\",\"ports\":[8080]}")?
+        // First containers/json (initial find) returns promptly; second (inside probe) stalls 3s then returns OPEN.
+        std.sys.write_text(engine, "#!/bin/sh\ncase \"$$*\" in\n  *containers/json*)\n    if [ -f '$home/listed' ]; then sleep 3; else touch '$home/listed'; fi\n    printf '[{\"Id\":\"w1\",\"Names\":[\"/shop-web-1\"],\"Image\":\"nginx\",\"Created\":1,\"Ports\":[{\"PrivatePort\":80,\"PublicPort\":8080,\"Type\":\"tcp\"}],\"Labels\":{\"com.docker.compose.project\":\"shop\",\"com.docker.compose.service\":\"web\"},\"State\":\"running\",\"Status\":\"Up\",\"NetworkSettings\":{\"Networks\":{\"shop_default\":{\"IPAddress\":\"172.18.0.2\"}}},\"Mounts\":[]}]' ;;\n  *python3*) printf 'OPEN\\n' ;;\nesac\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["+x", engine.clone()]
+        assert std.sys.Process.run_status(chmod)?.status is .Code { code: 0 }
+
+        let held = std.sys.Fs.open(ws_dir, .ReadNonBlockNoFollow)?
+        let locked = (try std.os.Libc.flock(held.borrow().raw_fd(), 6)).is_ok()
+        let started = std.sys.Clock.now()
+        let waited = provide { Halt.Never, Account.Fake, Reach.Always, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+            try wait(WaitRequest { name: "shop-web-1", port: 80, timeout_ms: 400 })
+        }
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000
+        std.sys.Fs.close_quiet(move held)
+        assert locked
+        assert waited is .Err(f) && f.code == "timeout"
+        // Must abort near the 400ms budget rather than waiting for the 3s delayed inventory.
+        assert elapsed_ms < 1_500
+    }
+}
