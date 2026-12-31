@@ -8,7 +8,7 @@
 
 Agents work on a copy. You review a patch. Your checkout stays untouched.
 
-**87 ms** to a running Ubuntu VM · **7.5 ms** to fork a workspace · **0 MB** when nothing runs
+**0.42 ms** container API · **14.9 ms** full Alpine VM · **84 ms** cold Docker start · **real Mac Vulkan GPU** (`--gpus all`) · **0 MB** when nothing runs
 
 [![CI](https://img.shields.io/github/check-runs/ZNZ-systems/boxcrane/main?nameFilter=CI%20%2F%20test&label=CI)](https://github.com/ZNZ-systems/boxcrane/commits/main)
 [![Release](https://img.shields.io/github/v/release/ZNZ-systems/boxcrane?color=3fb950)](https://github.com/ZNZ-systems/boxcrane/releases)
@@ -18,7 +18,7 @@ Agents work on a copy. You review a patch. Your checkout stays untouched.
 
 https://github.com/user-attachments/assets/302103a3-c4ca-4f2a-bfc3-1072bef16041
 
-<sub>27 seconds, with sound. Measured on one Apple M6. The race is one live run; the rest is in the <a href="docs/benchmarks.md">benchmarks</a>.</sub>
+<sub>27 seconds, with sound. Measured on one Apple M6. Full v0.10.0 numbers, Kiri 0.3.4 head-to-head and Apple Silicon GPU receipts in <a href="docs/benchmarks.md">docs/benchmarks.md</a>.</sub>
 
 </div>
 
@@ -29,7 +29,7 @@ You need a Mac with Apple silicon and macOS 15 or later.
 ```sh
 brew install pzep1/tap/boxcrane
 bx init                      # downloads Linux and installs the agent skill, once
-bx start dev                 # with --docker if you need Docker
+bx start dev                 # add --docker for containers, --gpu for your Mac's GPU
 ```
 
 Then, in any Git checkout:
@@ -38,6 +38,13 @@ Then, in any Git checkout:
 bx import dev .              # copies your last commit into Linux
 bx run dev -- npm test       # runs there, not on your Mac
 bx diff dev                  # shows what changed, as a patch
+```
+
+Or run unmodified Linux GPU containers straight on your Apple silicon GPU (macOS 27+):
+
+```sh
+bx start dev --docker --gpu  # downloads the 11 MB GPU pack on first use
+bx run dev -- docker run --rm --gpus all ghcr.io/ggml-org/llama.cpp:full-vulkan --list-devices
 ```
 
 Or let your agent do it. `bx init` teaches Claude Code, Codex, Cursor and Gemini CLI how to use boxcrane:
@@ -55,13 +62,14 @@ Or let your agent do it. `bx init` teaches Claude Code, Codex, Cursor and Gemini
   you review  ◀────  bx diff  ──────────  a patch from each
 ```
 
-Your editor, your logins and your Git history stay on the Mac. Installs, builds, tests and Docker run in Ubuntu 24.04.
+Your editor, your logins and your Git history stay on the Mac. Installs, builds, tests, containers and Vulkan GPU workloads run in Ubuntu 24.04.
 
 ## Why boxcrane
 
+- **Its own container engine and BuildKit, in Blood.** `bx start dev --docker` no longer starts `dockerd`, `containerd`, `runc` or `buildkitd` on fresh workspaces: **0.42 ms** container API, **0.26 ms** `exec`, **84 ms** cold start, **67–82 ms** `docker buildx`, **119 MB** with an idle Ubuntu container, **0 MB** stopped. Existing workspaces with `/var/lib/docker` data stay on Docker's own engine automatically (`BOXCRANE_DOCKER=moby` always remains available).
+- **Real Mac GPU inside Linux and Docker (`--gpus all`).** Pure-Blood `virtio-gpu` Venus + sandboxed `boxcrane-gpu` workers expose `/dev/dri/renderD128` to unmodified Linux arm64 containers—passing **29,184 / 29,184** `llama.cpp` backend tests and hitting **99.7–99.8%** of native macOS Vulkan prompt speed (**96.6%** of native Metal on Llama-2-7B generation).
 - **Run many agents at once.** `bx ws fork` gives the next agent its own copy in 7.5 ms. They share one VM, so another agent needs no extra VM memory.
 - **Installs that fly.** `git clean` and `pnpm install` for 35 projects take 6.83 s in boxcrane and 45.21 s in macOS, on the same Mac.
-- **Docker without Docker Desktop.** `bx start dev --docker` gives a workspace Docker Engine, Buildx and Compose.
 - **Nothing runs behind your back.** There is no daemon. Stop your workspaces, and boxcrane uses no memory at all.
 - **Its own hypervisor.** No QEMU, no Lima, no wrapper around another tool. The command line tool is 4.2 MB.
 
@@ -71,10 +79,12 @@ Your editor, your logins and your Git history stay on the Mac. Installs, builds,
 | --- | --- |
 | Try a second idea in a copy of the VM | `bx fork dev idea-2` and `bx start idea-2` |
 | Give several agents one VM | `bx ws import dev agent-a .` and `bx ws fork dev agent-a agent-b` |
+| Use your Mac's GPU in Linux or Docker | `bx start dev --docker --gpu` and `docker run --rm --gpus all …` |
+| Point macOS `docker` CLI directly at a workspace | `eval "$(bx docker-env dev)"` |
 | Open a server from Linux on my Mac | `bx forward dev 8080:3000` |
 | Run the `compose.yaml` in this folder, with its ports on my Mac | `boxcrane up` ([more](docs/compose.md)) |
 | Use Docker Compose, in a workspace started with `--docker` | `bx run dev -- docker compose up -d` |
-| Run one command in a throwaway VM, without a network | `boxcrane vm -- uname -a` |
+| Run one command in a throwaway VM, without a network | `boxcrane vm -- uname -a` (add `--gpu` for Vulkan) |
 | See everything live | `boxcrane`, then `y` for the Yard |
 | Use the Mac mini in the corner | `bx remote add mini user@mac-mini` and `bx --host mini start dev` |
 | Connect an agent over MCP | `claude mcp add boxcrane -- boxcrane mcp` |
@@ -82,20 +92,53 @@ Your editor, your logins and your Git history stay on the Mac. Installs, builds,
 
 ## How fast is it?
 
-Five Linux runtimes on one Apple M6 Mac mini. The chart also shows macOS itself and a Linux PC:
+### Native container engine: Boxcrane 0.10.0 vs Kiri 0.3.4
+
+Measured on one quiet Apple M6 Mac mini (4 vCPU / 4 GiB, exact `waitpid` timer, identical `docker 29.10.2` and `buildx v0.39.1` binaries, mirrored blocks, zero `BOXCRANE_DOCKER` env var):
+
+| Metric | Boxcrane 0.10.0 | Kiri 0.3.4 (`vz`) | Kiri 0.3.4 (`hvf`) |
+| --- | ---: | ---: | ---: |
+| Docker API `run --network none` (b2b) | **0.42 ms** | 1.15 ms | 1.16 ms |
+| Docker API `run` default bridge (b2b) | **0.44 ms** | 44.15 ms | 43.63 ms |
+| Docker API `run` bridge (paused 0.25 s) | **2.55 ms** | 10.76 ms | 10.71 ms |
+| Docker API `exec` | **0.26 ms** | 0.42 ms | 0.44 ms |
+| CLI `docker run` default bridge (b2b) | **8.93 ms** | 51.77 ms | 51.79 ms |
+| Cold start → first `docker run` | **84.1 ms** | 320.1 ms | 145.0 ms |
+| `docker buildx build` 20 `RUN` (`--no-cache`) | **82.2 ms** | 740.2 ms | 715.0 ms |
+| `docker buildx build` 20 `COPY` (`--no-cache`) | **70.5 ms** | 514.0 ms | 493.4 ms |
+| Published `-p` port, Mac → container (4.29 GB) | **12.66 GB/s** | 7.63 GB/s | 2.06 GB/s |
+| Published `-p` port, container → Mac (4.29 GB) | **11.85 GB/s** | 9.27 GB/s | 3.11 GB/s |
+| Published `-p` 64-byte RTT (p50 / p95) | **19 / 26 µs** | 52 / 62 µs | 65 / 73 µs |
+| Memory, nothing runs | **0.0 MB** | 12.0 MB | 35.0 MB |
+| Memory, 1 idle Ubuntu container (60 s) | **119.0 MB** | 193.0 MB | 214.0 MB |
+
+### Real Apple Silicon Vulkan GPU (`docker run --rm --gpus all`)
+
+`llama-bench` (`-p 512 -n 128 -fa 1 -r 5`) on the same quiet Apple M6, running unmodified Linux arm64 binaries inside `ubuntu:24.04` containers via `/dev/dri/renderD128` (`Virtio-GPU Venus (Apple M6)`):
+
+| Model | `docker run --gpus all` | Native macOS Vulkan | % of host Vulkan | Native macOS Metal | Container CPU (12c) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3-8B Q4_K_M prompt (`pp512`) | **280.6 tok/s** | 281.2 tok/s | **99.8%** | 859.2 tok/s | 115.3 tok/s |
+| Qwen3-8B Q4_K_M generation (`tg128`) | **27.42 tok/s** | 28.05 tok/s | **97.8%** | 29.96 tok/s | 22.07 tok/s |
+| Llama-2-7B Q4_0 prompt (`pp512`) | **348.5 tok/s** | 349.7 tok/s | **99.7%** | 1,016.0 tok/s | 158.6 tok/s |
+| Llama-2-7B Q4_0 generation (`tg128`) | **34.53 tok/s** | 35.34 tok/s | **97.7%** | 35.73 tok/s | 26.66 tok/s |
+
+Native Metal 4 is ~3× faster at prompt prefill because Metal 4 exposes Apple M6's matrix tensor units while neither macOS Vulkan driver exposes `VK_KHR_cooperative_matrix` yet. Generation reaches 91.5–96.6% of native Metal.
+
+### Five Linux runtimes on one Apple M6
 
 [![Median time of git clean and pnpm install. Boxcrane 6.83 s, Colima 9.11 s, Apple container 10.34 s, a Ryzen Linux PC 11.10 s, Docker Desktop 11.63 s, OrbStack 12.00 s, macOS itself 45.21 s. Lower is better.](benchmarks/git-pnpm/cycle.svg)](benchmarks/git-pnpm/README.md)
 
-| | Boxcrane 0.9.0 | OrbStack 2.3.2 | Apple `container` 1.8 | Colima 0.10.3 | Docker Desktop 4.103 |
+| | Boxcrane 0.10.0 | OrbStack 2.3.2 | Apple `container` 1.8 | Colima 0.10.3 | Docker Desktop 4.103 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Start from nothing, run a command | **87 ms** | 420 ms | 746 ms | 7,445 ms | 1,561 ms |
-| Run a command in a running VM | **2.9 ms** | 10.3 ms | 44.7 ms | 23.8 ms | 21.4 ms |
-| Throwaway Alpine | **19 ms** | 52 ms | 528 ms | 114 ms | 121 ms |
-| Forward a port, Mac to Linux | **13.3 GB/s** | 11.8 GB/s | 5.4 GB/s | 0.6 GB/s | 0.5 GB/s |
+| Start from nothing, run a command | **73 ms** *(dkr 84)* | 420 ms | 746 ms | 7,445 ms | 1,561 ms |
+| Run a command in a running VM | **1.76 ms** | 10.3 ms | 44.7 ms | 23.8 ms | 21.4 ms |
+| Throwaway Alpine | **14.9 ms** | 52 ms | 528 ms | 114 ms | 121 ms |
+| Forward a port, Mac to Linux | **13.2 GB/s** *(-p 12.7)* | 11.8 GB/s | 5.4 GB/s | 0.6 GB/s | 0.5 GB/s |
 | Memory without a VM or container | **0 MB** | 177 MB | 17 MB | **0 MB** | 1,302 MB |
-| Memory with Docker and one container | **231 MB** | 273 MB | not measured | 903 MB | 1,320 MB |
+| Memory with Docker and one container | **119 MB** | 273 MB | not measured | 903 MB | 1,320 MB |
 
-We measured this ourselves. Times are medians, and memory is the lower end of the range. Docker Desktop uses its 1,302 MB while it is open without a container, and nothing once you quit it. [The scripts, the method and all numbers](benchmarks/mac-5way/README.md) are in the repo, also those where others win. Run them on your Mac, and open an issue if you get something else.
+We measured this ourselves. Times are medians, and memory is the lower end of the range. Docker Desktop uses its 1,302 MB while it is open without a container, and nothing once you quit it. [All v0.10.0 scripts, raw JSON and honest caveats](docs/benchmarks.md) (including [v0.10.0](benchmarks/v0.10.0/README.md) and [5-way M6](benchmarks/mac-5way/README.md)) are in the repo, also where others win. Run them on your Mac, and open an issue if you get something else.
 
 ## And when the Mac is full?
 
@@ -122,6 +165,8 @@ What we measured: [Lambda](benchmarks/lambda-microvm/README.md), [EC2](benchmark
 
 - **It copies, it does not mount.** That is why it is fast, and why an agent in a workspace cannot touch your checkout. `bx import` takes your last commit, so commit first. It also takes any secrets that are committed.
 - **arm64 only.** Boxcrane runs no x86 programs. For `linux/amd64` use [the Lambda example](examples/lambda-microvm/README.md).
+- **Existing Docker data is never dropped.** Workspaces created before v0.10.0 that already have images, containers, or volumes in `/var/lib/docker` stay on Docker's engine automatically and print how to migrate (`BOXCRANE_DOCKER=moby` also keeps Docker's engine for any workspace).
+- **GPU trust boundary.** A container with `--gpus` runs its GPU work inside a sandboxed `boxcrane-gpu` worker (34 / 34 escape attempts blocked), but guest shaders still reach Apple's graphics driver in the macOS kernel. Do not give a GPU to code that you would not open in a browser.
 - **Agents in one VM are kept from accidents, not from attacks.** `bx ws exec --isolated` hides the other workspaces, but it is [not a security boundary](docs/workspaces.md#what---isolated-does). Give code that you do not trust a VM of its own, and start that with `BOXCRANE_VM=vz`.
 - **After a power cut**, the last moments of a running workspace can be missing on macOS 27 and later. Files that were synced before are safe.
 
@@ -143,7 +188,11 @@ brew install lld e2fsprogs
 engine/agents.sh && engine/install-agents.sh && engine/install-skills.sh
 ```
 
-From v0.8, for the new kernel: `brew upgrade boxcrane && bx init --force`
+Upgrading to v0.10.0 (gets the faster Alpine image and updated skills; the next `--gpu` start fetches the v0.10.0 GPU pack automatically, or run `bx gpu install`):
+
+```sh
+brew upgrade boxcrane && bx init --force
+```
 
 From lazycontainer, the name before v0.7:
 
@@ -175,9 +224,11 @@ Over MCP, `boxcrane mcp --sandbox-only` offers only throwaway sandboxes, and `--
 <summary><b>Under the hood</b></summary>
 
 - On macOS 27 and later, boxcrane runs its own virtual machine monitor on Hypervisor.framework. On macOS 15 to 26 it uses Apple's Virtualization.framework. `BOXCRANE_VM=vz` chooses Apple's on any version, and its devices then run in Apple's sandbox.
-- The command line tool, the hypervisor, the first process in Linux, the terminal UI, the MCP server and the website generator are written in [Blood](https://github.com/anomalyco/blood). Two declarations for the linker are C.
+- Fresh `--docker` workspaces run Boxcrane's own clean-room container engine and BuildKit implementation inside the Blood init process (zero `dockerd`, `containerd`, `runc`, or `buildkitd`; `BOXCRANE_DOCKER=moby` restores Moby).
+- `--gpu` adds a pure-Blood `virtio-gpu` Venus MMIO device, a separate `kernel-gpu`, and per-context sandboxed `boxcrane-gpu` workers (`virglrenderer` + MoltenVK) downloaded on demand as an 11 MB GPU pack—zero bytes or processes added when `--gpu` is not used.
+- The command line tool, hypervisor, container engine, BuildKit, PID 1, terminal UI, MCP server and website generator are written in [Blood](https://github.com/anomalyco/blood). Two declarations for the linker are C.
 - The kernel is Linux 6.18.71 with 16 KB pages, tuned for Apple silicon.
-- On macOS 27 and later, forwarded ports go through memory that the Mac and Linux share.
+- On macOS 27 and later, forwarded and published `-p` ports go through memory that the Mac and Linux share.
 - A stopped workspace gives the space of deleted files back to macOS.
 
 [How the engine works](engine/README.md) · [Workspaces in depth](engine/workspaces.md) · [Settings](docs/configuration.md)
