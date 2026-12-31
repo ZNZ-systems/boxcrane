@@ -229,6 +229,16 @@ class Gpu(smoke.Case):
         self.assertGreater(len(re.findall("^other:", s.said, re.M)), 100, "the other program stood still")
         self.assertRegex(s.errors, rb"boxcrane-vm: GPU: t has lost the GPU: its process has ended. Its process said: .*the GPU has worked for 32 s without finishing anything\n")
 
+    def test_a_lot_of_work_that_gets_done(self):
+        """Longer than an endless shader may run. But one part after the other is finished, also if nobody asks."""
+        s = Session(self, "/tmp/t backlog 90; echo backlog $?; /tmp/t rounds 100")
+        self.assertEqual(s.end(200), 0)
+        took = re.search(r"^45 parts after ([\d.]+) s\nall done: 1, after (\d+) s\nbacklog 0\n100 rounds of 1024 values, 0 wrong", s.said)
+        self.assertTrue(took, (s.said, s.errors))
+        self.assertLess(float(took[1]), 5, "the parts have not waited at once")
+        self.assertGreater(int(took[2]), 36)
+        self.assertEqual(s.errors, b"")
+
     def test_memory_limit(self):
         """One program hears of the limit from Vulkan, whether it uses the memory or not, and lives on."""
         s = Session(self, "for how in map none fill; do /tmp/t hog 100 $how; echo $how $?; done; /tmp/t rounds 100", "--gpu-memory", "1024")

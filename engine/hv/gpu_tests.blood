@@ -36,7 +36,7 @@ priv fn address_of(path: str) -> std.bytes.Bytes {
 
 /// Hires threads of the test: each waits at a socket for somebody who needs a worker. A process that is
 /// ended does not say anything more, so to end one is to cut its line.
-layer Workers.Played: Workers needs { hv.Memory, Posix, Far } {
+layer Workers.Played: Workers needs { hv.Mac, hv.Memory, Posix, Far, std.sys.Fs } {
     fn hire(shop: Shop, number: u64, seat: u64, ledger: Ledger) -> Option<Hired> {
         // Nothing of the one before may be left.
         if ledger.has(seat) != 0 { return .None }
@@ -53,13 +53,17 @@ layer Workers.Played: Workers needs { hv.Memory, Posix, Far } {
         let _ = Posix.control(quiet[0], std.os.F_SETFL, std.os.O_NONBLOCK)
         let _ = Posix.write(quiet[1], "one\n", 4) ?? 0
         let _ = Posix.close(quiet[1])
-        .Some(Hired { pid: line, line, complaints: quiet[0] })
+        .Some(Hired { pid: if shop.driver == "stays" && number == 1 { STAYS + line } else { line }, line, complaints: quiet[0] })
     }
     fn size(pid: i32) -> u64 { 1_048_576 }
-    fn fire(pid: i32) { let _ = Far.shutdown(pid, 2) }
-    fn is_gone(pid: i32) -> bool { true }
+    fn fire(pid: i32) { let _ = Far.shutdown(pid % STAYS, 2) }
+    // One of them does not end before the test says so, whatever it is told.
+    fn is_gone(pid: i32) -> bool { pid < STAYS || !(std.sys.Fs.exists(stay_file()) ?? false) }
     fn clean_up(number: u64) {}
 }
+
+const STAYS: i32 = 1_000_000
+priv fn stay_file() -> str needs { hv.Mac } { "/tmp/bx-gpu-stays-${hv.Mac.pid()}" }
 
 /// What the guest finds in the window. Every mapping has to be right, and none may lie over another.
 priv struct Mapped { at: Vec<(u64, u64)> = [], wrong: str = "", ever: u64 = 0 }
@@ -86,7 +90,7 @@ layer hv.Stage.Checked(move s: Shared<Mutex<Mapped>>): hv.Stage {
 
 /// How the played workers behave. Of a hundred answers, so many are lies.
 @derive(Copy)
-priv struct Habit { lies: u64 = 0, seed: u64 = 1, sleepy: bool = false }
+priv struct Habit { lies: u64 = 0, seed: u64 = 1, sleepy: bool = false, first_stays: bool = false }
 
 priv struct Scene { gpu: Gpu, virtio: hv.Virtio, listener: i32, habit: Habit, over: Atomic<bool> }
 priv struct Role { scene: Shared<Scene>, mapped: Shared<Mutex<Mapped>>, part: u64 }
@@ -94,7 +98,7 @@ priv struct Role { scene: Shared<Scene>, mapped: Shared<Mutex<Mapped>>, part: u6
 /// Parts from here on are workers. The others are the threads of the device.
 const PLAYED: u64 = 100
 
-priv fn play(move r: Role) needs { hv.Mac, hv.Memory, hv.Lines, Posix, Far, std.sys.Stdio } {
+priv fn play(move r: Role) needs { hv.Mac, hv.Memory, hv.Lines, Posix, Far, std.sys.Fs, std.sys.Stdio } {
     let Role { scene, mapped, part } = move r
     provide { Workers.Played, hv.Stage.Checked(mapped.share()) } {
         Shared.with(scene) { s => if part == 0 { s.gpu.serve(s.virtio) } else if part == 1 { s.gpu.watch(s.virtio) } else if part < PLAYED { s.gpu.attend(s.virtio, part - 2) } else { work(s, part) } }
@@ -313,7 +317,7 @@ priv fn stage(habit: Habit, hands: u64, act: (mut Guest) -> ()) -> u64 needs { h
     let listener = Far.socket(1, 1, 0)
     assert Far.bind(listener, address_of(path).view_of(), 106) == 0 && Far.listen(listener, 64) == 0
     let ram = hv.Ram.reserve(BASE, RAM_SIZE) ?? hv.Ram.of([1, 0, 0])
-    let plan = Plan { capset: Vec.filled<u8>(CAPSET, 7), shop: Shop { program: path.clone(), most: MOST } }
+    let plan = Plan { capset: Vec.filled<u8>(CAPSET, 7), shop: Shop { program: path.clone(), driver: if habit.first_stays { "stays" } else { "" }, most: MOST } }
     let .Some(gpu) = Gpu.new(plan, WINDOW) else { assert false; return 0 }
     let virtio = hv.Virtio.new(ram, gpu.kind(), 0)
     let scene = Shared.new(Scene { gpu: move gpu, virtio: move virtio, listener, habit, over: Atomic.new(false) })
@@ -513,7 +517,37 @@ test "gpu: who opens and closes the GPU all the time takes no places from others
             assert g.wait(p) == OK
             let end = hv.Mac.ticks() + 5000 * 24_000
             while g.free.len() < PLACES.to_u64() && hv.Mac.ticks() < end { g.hear(); let _ = hv.Mac.give_way() }
+            assert g.free.len() == PLACES.to_u64()
             let p = g.say(command(BEGIN, 9999, begin_words()))
+            assert g.wait(p) == OK
+        }
+    } }
+}
+
+test "gpu: nobody gets the seat of a process that does not end" {
+    provide { std.sys.Host } { provide { hv.Mac, hv.Memory, hv.Lines.Loose, Posix, Far, Workers.Played, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        defer { std.sys.Fs.remove(stay_file()) ?? () }
+        std.sys.write_text(stay_file(), "")?
+        let _ = stage(Habit { first_stays: true }, 2) { mut g =>
+            // Each seat once. Then the first one is the next in turn, but its process is still there.
+            for context in 1u32..17 { let p = g.say(command(BEGIN, context, begin_words())); assert g.wait(p) == OK }
+            for context in 1u32..17 { let p = g.say(command(END, context, [])); assert g.wait(p) == OK }
+            let begin = hv.Mac.ticks()
+            let p = g.say(command(BEGIN, 20, begin_words()))
+            assert g.wait(p) == OK
+            let p = g.say(command(CREATE_BLOB, 20, create_words(1, 0, 16384)))
+            assert g.wait(p) == OK && hv.Mac.ticks() - begin < 1000 * 24_000
+            let had = Shared.with(g.scene) { s => [s.gpu.ledger.has(0), s.gpu.ledger.has(1)] }
+            assert had == [4096, 4096]
+            // Only the other 14 are free.
+            for context in 21u32..35 { let p = g.say(command(BEGIN, context, begin_words())); assert g.wait(p) == OK }
+            let p = g.say(command(BEGIN, 40, begin_words()))
+            assert g.wait(p) == NO_MEMORY
+            // Once it has ended, its seat is one like any other.
+            std.sys.Fs.remove(stay_file()) ?? ()
+            let end = hv.Mac.ticks() + 5000 * 24_000
+            while Shared.with(g.scene, { s => s.gpu.ledger.has(0) }) != 0 && hv.Mac.ticks() < end { let _ = hv.Mac.give_way() }
+            let p = g.say(command(BEGIN, 41, begin_words()))
             assert g.wait(p) == OK
         }
     } }

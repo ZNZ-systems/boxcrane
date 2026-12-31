@@ -5,6 +5,7 @@
 //   rounds N [VALUES]       N times: write numbers, have a shader compute with them, check all results
 //   work [NAME]             the same without an end, with one line for every hundred rounds
 //   endless [quiet]         a shader without an end. quiet: and the program does not wait for it
+//   backlog SECONDS         so much work at once, in parts of about two seconds, and nobody waits for it
 //   hog MIB [map|fill]      allocates pieces of so many MiB until that fails. map: and writes to all of
 //                           it. fill: and the GPU does. Then it waits a while
 //   hoard MIB               the same, but gives each piece back while another process still has it mapped.
@@ -107,6 +108,8 @@ static VkResult make_buffer(struct buffer *b, uint64_t size, uint32_t type, int 
     return map ? VK(vkMapMemory)(device, b->memory, 0, size, 0, (void **)&b->at) : VK_SUCCESS;
 }
 
+#define MUST_MAKE(...) must(make_buffer(__VA_ARGS__), "memory")
+
 static struct buffer in, out;
 static VkPipeline pipeline;
 static VkPipelineLayout layout;
@@ -160,10 +163,25 @@ static void begin(void) {
     MUST(vkBeginCommandBuffer, commands, &b);
 }
 
+static void enqueue(VkCommandBuffer what, VkFence done) {
+    const VkSubmitInfo s = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &what};
+    MUST(vkQueueSubmit, queue, 1, &s, done);
+}
+
 static void submit(VkFence done) {
     MUST(vkEndCommandBuffer, commands);
-    const VkSubmitInfo s = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &commands};
-    MUST(vkQueueSubmit, queue, 1, &s, done);
+    enqueue(commands, done);
+}
+
+// Commands that fill a buffer so many times, one after the other.
+static void fill(VkBuffer buffer, int times, VkCommandBufferUsageFlags flags) {
+    const VkCommandBufferBeginInfo b = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = flags};
+    MUST(vkBeginCommandBuffer, commands, &b);
+    const VkMemoryBarrier wait = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
+    for (int i = 0; i < times; i++) {
+        VK(vkCmdFillBuffer)(commands, buffer, 0, VK_WHOLE_SIZE, (uint32_t)i + 1);
+        VK(vkCmdPipelineBarrier)(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &wait, 0, NULL, 0, NULL);
+    }
 }
 
 static void finish(void) {
@@ -319,6 +337,31 @@ int main(int argc, char **argv) {
         printf("refused after %llu MiB: %d%s\n", (unsigned long long)(n * size >> 20), r, r == VK_ERROR_OUT_OF_DEVICE_MEMORY ? " VK_ERROR_OUT_OF_DEVICE_MEMORY" : "");
         if (argc > 4) sleep((unsigned)atoi(argv[4]));
         return r == VK_ERROR_OUT_OF_DEVICE_MEMORY ? 0 : 3;
+    }
+    if (!strcmp(what, "backlog")) {
+        struct buffer work, flag;
+        MUST_MAKE(&work, 256ull << 20, private_type, 0);
+        MUST_MAKE(&flag, 4096, shared_type, 1);
+        flag.at[0] = 0;
+        // How often the GPU can fill the memory in two seconds.
+        int often = 20;
+        const double before = now();
+        fill(work.buffer, often, 0);
+        finish();
+        often = (int)(often * 2 / (now() - before));
+        const int parts = atoi(argv[2]) / 2;
+        // The same commands each time. None of them has a fence, and nor has the last one, which sets the flag.
+        fill(work.buffer, often, VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
+        MUST(vkEndCommandBuffer, commands);
+        const double first = now();
+        for (int i = 0; i < parts; i++) enqueue(commands, VK_NULL_HANDLE);
+        make_commands();
+        fill(flag.buffer, 1, 0);
+        submit(VK_NULL_HANDLE);
+        printf("%d parts after %.1f s\n", parts, now() - first);
+        while (!*(volatile uint32_t *)&flag.at[0] && now() - first < 120) usleep(100000);
+        printf("all done: %u, after %.0f s\n", flag.at[0], now() - first);
+        return !flag.at[0];
     }
     if (!strcmp(what, "hoard")) {
         const uint64_t size = strtoull(argv[2], NULL, 10) << 20;
