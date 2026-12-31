@@ -202,6 +202,32 @@ class Compose(Projects, base.Containers):
         self.assertRegex(last["Output"], r"CapEff:\s+0{15}1\n.*Read-only")
         self.assertEqual(last["ExitCode"], 1)
 
+    def test_a_check_finds_no_way_out(self):
+        """What test_escape tries from `run` and `exec`, from a health check. It gets the same answers as a command."""
+        major, minor = self.guest("stat -Lc '%t %T' /dev/vda").split()
+        program = self.compile("escape", base.ESCAPE, f"-DMAJOR={int(major, 16)}", f"-DMINOR={int(minor, 16)}")
+        c = self.container("-v", program, "--health-cmd", "/escape", "--health-interval", "200ms", image=base.UBUNTU)
+        out = self.wait_for(lambda: self.health(c)["Log"])[-1]["Output"]
+        self.assertGreater(out.count("EPERM"), 20, out)
+        self.assertEqual(out, self.docker("exec", c, "/escape"))
+
+    @unittest.skipIf(MOBY, "looks for our own processes")
+    def test_a_spy_on_checks(self):
+        """A container that may trace sees each check before it begins, and can say things in its name. That tells it nothing, and
+        harms nobody else."""
+        program = self.compile("spy", base.SPY)
+        other = self.container("--name", "with-a-secret", "-e", "PASSWORD=another-secret-7391", "--health-cmd", "echo $PASSWORD", "--health-interval", "100ms")
+        spied = self.container("--cap-add", "SYS_PTRACE", "-v", program, "-e", "MINE=my-own-word", "--health-cmd", "true", "--health-interval", "20ms", "--health-timeout", "300ms", image=base.UBUNTU)
+        before = self.processes()
+        for mode in ("look", "forge"):
+            out = self.docker("exec", spied, "/spy", mode, "4", "another-secret-7391", "with-a-secret", other[:20], "my-own-word")
+            self.assertGreater(self.spied_on(out, before), 5, out[-2000:])
+        self.assertNotRegex(out, "sockets=[1-9]")
+        self.assertEqual(self.processes(), before)
+        self.assertEqual((self.health(other)["Status"], self.health(other)["FailingStreak"]), ("healthy", 0))
+        # Once nobody spies any more, all is as before.
+        self.wait_for(lambda: self.health(spied)["Status"] == "healthy")
+
     def test_checks_that_mean_harm(self):
         """What never ends, prints without end, leaves others behind or cannot begin holds up nobody and stays nowhere."""
         cases = {

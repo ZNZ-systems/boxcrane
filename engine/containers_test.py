@@ -404,6 +404,30 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
             found[line.split()[0].removeprefix("boxcrane-")] = int(line.split()[1])
         return {k: found.get(k, 0) for k in ("keeper", "docker", "maker", "digger", "porter", "scribe", "logger")}
 
+    def spied_on(self, out, engine):
+        """How many processes of the engine a spy has seen. None may have had more than its container has. `engine`: its processes."""
+        caught = 0
+        # Where things are in the engine's memory would help whoever wants to attack that.
+        stacks = [x[:12] for x in self.guest(f"grep -h stack /proc/{engine['docker']}/maps /proc/{engine['keeper']}/maps").split("\n")]
+        for line in out.splitlines():
+            seen = dict(x.split("=", 1) for x in line.split(" ") if "=" in x)
+            if "boxcrane" not in seen.get("Name", ""):
+                continue
+            caught += 1
+            for caps in ("CapPrm", "CapEff", "CapBnd"):
+                self.assertEqual(int(seen[caps], 16) & ~(0xA80425FB | 1 << 19), 0, line)
+            self.assertEqual(int(seen["CapInh"], 16) | int(seen["CapAmb"], 16), 0, line)
+            self.assertEqual(seen["Seccomp"], "2", line)
+            open_files = {k: v for k, v in seen.items() if re.fullmatch(r"fd\d+", k)}
+            self.assertLessEqual(len(open_files), 10, line)
+            for v in open_files.values():
+                # No socket: through that, somebody could send descriptors to the engine. A command without input opens
+                # the /dev/null of its container just before it begins. That of the workspace would have another name.
+                self.assertRegex(v, r"^(pipe:\[\d+\]|/dev/pts/\d+|/dev/null)$", line)
+            self.assertEqual((seen["word0"], seen["word1"], seen["word2"]), ("0", "0", "0"), line)
+            self.assertNotIn(seen["stack"], stacks, line)
+        return caught
+
     def test_a_spy_at_the_start_of_a_command(self):
         """A container that may trace sees a command before that begins. It must have the rights of the container and
         know nothing else by then, and what is said in its name can only harm that container."""
@@ -435,25 +459,7 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
             out = spy.stdout.read()
             spy.stdout.close()
             self.assertEqual(spy.wait(20), 0)
-            # Where things are in the engine's memory would help whoever wants to attack that.
-            engine = [x[:12] for x in self.guest(f"grep -h stack /proc/{before['docker']}/maps /proc/{before['keeper']}/maps").split("\n")]
-            for line in out.splitlines():
-                seen = dict(x.split("=", 1) for x in line.split(" ") if "=" in x)
-                if "boxcrane" not in seen.get("Name", ""):
-                    continue
-                caught += 1
-                for caps in ("CapPrm", "CapEff", "CapBnd"):
-                    self.assertEqual(int(seen[caps], 16) & ~(0xA80425FB | 1 << 19), 0, line)
-                self.assertEqual(int(seen["CapInh"], 16) | int(seen["CapAmb"], 16), 0, line)
-                self.assertEqual(seen["Seccomp"], "2", line)
-                open_files = {k: v for k, v in seen.items() if re.fullmatch(r"fd\d+", k)}
-                self.assertLessEqual(len(open_files), 10, line)
-                for v in open_files.values():
-                    # No socket: through that, somebody could send descriptors to the engine. A command without input opens
-                    # the /dev/null of its container just before it begins. That of the workspace would have another name.
-                    self.assertRegex(v, r"^(pipe:\[\d+\]|/dev/pts/\d+|/dev/null)$", line)
-                self.assertEqual((seen["word0"], seen["word1"], seen["word2"]), ("0", "0", "0"), line)
-                self.assertNotIn(seen["stack"], engine, line)
+            caught += self.spied_on(out, before)
             self.assertIn("word3=1", out.replace("word3=2", "word3=1").replace("word3=3", "word3=1"), "it reads no memory")
             self.assertGreater(caught, 5, out)
         self.assertRegex(out, "sockets=0 pipes=[1-9] filled=[1-9]")
@@ -944,7 +950,11 @@ echo x >>/proc/1/exe && echo CHANGED; mount -o remount,rw /proc/1/exe && echo CH
         """What a container could leave: cgroups, folders, cables, processes and open files of the engine."""
         return json.loads(self.guest("""python3 -c '
 import glob, json, os
-own = [p[:-5] for p in glob.glob("/proc/[0-9]*/comm") if open(p).read().strip() in ["boxcrane-" + n for n in ("keeper", "docker", "maker", "digger", "porter", "scribe", "logger")] and ") Z " not in open(p[:-4] + "stat").read()]
+def read(p):
+    # Others can end just now.
+    try: return open(p).read()
+    except OSError: return ""
+own = [p[:-5] for p in glob.glob("/proc/[0-9]*/comm") if read(p).strip() in ["boxcrane-" + n for n in ("keeper", "docker", "maker", "digger", "porter", "scribe", "logger")] and ") Z " not in read(p[:-4] + "stat")]
 print(json.dumps({"groups": len(glob.glob("/sys/fs/cgroup/docker/*/")), "folders": len(os.listdir("/var/lib/boxcrane/docker/containers")), "cables": len(glob.glob("/sys/class/net/veth*")), "files": sum(len(os.listdir(p + "/fd")) for p in own), "processes": len(own), "mounts": open("/proc/self/mountinfo").read().count(chr(10))}))'"""))
 
     def test_nothing_is_left(self):
