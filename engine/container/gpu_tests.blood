@@ -1,0 +1,58 @@
+namespace container
+
+/// What comes of a HostConfig with these requests: "gpu", "none", or why not.
+priv fn answer_to(requests: str) -> str {
+    let host = std.json.Value.parse("{\"DeviceRequests\":$requests}") ?? std.json.Value.Null
+    match gpu_of(host) { .Ok(x) => if x { "gpu" } else { "none" }, .Err(why) => why.clone() }
+}
+
+test "requests for a GPU, as Docker's clients send them" {
+    assert gpu_of(std.json.Value.Null) is .Ok(x) && !x
+    for nothing in ["null", "[]"] { assert answer_to(nothing) == "none" }
+    for fine in [
+        // --gpus all, 1, device=0, and capabilities=compute,utility
+        "[{\"Driver\":\"\",\"Count\":-1,\"DeviceIDs\":null,\"Capabilities\":[[\"gpu\"]],\"Options\":{}}]",
+        "[{\"Driver\":\"\",\"Count\":1,\"DeviceIDs\":null,\"Capabilities\":[[\"gpu\"]],\"Options\":{}}]",
+        "[{\"Driver\":\"\",\"Count\":0,\"DeviceIDs\":[\"0\"],\"Capabilities\":[[\"gpu\"]],\"Options\":{}}]",
+        "[{\"Driver\":\"\",\"Count\":-1,\"DeviceIDs\":null,\"Capabilities\":[[\"compute\",\"utility\",\"gpu\"]],\"Options\":{}}]",
+        // Compose leaves out what is empty.
+        "[{\"Count\":-1,\"Capabilities\":[[\"gpu\"]]}]",
+        // One of several kinds is enough.
+        "[{\"Count\":1,\"Capabilities\":[[\"tpu\"],[\"graphics\"]]}]",
+    ] { assert answer_to(fine) == "gpu" }
+    for one in ["gpu", "compute", "graphics", "utility"] { assert answer_to("[{\"Count\":1,\"Capabilities\":[[\"$one\"]]}]") == "gpu" }
+}
+
+test "requests for a GPU that is not there" {
+    let gpu = "\"Capabilities\":[[\"gpu\"]]"
+    assert answer_to("[{\"Count\":0,$gpu}]").contains("--gpus device=0") && answer_to("[{$gpu}]").contains("--gpus device=0")
+    for more in ["[{\"Count\":2,$gpu}]", "[{\"Count\":-2,$gpu}]", "[{\"DeviceIDs\":[\"1\"],$gpu}]", "[{\"DeviceIDs\":[\"0\",\"1\"],$gpu}]", "[{\"DeviceIDs\":[\"\"],$gpu}]", "[{\"Count\":1,\"DeviceIDs\":[\"0\"],$gpu}]", "[{\"Count\":1,$gpu},{\"Count\":1,$gpu}]"] {
+        assert answer_to(more).contains("there is one GPU")
+    }
+    assert answer_to("[{\"Driver\":\"nvidia\",\"Count\":-1,$gpu}]").contains("this is a Vulkan GPU, CUDA does not run here")
+    assert answer_to("[{\"Driver\":\"cdi\",\"DeviceIDs\":[\"vendor.com/gpu=0\"]}]").contains("no driver \"cdi\"")
+    assert answer_to("[{\"Count\":1,\"Capabilities\":[[\"gpu\",\"video\"]]}]").contains("no capability \"video\"")
+    // Also one without a name.
+    for unnamed in ["[\"\"]", "[\"gpu\",\"\"]", "[\"\",\"gpu\"]"] { assert answer_to("[{\"Count\":1,\"Capabilities\":[$unnamed]}]").contains("no capability \"\"") }
+    assert answer_to("[{\"Count\":1,\"Options\":{\"a\":\"b\"},$gpu}]").contains("no Options")
+    for nothing in ["[{\"Count\":1}]", "[{\"Count\":1,\"Capabilities\":[]}]", "[{\"Count\":1,\"Capabilities\":[[]]}]"] { assert answer_to(nothing).contains("capabilities=gpu") }
+    for wrong in ["[5]", "[{\"Driver\":5,$gpu}]", "[{\"DeviceIDs\":[0],$gpu}]", "[{\"Count\":1,\"Capabilities\":[\"gpu\"]}]", "[{\"Count\":1,\"Capabilities\":\"gpu\"}]", "[{\"Count\":1,\"Capabilities\":[[1]]}]", "[{\"Count\":1,\"Capabilities\":[[\"gpu\"],[1]]}]", "[{\"Count\":1,\"Capabilities\":[[\"gpu\"],5]}]",
+        "[{\"Count\":\"1\",$gpu}]", "[{\"Count\":\"1\",\"DeviceIDs\":[\"0\"],$gpu}]", "[{\"Count\":1.5,\"DeviceIDs\":[\"0\"],$gpu}]", "[{\"Count\":[],\"DeviceIDs\":[\"0\"],$gpu}]"] { assert answer_to(wrong).contains("must be") }
+    assert answer_to("[{\"Count\":null,\"DeviceIDs\":[\"0\"],$gpu}]") == "gpu"
+    // The answer is an error of the client, and not something that is still to come.
+    assert !NO_GPU.contains(" yet") && refusal("{\"HostConfig\":{\"DeviceRequests\":{\"a\":1}}}") == "DeviceRequests must be a list"
+}
+
+test "variables of the GPU: below those of the image, and these below those of the client" {
+    let ask_ = "\"HostConfig\":{\"DeviceRequests\":[{\"Count\":-1,\"Capabilities\":[[\"gpu\"]]}]}"
+    let usual = plan_from("{$ask_}", "{\"config\":{\"Cmd\":[\"x\"]}}")
+    assert usual.gpu && usual.env == ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", GPU_SETTINGS[0].clone(), GPU_SETTINGS[1].clone(), GPU_SETTINGS[2].clone()]
+    let image = "{\"config\":{\"Cmd\":[\"x\"],\"Env\":[\"VK_DRIVER_FILES=/image\",\"VK_ICD_FILENAMES=/image\"]}}"
+    let own = plan_from("{\"Env\":[\"VK_ICD_FILENAMES=/client\"],$ask_}", image)
+    assert own.env[1..4] == ["VK_DRIVER_FILES=/image", "VK_ICD_FILENAMES=/client", GPU_SETTINGS[2].clone()]
+    let none = plan_from("{}", "{\"config\":{\"Cmd\":[\"x\"]}}")
+    assert !none.gpu && none.env.len() == 1
+    // A command in the container has the same.
+    let s = match setup_from("{$ask_}", image) { .Ok(s) => s.clone(), .Err(_) => Setup { plan: Plan {} } }
+    assert command_of(std.json.Value.parse("{\"Cmd\":[\"y\"]}") ?? std.json.Value.Null, s) is .Ok(c) && c.plan.gpu && c.plan.env == s.plan.env
+}

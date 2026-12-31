@@ -28,6 +28,14 @@ class Compose(Projects, base.Containers):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
+        cls.link_plugins()
+        for image in (PYTHON, REDIS, POSTGRES, NGINX):
+            if not cls.docker("images", "-q", image).strip():
+                cls.docker("pull", "-q", image, timeout=110)
+
+    @classmethod
+    def link_plugins(cls):
+        """Where the `docker` command of the tests finds them."""
         plugins = Path(cls.cli["HOME"]) / ".docker/cli-plugins"
         plugins.mkdir(parents=True, exist_ok=True)
         folders = [os.environ.get("BUILDX", ""), Path.home() / ".docker/cli-plugins", "/usr/local/lib/docker/cli-plugins", "/opt/homebrew/lib/docker/cli-plugins"]
@@ -36,9 +44,6 @@ class Compose(Projects, base.Containers):
             if found and not (plugins / name).exists():
                 (plugins / name).symlink_to(found.resolve())
         cls.on_the_mac = (plugins / "docker-compose").exists() and not MOBY
-        for image in (PYTHON, REDIS, POSTGRES, NGINX):
-            if not cls.docker("images", "-q", image).strip():
-                cls.docker("pull", "-q", image, timeout=110)
 
     if MOBY:
         @classmethod

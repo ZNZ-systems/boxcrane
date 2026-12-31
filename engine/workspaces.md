@@ -115,7 +115,22 @@ bx exec dev -- sudo apt-get install -y vulkan-tools
 bx exec dev -- vulkaninfo --summary
 ```
 
-Programs that use Vulkan then run on the GPU of the Mac, for example `llama.cpp` built with `-DGGML_VULKAN=ON`. Every program of the user `agent` finds the driver by itself. The GPU stays until a start with `--no-gpu`. Containers do not get it yet. See [A GPU for Linux](README.md#a-gpu-for-linux) for its limits, and read there what it means for the safety of your Mac before you run code of others with it.
+Programs that use Vulkan then run on the GPU of the Mac, for example `llama.cpp` built with `-DGGML_VULKAN=ON`. Every program of the user `agent` finds the driver by itself. The GPU stays until a start with `--no-gpu`. See [A GPU for Linux](README.md#a-gpu-for-linux) for its limits, and read there what it means for the safety of your Mac before you run code of others with it.
+
+### In containers
+
+```sh
+bx start dev --gpu --docker
+bx exec dev -- docker run --rm --gpus all -v /home/agent/models:/models \
+  ghcr.io/ggml-org/llama.cpp:full-vulkan --bench -m /models/MODEL.gguf -ngl 99
+```
+
+Images need nothing for it, whether they are made of Ubuntu, Debian or Alpine: the container gets the device, a Vulkan driver for its C library and the variables that name it. What the image or `-e` says about these variables counts more. A program that uses Vulkan has to bring the loader (`libvulkan1`, in Alpine `vulkan-loader`), as on any Linux. `docker exec` and other users than root have the GPU too. In a Compose file, `gpus: all` or the usual `devices` with `capabilities: [gpu]` ask for it. All this is done by Boxcrane's own engine. A workspace that [stays on Docker's](README.md#who-runs-the-containers) refuses `--gpus`.
+
+- **There is one GPU,** so `--gpus all`, `--gpus 1` and `--gpus device=0` mean the same. More than that is an error, and so is `driver: nvidia`: this is a Vulkan GPU, and CUDA does not run here.
+- **A container without `--gpus` cannot open the GPU,** also not with a device file that it makes itself. The exception is `--privileged`, which opens all devices of the workspace, as with Docker. In a workspace with `--gpu` such a container can use the GPU.
+- **A container that loses the GPU** ends with exit code 135 (`SIGBUS`). `docker logs` and `docker inspect` then say so, and `boot.log` of the workspace says why. Other containers go on.
+- **`docker run -m` does not count memory of the GPU.** The limit for that is `--gpu-memory` of the workspace, for all containers together.
 
 ## Work on two approaches at once
 

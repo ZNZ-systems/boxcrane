@@ -32,7 +32,7 @@ Docker's own engine stays for workspaces that have its data, so after a change t
 
 Each round uses about 40 of the 253 network addresses that macOS lends to VMs for an hour.
 
-After a change to `engine/hv`, `engine/gpu` or a kernel, build the GPU pack with `engine/gpu/build.sh` and run `TEST_NET=1 python3 engine/gpu_test.py`.
+After a change to `engine/hv`, `engine/gpu` or a kernel, build the GPU pack with `engine/gpu/build.sh` and run `TEST_NET=1 python3 engine/gpu_test.py` and `python3 engine/containers_gpu_test.py`. The second one also after a change to `engine/container`.
 
 After a change to `engine/container`, also run `containers_test.py`, `containers_compose_test.py`, `containers_build_test.py`, `containers_fuzz.py` and `containers_stress.py` in `engine/` with both VM programs, and `machine_test.py`. They need a `docker` command, see [Who runs the containers](engine/README.md#who-runs-the-containers).
 
