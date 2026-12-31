@@ -1,0 +1,315 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: boxcrane <boxcrane@localhost>
+Date: Thu, 31 Dec 2026 02:11:39 +0000
+Subject: [PATCH 7/7] vkr: end when the GPU does not finish the work of the
+ guest
+
+---
+ src/venus/vkr_queue.c | 182 ++++++++++++++++++++++++++++++++++++++----
+ src/venus/vkr_queue.h |   8 ++
+ 2 files changed, 176 insertions(+), 14 deletions(-)
+
+diff --git a/src/venus/vkr_queue.c b/src/venus/vkr_queue.c
+index e6b815e1..f1664000 100644
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -5,6 +5,9 @@
+ 
+ #include "vkr_queue.h"
+ 
++#include <time.h>
++#include <unistd.h>
++
+ #include "vn_protocol_renderer_queue.h"
+ 
+ #include "vkr_context.h"
+@@ -50,6 +53,7 @@ vkr_device_alloc_queue_sync(struct vkr_device *dev,
+    sync->flags = fence_flags;
+    sync->ring_idx = ring_idx;
+    sync->fence_id = fence_id;
++   sync->is_probe = false;
+ 
+    return sync;
+ }
+@@ -66,7 +70,8 @@ static inline void
+ vkr_queue_sync_retire(struct vkr_queue *queue, struct vkr_queue_sync *sync)
+ {
+    TRACE_FUNC();
+-   queue->context->retire_fence(queue->context->ctx_id, sync->ring_idx, sync->fence_id);
++   if (!sync->is_probe)
++      queue->context->retire_fence(queue->context->ctx_id, sync->ring_idx, sync->fence_id);
+    vkr_device_free_queue_sync(queue->device, sync);
+ }
+ 
+@@ -87,6 +92,7 @@ vkr_queue_sync_submit(struct vkr_queue *queue,
+ 
+    mtx_lock(&queue->vk_mutex);
+    VkResult result = vk->QueueSubmit(queue->base.handle.queue, 0, NULL, sync->fence);
++   atomic_store(&queue->sync_thread.uncovered, false);
+    mtx_unlock(&queue->vk_mutex);
+ 
+    if (result == VK_ERROR_DEVICE_LOST) {
+@@ -117,8 +123,13 @@ vkr_queue_sync_thread_fini(struct vkr_queue *queue)
+ 
+    thrd_join(queue->sync_thread.thread, NULL);
+ 
+-   list_for_each_entry_safe (struct vkr_queue_sync, sync, &queue->sync_thread.syncs, head)
++   list_for_each_entry_safe (struct vkr_queue_sync, sync, &queue->sync_thread.syncs, head) {
++      /* This one may be younger than vkDeviceWaitIdle, but there is nothing before it */
++      if (sync->is_probe)
++         queue->device->proc_table.WaitForFences(queue->device->base.handle.device, 1,
++                                                 &sync->fence, true, 3000000000llu);
+       vkr_queue_sync_retire(queue, sync);
++   }
+ 
+    mtx_destroy(&queue->sync_thread.mutex);
+    cnd_destroy(&queue->sync_thread.cond);
+@@ -142,6 +153,125 @@ vkr_queue_destroy(struct vkr_context *ctx, struct vkr_queue *queue)
+       free(queue);
+ }
+ 
++/* How long the GPU may work without finishing anything, in seconds. macOS has no such limit, and
++ * neither has a shader. The VMM has one of 30 s for work that the guest waits for with a fence.
++ * This one is for all work, and a little longer, so that the VMM is the first to say so.
++ */
++#define VKR_QUEUE_PATIENCE 32
++
++static time_t
++vkr_queue_now(void)
++{
++   struct timespec t;
++   clock_gettime(CLOCK_MONOTONIC, &t);
++   return t.tv_sec;
++}
++
++/* A fence of ours. The guest need not ask for any, and then nobody would see what it does. */
++static struct vkr_queue_sync *
++vkr_queue_alloc_probe(struct vkr_queue *queue)
++{
++   struct vkr_queue_sync *sync = vkr_device_alloc_queue_sync(queue->device, 0, 0, 0);
++   if (!sync) {
++      vkr_log("cannot watch the work of the GPU");
++      _exit(1);
++   }
++   sync->is_probe = true;
++   return sync;
++}
++
++static void
++vkr_queue_add_sync(struct vkr_queue *queue, struct vkr_queue_sync *sync)
++{
++   mtx_lock(&queue->sync_thread.mutex);
++   list_addtail(&sync->head, &queue->sync_thread.syncs);
++   cnd_signal(&queue->sync_thread.cond);
++   mtx_unlock(&queue->sync_thread.mutex);
++}
++
++/* Puts one behind all that is in the queue, with vk_mutex */
++static void
++vkr_queue_probe(struct vkr_queue *queue)
++{
++   struct vkr_queue_sync *sync = vkr_queue_alloc_probe(queue);
++   const VkResult result = queue->device->proc_table.QueueSubmit(queue->base.handle.queue, 0,
++                                                                 NULL, sync->fence);
++   if (result != VK_SUCCESS) {
++      vkr_log("cannot watch the work of the GPU (%d)", result);
++      _exit(1);
++   }
++   atomic_store(&queue->sync_thread.uncovered, false);
++   vkr_queue_add_sync(queue, sync);
++}
++
++/* Around each submit of the guest, so that each one counts as progress when it is done, however
++ * many of them wait. Usually this costs nothing: who waits for its work has a fence behind it by
++ * the next time, and who has asked for no fence gets ours with the same call.
++ */
++static struct vkr_queue_sync *
++vkr_queue_begin_submit(struct vkr_queue *queue, VkFence *fence)
++{
++   mtx_lock(&queue->vk_mutex);
++   if (atomic_load(&queue->sync_thread.uncovered))
++      vkr_queue_probe(queue);
++   if (*fence != VK_NULL_HANDLE)
++      return NULL;
++   struct vkr_queue_sync *sync = vkr_queue_alloc_probe(queue);
++   *fence = sync->fence;
++   return sync;
++}
++
++static void
++vkr_queue_end_submit(struct vkr_queue *queue, struct vkr_queue_sync *sync, VkResult result)
++{
++   if (sync && result == VK_SUCCESS) {
++      vkr_queue_add_sync(queue, sync);
++   } else if (sync) {
++      vkr_device_free_queue_sync(queue->device, sync);
++   } else {
++      atomic_store(&queue->sync_thread.uncovered, true);
++      if (atomic_load(&queue->sync_thread.asleep)) {
++         mtx_lock(&queue->sync_thread.mutex);
++         cnd_signal(&queue->sync_thread.cond);
++         mtx_unlock(&queue->sync_thread.mutex);
++      }
++   }
++   mtx_unlock(&queue->vk_mutex);
++}
++
++/* Waits until there is a fence to wait for, or the queue goes away. Called with the mutex. */
++static void
++vkr_queue_wait_for_syncs(struct vkr_queue *queue)
++{
++   while (list_is_empty(&queue->sync_thread.syncs) && !queue->sync_thread.join) {
++      atomic_store(&queue->sync_thread.asleep, true);
++      if (!atomic_load(&queue->sync_thread.uncovered)) {
++         cnd_wait(&queue->sync_thread.cond, &queue->sync_thread.mutex);
++         atomic_store(&queue->sync_thread.asleep, false);
++         continue;
++      }
++      atomic_store(&queue->sync_thread.asleep, false);
++
++      /* The last submit of the guest. Mostly it asks for a fence itself in this time. */
++      struct timespec end;
++      timespec_get(&end, TIME_UTC);
++      end.tv_sec++;
++      int waited = thrd_success;
++      while (list_is_empty(&queue->sync_thread.syncs) && !queue->sync_thread.join &&
++             waited == thrd_success)
++         waited = cnd_timedwait(&queue->sync_thread.cond, &queue->sync_thread.mutex, &end);
++      if (waited != thrd_success) {
++         /* vk_mutex always comes first */
++         mtx_unlock(&queue->sync_thread.mutex);
++         mtx_lock(&queue->vk_mutex);
++         if (atomic_load(&queue->sync_thread.uncovered))
++            vkr_queue_probe(queue);
++         mtx_unlock(&queue->vk_mutex);
++         mtx_lock(&queue->sync_thread.mutex);
++      }
++   }
++}
++
+ static int
+ vkr_queue_thread(void *arg)
+ {
+@@ -155,10 +285,15 @@ vkr_queue_thread(void *arg)
+    snprintf(thread_name, ARRAY_SIZE(thread_name), "vkr-queue-%d", ctx->ctx_id);
+    u_thread_setname(thread_name);
+ 
++   /* when something was last finished, or the first fence came */
++   time_t since = vkr_queue_now();
++
+    mtx_lock(&queue->sync_thread.mutex);
+    while (true) {
+-      while (list_is_empty(&queue->sync_thread.syncs) && !queue->sync_thread.join)
+-         cnd_wait(&queue->sync_thread.cond, &queue->sync_thread.mutex);
++      if (list_is_empty(&queue->sync_thread.syncs)) {
++         vkr_queue_wait_for_syncs(queue);
++         since = vkr_queue_now();
++      }
+ 
+       if (queue->sync_thread.join)
+          break;
+@@ -179,9 +314,23 @@ vkr_queue_thread(void *arg)
+ 
+       mtx_lock(&queue->sync_thread.mutex);
+ 
+-      if (result == VK_TIMEOUT)
++      if (result == VK_TIMEOUT && vkr_queue_now() - since < VKR_QUEUE_PATIENCE)
+          continue;
+ 
++      if (result != VK_SUCCESS) {
++         /* The GPU has given up this program, or we do, for a shader without an end. There is
++          * no way to tell the guest: a fence can only say that the work is done, and then it would
++          * take what is in its memory for the results. When this process ends, the VMM takes
++          * that memory away from the guest first.
++          */
++         if (result == VK_TIMEOUT)
++            vkr_log("the GPU has worked for %d s without finishing anything", VKR_QUEUE_PATIENCE);
++         else
++            vkr_log("the GPU has given up its work (%d)", result);
++         _exit(1);
++      }
++
++      since = vkr_queue_now();
+       list_del(&sync->head);
+ 
+       vkr_queue_sync_retire(queue, sync);
+@@ -205,6 +354,8 @@ vkr_queue_sync_thread_init(struct vkr_queue *queue)
+       goto fail_cnd_init;
+ 
+    list_inithead(&queue->sync_thread.syncs);
++   atomic_init(&queue->sync_thread.uncovered, false);
++   atomic_init(&queue->sync_thread.asleep, false);
+ 
+    ret = thrd_create(&queue->sync_thread.thread, vkr_queue_thread, queue);
+    if (ret != thrd_success)
+@@ -369,10 +520,11 @@ vkr_dispatch_vkQueueSubmit(UNUSED struct vn_dispatch_context *dispatch,
+ 
+    vn_replace_vkQueueSubmit_args_handle(args);
+ 
+-   mtx_lock(&queue->vk_mutex);
++   VkFence fence = args->fence;
++   struct vkr_queue_sync *sync = vkr_queue_begin_submit(queue, &fence);
+    args->ret =
+-      vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, args->fence);
+-   mtx_unlock(&queue->vk_mutex);
++      vk->QueueSubmit(args->queue, args->submitCount, args->pSubmits, fence);
++   vkr_queue_end_submit(queue, sync, args->ret);
+ }
+ 
+ static void
+@@ -385,10 +537,11 @@ vkr_dispatch_vkQueueBindSparse(UNUSED struct vn_dispatch_context *dispatch,
+ 
+    vn_replace_vkQueueBindSparse_args_handle(args);
+ 
+-   mtx_lock(&queue->vk_mutex);
++   VkFence fence = args->fence;
++   struct vkr_queue_sync *sync = vkr_queue_begin_submit(queue, &fence);
+    args->ret =
+-      vk->QueueBindSparse(args->queue, args->bindInfoCount, args->pBindInfo, args->fence);
+-   mtx_unlock(&queue->vk_mutex);
++      vk->QueueBindSparse(args->queue, args->bindInfoCount, args->pBindInfo, fence);
++   vkr_queue_end_submit(queue, sync, args->ret);
+ }
+ 
+ static void
+@@ -410,10 +563,11 @@ vkr_dispatch_vkQueueSubmit2(UNUSED struct vn_dispatch_context *dispatch,
+ 
+    vn_replace_vkQueueSubmit2_args_handle(args);
+ 
+-   mtx_lock(&queue->vk_mutex);
++   VkFence fence = args->fence;
++   struct vkr_queue_sync *sync = vkr_queue_begin_submit(queue, &fence);
+    args->ret =
+-      vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, args->fence);
+-   mtx_unlock(&queue->vk_mutex);
++      vk->QueueSubmit2(args->queue, args->submitCount, args->pSubmits, fence);
++   vkr_queue_end_submit(queue, sync, args->ret);
+ }
+ 
+ static void
+diff --git a/src/venus/vkr_queue.h b/src/venus/vkr_queue.h
+index 6a3a909e..d4d01135 100644
+--- a/src/venus/vkr_queue.h
++++ b/src/venus/vkr_queue.h
+@@ -16,6 +16,9 @@ struct vkr_queue_sync {
+    uint32_t ring_idx;
+    uint64_t fence_id;
+ 
++   /* it is ours, and nobody waits to hear of it */
++   bool is_probe;
++
+    struct list_head head;
+ };
+ 
+@@ -47,6 +50,11 @@ struct vkr_queue {
+       struct list_head syncs;
+       thrd_t thread;
+       bool join;
++
++      /* The guest has submitted work that no fence of ours is behind. Written with vk_mutex. */
++      atomic_bool uncovered;
++      /* The thread sleeps until that changes, or until there is a fence */
++      atomic_bool asleep;
+    } sync_thread;
+ };
+ VKR_DEFINE_OBJECT_CAST(queue, VK_OBJECT_TYPE_QUEUE, VkQueue)

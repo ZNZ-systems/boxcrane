@@ -23,7 +23,13 @@ pub struct Kind {
     pub config: Vec<u8> = []
     /// The most places that each queue may have, powers of two.
     pub queues: Vec<u32>
+    /// Memory of the device that the guest may map.
+    pub shared: Vec<Region> = []
 }
+
+/// Where such memory is for the guest: [virtio 1.2] 2.10. The device says what `id` means.
+@derive(Copy)
+pub struct Region { pub id: u32, pub at: u64, pub n: u64 }
 
 /// What the device has to do after a write to its registers.
 @derive(Copy, Eq)
@@ -54,6 +60,7 @@ priv struct Registers {
     accepted_half: u32 = 0
     accepted: u64 = 0
     queue: u32 = 0
+    chosen: u32 = 0
     places: Vec<Place>
 }
 
@@ -182,13 +189,15 @@ pub fn Virtio.read(v: Virtio, at: u64, n: u64) -> u64 {
             if v.line.with({ mut l => l.broken }) { status |= NEEDS_RESET }
             status.to_u64()
         },
-        // There is no shared memory: a length of -1.
-        0x0B0 | 0x0B4 | 0x0B8 | 0x0BC => 0xFFFF_FFFF,
         // 0x0FC, the generation of the configuration, stays 0 as that never changes.
         _ => v.registers.with { mut r => match at {
             0x010 => half(v.kind.features, r.offered_half),
             0x034 => if r.queue < v.kind.queues.len() { v.kind.queues[r.queue].to_u64() } else { 0 },
             0x044 => if r.queue < v.queues.len() && v.queues[r.queue].with({ mut q => q.is_open() }) { 1 } else { 0 },
+            0x0B0 => half(v.kind.shared_at(r.chosen).n, 0),
+            0x0B4 => half(v.kind.shared_at(r.chosen).n, 1),
+            0x0B8 => half(v.kind.shared_at(r.chosen).at, 0),
+            0x0BC => half(v.kind.shared_at(r.chosen).at, 1),
             _ => 0,
         } },
     }
@@ -217,6 +226,7 @@ priv fn Virtio.configure(v: Virtio, mut r: Registers, at: u64, word: u32) -> Eve
         0x024 => r.accepted_half = word,
         0x020 => if (r.status & FEATURES_OK) == 0 { set_half(mut r.accepted, r.accepted_half, word) },
         0x030 => r.queue = word,
+        0x0AC => r.chosen = word,
         0x070 => return v.enter(mut r, word),
         _ => if r.queue < v.queues.len() {
             let p = r.places[r.queue]
@@ -269,6 +279,12 @@ priv fn Virtio.set_up(v: Virtio, r: Registers, i: u64, open: bool) needs { Lines
         let fresh = Queue.open(v.ram, place, r.accepted)?
         v.queues[i].with { mut q => q = fresh }
     } catch { Broken { why } => v.complain("queue $i: $why") }
+}
+
+/// One that does not exist has a length of -1.
+priv fn Kind.shared_at(k: Kind, id: u32) -> Region {
+    for r in k.shared { if r.id == id { return r } }
+    Region { id, at: std.u64.MAX, n: std.u64.MAX }
 }
 
 priv fn half(value: u64, which: u32) -> u64 {

@@ -1,0 +1,206 @@
+namespace boxcrane
+
+test "gpu: only who asks for a GPU gets one, and a workspace keeps it" {
+    let cases: Vec<(Vec<str>, str, bool)> = [
+        (["dev"], "", false), (["dev", "--gpu"], "", true), (["dev", "--gpu-memory", "4096"], "", true), (["dev", "--no-gpu"], "", false), (["dev", "--gpu", "--no-gpu"], "", false),
+        (["dev"], "{\"cpus\":4,\"memory\":8192,\"docker\":false}", false), (["dev"], "{\"cpus\":4,\"memory\":8192,\"docker\":false,\"gpu\":0}", true), (["dev"], "{\"gpu\":4096}", true),
+        (["dev", "--no-gpu"], "{\"gpu\":4096}", false), (["dev", "--docker"], "damaged", false),
+        // That is for the program in the VM.
+        (["--net", "--", "tool", "--gpu"], "", false), (["--gpu", "--", "tool", "--no-gpu"], "", true), (["--gpu", "--", "tool", "--share"], "", true),
+        // The engine refuses that.
+        (["--gpu", "--share", "/tmp"], "", false), (["--share", "/tmp", "--gpu", "--", "tool"], "", false),
+    ]
+    for (args, saved, wanted) in cases { assert asks_for_gpu(args, saved) == wanted }
+}
+
+test "gpu: boxcrane vm passes the options on" {
+    provide { std.sys.Host, Account.Fake } {
+        assert vm_args(["--gpu", "--gpu-memory", "2048", "--", "x"])? == ["--vm", "--gpu", "--gpu-memory", "2048", "--", "x"]
+        assert (try vm_args(["--gpu-memory"])) is .Err(_)
+        assert validate_machine_args(["gpu", "--help"], true)? == .None
+    }
+}
+
+/// A release with a GPU pack of this version, and `mark` in its files.
+priv fn make_pack(root: str, version: str, mark: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Failure } {
+    std.sys.Fs.remove_tree("$root/pack") ?? ()
+    std.sys.Fs.make_dir_all("$root/pack/gpu/worker")?
+    std.sys.Fs.make_dir_all("$root/release")?
+    for name in GPU_FILES { std.sys.write_text("$root/pack/gpu/$name", mark)? }
+    std.sys.write_text("$root/pack/gpu/VERSION", "$version\n")?
+    pack_up(root)?
+}
+
+priv fn pack_up(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, Failure } {
+    let _ = run_cmd("/usr/bin/tar", ["-czf", "$root/release/$GPU_PACK", "-C", "$root/pack", "gpu"])?
+    std.sys.write_text("$root/release/SHA256SUMS", "${sha256_file("$root/release/$GPU_PACK")?}  $GPU_PACK\n")?
+}
+
+/// Why `bx gpu` with these arguments fails, and its hint. Two empty ones if it does not.
+priv fn why_not(args: Vec<str>, runtime: str, bundled: str) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    if (try run_gpu(args, runtime, bundled)) is .Err(f) { (f.message.clone(), f.hint.clone()) } else { ("", "") }
+}
+
+priv fn mark_of(pack: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("$pack/worker/boxcrane-gpu") ?? "" }
+
+test "gpu: the pack goes where VMs look for it, whole and checked" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = "/tmp/boxcrane-gpu-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let (runtime, bundled) = ("$root/runtime", "$root/bin")
+        std.sys.Fs.make_dir_all(runtime)?
+        std.sys.Fs.make_dir_all(bundled)?
+        let args: Vec<str> = ["install", "--release-url", "file://$root/release"]
+        make_pack(root, VERSION, "first")?
+
+        // As it was unpacked: boxcrane-vm is there, but `bx init` will put the kernel into another folder.
+        std.sys.write_text("$bundled/boxcrane-vm", "engine")?
+        assert why_not(args, bundled, bundled) == ("there is no kernel and no image on this Mac yet", "Run: bx init")
+        assert std.sys.Fs.list(bundled)?.len() == 1
+        // Only `bx` was replaced since `bx init`.
+        std.sys.write_text("$runtime/kernel", "kernel")?
+        std.sys.write_text("$runtime/boxcrane-vm", "older engine")?
+        assert why_not(args, runtime, bundled) == ("boxcrane-vm in $runtime is from another version of Boxcrane", "Run: bx init")
+        std.sys.write_text("$runtime/boxcrane-vm", "engine")?
+
+        // Somebody has built one here.
+        std.sys.Fs.make_dir_all("$runtime/gpu/worker")?
+        assert why_not(args, runtime, bundled) == ("$runtime/gpu was built on this Mac, so no download replaces it", "Run: engine/gpu/build.sh")
+        std.sys.Fs.remove_tree("$runtime/gpu")?
+
+        std.sys.Fs.make_dir_all("$runtime/.gpu-1/interrupted")?
+        assert run_gpu(args, runtime, bundled)? == 0
+        assert mark_of("$runtime/gpu") == "first"
+        // It is there, so nobody asks the release for anything.
+        std.sys.Fs.rename("$root/release", "$root/away")?
+        assert run_gpu(args, runtime, bundled)? == 0
+        // A part of it is missing.
+        std.sys.Fs.remove("$runtime/gpu/capset")?
+        assert why_not(args, runtime, bundled).0 != ""
+        std.sys.Fs.rename("$root/away", "$root/release")?
+        assert run_gpu(args, runtime, bundled)? == 0
+        assert std.sys.Fs.read_text("$runtime/gpu/capset")? == "first"
+
+        // Nothing of what is wrong gets there.
+        args.push("--force")
+        make_pack(root, "0.0.1", "older")?
+        assert why_not(args, runtime, bundled).0 == "the GPU pack is for Boxcrane 0.0.1, and this is $VERSION"
+        make_pack(root, VERSION, "other")?
+        std.sys.Fs.remove("$root/pack/gpu/worker.sb")?
+        pack_up(root)?
+        assert why_not(args, runtime, bundled).0 == "$GPU_PACK is not complete"
+        std.sys.write_text("$root/release/$GPU_PACK", "damaged")?
+        assert why_not(args, runtime, bundled).0.starts_with("$GPU_PACK checksum mismatch")
+        std.sys.write_text("$root/release/SHA256SUMS", "\n")?
+        assert why_not(args, runtime, bundled).0 == "this release has no $GPU_PACK"
+        assert mark_of("$runtime/gpu") == "first"
+        assert std.sys.Fs.list(runtime)?.filter({ e => e.name.starts_with(".gpu") }).is_empty()
+    }
+}
+
+/// What must not touch `first`, the pack that a VM uses.
+priv fn install_others(root: str, runtime: str, first: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError, Failure } {
+    let args: Vec<str> = ["install", "--force", "--release-url", "file://$root/release"]
+    // These only look as if they were ours. The last two are packs, and somebody has moved them.
+    let others: Vec<str> = ["gpu-backup", ".gpu-notes", "gpu-0.0.1-0123456789ab", "gpu-$VERSION-backup", "gpu-old-0123456789ab"]
+    for name in others { std.sys.Fs.make_dir_all("$runtime/$name")?; std.sys.write_text("$runtime/$name/mine", "mine")? }
+    for name in ["gpu-$VERSION-backup", "gpu-old-0123456789ab"] { std.sys.write_text("$runtime/$name/VERSION", "$VERSION\n")? }
+    make_pack(root, VERSION, "second")?
+    for _ in 0..2 { assert run_gpu(args, runtime, runtime)? == 0 }
+    let second = std.sys.Fs.resolve("$runtime/gpu")?
+    assert mark_of("$runtime/gpu") == "second" && mark_of(first) == "first"
+    make_pack(root, VERSION, "third")?
+    assert run_gpu(args, runtime, runtime)? == 0
+    assert mark_of("$runtime/gpu") == "third" && mark_of(first) == "first" && mark_of(second) == ""
+
+    // The first one again repairs it. The lock is still on it.
+    std.sys.write_text("$first/worker/boxcrane-gpu", "damaged")?
+    assert run_gpu(["install", "--force", "--release-url", "file://$root/one"], runtime, runtime)? == 0
+    assert std.sys.Fs.resolve("$runtime/gpu")? == first && mark_of(first) == "first"
+    assert run_gpu(args, runtime, runtime)? == 0
+    assert mark_of("$runtime/gpu") == "third" && mark_of(first) == "first"
+    for name in others { assert (std.sys.Fs.read_text("$runtime/$name/mine") ?? "") == "mine" }
+}
+
+test "gpu: a pack stays for as long as a VM uses it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = "/tmp/boxcrane-gpu-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let runtime = "$root/runtime"
+        std.sys.Fs.make_dir_all(runtime)?
+        for name in ["boxcrane-vm", "kernel"] { std.sys.write_text("$runtime/$name", name)? }
+        let args: Vec<str> = ["install", "--force", "--release-url", "file://$root/release"]
+        make_pack(root, VERSION, "first")?
+        assert run_gpu(args, runtime, runtime)? == 0
+        let first = std.sys.Fs.resolve("$runtime/gpu")?
+        std.sys.Fs.rename("$root/release", "$root/one")?
+        // What the engine does when a VM starts, see find_gpu().
+        let .Some(vm) = lock_of(first, 5) else { assert false; return }
+        let kept: Option<()> = try install_others(root, runtime, first)
+        std.sys.Fs.close_quiet(move vm)
+        assert kept.is_some()
+        make_pack(root, VERSION, "fourth")?
+        assert run_gpu(args, runtime, runtime)? == 0
+        assert !(std.sys.Fs.exists(first) ?? false) && mark_of("$runtime/gpu") == "fourth"
+    }
+}
+
+test "gpu: whoever starts a workspace in another way hears that the pack does not fit" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = "/tmp/boxcrane-gpu-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let runtime = std.path.parent(engine_stub(home)?) ?? ""
+        for (name, settings) in [("plain", "{\"cpus\":4,\"memory\":8192,\"docker\":false}"), ("dev", "{\"cpus\":4,\"memory\":8192,\"docker\":false,\"gpu\":0}")] {
+            std.sys.Fs.make_dir_all("${machines_root(home)}/$name")?
+            std.sys.write_text("${machines_root(home)}/$name/settings.json", settings)?
+        }
+        for file in ["ubuntu.img", "kernel"] { std.sys.write_text("$runtime/$file", file)? }
+        // As the terminal UI starts and restarts one, as `boxcrane up` and MCP do, and a workspace that gets its GPU now.
+        let ways: Vec<Vec<str>> = [["start", "dev"], ["machine", "start", "dev"], ["machine", "start", "dev", "--docker"], ["machine", "start", "plain", "--gpu"]]
+        provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+            for (version, why) in [("", "is missing or not complete"), ("0.0.1", "is for Boxcrane 0.0.1, and this is $VERSION"), (VERSION, "")] {
+                if !version.is_empty() {
+                    make_pack(home, version, "pack")?
+                    std.sys.Fs.remove_tree("$runtime/gpu") ?? ()
+                    std.sys.Fs.rename("$home/pack/gpu", "$runtime/gpu")?
+                }
+                for way in ways {
+                    std.sys.Fs.remove("$home/orders") ?? ()
+                    let ran = Cli.start(Call { args: way.clone() }, { => false })?
+                    let asked = std.sys.Fs.read_text("$home/orders") ?? ""
+                    if why.is_empty() { assert ran.code == 0 && asked.contains("--machine start ") } else { assert ran.code == 1 && asked == "" && ran.err == "Error: Run bx gpu install first: the GPU pack on this Mac $why" }
+                }
+                // Nobody else needs one.
+                let free: Vec<Vec<str>> = [["start", "plain"], ["machine", "start", "dev", "--no-gpu"]]
+                for way in free { assert Cli.start(Call { args: way.clone() }, { => false })?.code == 0 }
+            }
+        }
+    }
+}
+
+test "gpu: a small terminal shows what to do about a pack that does not fit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Account.Fake, Variables.Fake, Journal.File("") } {
+        let demo = Shared.new_mutex<DemoWorld>(DemoWorld.new(std.sys.Clock.wall(), std.sys.Clock.now()))
+        defer Shared.release_mutex(move demo)
+        provide { Cli.Demo(demo.share()), Halt.Never } {
+            let slow = Slow {}
+            let s = State.new(Settings {})
+            s.width = 80
+            s.height = 24
+            s.take(gather(mut slow, true, "", []))
+            let seen: u64 = 0
+            for _ in 0..s.shot.containers.len() {
+                for version in ["", "0.0.1", "10.20.30"] {
+                    // As it gets there from the engine of the CLI.
+                    s.job_ended(Job { doing: "starting", done: "started" }, complaint("Error: ${pack_problem(version)}").message)
+                    let footer = draw(s)[frame(s).footer_y].plain()
+                    // The three hints that always stay take their room from it.
+                    assert footer.contains("bx gpu install") && footer.contains("find anything")
+                    seen += 1
+                }
+                s.key("down")
+            }
+            assert seen > 0
+        }
+    }
+}

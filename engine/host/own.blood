@@ -49,7 +49,7 @@ pub struct Own {
 }
 
 @derive(std.Json)
-priv struct Order { kernel: str, ramdisk: str, disk: str, save: bool, mac: str, cpus: u64, memory: u64, source: i32 = -1, changed: u64 = 0 }
+priv struct Order { kernel: str, ramdisk: str, disk: str, save: bool, mac: str, cpus: u64, memory: u64, source: i32 = -1, changed: u64 = 0, pack: str = "", driver: str = "", gpu_memory: u64 = 0 }
 
 /// Linux ignores this word. engine/ubuntu/start and engine/guest/docker.blood look for it in
 /// /proc/cmdline. Only the VM that really starts has it, so it is right after a fallback too.
@@ -198,7 +198,7 @@ priv fn begin(network: bool, only: bool, watched: bool, workspace: bool, arrival
 }
 
 /// The whole life of the VM.
-priv fn live(orders: i32, print: i32, door: hv.vsock.Door, network: bool, workspace: bool, gate: hv.net.Gate, tell: i32, is_over: i32, is_gone: i32, refuse: i32, armed: i32, settle: i32, tell_ram: i32, step: i32) needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+priv fn live(orders: i32, print: i32, door: hv.vsock.Door, network: bool, workspace: bool, gate: hv.net.Gate, tell: i32, is_over: i32, is_gone: i32, refuse: i32, armed: i32, settle: i32, tell_ram: i32, step: i32) needs { Mac, hv.Own, std.sys.ProcSys, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let cable: Option<hv.net.Cable> = .None
     if network {
         // From here on a signal must not end this process on the spot, see leave().
@@ -222,7 +222,7 @@ priv fn live(orders: i32, print: i32, door: hv.vsock.Door, network: bool, worksp
     for fd in [refuse, is_gone] { let _ = Mac.close(fd) }
 }
 
-priv fn obey(orders: i32, print: i32, door: hv.vsock.Door, network: bool, cable: Option<hv.net.Cable>, tell_ram: i32, step: i32) -> hv.Ending needs { Mac, hv.Own, std.sys.Stdio } fails { hv.Failed } {
+priv fn obey(orders: i32, print: i32, door: hv.vsock.Door, network: bool, cable: Option<hv.net.Cable>, tell_ram: i32, step: i32) -> hv.Ending needs { Mac, hv.Own, std.sys.ProcSys, std.sys.Fs, std.sys.Stdio } fails { hv.Failed } {
     // The main thread clones the disk meanwhile.
     let ahead = hv.head_start()
     // hv.run() ends it, and nothing else does.
@@ -242,17 +242,21 @@ priv fn obey(orders: i32, print: i32, door: hv.vsock.Door, network: bool, cable:
         let .Some(mac) = hv.net.mac_from(o.mac) else { fail hv.Failed { why: "it has no network address" } }
         card = .Some(hv.net.Card { cable, mac })
     }
+    let gpu = if o.pack.is_empty() { Option<hv.gpu.Plan>.None } else { Option<hv.gpu.Plan>.Some(plan_of(o.pack, o.driver, o.gpu_memory)?) }
     let disk = if o.source < 0 { hv.Disk.open(o.disk, o.save)? } else { hv.Disk.of_clone(o.disk, o.save, hv.Source { fd: o.source, changed: o.changed })? }
-    hv.run(hv.Setup {
-        kernel: o.kernel.clone(), ramdisk: o.ramdisk.clone(), args: "${arguments("ttyAMA0")} $OWN_VM", cpus: o.cpus, memory: o.memory,
-        disks: [disk], sockets: .Some(door), network: card, console: print, leash: orders, trace: step, ram: tell_ram, ahead,
-    })
+    provide { hv.gpu.Workers.Real } {
+        hv.run(hv.Setup {
+            kernel: o.kernel.clone(), ramdisk: o.ramdisk.clone(), args: "${arguments("ttyAMA0")} $OWN_VM", cpus: o.cpus, memory: o.memory,
+            disks: [disk], sockets: .Some(door), network: card, gpu, console: print, leash: orders, trace: step, ram: tell_ram, ahead,
+        })
+    }
 }
 
 /// Starts the VM. Whether that worked, its console will tell.
 pub fn Own.start(o: Own, m: Machine) needs { Mac } {
     let order = Order { kernel: m.kernel.clone(), ramdisk: m.ramdisk.clone(), disk: m.disk.clone(), save: m.save, mac: m.mac.clone(), cpus: m.cpus, memory: m.memory }
     if m.source is .Some(source) { order.source = source.fd; order.changed = source.changed }
+    if m.gpu is .Some(gpu) { order.pack = gpu.pack.clone(); order.driver = gpu.driver.clone(); order.gpu_memory = gpu.memory }
     let text = std.json.encode(order)
     let bytes = std.bytes.Bytes.new()
     bytes.push_u32_le(text.len().to_u32())

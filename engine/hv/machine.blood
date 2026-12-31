@@ -20,6 +20,8 @@ pub struct Setup {
     pub sockets: Option<hv.vsock.Door> = .None
     /// Its cable has to be plugged in before, and unplugged after run() has returned.
     pub network: Option<hv.net.Card> = .None
+    /// Whoever sets this also has to provide hv.gpu.Workers.
+    pub gpu: Option<hv.gpu.Plan> = .None
     /// All that Linux prints goes to this descriptor. If that is a full pipe, Linux waits.
     pub console: i32
     /// If not -1, the VM ends once this descriptor has something to read, or its other end closes.
@@ -68,7 +70,7 @@ pub enum Ending {
 }
 
 /// All that run() needs, for real.
-pub bundle Own = { Mac, Memory, Images.Mac, Stage.Mac, Lines.Gic, Naps.Mac, hv.net.Vmnet, hv.vsock.Unix, std.sys.Threads.Live }
+pub bundle Own = { Mac, Memory, Images.Mac, Stage.Mac, Lines.Gic, Naps.Mac, hv.net.Vmnet, hv.vsock.Unix, hv.gpu.Posix, std.sys.Threads.Live }
 
 /// Where a CPU begins, and what it finds in its first register.
 @derive(Copy)
@@ -88,7 +90,7 @@ pub struct Device {
 
 /// Every kind of device has one line here and one in Machine.tell().
 @derive(Copy)
-pub enum Model { Disk { n: u64 }, Sockets { door: hv.vsock.Door }, Net { card: hv.net.Card }, Entropy, Balloon }
+pub enum Model { Disk { n: u64 }, Sockets { door: hv.vsock.Door }, Net { card: hv.net.Card }, Gpu, Entropy, Balloon }
 
 /// What anyone needs to reach the CPUs from outside.
 priv struct Reach {
@@ -106,6 +108,9 @@ priv struct Machine {
     devices: Vec<Device>
     /// What Model.Disk counts.
     blocks: Vec<Shared<Block>>
+    /// One, or none, and the addresses for its memory.
+    gpus: Vec<Shared<hv.gpu.Gpu>>
+    window: Window
     /// Something in here: the balloon has a report. That is always the last device.
     reports: std.sync.Channel<()>
     /// Our page table shall let go of the RAM, or is about to. The same thread does it, see
@@ -152,7 +157,7 @@ const NUDGES: u64 = 1000
 
 /// Runs a VM until it ends, and answers why. When this returns, no CPU of it runs any more,
 /// and its disks are closed.
-pub fn run(s: Setup) -> Ending needs { Images, Mac, Memory, Stage, Lines, Naps, hv.net.Vmnet, hv.vsock.Unix, std.sys.Threads, std.sys.Stdio } {
+pub fn run(s: Setup) -> Ending needs { Images, Mac, Memory, Stage, Lines, Naps, hv.net.Vmnet, hv.vsock.Unix, hv.gpu.Posix, hv.gpu.Workers, std.sys.Threads, std.sys.Stdio } {
     let m = Shared.new(prepare(s) catch { Failed { why } => {
         for d in s.disks { d.close() }
         let _ = Mac.vm_destroy()
@@ -183,10 +188,13 @@ pub fn run(s: Setup) -> Ending needs { Images, Mac, Memory, Stage, Lines, Naps, 
     }
     // After the CPUs, whose first requests need no thread.
     let clerks = Shared.with(m) { m => m.hire() }
+    let stokers = Shared.with(m) { m => m.drive_gpu() }
     Shared.with(m) { m => m.watch(s.leash) }
     Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
     Shared.with(m) { m => for i in 0..m.blocks.len() { Shared.with(m.blocks[i]) { b => b.stop() } } }
     Vec.drain_with(move clerks) { move t => std.sys.Thread.join(move t) }
+    Shared.with(m) { m => for i in 0..m.gpus.len() { Shared.with(m.gpus[i]) { g => g.stop() } } }
+    Vec.drain_with(move stokers) { move t => std.sys.Thread.join(move t) }
     if s.sockets is .Some(door) { door.close() }
     if s.network is .Some(card) { card.cable.quiet() }
     Vec.drain_with(move helpers) { move t => std.sys.Thread.join(move t) }
@@ -206,7 +214,7 @@ priv fn Machine.get_help(m: Machine) -> Vec<std.sys.Thread<()>> needs { Mac, Mem
     let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
     for d in m.devices {
         let jobs: Vec<Job> = match d.model {
-            .Disk(_) | .Entropy | .Balloon => [],
+            .Disk(_) | .Gpu | .Entropy | .Balloon => [],
             .Sockets(door) => [.Calls(door)],
             .Net(card) => [.PacketsIn(card), .PacketsOut(card)],
         }
@@ -274,12 +282,55 @@ priv fn dismiss_clerk(move c: Clerk) needs { Mac, Memory } {
     Shared.release_with(move block) { move b => b.drop() }
 }
 
-priv fn prepare(s: Setup) -> Machine needs { Mac, Memory } fails { Failed } {
+/// One of the threads of the GPU: for its commands, for finished work, or for one context.
+@derive(Copy)
+priv enum Work { Commands, Watch, Context { i: u64 } }
+priv struct Stoker { virtio: Shared<Virtio>, gpu: Shared<hv.gpu.Gpu>, does: Work }
+
+priv fn Machine.drive_gpu(m: Machine) -> Vec<std.sys.Thread<()>> needs { Mac, Memory, Stage, Lines, hv.gpu.Posix, hv.gpu.Workers, std.sys.Threads, std.sys.Stdio } {
+    let threads: Vec<std.sys.Thread<()>> = Vec.new_linear<std.sys.Thread<()>>()
+    for d in m.devices {
+        let .Gpu = d.model else { continue }
+        let all: Vec<Work> = [.Commands, .Watch]
+        for i in 0..hv.gpu.SEATS { all.push(.Context(i)) }
+        for does in all {
+            match move std.sys.Thread.spawn(Stoker { virtio: d.virtio.share(), gpu: m.gpus[0].share(), does }, { move d => drive(move d) }) {
+                .Ok(t) => threads.push_linear(move t),
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, error } = move e
+                    dismiss_stoker(move arg)
+                    stop(m, .Failed("no thread for the GPU"))
+                },
+            }
+        }
+    }
+    threads
+}
+
+priv fn drive(move d: Stoker) needs { Mac, Memory, Stage, Lines, hv.gpu.Posix, hv.gpu.Workers, std.sys.Stdio } {
+    let _ = Mac.set_qos(0x21, 0)
+    let does = d.does
+    Shared.with(d.virtio) { v => Shared.with(d.gpu) { g => match does {
+        .Commands => g.serve(v),
+        .Watch => g.watch(v),
+        .Context(i) => g.attend(v, i),
+    } } }
+    dismiss_stoker(move d)
+}
+
+priv fn dismiss_stoker(move d: Stoker) needs { Memory, hv.gpu.Posix } {
+    let Stoker { virtio, gpu, does } = move d
+    Shared.release_with(move virtio) { move v => v.drop() }
+    Shared.release_with(move gpu) { move g => g.drop() }
+}
+
+priv fn prepare(s: Setup) -> Machine needs { Mac, Memory, hv.gpu.Posix } fails { Failed } {
     let most: [u32; 1] = [0]
     ok(Mac.most_cpus(mut most), "hv_vm_get_max_vcpu_count")?
     if s.cpus < 1 || s.cpus > most[0] { fail Failed { why: "a VM can have 1 to ${most[0]} CPUs, not ${s.cpus}" } }
     if s.memory < 64 * MIB || s.memory > 1 << 40 || s.memory % MIB != 0 { fail Failed { why: "a VM cannot have ${s.memory} bytes of RAM" } }
-    let gic = make_vm(s)?
+    let window = if s.gpu is .Some(plan) { Window.behind(s.memory, plan.shop.most) } else { Window {} }
+    let gic = make_vm(s, window)?
     mark(s.trace, "gic_created")
 
     let .Some(ram) = Ram.reserve(RAM, s.memory) else { fail Failed { why: "no room for ${s.memory / MIB} MiB of RAM" } }
@@ -305,6 +356,7 @@ priv fn prepare(s: Setup) -> Machine needs { Mac, Memory } fails { Failed } {
     for n in 0..s.disks.len() { models.push(.Disk(n)) }
     if s.sockets is .Some(door) { models.push(.Sockets(door)) }
     if s.network is .Some(card) { models.push(.Net(card)) }
+    if s.gpu.is_some() { models.push(.Gpu) }
     models.push(.Entropy)
     models.push(.Balloon)
     let seed = Vec.filled<u8>(72, 0)
@@ -318,6 +370,17 @@ priv fn prepare(s: Setup) -> Machine needs { Mac, Memory } fails { Failed } {
 
     let ended: [i32; 2] = [-1, -1]
     if Mac.pipe(mut ended) != 0 { fail Failed { why: "no pipe for the VM" } }
+    let gpus: Vec<Shared<hv.gpu.Gpu>> = Vec.new_linear<Shared<hv.gpu.Gpu>>()
+    if s.gpu is .Some(plan) {
+        match move hv.gpu.Gpu.new(plan, window) {
+            .Some(g) => gpus.push_linear(Shared.new(move g)),
+            .None => {
+                Vec.drain_with(move gpus) { move g => Shared.release_with(move g) { move g => g.drop() } }
+                for fd in ended { let _ = hv.gpu.Posix.close(fd) }
+                fail Failed { why: "no memory or no pipe for the GPU" }
+            },
+        }
+    }
     let cpus: Vec<Cpu> = Vec.new_linear<Cpu>()
     for i in 0..s.cpus { cpus.push_linear(Cpu { on: Atomic.new(i == 0), inside: Atomic.new(false), entries: std.sync.Channel.new(1) }) }
     let _ = cpus[0].entries.send(Entry { pc: files.kernel, x0: files.tree })
@@ -325,18 +388,18 @@ priv fn prepare(s: Setup) -> Machine needs { Mac, Memory } fails { Failed } {
     for d in s.disks { blocks.push_linear(Shared.new(Block.new(d))) }
     let devices: Vec<Device> = Vec.new_linear<Device>()
     for model in models {
-        let kind = match model { .Disk(n) => s.disks[n].kind(s.cpus), .Sockets(_) => hv.vsock.kind(), .Net(card) => card.kind(), .Entropy => entropy(), .Balloon => balloon() }
+        let kind = match model { .Disk(n) => s.disks[n].kind(s.cpus), .Sockets(_) => hv.vsock.kind(), .Net(card) => card.kind(), .Gpu => Shared.with(gpus[0]) { g => g.kind() }, .Entropy => entropy(), .Balloon => balloon() }
         devices.push_linear(Device { virtio: Shared.new(Virtio.new(ram, move kind, FIRST_VIRTIO_SPI + devices.len().to_u32())), model })
     }
     Machine {
-        ram, cpus, devices, blocks, reports: std.sync.Channel.new(1), tidy: Atomic.new(false), stirred: Atomic.new(false), least: Atomic.new(0), plain: files.cuts[4], console: s.console, trace: s.trace,
+        ram, cpus, devices, blocks, gpus, window, reports: std.sync.Channel.new(1), tidy: Atomic.new(false), stirred: Atomic.new(false), least: Atomic.new(0), plain: files.cuts[4], console: s.console, trace: s.trace,
         reach: Mutex.new(Reach { offset: Mac.ticks(), ids: Vec.filled(s.cpus, NONE) }), round: Atomic.new(0), missing: std.sync.Latch.new(s.cpus), spoke: Atomic.new(false),
         ending: Mutex.new(Option<Ending>.None), over: Atomic.new(false), ended,
     }
 }
 
-priv fn dismantle(move m: Machine) needs { Mac, Memory } {
-    let Machine { ram, cpus, devices, blocks, reports, tidy, stirred, least, plain, console, trace, reach, round, missing, spoke, ending, over, ended } = move m
+priv fn dismantle(move m: Machine) needs { Mac, Memory, hv.gpu.Posix } {
+    let Machine { ram, cpus, devices, blocks, gpus, window, reports, tidy, stirred, least, plain, console, trace, reach, round, missing, spoke, ending, over, ended } = move m
     Vec.drain_with(move cpus) { move c =>
         let Cpu { on, inside, entries } = move c
         std.sync.Channel.release(move entries)
@@ -346,6 +409,7 @@ priv fn dismantle(move m: Machine) needs { Mac, Memory } {
         Shared.release_with(move virtio) { move v => v.drop() }
     }
     Vec.drain_with(move blocks) { move b => Shared.release_with(move b) { move b => b.drop() } }
+    Vec.drain_with(move gpus) { move g => Shared.release_with(move g) { move g => g.drop() } }
     std.sync.Channel.release(move reports)
     let _ = Mutex.into_inner(move reach)
     let _ = Mutex.into_inner(move ending)
@@ -360,11 +424,12 @@ priv fn fits(addresses: u64, bits: u32) -> bool {
 
 /// The framework gives a VM 64 GiB of addresses, unless we ask for more. Then what head_start()
 /// has made is of no use.
-priv fn make_vm(s: Setup) -> Gic needs { Mac } fails { Failed } {
+priv fn make_vm(s: Setup, window: Window) -> Gic needs { Mac } fails { Failed } {
     let bits: [u32; 1] = [0]
     let memory = s.memory
+    let end = std.num.max(RAM + memory, window.at + window.n)
     ok(Mac.default_address_bits(mut bits), "hv_vm_config_get_default_ipa_size")?
-    if fits(RAM + memory, bits[0]) {
+    if fits(end, bits[0]) {
         if s.ahead is .Some(ahead) { return ahead.gic }
         ok(Mac.vm_create(0), "hv_vm_create")?
         mark(s.trace, "vm_created")
@@ -372,7 +437,7 @@ priv fn make_vm(s: Setup) -> Gic needs { Mac } fails { Failed } {
     }
     if s.ahead is .Some(ahead) { ahead.drop_it() }
     ok(Mac.most_address_bits(mut bits), "hv_vm_config_get_max_ipa_size")?
-    if !fits(RAM + memory, bits[0]) { fail Failed { why: "this Mac cannot give a VM ${memory / MIB} MiB of RAM" } }
+    if !fits(end, bits[0]) { fail Failed { why: "this Mac cannot give a VM ${memory / MIB} MiB of RAM${if window.n > 0 { " and a GPU" } else { "" }}" } }
     let config = Mac.vm_config()
     ok(Mac.set_address_bits(config, bits[0]), "hv_vm_config_set_ipa_size")?
     ok(Mac.vm_create(config), "hv_vm_create")?
@@ -526,11 +591,13 @@ priv fn outgrown(last: u64, least: u64, now: u64) -> bool {
     quiet && now >= least + 8 * MIB
 }
 
-/// In bytes, as Activity Monitor shows it. 0 if macOS does not say.
-priv fn footprint() -> u64 needs { Mac } {
+priv fn footprint() -> u64 needs { Mac } { footprint_of(Mac.pid()) }
+
+/// Of a process, in bytes, as Activity Monitor shows it. 0 if macOS does not say.
+pub fn footprint_of(pid: i32) -> u64 needs { Mac } {
     // struct rusage_info_v4, 296 bytes, and ri_phys_footprint in it.
     let info: [u64; 37] = [0; 37]
-    if Mac.usage(Mac.pid(), 4, mut info) == 0 { info[9] } else { 0 }
+    if Mac.usage(pid, 4, mut info) == 0 { info[9] } else { 0 }
 }
 
 /// All CPUs must have the same counter, or time would run backwards for a program that moves
@@ -574,6 +641,7 @@ priv fn Machine.tell(m: Machine, i: u64, v: Virtio, e: Event) needs { Images, Ma
         .Disk(n) => if e is .Ring(queue) { Shared.with(m.blocks[n]) { b => b.ring(v, queue) } },
         .Sockets(door) => if e != Event.Nothing { door.ring() },
         .Net(card) => card.tell(e),
+        .Gpu => Shared.with(m.gpus[0]) { g => g.tell(e) },
         .Entropy => if e is .Ring(_) { give_random(v) },
         // One in the channel is enough: whoever takes it looks at all there is.
         .Balloon => if e is .Ring(_) { let _ = m.reports.try_send(()) },
@@ -581,7 +649,7 @@ priv fn Machine.tell(m: Machine, i: u64, v: Virtio, e: Event) needs { Images, Ma
 }
 
 /// A report can name a GiB. That takes too long for a CPU of Linux to wait for it.
-priv fn take_reports(move p: Post) needs { Mac, Memory, Stage, Lines, std.sys.Stdio } {
+priv fn take_reports(move p: Post) needs { Mac, Memory, Stage, Lines, hv.gpu.Posix, std.sys.Stdio } {
     let _ = Mac.set_qos(0x21, 0)
     Shared.with(p.m) { m =>
         let rest = m.plain

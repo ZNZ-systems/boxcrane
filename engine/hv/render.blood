@@ -1,0 +1,422 @@
+/// boxcrane-gpu: the process on the Mac that does the GPU work of one program in the VM, and what
+/// we say to each other. It is upstream's virglrenderer, see ../gpu/build.sh.
+///
+/// Each program gets one of its own, in a sandbox of its own (../gpu/worker.sb). What the program
+/// says to Vulkan is parsed in there, by a hundred thousand lines of C, and never here: we only
+/// pass it on. So think of this process as taken over. All that it can send us is an answer of
+/// one size with one descriptor. Anything else, or silence, and it is ended.
+///
+/// A message is its length in 4 bytes, highest first, and then a struct of render_protocol.h.
+/// Descriptors go with the first byte. There is no version: we ship both sides together, and
+/// render_tests.blood has the sizes of the C compiler.
+namespace hv.gpu
+
+pub shareable extern service Posix {
+    fn pair(family: i32, kind: i32, protocol: i32, @ptr mut ends: [i32]) -> i32 = "socketpair";
+    fn pipe(@ptr mut ends: [i32]) -> i32 = "pipe";
+    fn close(fd: i32) -> i32 = "close";
+    fn control(fd: i32, command: i32, ...arg: i32) -> i32 = "fcntl";
+    fn option(fd: i32, layer: i32, name: i32, @ptr value: [i32], n: u32) -> i32 = "setsockopt";
+    fn poll(@ptr mut fds: [u64], count: u32, ms: i32) -> i32 = "poll";
+    fn read(fd: i32, @ptr mut into: [u8], n: u64) -> i64 fails { std.os.Errno } = "read";
+    fn write(fd: i32, @ptr from: [u8], n: u64) -> i64 fails { std.os.Errno } = "write";
+    fn send_message(fd: i32, message: u64, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg";
+    fn receive_message(fd: i32, message: u64, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
+    fn open_memory(name: std.ffi.CStr, flags: i32, ...mode: i32) -> i32 = "shm_open";
+    fn unlink_memory(name: std.ffi.CStr) -> i32 = "shm_unlink";
+    fn resize(fd: i32, n: i64) -> i32 = "ftruncate";
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
+    fn place(which: i32, @ptr mut into: [u8], n: u64) -> u64 = "confstr";
+}
+
+/// How long a worker may take for an answer, or to read what it was sent, in milliseconds. Its
+/// own threads do the slow things, so this is for one that hangs. A busy Mac needs some of it.
+const PATIENCE: u64 = 5000
+
+/// Of the requests: [render_protocol.h] render_context_op.
+const INIT: u32 = 1
+const CREATE: u32 = 2
+const DESTROY: u32 = 4
+const SUBMIT: u32 = 5
+const FENCE: u32 = 6
+
+/// The bytes that fit into a SUBMIT. The others follow as a message of their own.
+const INLINE: u64 = 256
+/// Of the answer to a CREATE.
+pub const ANSWER: u64 = 64
+
+/// Counters of finished work, one for each ring. Linux can use 64.
+pub const RINGS: u64 = 64
+
+priv fn message(op: u32, words: [u32]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(280)
+    b.push_u32_be((4 * (words.len() + 1)).to_u32())
+    b.push_u32_le(op)
+    for w in words { b.push_u32_le(w) }
+    b
+}
+
+/// With this go the descriptor of the counters and the one to write to when one has changed.
+pub fn init_message() -> std.bytes.Bytes { message(INIT, [VENUS, (4 * RINGS).to_u32(), 0]) }
+
+/// Asks for the memory `blob` of the program, or for new memory if that is 0.
+pub fn create_message(id: u32, blob: u64, size: u64, flags: u32) -> std.bytes.Bytes {
+    message(CREATE, [id, low(blob), high(blob), low(size), high(size), flags, 0])
+}
+
+pub fn destroy_message(id: u32) -> std.bytes.Bytes { message(DESTROY, [id]) }
+
+/// The worker sets the counter of the ring to `count` once all work before this is done.
+pub fn fence_message(ring: u32, count: u32) -> std.bytes.Bytes { message(FENCE, [1, ring, count]) }
+
+/// Vulkan of the program, as it is.
+pub fn submit_message(words: [u8]) -> std.bytes.Bytes {
+    let first = std.num.min(words.len(), INLINE)
+    let b = message(SUBMIT, [words.len().to_u32()])
+    b.push_bytes(words[0..first])
+    b.resize(4 + 8 + INLINE, 0)
+    // The length counts the empty places too.
+    let whole = std.bytes.Bytes.with_capacity(b.len() + words.len())
+    whole.push_u32_be((8 + INLINE).to_u32())
+    whole.push_bytes(b.view_of()[4..b.len()])
+    if words.len() > first {
+        whole.push_u32_be((words.len() - first).to_u32())
+        whole.push_bytes(words[first..words.len()])
+    }
+    whole
+}
+
+priv fn low(n: u64) -> u32 { (n & 0xFFFF_FFFF).to_u32() }
+priv fn high(n: u64) -> u32 { (n >> 32).to_u32() }
+
+/// Whether the worker has made the memory. None if no right worker says that.
+/// The answer: which kind of descriptor it is, then what we do not use.
+pub fn read_answer(answer: [u8; 64], descriptors: u64) -> Option<bool> {
+    let kind = answer[0].to_u32() | (answer[1].to_u32() << 8) | (answer[2].to_u32() << 16) | (answer[3].to_u32() << 24)
+    // POSIX shared memory (2), or nothing (-1).
+    if kind == 2 && descriptors == 1 { return .Some(true) }
+    if kind == 0xFFFF_FFFF && descriptors == 0 { return .Some(false) }
+    .None
+}
+
+/// Its worker is of no use any more, and why.
+pub struct Lost { pub why: str }
+
+/// Our end of the line to a worker. It never blocks.
+@derive(Copy)
+pub struct Line {
+    pub fd: i32
+    /// Memory for what the system calls want to have by its address, see below.
+    pub desk: u64
+}
+
+/// Where things are on the desk: a struct msghdr, one struct iovec, the data, the descriptors. A
+/// worker can send as many descriptors as macOS lets it, and each of them that we do not
+/// see would stay open for ever. This is room for all of them.
+const VECTOR: u64 = 64
+const DATA: u64 = 128
+const CONTROL: u64 = 1024
+const DESK: u64 = 16384
+/// SOL_SOCKET and SCM_RIGHTS.
+const RIGHTS: u64 = 0x1_0000_FFFF
+
+/// It stays until make_desk's caller gives it to clear_desk().
+pub fn make_desk() -> u64 needs { hv.Memory } { hv.Memory.map(0, DESK, 3, 0x1002, -1, 0) }
+pub fn clear_desk(desk: u64) needs { hv.Memory } { let _ = hv.Memory.unmap(desk, DESK) }
+
+priv fn Line.word(l: Line, at: u64, value: u64) needs { hv.Memory } { hv.Memory.store64(l.desk + at, value, 0) }
+
+/// Waits until the other side has said something (1) or has room (4). False if it takes too long.
+priv fn Line.wait(l: Line, for_what: u64, end: u64) -> bool needs { hv.Mac, Posix } {
+    let fds: [u64; 1] = [l.fd.to_u64() | (for_what << 32)]
+    loop {
+        let now = hv.Mac.ticks()
+        if now >= end { return false }
+        // Also if the line is broken: then the next call says so.
+        if Posix.poll(mut fds, 1, ((end - now) / 24_000).to_i32() + 1) > 0 { return true }
+    }
+}
+
+priv fn deadline() -> u64 needs { hv.Mac } { hv.Mac.ticks() + PATIENCE * 24_000 }
+
+pub fn Line.send(l: Line, bytes: [u8]) needs { hv.Mac, Posix } fails { Lost } {
+    let at: u64 = 0
+    let end = deadline()
+    while at < bytes.len() {
+        let n = Posix.write(l.fd, bytes[at..bytes.len()], bytes.len() - at) catch { std.os.Errno { code } => {
+            if code != std.os.EAGAIN && code != std.os.EINTR { fail Lost { why: "it has ended" } }
+            if !l.wait(4, end) { fail Lost { why: "it does not listen" } }
+            0i64
+        } }
+        at += n.to_u64()
+        // Each piece that it takes shows that it does not hang.
+        if n > 0 { end = deadline() }
+    }
+}
+
+/// Only for the first message, which is short. There is always room for it.
+pub fn Line.send_with(l: Line, bytes: [u8], fds: [i32]) needs { hv.Mac, hv.Memory, Posix } fails { Lost } {
+    let _ = hv.Memory.copy_out(l.desk + DATA, bytes, bytes.len())
+    // struct cmsghdr: its length, level and kind, and then what it is about.
+    let control = std.bytes.Bytes.new()
+    control.push_u32_le((12 + 4 * fds.len()).to_u32())
+    control.push_u64_le(RIGHTS)
+    for fd in fds { control.push_u32_le(fd.to_u32()) }
+    let _ = hv.Memory.copy_out(l.desk + CONTROL, control.view_of(), control.len())
+    l.lay_out(bytes.len(), control.len())
+    let sent = Posix.send_message(l.fd, l.desk, 0) catch { std.os.Errno { .. } => fail Lost { why: "it has ended" } }
+    if sent.to_u64() != bytes.len() { fail Lost { why: "it does not listen" } }
+}
+
+/// The struct msghdr, for data and descriptors in their places.
+priv fn Line.lay_out(l: Line, n: u64, control: u64) needs { hv.Memory } {
+    l.word(VECTOR, l.desk + DATA)
+    l.word(VECTOR + 8, n)
+    for (i, value) in [(0u64, 0u64), (1, 0), (2, l.desk + VECTOR), (3, 1), (4, l.desk + CONTROL), (5, control)] { l.word(8 * i, value) }
+}
+
+/// Exactly `n` bytes, of which the first may bring descriptors.
+pub fn Line.take(l: Line, mut into: [u8], mut fds: Vec<i32>) needs { hv.Mac, hv.Memory, Posix } fails { Lost } {
+    let at: u64 = 0
+    let end = deadline()
+    while at < into.len() {
+        l.lay_out(into.len() - at, DESK - CONTROL)
+        let n = Posix.receive_message(l.fd, l.desk, 0) catch { std.os.Errno { code } => {
+            if code != std.os.EAGAIN && code != std.os.EINTR { fail Lost { why: "it has ended" } }
+            if !l.wait(1, end) { fail Lost { why: "it does not answer" } }
+            continue
+        } }
+        // How much of the control data there is, and whether some of it did not fit (MSG_CTRUNC).
+        let sizes = hv.Memory.load64(l.desk + 40, 0)
+        l.collect(std.num.min(sizes & 0xFFFF_FFFF, DESK - CONTROL), mut fds)
+        if n <= 0 { fail Lost { why: "it has ended" } }
+        if ((sizes >> 32) & 0x20) != 0 { fail Lost { why: "it sent too many descriptors" } }
+        let _ = hv.Memory.copy_in(mut into[at..at + n.to_u64()], l.desk + DATA, n.to_u64())
+        at += n.to_u64()
+    }
+}
+
+/// The descriptors that have just come. They are ours now, whatever else is wrong.
+priv fn Line.collect(l: Line, n: u64, mut fds: Vec<i32>) needs { hv.Memory } {
+    let at = l.desk + CONTROL
+    let end = at + n
+    while at + 12 <= end {
+        let size = hv.Memory.load32(at, 0).to_u64()
+        if size < 12 || size > end - at { return }
+        let level = hv.Memory.load32(at + 4, 0).to_u64() | (hv.Memory.load32(at + 8, 0).to_u64() << 32)
+        if level == RIGHTS { for i in 0..(size - 12) / 4 { fds.push(hv.Memory.load32(at + 12 + 4 * i, 0).to_i32()) } }
+        at += (size + 3) / 4 * 4
+    }
+}
+
+/// Asks for memory of the program, and answers its descriptor, or -1 if there is none. The caller
+/// owns it. There are at least `size` bytes, and nobody can make it shorter: macOS lets nobody
+/// change the size of shared memory a second time.
+pub fn Line.ask(l: Line, request: [u8], size: u64) -> i32 needs { hv.Mac, hv.Memory, Posix } fails { Lost } {
+    let word: [u64; 1] = [l.fd.to_u64() | (1 << 32)]
+    if Posix.poll(mut word, 1, 0) > 0 && ((word[0] >> 48) & 1) != 0 { fail Lost { why: "it spoke without being asked, or has ended" } }
+    l.send(request)?
+    let fds: Vec<i32> = []
+    let made = try l.read_reply(size, mut fds)
+    if made is .Ok(yes) && yes { return fds[0] }
+    // Whatever is wrong, no descriptor of it stays.
+    for fd in fds { let _ = Posix.close(fd) }
+    if made is .Err(e) { fail Lost { why: e.why.clone() } }
+    -1
+}
+
+/// The answer to a CREATE. If this is true, there is one descriptor, and it is as we need it.
+pub fn Line.read_reply(l: Line, size: u64, mut fds: Vec<i32>) -> bool needs { hv.Mac, hv.Memory, Posix } fails { Lost } {
+    let length: [u8; 4] = [0; 4]
+    l.take(mut length, mut fds)?
+    if length != [0, 0, 0, ANSWER.to_u8()] { fail Lost { why: "its answer has the wrong length" } }
+    let first = fds.len()
+    let answer: [u8; 64] = [0; 64]
+    l.take(mut answer, mut fds)?
+    if fds.len() != first { fail Lost { why: "its answer has descriptors in the middle" } }
+    let .Some(made) = read_answer(answer, fds.len()) else { fail Lost { why: "its answer makes no sense" } }
+    if !made { return false }
+    // struct stat: the kind of file, which shared memory has none of, and the size.
+    let facts: [u64; 18] = [0; 18]
+    if hv.Mac.facts(fds[0], mut facts) != 0 || ((facts[0] >> 32) & 0xF000) != 0 || facts[12] < size || facts[12] > std.u64.MAX >> 1 { fail Lost { why: "it sent something other than memory" } }
+    let _ = Posix.control(fds[0], std.os.F_SETFD, 1)
+    true
+}
+
+/// Memory that has no name, for the counters. Answers its descriptor, or -1.
+pub fn nameless(size: u64) -> i32 needs { hv.Mac, Posix } {
+    provide { std.mem.Arena } {
+        let random: [u8; 8] = [0; 8]
+        hv.Mac.random(mut random, 8)
+        let number: u64 = 0
+        for b in random { number = (number << 8) | b.to_u64() }
+        let name = std.ffi.CStr.from_str("/bx-${hv.hex(number)}") ?? c"/bx"
+        // O_RDWR, O_CREAT and O_EXCL. Only for this user.
+        let fd = Posix.open_memory(name, 0xA02, 0o600)
+        if fd < 0 { return -1 }
+        let _ = Posix.unlink_memory(name)
+        let _ = Posix.control(fd, std.os.F_SETFD, 1)
+        if Posix.resize(fd, size.to_i64()) != 0 { let _ = Posix.close(fd); return -1 }
+        fd
+    }
+}
+
+/// How much memory of the GPU each worker of a VM has: a page that all of them share, with a place for each
+/// seat, 8 bytes, and behind them one for us. A worker notes there what it is about to take, and refuses its program what would be too much
+/// for all of them together, see gpu/patches/0004. We clear its place when it has gone, and note at ours what
+/// Linux still has of it.
+///
+/// Nobody else can do that. macOS counts memory that only the GPU uses for no process. A worker that was
+/// taken over can write what it likes there, so that others get no memory. It can also have that by taking
+/// all of it.
+@derive(Copy)
+pub struct Ledger { pub fd: i32, at: u64 }
+
+/// None if there is no memory for it. The caller gives it to Ledger.close().
+pub fn open_ledger() -> Option<Ledger> needs { hv.Mac, hv.Memory, Posix } {
+    let first = nameless(PAGE)
+    if first < 0 { return .None }
+    // F_DUPFD_CLOEXEC. Below 16 it could be in the way of the numbers that a worker gets, see start().
+    let fd = Posix.control(first, 67, 16)
+    let _ = Posix.close(first)
+    // PROT_READ | PROT_WRITE, MAP_SHARED
+    let at = if fd < 0 { std.u64.MAX } else { hv.Memory.map(0, PAGE, 3, 1, fd, 0) }
+    if at != std.u64.MAX { return .Some(Ledger { fd, at }) }
+    if fd >= 0 { let _ = Posix.close(fd) }
+    .None
+}
+
+pub fn Ledger.close(l: Ledger) needs { hv.Memory, Posix } { let _ = hv.Memory.unmap(l.at, PAGE); let _ = Posix.close(l.fd) }
+pub fn Ledger.has(l: Ledger, seat: u64) -> u64 needs { hv.Memory } { hv.Memory.load64(l.at + 8 * seat, 0) }
+pub fn Ledger.clear(l: Ledger, seat: u64) needs { hv.Memory } { hv.Memory.store64(l.at + 8 * seat, 0, 0) }
+pub fn Ledger.note(l: Ledger, n: u64) needs { hv.Memory } { hv.Memory.store64(l.at + 8 * SEATS, n, 0) }
+
+/// A worker that was just started: its process, the line to it, and where it complains.
+@derive(Copy)
+pub struct Hired { pub pid: i32, pub line: i32, pub complaints: i32 }
+
+/// Starts, watches and ends workers. A test has others.
+pub shareable service Workers default Nobody {
+    /// `number` has never been used before in this process. The worker gets the place `seat` in the ledger.
+    fn hire(shop: Shop, number: u64, seat: u64, ledger: Ledger) -> Option<Hired>;
+    /// What it takes of the Mac's memory, in bytes. 0 if it has ended.
+    fn size(pid: i32) -> u64;
+    /// At once. Before is_gone() says so, its number belongs to nobody else.
+    fn fire(pid: i32);
+    fn is_gone(pid: i32) -> bool;
+    /// Removes what it leaves behind.
+    fn clean_up(number: u64);
+}
+
+/// For a VM without a GPU.
+pub layer Nobody: Workers {
+    fn hire(shop: Shop, number: u64, seat: u64, ledger: Ledger) -> Option<Hired> { .None }
+    fn size(pid: i32) -> u64 { 0 }
+    fn fire(pid: i32) {}
+    fn is_gone(pid: i32) -> bool { true }
+    fn clean_up(number: u64) {}
+}
+
+/// What to start, all with absolute paths.
+pub struct Shop {
+    pub program: str = ""
+    pub driver: str = ""
+    pub profile: str = ""
+    /// In bytes, for the memory that all programs of the VM together can get from Vulkan.
+    pub most: u64 = 0
+}
+
+/// The user's cache folder below /var/folders, with a slash at the end. "" if macOS has none.
+priv fn cache_folder() -> str needs { Posix } {
+    let path = Vec.filled<u8>(1024, 0)
+    // _CS_DARWIN_USER_CACHE_DIR
+    let n = Posix.place(65538, mut path.items.slice_mut(0, 1024), 1024)
+    if n < 2 || n > 1024 { return "" }
+    std.text.from_utf8_lossy(path.view_of()[0..n - 1])
+}
+
+/// Metal keeps its compiled shaders in a folder of this name, below cache_folder(). Each worker has
+/// its own: in a shared one, a program could leave GPU code for another.
+const CACHE: str = "boxcrane-gpu-"
+
+priv fn cache_of(number: u64) -> str needs { hv.Mac } { "$CACHE${hv.Mac.pid()}-$number" }
+
+/// How long a worker may take to leave by itself when its line is cut, in milliseconds. Then it is ended.
+/// While the GPU still works for it, that can take a moment too, but nobody waits for longer than this.
+const LEAVES: u64 = 300
+const FAREWELL: u64 = 2000
+
+pub layer Workers.Real: Workers needs { hv.Mac, Posix, std.sys.ProcSys, std.sys.Fs } {
+    fn hire(shop: Shop, number: u64, seat: u64, ledger: Ledger) -> Option<Hired> {
+        if number == 1 { sweep(cache_folder()) }
+        start(shop, cache_of(number), seat, ledger)
+    }
+    fn size(pid: i32) -> u64 { hv.footprint_of(pid) }
+    fn fire(pid: i32) { let _ = std.sys.ProcSys.kill(pid, 9) }
+    fn is_gone(pid: i32) -> bool {
+        let status = std.sys.SpawnStatus { value: 0 }
+        // WNOHANG. If it is no child of ours, it never comes back.
+        (std.sys.ProcSys.wait(pid, mut status, 1) catch { std.os.Errno { .. } => pid }) == pid
+    }
+    fn clean_up(number: u64) {
+        let folder = cache_folder()
+        if !folder.is_empty() { std.sys.Fs.remove_tree("$folder${cache_of(number)}") ?? () }
+    }
+}
+
+/// Removes what the workers of VMs have left behind that were killed.
+priv fn sweep(folder: str) needs { std.sys.ProcSys, std.sys.Fs } {
+    if folder.is_empty() { return }
+    for item in std.sys.Fs.list(folder) ?? [] {
+        if !item.name.starts_with(CACHE) { continue }
+        let owner = "${item.name[CACHE.len()..item.name.len()]}".split("-")[0].clone()
+        let pid = (std.num.parse_u64(owner) ?? 0).to_i32()
+        if pid > 0 && std.sys.ProcSys.kill(pid, 0) != 0 { std.sys.Fs.remove_tree("$folder${item.name}") ?? () }
+    }
+}
+
+/// posix_spawn with POSIX_SPAWN_CLOEXEC_DEFAULT: the worker gets the five descriptors that are named
+/// here, and nothing else of ours. Its signals are as usual, and Ctrl-C in a terminal is not for it.
+priv fn start(shop: Shop, cache: str, seat: u64, ledger: Ledger) -> Option<Hired> needs { Posix, std.sys.ProcSys } {
+    let line: [i32; 2] = [-1, -1]
+    let complaints: [i32; 2] = [-1, -1]
+    if Posix.pair(1, 1, 0, mut line) != 0 { return .None }
+    if Posix.pipe(mut complaints) != 0 { for fd in line { let _ = Posix.close(fd) }; return .None }
+    // SO_SNDBUF and SO_RCVBUF: a whole batch of commands fits, so we seldom wait for each other.
+    for fd in line {
+        let _ = Posix.option(fd, 0xFFFF, 0x1001, [262_144], 4)
+        let _ = Posix.option(fd, 0xFFFF, 0x1002, [262_144], 4)
+    }
+    // Nobody waits for the reader of the complaints, the worker least of all.
+    for fd in [line[0], complaints[0], complaints[1]] { let _ = Posix.control(fd, std.os.F_SETFL, std.os.O_NONBLOCK) }
+    for fd in [line[0], line[1], complaints[0], complaints[1]] { let _ = Posix.control(fd, std.os.F_SETFD, 1) }
+    // F_SETNOSIGPIPE
+    let _ = Posix.control(line[0], 73, 1)
+
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attributes = std.sys.SpawnAttrs { words: [0; 48] }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let none = std.sys.SigSet { words: [0; 16] }
+    let all = std.sys.SigSet { words: [0xFFFF_FFFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    let _ = std.sys.ProcSys.attrs_init(mut attributes)
+    let _ = std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, complaints[1], 2)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, 2, 1)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, line[1], 3)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, ledger.fd, 4)
+    let _ = std.sys.ProcSys.attrs_flags(mut attributes, std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK | std.sys.SPAWN_SETPGROUP | 0x4000)
+    let _ = std.sys.ProcSys.attrs_pgroup(mut attributes, 0)
+    let _ = std.sys.ProcSys.attrs_sigmask(mut attributes, mut none)
+    let _ = std.sys.ProcSys.attrs_sigdefault(mut attributes, mut all)
+    // 192: Vulkan, and no OpenGL.
+    let args: Vec<str> = [shop.program.clone(), "--worker-context-fd", "3", "--worker-context-id", "1", "--worker-context-init-flags", "192", "--worker-context-name", "boxcrane"]
+    let env: Vec<str> = ["VKR_VULKAN_LIBRARY=${shop.driver}", "VKR_MEMORY_LIMIT=${shop.most}", "VKR_MEMORY_LEDGER=4", "VKR_MEMORY_PLACE=$seat", "RENDER_SERVER_SANDBOX=${shop.profile}", "RENDER_SERVER_CACHE=$cache", "MVK_CONFIG_LOG_LEVEL=1"]
+    let started = (try std.sys.ProcSys.spawn_attrs(mut pid, shop.program, .Some(actions), .Some(attributes), args, env)) is .Ok(code) && code == 0
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    let _ = std.sys.ProcSys.attrs_destroy(mut attributes)
+    for fd in [line[1], complaints[1]] { let _ = Posix.close(fd) }
+    if started { return .Some(Hired { pid: pid.value, line: line[0], complaints: complaints[0] }) }
+    for fd in [line[0], complaints[0]] { let _ = Posix.close(fd) }
+    .None
+}

@@ -1,0 +1,157 @@
+/// What we say to a worker, byte by byte, and that we believe nothing it says.
+namespace hv.gpu
+
+/// A line and its other end.
+priv fn some_line() -> (Line, i32) needs { hv.Memory, Posix } {
+    let ends: [i32; 2] = [-1, -1]
+    assert Posix.pair(1, 1, 0, mut ends) == 0
+    for fd in ends { let _ = Posix.control(fd, std.os.F_SETFL, std.os.O_NONBLOCK) }
+    (Line { fd: ends[0], desk: make_desk() }, ends[1])
+}
+
+priv fn hang_up(l: Line, far: i32) needs { hv.Memory, Posix } {
+    clear_desk(l.desk)
+    for fd in [l.fd, far] { let _ = Posix.close(fd) }
+}
+
+/// How many descriptors this process has open.
+priv fn open_files() -> u64 needs { Posix } {
+    let n: u64 = 0
+    // F_GETFD
+    for fd in 0i32..2000 { if Posix.control(fd, 1, 0) >= 0 { n += 1 } }
+    n
+}
+
+test "render: requests have the sizes and offsets that the C compiler gives them" {
+    // From render_protocol.h of the pinned commit, without the 4 bytes of length.
+    assert init_message().view_of() == [0, 0, 0, 16, 1, 0, 0, 0, 4, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    let create = create_message(7, 0x1122_3344_5566_7788, 0x9_0000_4000, 3)
+    assert create.view_of() == [0, 0, 0, 32, 2, 0, 0, 0, 7, 0, 0, 0, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0, 0x40, 0, 0, 9, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]
+    assert destroy_message(258).view_of() == [0, 0, 0, 8, 4, 0, 0, 0, 2, 1, 0, 0]
+    assert fence_message(63, 5).view_of() == [0, 0, 0, 16, 6, 0, 0, 0, 1, 0, 0, 0, 63, 0, 0, 0, 5, 0, 0, 0]
+}
+
+test "render: commands of any length arrive as they are" {
+    for n in [1u64, 4, 255, 256, 257, 260, 5000] {
+        let words = [((i * 7) & 0xFF).to_u8() for i in 0..n]
+        let m = submit_message(words)
+        let b = m.view_of()
+        assert b[0..8] == [0, 0, 1, 8, 5, 0, 0, 0]
+        assert b[8].to_u64() | (b[9].to_u64() << 8) == n
+        let first = std.num.min(n, 256)
+        assert b[12..12 + first] == words.view_of()[0..first]
+        for i in first..256 { assert b[12 + i] == 0 }
+        if n <= 256 { assert b.len() == 268; continue }
+        assert b.len() == 268 + 4 + n - 256
+        assert (b[270].to_u64() << 8) | b[271].to_u64() == n - 256
+        assert b[272..b.len()] == words.view_of()[256..n]
+    }
+}
+
+/// What a worker sends: bytes, and with the first of them descriptors.
+priv fn tell_us(far: i32, bytes: [u8], fds: [i32]) needs { hv.Mac, hv.Memory, Posix } {
+    let desk = make_desk()
+    let l = Line { fd: far, desk }
+    if fds.len() > 0 { l.send_with(bytes, fds) ?? () } else { l.send(bytes) ?? () }
+    clear_desk(desk)
+}
+
+/// The answer to a CREATE that says so.
+priv fn reply(kind: u8, length: u64 = 64) -> Vec<u8> {
+    let b = Vec.filled<u8>(4 + length, 0)
+    b[3] = length.to_u8()
+    for i in 0..std.num.min(length, 4) { b[4 + i] = if kind == 255 { 255 } else if i == 0 { kind } else { 0 } }
+    b
+}
+
+/// Why this answer costs the worker its place, "fine" with memory, or "none" without.
+priv fn heard(l: Line, far: i32, bytes: [u8], fds: [i32]) -> str needs { hv.Mac, hv.Memory, Posix } {
+    // Before the question, so that nobody has to wait. That counts as speaking first, so ask later.
+    let before = open_files()
+    tell_us(far, bytes, fds)
+    let got: Vec<i32> = []
+    let said = match try l.read_reply(32768, mut got) { .Ok(yes) => if yes { "fine" } else { "none" }, .Err(e) => e.why.clone() }
+    for fd in got { let _ = Posix.close(fd) }
+    if open_files() != before { return "a descriptor stays: ${got.len()}" }
+    said
+}
+
+test "render: only one answer is right, and nothing of a wrong one stays" {
+    provide { hv.Mac, hv.Memory, Posix } {
+        let pipe: [i32; 2] = [-1, -1]
+        assert Posix.pipe(mut pipe) == 0
+        let memory = nameless(32768)
+        let small = nameless(16384)
+        let empty = Vec.filled<u8>(4 + 64, 0)
+        let cases: Vec<(Vec<u8>, Vec<i32>, str)> = [
+            (reply(2), [memory], "fine"), (reply(255), [], "none"),
+            (reply(2), [small], "it sent something other than memory"), (reply(2), [pipe[0]], "it sent something other than memory"),
+            (reply(2), [], "its answer makes no sense"), (reply(2), [memory, memory], "its answer makes no sense"), (reply(255), [memory], "its answer makes no sense"),
+            (reply(0), [memory], "its answer makes no sense"), (reply(1), [memory], "its answer makes no sense"), (move empty, [], "its answer has the wrong length"),
+            (reply(2, 63), [memory], "its answer has the wrong length"), (reply(2, 65), [memory], "its answer has the wrong length"), (reply(2, 0), [memory], "its answer has the wrong length"),
+            (reply(2), [memory for _ in 0..200], "its answer makes no sense"),
+        ]
+        for (bytes, fds, wanted) in cases {
+            let (l, far) = some_line()
+            let said = heard(l, far, bytes, fds)
+            hang_up(l, far)
+            assert said == wanted
+        }
+        for fd in [pipe[0], pipe[1], memory, small] { let _ = Posix.close(fd) }
+    }
+}
+
+test "render: a worker that is gone, speaks first, or sends descriptors in the middle" {
+    provide { hv.Mac, hv.Memory, Posix } {
+        let memory = nameless(32768)
+        let whole = reply(2)
+        let (l, far) = some_line()
+        tell_us(far, whole.view_of()[0..4], [])
+        tell_us(far, whole.view_of()[4..40], [memory])
+        tell_us(far, whole.view_of()[40..68], [])
+        let got: Vec<i32> = []
+        let middle = match try l.read_reply(32768, mut got) { .Err(e) => e.why.clone(), .Ok(_) => "fine" }
+        for fd in got { let _ = Posix.close(fd) }
+        tell_us(far, [1], [])
+        let first = match try l.ask(create_message(1, 0, 32768, 1).view_of(), 32768) { .Err(e) => e.why.clone(), .Ok(_) => "fine" }
+        hang_up(l, far)
+        let (l, far) = some_line()
+        let _ = Posix.close(far)
+        let gone = match try l.ask(create_message(1, 0, 32768, 1).view_of(), 32768) { .Err(_) => true, .Ok(_) => false }
+        let _ = Posix.close(l.fd)
+        clear_desk(l.desk)
+        let _ = Posix.close(memory)
+        assert middle == "its answer has descriptors in the middle"
+        assert first == "it spoke without being asked, or has ended"
+        assert gone
+    }
+}
+
+test "render: nobody waits for ever for a worker that hangs" {
+    provide { hv.Mac, hv.Memory, Posix } {
+        let (l, far) = some_line()
+        let begin = hv.Mac.ticks()
+        // It does not read, and so there is no answer either.
+        let said = match try l.send(Vec.filled<u8>(4_000_000, 1)) { .Err(e) => e.why.clone(), .Ok(_) => "fine" }
+        let took = (hv.Mac.ticks() - begin) / 24_000
+        hang_up(l, far)
+        assert said == "it does not listen"
+        assert took >= PATIENCE && took < PATIENCE + 3000
+    }
+}
+
+test "render: our log gets no more than one plain line" {
+    let nasty: [u8] = [27, '[', '2', 'J', 'a', 7, 0xC3, 0x28, '\n', '\n']
+    let line = last_line(nasty)
+    assert line.starts_with("?[2Ja?") && !line.contains("\n")
+    assert last_line("one\ntwo\nsandbox_extension_issue_file failed for x\n") == "two"
+    assert last_line("sandbox_extension_issue_file failed for x\n") == "" && last_line([]) == ""
+    assert last_line(Vec.filled<u8>(5000, 'x')).len() == 200
+    assert name_of([200, 'a', ' ', 27, 'b', 0, 'c']) == "?a??b"
+}
+
+test "render: who has all that a program may get is not too large" {
+    let gib = 1024 * MIB
+    assert !too_much(gib + 20 * MIB, 1, gib) && !too_much(gib + 200 * MIB, 2, gib) && !too_much(0, 0, gib)
+    assert too_much(gib + 129 * MIB, 1, gib) && too_much(2 * gib, 3, gib)
+}

@@ -1,0 +1,68 @@
+namespace engine
+
+test "gpu: whoever asks for a GPU and cannot have one hears why" {
+    assert no_gpu("", false, 27) == "" && no_gpu("hv", false, 28) == ""
+    assert no_gpu("", true, 27).contains("--share") && no_gpu("vz", false, 27).contains("BOXCRANE_VM=vz")
+    assert no_gpu("", false, 26).contains("macOS 27") && no_gpu("hv", false, 26).contains("macOS 27")
+}
+
+test "gpu: how much memory it may take" {
+    let gib: u64 = 1_073_741_824
+    // Metal recommends 17.76 GiB on a Mac with 24, and three quarters of that are 13.3.
+    assert gpu_limit(0, 24 * gib)? == 13653 * MIB
+    assert gpu_limit(256, 24 * gib)? == 256 * MIB && gpu_limit(18432, 24 * gib)? == 18 * gib
+    // All of it has to fit into the addresses that a guest can map.
+    assert gpu_limit(0, 512 * gib)? == 256 * gib && gpu_limit(262_144, 512 * gib)? == 256 * gib && (try gpu_limit(262_145, 512 * gib)) is .Err(_)
+    for wrong in [1u64, 255, 18433, std.u64.MAX] { assert (try gpu_limit(wrong, 24 * gib)) is .Err(_) }
+}
+
+test "gpu: a workspace keeps its GPU until it is told otherwise" {
+    let cases: Vec<(Vec<str>, Option<u64>, Option<u64>)> = [
+        ([], .None, .None), (["--gpu"], .None, .Some(0)), (["--gpu-memory", "2048"], .None, .Some(2048)), (["--gpu", "--gpu-memory", "2048"], .None, .Some(2048)),
+        ([], .Some(2048), .Some(2048)), (["--gpu"], .Some(2048), .Some(2048)), (["--no-gpu"], .Some(2048), .None), (["--cpus", "2", "--no-gpu"], .None, .None), (["--gpu-memory", "x"], .None, .Some(1)),
+    ]
+    for (more, saved, wanted) in cases {
+        let args: Vec<str> = ["--machine", "start", "dev"]
+        for word in more { args.push(word.clone()) }
+        assert wanted_gpu(args, saved) == wanted
+    }
+    // Without one the settings look as they always have.
+    assert std.json.encode(Resources { cpus: 4, memory: 8192, docker: false }) == "{\"cpus\":4,\"memory\":8192,\"docker\":false}"
+    assert std.json.encode(Resources { cpus: 4, memory: 8192, docker: true, gpu: .Some(0) }) == "{\"cpus\":4,\"memory\":8192,\"docker\":true,\"gpu\":0}"
+}
+
+test "gpu: a VM starts only with a pack that it has locked" {
+    provide { std.sys.Host, Mac } {
+        let folder = "/tmp/boxcrane-pack-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(folder) ?? () }
+        for name in ["gpu-1", "gpu-2"] {
+            std.sys.Fs.make_dir_all("$folder/$name/worker")?
+            for file in PACK { std.sys.write_text("$folder/$name/$file", name)? }
+        }
+        std.sys.Fs.symlink("gpu-1", "$folder/gpu")?
+        let first = std.sys.Fs.resolve("$folder/gpu-1")?
+        // An install has it for itself, and has not removed it yet.
+        let install = provide { std.mem.Arena } { Mac.open(std.ffi.CStr.from_str(first) ?? c"", 0) }
+        assert Mac.lock(install, OWN) == 0
+        let why = ""
+        if (try choose_pack(folder)) is .Err(f) { why = f.message.clone() }
+        assert why == "the GPU pack is just being replaced: $first. Try again"
+        // As it really is: by then the link names another one.
+        std.sys.Fs.symlink("gpu-2", "$folder/link")?
+        std.sys.Fs.rename("$folder/link", "$folder/gpu")?
+        assert choose_pack(folder)?.ends_with("/gpu-2")
+        let _ = Mac.close(install)
+
+        std.sys.Fs.symlink("gpu-1", "$folder/link")?
+        std.sys.Fs.rename("$folder/link", "$folder/gpu")?
+        assert choose_pack(folder)? == first
+        // Now this process has it, and no install gets it.
+        let install = provide { std.mem.Arena } { Mac.open(std.ffi.CStr.from_str(first) ?? c"", 0) }
+        assert Mac.lock(install, OWN) != 0
+        let _ = Mac.close(install)
+
+        std.sys.Fs.remove("$first/capset")?
+        if (try choose_pack(folder)) is .Err(f) { why = f.message.clone() }
+        assert why == "the GPU pack is not complete: $first/capset is missing. Run: bx gpu install"
+    }
+}
