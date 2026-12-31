@@ -112,11 +112,43 @@ pub fn start_sandbox_vm(vm_bin: str, home: str, r: RunRequest, call: Call, halte
     if !image.is_empty() { labels.insert(LABEL_IMAGE.clone(), r.image.clone()) }
 
     if saved {
-        let copied = engine_call(vm_bin, ["fork", r.image.clone(), r.name.clone()], call, halted)?
-        if copied.code != 0 { return copied }
+        let stage = match r.labels.lookup(LABEL_CREATE) {
+            .Some(tok) => {
+                let s = fork_stage_name(tok)
+                if s.is_empty() { return Ran { code: 1, err: "Error: invalid creation token" } }
+                s
+            },
+            .None => "",
+        }
+        if !stage.is_empty() {
+            let sdir = "$root/$stage"
+            if has_disk(sdir) || misses_disk(home, stage) || (std.sys.Fs.exists(sdir) ?? true) {
+                return Ran { code: 1, err: "Error: cannot stage snapshot for ${r.name}" }
+            }
+            let copied = try engine_call(vm_bin, ["fork", r.image.clone(), stage.clone()], call, halted)
+            let fork_ok = match copied { .Ok(ran) => ran.code == 0, .Err(_) => false }
+            if !fork_ok {
+                cleanup_stage(vm_bin, home, stage)
+                return copied?
+            }
+            if !write_sandbox_labels_checked(sdir, labels) {
+                cleanup_stage(vm_bin, home, stage)
+                return Ran { code: 1, err: "Error: cannot write sandbox labels for ${r.name}" }
+            }
+            if (try std.sys.Fs.rename(sdir, dir)).is_err() {
+                cleanup_stage(vm_bin, home, stage)
+                let collision = has_disk(dir) || misses_disk(home, r.name) || (std.sys.Fs.exists(dir) ?? false)
+                return Ran { code: 1, err: if collision { "Error: ${r.name} already exists" } else { "Error: cannot publish sandbox ${r.name}" } }
+            }
+        } else {
+            let copied = engine_call(vm_bin, ["fork", r.image.clone(), r.name.clone()], call, halted)?
+            if copied.code != 0 { return copied }
+            write_sandbox_labels(dir, labels)
+        }
+    } else {
+        // Before it runs, or a boxcrane that dies now would leave one behind that nobody deletes.
+        write_sandbox_labels(dir, labels)
     }
-    // Before it runs, or a boxcrane that dies now would leave one behind that nobody deletes.
-    write_sandbox_labels(dir, labels)
     let start: Vec<str> = ["start", r.name.clone()]
     if r.cpus > 0 { start.append_move(["--cpus", "${r.cpus}"]) }
     if r.memory > 0 { start.append_move(["--memory", "${r.memory}"]) }
@@ -277,4 +309,28 @@ priv fn remove_if_labeled(vm_bin: str, home: str, name: str, key: str, val: str,
     }
     std.sys.Fs.remove("$dir/sandbox.json") ?? ()
     Ran { code: 0 }
+}
+
+priv fn fork_stage_name(token: str) -> str {
+    if token.is_empty() { return "" }
+    let name = "sbx-$token"
+    if valid_vm_name(name) { name } else { "" }
+}
+
+priv fn write_sandbox_labels_checked(dir: str, labels: Map<str, str>) -> bool needs { std.sys.Fs } {
+    if labels.is_empty() { return true }
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    (try std.sys.write_text("$dir/sandbox.json", std.json.encode(labels))).is_ok()
+}
+
+/// Cleans up a staging directory created by this attempt's snapshot fork (caller already verified
+/// the staging path was absent before invoking `fork`).
+priv fn cleanup_stage(vm_bin: str, home: str, stage: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let sdir = "${machines_root(home)}/$stage"
+    if has_disk(sdir) {
+        let r = try run_program(vm_bin, Call { args: ["--machine", "rm", stage.clone(), "--yes"], timeout_ms: 15_000 }, { => false })
+        if r is .Ok(ran) && ran.code == 0 { std.sys.Fs.remove_tree(sdir) ?? () }
+    } else if std.sys.Fs.exists(sdir) ?? false {
+        std.sys.Fs.remove_tree(sdir) ?? ()
+    }
 }

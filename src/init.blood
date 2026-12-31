@@ -171,12 +171,37 @@ priv fn save_runtime_dir(home: str, dest: str) needs { std.sys.Fs, std.sys.Proce
     write_private_file(pointer, std.bytes.of_str("$abs\n"))?
 }
 
-/// The folder with the kernel and `disk`: that of the binary, a custom `--images-dir`, or the
-/// default folder that `bx init` fills. Homebrew's folder has no images, and `boxcrane-vm` looks
-/// for them only next to itself.
+priv fn volume_of(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let abs = if path.starts_with("/") { path.clone() } else { std.path.join(std.sys.Fs.resolve(".") ?? ".", path) }
+    let cur = std.path.normalize(abs)
+    for _ in 0..64 {
+        let target = std.sys.Fs.resolve(cur) ?? cur.clone()
+        if (try std.sys.Fs.stat(target)) is .Ok(st) { return .Some(st.dev) }
+        let up = std.path.parent(cur) ?? ""
+        if up.is_empty() || up == cur { break }
+        cur = up
+    }
+    .None
+}
+
+/// `engine/host/disks.blood` uses APFS `clonefile` without a cross-volume copy fallback, so base
+/// images must live on the same volume as `$home/Library/Application Support/boxcrane`.
+pub fn same_volume_as_store(dest: str, home: str) -> bool needs { std.sys.Fs } {
+    if home.is_empty() { return true }
+    let store = "$home/Library/Application Support/boxcrane"
+    match (volume_of(dest), volume_of(store)) {
+        (.Some(a), .Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+/// The folder with the kernel and `disk`: a same-volume custom `--images-dir`, that of the binary,
+/// or the default folder that `bx init` fills. Homebrew's folder has no images, and `boxcrane-vm`
+/// looks for them only next to itself.
 priv fn dir_with_disk(disk: str, bin_dir: str, home: str) -> Option<str> needs { std.sys.Fs } {
     if saved_runtime_dir(home) is .Some(custom) {
-        if (std.sys.Fs.exists("$custom/boxcrane-vm") ?? false)
+        if same_volume_as_store(custom, home)
+            && (std.sys.Fs.exists("$custom/boxcrane-vm") ?? false)
             && (std.sys.Fs.exists("$custom/$disk") ?? false)
             && (std.sys.Fs.exists("$custom/kernel") ?? false) {
             return .Some(custom)
@@ -482,9 +507,16 @@ priv fn unpack_image(packed: str, image: str) needs { std.sys.Fs, std.sys.Proces
 }
 
 priv fn fetch_runtime_images(bin_dir: str, home: str, target_dir: str, release_url: str, force: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Failure } {
+    if !target_dir.is_empty() && !same_volume_as_store(target_dir, home) {
+        fail Failure {
+            code: "invalid",
+            message: "--images-dir $target_dir is on a different volume from $home/Library/Application Support/boxcrane",
+            hint: "Choose a directory on the same APFS volume so Boxcrane can clone VM disks",
+        }
+    }
     let dest = if !target_dir.is_empty() {
         target_dir.clone()
-    } else if saved_runtime_dir(home) is .Some(custom) {
+    } else if saved_runtime_dir(home) is .Some(custom) && same_volume_as_store(custom, home) {
         custom
     } else if (std.sys.Fs.exists("$bin_dir/ubuntu.img") ?? false) && (std.sys.Fs.exists("$bin_dir/kernel") ?? false) {
         bin_dir.clone()

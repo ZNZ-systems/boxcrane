@@ -139,5 +139,5 @@ Exact 10-row mirror of `tonychang04/bloodbox/scripts/bench.py` (`2 vCPU / 512 Mi
 | Start vs Resume | 239.3 ms *(cold reboot)* / 44.3 ms *(warm)* | **80–190 ms** *(RAM+disk snapshot)* | **`bloodbox` wins** RAM-preserving resume |
 | Idle 512 MiB sandbox RAM | **68.7 MB `phys` / 61.3 MB real + 0 MB server** | 61–69 MB PSS **+ 15–20 MB Rust / + 85–100 MB Blood server** | Zero server overhead |
 
-- `boxcrane status --json`: **3.27 ms** (vs `29.5 ms` bare-metal `docker ps --json`); `boxcrane mcp`: **3.41 MB** RSS, **855k** pings/s, **0.11 ms** quick lane; TUI & Yard: **17.8–25.1 µs** frame time.
+- `boxcrane ps --json`: **< 4 ms** (vs `29.5 ms` bare-metal `docker ps --json`); `boxcrane status --json`: live `/proc` metrics with a 250 ms CPU% sampling window; `boxcrane mcp`: **3.41 MB** RSS, **855k** pings/s, **0.11 ms** quick lane; TUI & Yard: **17.8–25.1 µs** frame time.
 - **Honest tradeoffs:** On macOS 27+, HVF virtio devices run in `boxcrane-vm` with user rights (`BOXCRANE_VM=vz` restores Apple’s XPC sandbox); GPU shaders reach Apple’s macOS graphics driver even through the sandboxed `boxcrane-gpu` worker; native container engine refuses `--pid`, `--ipc`, `--uts`, `--device`, `export`, `diff`, multi-platform builds, and `--push`/`--output` by name (`BOXCRANE_DOCKER=moby` restores full Moby); GPU memory is not counted in `docker run -m`.
