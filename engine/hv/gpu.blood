@@ -107,6 +107,10 @@ priv struct Blob {
     seat: u64
     turn: u64
     size: u64
+    /// What it is of Book.bytes and of Book.open, and whether its process has ended before it.
+    counts: u64 = 0
+    open: bool = false
+    orphan: bool = false
     /// Until it is mapped, if it may be. -1 before and after that.
     fd: i32 = -1
     /// The place in the window that Linux has given it, and whether it is there.
@@ -124,11 +128,21 @@ priv struct Book {
     /// The sizes of all blobs, and how many of them have a descriptor or will.
     bytes: u64 = 0
     open: u64 = 0
+    /// Of these bytes, those whose process has ended, see Gpu.dismiss().
+    orphans: u64 = 0
     /// Which context sits where. 0 is no context.
     contexts: [u32; 16] = [0; 16]
     turns: [u64; 16] = [0; 16]
     /// How many contexts there have ever been.
     turn: u64 = 0
+}
+
+/// There is nothing left behind this number, so it counts for nothing.
+priv fn freed(mut k: Book, b: Blob) -> Blob {
+    k.bytes -= b.counts
+    if b.open { k.open -= 1 }
+    if b.orphan { k.orphans -= b.counts }
+    Blob { counts: 0, open: false, orphan: false, ..b }
 }
 
 pub struct Gpu {
@@ -236,6 +250,11 @@ priv fn Gpu.look(g: Gpu, mut q: hv.Queue) {
     if q.is_new() { change(g.round, count(g.round) + 1); change(g.held, 0) }
 }
 
+/// Whether the guest has not reset the device since it gave us this command.
+priv fn Gpu.is_of_now(g: Gpu, v: hv.Virtio, h: Held) -> bool {
+    v.queue(COMMANDS).with { mut q => g.look(mut q); q.is_open() && h.round == count(g.round) }
+}
+
 /// Answers a command, from any thread.
 pub fn Gpu.answer(g: Gpu, v: hv.Virtio, move h: Held, kind: u32) needs { hv.Memory, hv.Lines, std.sys.Stdio } { g.answer_with(v, move h, kind, []) }
 
@@ -294,7 +313,8 @@ pub fn Gpu.serve(g: Gpu, v: hv.Virtio) needs { hv.Mac, hv.Memory, hv.Lines, Posi
             let next = try g.next(v, mut r)
             let now = count(g.round)
             if is_set(g.over) { return }
-            if is_set(g.reset) || now != round {
+            let cleared = is_set(g.reset) || now != round
+            if cleared {
                 // Before any command of the new time.
                 set(g.reset, false)
                 g.clear()
@@ -303,6 +323,8 @@ pub fn Gpu.serve(g: Gpu, v: hv.Virtio) needs { hv.Mac, hv.Memory, hv.Lines, Posi
             match move next {
                 .Ok(found) => {
                     let .Some((held, bytes)) = move found else { break }
+                    // It may be from before the reset. Then it must not begin anything.
+                    if cleared && !g.is_of_now(v, held) { continue }
                     g.obey(v, move held, move bytes)
                 },
                 .Err(e) => { v.complain("queue 0: ${e.why}"); break },
@@ -483,7 +505,7 @@ priv fn Gpu.create(g: Gpu, v: hv.Virtio, move h: Held, b: Vec<u8>) needs { hv.Me
         if size > g.most || k.bytes > g.most - size || k.blobs.len() >= MOST_BLOBS || mappable && k.open >= MOST_OPEN { return .Err(NO_MEMORY) }
         k.bytes += size
         if mappable { k.open += 1 }
-        k.blobs.insert(id, Blob { seat: i, turn: k.turns[i], size })
+        k.blobs.insert(id, Blob { seat: i, turn: k.turns[i], size, counts: size, open: mappable })
         .Ok(i)
     }
     match seat {

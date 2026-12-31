@@ -19,7 +19,7 @@ fi
 mkdir -p "$out/cache"
 stage="$(mktemp -d "$out/kbuild.XXXXXXXX")"
 source ./builder.sh
-trap 'end_builder; rm -rf "$stage"' EXIT
+trap 'end_builder && rm -rf "$stage"' EXIT
 source ./fetch.sh
 
 debian=https://archive.debian.org/debian/pool/main
@@ -47,7 +47,7 @@ get libstdc++-dev-15.2.0-r9.apk "$alpine/libstdc++-dev-15.2.0-r9.apk" 853da1308c
 get linux-headers-7.2.1-r0.apk "$alpine/linux-headers-7.2.1-r0.apk" cd00f781bfefe8d3d54c68231392e7c3d73adeb9bfa6c18a78ff6f9cb0f7f04c
 
 begin_builder bison flex clang lld llvm pkg-config python3-venv binutils xz-utils
-COPYFILE_DISABLE=1 tar cf - -C "$out/cache" "${files[@]}" | there 'tar xf -'
+COPYFILE_DISABLE=1 tar --no-xattrs -cf - -C "$out/cache" "${files[@]}" | there 'tar xf -'
 there 'cat > build.sh' < gpu/drivers-build.sh
 there 'bash build.sh > build.log 2>&1 || { tail -60 build.log >&2; exit 1; }; tail -1 build.log' < /dev/null
 there 'tar cf - glibc.so musl.so' < /dev/null | tar xf - -C "$stage"
@@ -59,8 +59,10 @@ for libc in glibc musl; do
   [[ -s "$stage/$libc.so" ]] || { echo "The build made no $libc.so." >&2; exit 1; }
   printf '{"file_format_version": "1.0.1", "ICD": {"library_path": "/dev/boxcrane-gpu/%s.so", "api_version": "1.4.0", "library_arch": "64"}}\n' "$libc" > "$stage/$libc.json"
 done
+mkdir -p "$stage/guest" "$out/gpu"
+for file in glibc.so musl.so glibc.json musl.json; do install -m 644 "$stage/$file" "$stage/guest/$file"; done
+echo "$key" > "$stage/guest/.key"
+# All of them or none: ../build.sh takes them if they are there.
 rm -rf "$made"
-mkdir -p "$made"
-for file in glibc.so musl.so glibc.json musl.json; do install -m 644 "$stage/$file" "$made/$file"; done
-echo "$key" > "$made/.key"
+mv "$stage/guest" "$made"
 echo "Built the guest drivers -> $made"

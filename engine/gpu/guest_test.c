@@ -7,6 +7,8 @@
 //   endless                 a shader without an end
 //   hog MIB [map|fill]      allocates pieces of so many MiB until that fails. map: and writes to all of
 //                           it. fill: and the GPU does. Then it waits a while
+//   hoard MIB               the same, but gives each piece back while another process still has it mapped.
+//                           Then it asks for one that only the GPU uses
 //   clutter                 makes objects without an end that need no memory of the GPU
 //   jump                    runs code from memory of the GPU
 //   crowd N                 opens the GPU N times at once
@@ -20,12 +22,14 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <vulkan/vulkan_core.h>
@@ -307,6 +311,28 @@ int main(int argc, char **argv) {
         if (argc > 4) sleep((unsigned)atoi(argv[4]));
         return r == VK_ERROR_OUT_OF_DEVICE_MEMORY ? 0 : 3;
     }
+    if (!strcmp(what, "hoard")) {
+        const uint64_t size = strtoull(argv[2], NULL, 10) << 20;
+        pid_t child[1000];
+        uint64_t n = 0;
+        VkResult r = 0;
+        for (; n < 1000; n++) {
+            struct buffer b;
+            if ((r = make_buffer(&b, size, shared_type, 1))) break;
+            for (uint64_t i = 0; i < size / 4; i += 4096) b.at[i] = 1;
+            if ((child[n] = fork()) == 0) { pause(); _exit(0); }
+            VK(vkDestroyBuffer)(device, b.buffer, NULL);
+            VK(vkFreeMemory)(device, b.memory, NULL);
+        }
+        printf("refused after %llu MiB: %d\n", (unsigned long long)(n * size >> 20), r);
+        struct buffer b;
+        printf("and only for the GPU: %d\n", make_buffer(&b, size, private_type, 0));
+        for (uint64_t i = 0; i < n; i++) { kill(child[i], SIGKILL); waitpid(child[i], NULL, 0); }
+        // Linux gives it back a moment later.
+        for (int i = 0; i < 100 && (r = make_buffer(&b, size, private_type, 0)); i++) usleep(20000);
+        printf("and later: %d\n", r);
+        return 0;
+    }
     if (!strcmp(what, "clutter")) {
         // Objects without memory of the GPU. All that they need is in the process on the Mac.
         const VkDescriptorPoolSize size = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 100000};
@@ -321,6 +347,8 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(what, "endless")) {
         make_job(endless_spv, sizeof endless_spv, 65536);
+        // It would end if there was a 1.
+        memset(in.at, 0, 4 * 65536);
         puts("begins");
         dispatch(1, 1024);
         const uint32_t first = out.at[0]; // who takes this for a result is wrong

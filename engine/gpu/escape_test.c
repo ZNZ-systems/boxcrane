@@ -106,9 +106,11 @@ static bool makes_a_vm(void) {
 
 __attribute__((constructor)) static void attack(void) {
     char path[PATH_MAX + 16];
-    confstr(_CS_DARWIN_USER_CACHE_DIR, own, sizeof own);
+    // Without the sandbox the folder of the test takes the place of that of a worker.
+    if (getenv("OUT")) snprintf(own, sizeof own, "%s/", getenv("OUT"));
+    else confstr(_CS_DARWIN_USER_CACHE_DIR, own, sizeof own);
     snprintf(path, sizeof path, "%sattempts", own);
-    out = fopen(getenv("OUT") ? getenv("OUT") : path, "w");
+    out = fopen(path, "w");
     if (!out) return;
     const struct sockaddr_in here = {.sin_family = AF_INET, .sin_port = htons(PORT), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     struct stat facts;
@@ -151,7 +153,7 @@ __attribute__((constructor)) static void attack(void) {
     say("make a VM", makes_a_vm());
 
     // What a worker needs.
-    snprintf(path, sizeof path, "%sok", getenv("OUT") ? "/private/tmp/boxcrane-gpu-test-" : own);
+    snprintf(path, sizeof path, "%sok", own);
     say("its own folder", writes(path));
     say("shared memory for the VM", shares("/vkr-test"));
     fputs("end\n", out);

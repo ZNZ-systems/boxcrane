@@ -62,6 +62,7 @@ pub struct Seat {
     priv desk: u64
 }
 
+/// 0 is no limit: its thread may be busy, and still nothing gets lost.
 pub fn Seat.new(desk: u64) -> Seat { Seat { jobs: std.sync.Channel.new(0), state: Mutex.new(State {}), desk } }
 
 pub fn Seat.drop(move s: Seat) needs { hv.Memory } {
@@ -159,11 +160,14 @@ priv fn Gpu.open(g: Gpu, i: u64, turn: u64, name: str, desk: u64) needs { hv.Mac
     g.poke()
 }
 
-/// The end of a context: nothing of it stays but memory that Linux still has mapped.
-priv fn Gpu.finish(g: Gpu, v: hv.Virtio, i: u64, answer: u32) needs { hv.Mac, hv.Memory, hv.Lines, Posix, Workers, std.sys.Stdio } {
+/// The end of a context: nothing of it stays but memory that Linux still has mapped. And if some work was not
+/// done, not even that. Another program can have such memory from this one (a dma-buf), and would take what is
+/// in there for the results.
+priv fn Gpu.finish(g: Gpu, v: hv.Virtio, i: u64, answer: u32) needs { hv.Mac, hv.Memory, hv.Stage, hv.Lines, Posix, Workers, std.sys.Stdio } {
     g.seats[i].hang_up()
     let old = g.seats[i].state.with { mut s => let empty = State { jobs: s.jobs, bytes: s.bytes }; std.mem.replace(mut s, empty) }
     let State { worker, turn, name, lost, counters, bell, waiting, jobs, bytes, complaint } = move old
+    if waiting.len() > 0 { g.take_all_away(i, turn) }
     for w in move waiting { let Waiting { count, since, held } = move w; g.answer(v, move held, answer) }
     if counters != 0 { let _ = hv.Memory.unmap(counters, PAGE) }
     if bell >= 0 { let _ = Posix.close(bell); g.poke() }
@@ -176,7 +180,30 @@ priv fn Gpu.dismiss(g: Gpu, i: u64, turn: u64, name: str, w: Hired) needs { hv.M
     let gone = waits_for(w.pid, LEAVES)
     // Until it is reaped the number is its own.
     if !gone { Workers.fire(w.pid); gone = waits_for(w.pid, FAREWELL) }
-    if gone { g.ledger.clear(i); Workers.clean_up(turn) } else { g.note("the process for $name does not end") }
+    if !gone { g.note("the process for $name does not end"); return }
+    g.inherit(i, turn)
+    g.ledger.clear(i)
+    Workers.clean_up(turn)
+}
+
+/// What memory of a worker that has ended is still there: what Linux has mapped or can map. From now on we
+/// count that, at our own place in the ledger.
+priv fn Gpu.inherit(g: Gpu, i: u64, turn: u64) needs { hv.Memory } {
+    g.book.with { mut k =>
+        for id in blobs_of(k, i, turn) {
+            let .Some(b) = k.blobs.lookup(id) else { continue }
+            if !b.there && b.fd < 0 { k.blobs.insert(id, freed(mut k, b)); continue }
+            if !b.orphan { k.orphans += b.counts; k.blobs.insert(id, Blob { orphan: true, ..b }) }
+        }
+        g.ledger.note(k.orphans)
+    }
+}
+
+/// The numbers of all blobs of one context.
+priv fn blobs_of(k: Book, i: u64, turn: u64) -> Vec<u32> {
+    let mine: Vec<u32> = []
+    k.blobs.for_each { id, b => if b.seat == i && b.turn == turn { mine.push(id) } }
+    mine
 }
 
 /// Whether a worker has ended within so many milliseconds.
@@ -209,9 +236,7 @@ pub fn Gpu.lose(g: Gpu, i: u64, turn: u64, why: str) needs { Workers, std.sys.St
 /// Before anything else is answered for this context, and as often as anybody likes. The program can keep
 /// the GPU open for as long as it wants, but what the worker had is for others from now on.
 priv fn Gpu.bury(g: Gpu, v: hv.Virtio, i: u64, turn: u64) needs { hv.Mac, hv.Memory, hv.Stage, hv.Lines, Posix, Workers, std.sys.Stdio } {
-    let mine: Vec<u32> = []
-    g.book.with { mut k => k.blobs.for_each { id, b => if b.seat == i && b.turn == turn && b.there { mine.push(id) } } }
-    for id in mine { g.take_away(id) }
+    g.take_all_away(i, turn)
     let (waiting, worker, name) = g.seats[i].state.with { mut s =>
         let nothing: Vec<Waiting> = []
         if s.turn != turn || !s.lost { return (nothing, Option<Hired>.None, "") }
@@ -220,7 +245,19 @@ priv fn Gpu.bury(g: Gpu, v: hv.Virtio, i: u64, turn: u64) needs { hv.Mac, hv.Mem
         (std.mem.take(mut s.waiting), worker, s.name.clone())
     }
     for w in move waiting { let Waiting { count, since, held } = move w; g.answer(v, move held, REFUSED) }
+    // Memory that was never mapped goes too.
+    g.book.with { mut k =>
+        for id in blobs_of(k, i, turn) {
+            let .Some(b) = k.blobs.lookup(id) else { continue }
+            if b.fd >= 0 { let _ = Posix.close(b.fd) }
+            k.blobs.insert(id, Blob { fd: -1, ..freed(mut k, b) })
+        }
+    }
     if worker is .Some(w) { g.dismiss(i, turn, name, w) }
+}
+
+priv fn Gpu.take_all_away(g: Gpu, i: u64, turn: u64) needs { hv.Stage } {
+    for id in g.book.with({ mut k => blobs_of(k, i, turn) }) { g.take_away(id) }
 }
 
 /// The guest finds nothing there from now on. Its place stays its own until Linux gives it back.
@@ -249,11 +286,9 @@ priv fn Gpu.make(g: Gpu, v: hv.Virtio, i: u64, desk: u64, move held: Held, id: u
     // Without a mapping nobody here needs it: the worker has the memory.
     if fd >= 0 && !mappable { let _ = Posix.close(fd); fd = -1 }
     g.book.with { mut k =>
-        if mappable && fd < 0 { k.open -= 1 }
         let .Some(b) = k.blobs.lookup(id) else { return }
         // Linux gives it up later as if it were there. Until then it takes no room.
-        if !made { k.bytes -= b.size }
-        k.blobs.insert(id, Blob { fd, size: if made { b.size } else { 0 }, ..b })
+        k.blobs.insert(id, if made { Blob { fd, ..b } } else { Blob { size: 0, ..freed(mut k, b) } })
     }
     g.answer(v, move held, if made { OK } else { REFUSED })
 }
@@ -262,7 +297,7 @@ priv fn Gpu.make(g: Gpu, v: hv.Virtio, i: u64, desk: u64, move held: Held, id: u
 priv fn Gpu.map(g: Gpu, v: hv.Virtio, i: u64, move held: Held, id: u32) needs { hv.Memory, hv.Stage, hv.Lines, Posix, std.sys.Stdio } {
     let blob = g.book.with { mut k =>
         let blob = k.blobs.lookup(id) ?? Blob { seat: 0, turn: 0, size: 0 }
-        if blob.fd >= 0 { k.blobs.insert(id, Blob { fd: -1, ..blob }); k.open -= 1 }
+        if blob.fd >= 0 { k.blobs.insert(id, Blob { fd: -1, open: false, ..blob }); k.open -= 1 }
         blob
     }
     let good = false
@@ -291,13 +326,13 @@ priv fn Gpu.unmap(g: Gpu, id: u32) needs { hv.Stage } {
     g.book.with { mut k => if k.blobs.lookup(id) is .Some(b) { k.blobs.insert(id, Blob { at: NOWHERE, going: false, ..b }) } }
 }
 
-priv fn Gpu.forget(g: Gpu, i: u64, desk: u64, id: u32) needs { hv.Mac, hv.Stage, Posix } {
+priv fn Gpu.forget(g: Gpu, i: u64, desk: u64, id: u32) needs { hv.Mac, hv.Memory, hv.Stage, Posix } {
     g.unmap(id)
     let gone = g.book.with { mut k =>
         let gone = k.blobs.remove(id)
         if gone is .Some(b) {
-            k.bytes -= b.size
-            if b.fd >= 0 { k.open -= 1 }
+            let _ = freed(mut k, b)
+            if b.orphan { g.ledger.note(k.orphans) }
         }
         gone
     }

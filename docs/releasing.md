@@ -4,6 +4,7 @@
 
 ```sh
 gh release create v0.9.2 --draft --title v0.9.2 --notes-file notes.md
+cd dist/images    # see below
 gh release upload v0.9.2 kernel ubuntu.img.zst alpine.img.zst boxcrane-gpu-darwin-arm64.tar.gz SHA256SUMS
 ```
 

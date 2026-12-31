@@ -295,9 +295,12 @@ priv fn begin_words() -> [u32; 18] {
 
 priv fn create_words(id: u32, blob: u64, size: u64, flags: u32 = 1, kind: u32 = 2, entries: u32 = 0) -> [u32; 8] { [id, kind, flags, entries, low(blob), high(blob), low(size), high(size)] }
 
+/// Whether the guest finds this blob in the window.
+priv fn is_there(g: Guest, id: u32) -> bool { Shared.with(g.scene) { s => s.gpu.book.with { mut k => k.blobs.lookup(id) is .Some(b) && b.there } } }
+
 priv fn leftovers(g: Gpu, mapped: Shared<Mutex<Mapped>>) -> u64 needs { hv.Memory } {
     let noted: u64 = 0
-    for i in 0..SEATS { noted += g.ledger.has(i) }
+    for i in 0..SEATS + 1 { noted += g.ledger.has(i) }
     mapped.with_mutex({ mut m => m.at.len() }) + g.book.with({ mut k => k.blobs.len() + k.bytes + k.open }) + noted
 }
 
@@ -321,7 +324,13 @@ priv fn stage(habit: Habit, hands: u64, act: (mut Guest) -> ()) -> u64 needs { h
     for part in parts {
         match move std.sys.Thread.spawn(Role { scene: scene.share(), mapped: mapped.share(), part }, { move r => play(move r) }) {
             .Ok(t) => threads.push_linear(move t),
-            .Err(e) => { let std.sys.Thread.SpawnError { arg, error } = move e; play(move arg) },
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error } = move e
+                let Role { scene, mapped, part } = move arg
+                Shared.release_mutex(move mapped)
+                Shared.release_with(move scene) { move s => tear_down(move s) }
+                assert false
+            },
         }
     }
     let g = Guest { ram, scene: scene.share(), answers: Vec.filled<u32>(PLACES.to_u64(), 0) }
@@ -426,8 +435,7 @@ test "gpu: who loses the worker has no memory left when Linux hears of it" {
             // Its worker dies of this one, which needs no fence.
             let _ = g.say(command(RUN, 1, [4, 0, 0xDEAD]))
             assert g.wait(first) == REFUSED
-            let there = Shared.with(g.scene) { s => s.gpu.book.with { mut k => [k.blobs.lookup(1) is .Some(b) && b.there, k.blobs.lookup(2) is .Some(b) && b.there] } }
-            assert there == [false, true]
+            assert !is_there(g, 1) && is_there(g, 2)
             assert g.wait(other, 50) == 0
             // Its place is still taken, until Linux gives it back.
             let _ = g.say(command(CREATE_BLOB, 2, create_words(3, 0, 16384)))
@@ -436,13 +444,36 @@ test "gpu: who loses the worker has no memory left when Linux hears of it" {
             let p = g.say(command(UNMAP, 0, [1, 0]))
             assert g.wait(p) == OK
             // What its worker had is for others already, although the program has not closed the GPU.
-            let had = Shared.with(g.scene) { s => [s.gpu.ledger.has(0), s.gpu.ledger.has(1)] }
-            assert had == [0, 4096]
+            let had = Shared.with(g.scene) { s => [s.gpu.ledger.has(0), s.gpu.ledger.has(1), s.gpu.ledger.has(SEATS), s.gpu.book.with({ mut k => k.bytes }), s.gpu.book.with({ mut k => k.open })] }
+            // The blobs of the other one: 65536 mapped, and 16384 that wait for that.
+            assert had == [0, 4096, 0, 65536 + 16384, 1]
             let p = g.say(command(MAP, 0, [3, 0, 65536, 0]))
             assert g.wait(p) == OK_MAP
-            // The end of a program ends its wait too.
+            // The end of a program ends its wait too, and nobody else finds memory without the results.
             let _ = g.say(command(END, 2, []))
             assert g.wait(other) == OK
+            assert !is_there(g, 2)
+        }
+    } }
+}
+
+test "gpu: memory that outlives its process counts until Linux gives it up" {
+    provide { std.sys.Host } { provide { hv.Mac, hv.Memory, hv.Lines.Loose, Posix, Far, Workers.Played, std.sys.Threads.Live, std.sys.Stdio.Null } {
+        let _ = stage(Habit {}, 2) { mut g =>
+            let _ = g.say(command(BEGIN, 1, begin_words()))
+            // One is mapped, one can be, and one never could.
+            for (id, flags) in [(1u32, 1u32), (2, 1), (3, 0)] { let _ = g.say(command(CREATE_BLOB, 1, create_words(id, if flags == 0 { 7 } else { 0 }, 65536, flags))) }
+            let p = g.say(command(MAP, 0, [1, 0, 0, 0]))
+            assert g.wait(p) == OK_MAP
+            let _ = g.say(command(END, 1, []))
+            // What comes next is for the same thread, so the process has ended by then.
+            let p = g.say(command(UNREF, 0, [3, 0]))
+            assert g.wait(p) == OK
+            for (id, wanted) in [(0u32, 131072u64), (1, 65536), (2, 0)] {
+                if id > 0 { let p = g.say(command(UNREF, 0, [id, 0])); assert g.wait(p) == OK }
+                let had = Shared.with(g.scene) { s => [s.gpu.ledger.has(0), s.gpu.ledger.has(SEATS), s.gpu.book.with({ mut k => k.bytes })] }
+                assert had == [0, wanted, wanted]
+            }
         }
     } }
 }

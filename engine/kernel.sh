@@ -43,7 +43,7 @@ fi
 mkdir -p "$out/cache"
 stage="$(mktemp -d "$out/kbuild.XXXXXXXX")"
 source ./builder.sh
-trap 'end_builder; rm -rf "$stage"' EXIT
+trap 'end_builder && rm -rf "$stage"' EXIT
 
 source ./fetch.sh
 fetch "linux-$version.tar.xz" "$source_url" "$source_sha"

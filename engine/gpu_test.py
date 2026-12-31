@@ -21,7 +21,7 @@ import time
 import unittest
 
 import smoke
-from machine_test import Workspace
+import machine_test  # not its class, or that would run here too
 
 HERE = Path(__file__).resolve().parent
 OUT = HERE / "out"
@@ -74,16 +74,22 @@ def left_behind():
 
 
 class Session:
-    """A throwaway Alpine VM with a GPU, the test program in /tmp/t, and a shell line that uses it."""
+    """A throwaway Alpine VM with a GPU, the test program in /tmp/t, and a shell line that uses it. With `keep`
+    the line can wait for go_on() by reading its input to the end."""
 
-    def __init__(self, test, line, *options, env=None):
+    def __init__(self, test, line, *options, keep=False):
         self.test, self.said, self.lines = test, "", threading.Condition()
-        self.proc = test.start("--gpu", "-i", *options, "--", "sh", "-c", "cat > /tmp/t; chmod +x /tmp/t; " + line,
+        self.proc = test.start("--gpu", "-i", *options, "--", "sh", "-c", f"head -c {len(test.program_bytes)} > /tmp/t; chmod +x /tmp/t; " + line,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.errors = b""
         threading.Thread(target=self.read, daemon=True).start()
         threading.Thread(target=self.read_errors, daemon=True).start()
         self.proc.stdin.write(test.program_bytes)
+        self.proc.stdin.flush()
+        if not keep:
+            self.go_on()
+
+    def go_on(self):
         self.proc.stdin.close()
 
     def read(self):
@@ -172,8 +178,8 @@ class Gpu(smoke.Case):
 
     def test_worker_dies(self):
         """The program that loses its worker ends at once and never sees a wrong result. Others go on."""
-        s = Session(self, "(/tmp/t work; echo first $?; sleep 1; touch /tmp/enough) & sleep .5; /tmp/t work second: & "
-                          "while ! [ -e /tmp/enough ]; do sleep .1; done; killall t; /tmp/t rounds 100; echo done")
+        s = Session(self, "(/tmp/t work; echo first $?) & sleep .5; /tmp/t work second: & "
+                          "cat >/dev/null; killall t; /tmp/t rounds 100; echo done", keep=True)
         s.until(r"^500 rounds, 0 wrong$")
         s.until(r"^second:300 rounds")
         first, second = workers(s.proc.pid)
@@ -181,10 +187,14 @@ class Gpu(smoke.Case):
         os.kill(first, signal.SIGKILL)
         self.assertEqual(s.until(r"^first (\d+)$", 5)[1], "135", "not ended by SIGBUS")
         self.assertLess(time.monotonic() - killed, 1)
-        seen = len(re.findall("^second:", s.said, re.M))
+        # However fast the other one is, it has to get somewhere after that.
+        seen = s.said.count("\nsecond:")
+        while s.said.count("\nsecond:") < seen + 20:
+            self.assertLess(time.monotonic() - killed, 20, "the other program stood still")
+            time.sleep(.02)
+        s.go_on()
         s.until(r"^done$", 20)
         self.assertEqual(s.end(), 0)
-        self.assertGreater(len(re.findall("^second:", s.said, re.M)), seen + 20, "the other program stood still")
         self.assertEqual(set(re.findall(r", (\d+) wrong", s.said)), {"0"}, s.said)
         self.assertRegex(s.errors, rb"^boxcrane-vm: GPU: t has lost the GPU: its process has ended\nBus error\n")
 
@@ -227,6 +237,12 @@ class Gpu(smoke.Case):
             # Near the end two can be in each other's way, and then both hear that there is none.
             self.assertTrue(850 <= sum(got) <= 1024, got)
         self.assertIn("then refused after 1000 MiB: -2 VK_ERROR_OUT_OF_DEVICE_MEMORY\ndone\n", s.said)
+
+    def test_memory_that_is_given_back_but_still_used(self):
+        """What another process has mapped is still there, although the program has given it back."""
+        s = Session(self, "/tmp/t hoard 50; /tmp/t rounds 100", "--gpu-memory", "1024", "--memory", "2048")
+        self.assertEqual(s.end(), 0)
+        self.assertRegex(s.said, r"^refused after (9[05]0|1000) MiB: -\d+\nand only for the GPU: -2\nand later: 0\n100 rounds of 1024 values, 0 wrong")
 
     def test_clutter(self):
         """What a program makes the process on the Mac need for itself has a limit too."""
@@ -298,8 +314,9 @@ class Gpu(smoke.Case):
             return dict(line.rsplit(": ", 1) for line in text.splitlines() if ": " in line)
 
         # Without the sandbox the attempts have to work, or they show nothing.
+        (folder / "control").mkdir()
         subprocess.run([sys.executable, "-c", f"import ctypes; ctypes.CDLL({str(library)!r})"], env={"OUT": str(folder / "control")}, check=True, timeout=30)
-        control = attempts((folder / "control").read_text())
+        control = attempts((folder / "control/attempts").read_text())
         self.env["BOXCRANE_GPU_DRIVER"] = str(library)
         s = Session(self, "/tmp/t info & sleep 20")
         end, found = time.monotonic() + 15, []
@@ -364,6 +381,7 @@ class Gpu(smoke.Case):
         subprocess.run(["/bin/cp", "-cR", PACK, folder / "gpu-1"], check=True)
         (folder / "gpu").symlink_to("gpu-1")
         p = subprocess.Popen([folder / "boxcrane-vm", "--vm", "--gpu", "-i", "--", "cat"], env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.addCleanup(lambda: (p.kill(), p.wait(), p.stdout.close(), p.stdin.close()))
         p.stdin.write(b"up\n")
         p.stdin.flush()
         self.assertEqual(p.stdout.readline(), b"up\n")
@@ -388,7 +406,7 @@ class Gpu(smoke.Case):
 @unittest.skipUnless(smoke.MACOS >= 27 and not smoke.APPLE, "only Boxcrane's own VM has a GPU")
 @unittest.skipUnless((PACK / "ramdisk-gpu").exists() and (OUT / "ubuntu.img").exists(), "run engine/gpu/build.sh and engine/agents.sh")
 class GpuWorkspace(smoke.Case):
-    setUp, machine, guest, shutdown = Workspace.setUp, Workspace.machine, Workspace.guest, Workspace.shutdown
+    setUp, machine, guest, shutdown = (getattr(machine_test.Workspace, name) for name in ("setUp", "machine", "guest", "shutdown"))
 
     def test_workspace(self):
         self.machine("start", "dev", "--gpu", "--cpus", "4", "--memory", "3072")
@@ -396,8 +414,7 @@ class GpuWorkspace(smoke.Case):
         where = "/dev/boxcrane-gpu/glibc.json:/dev/boxcrane-gpu/musl.json"
         look = ["sh", "-c", "echo $VK_DRIVER_FILES $VK_ICD_FILENAMES; test -r /dev/dri/renderD128 -a -w /dev/dri/renderD128 && echo mine"]
         self.assertEqual(self.guest(*look), f"{where} {where}\nmine\n".encode())
-        p = subprocess.run([BOX, "machine", "ssh", "dev"], env=self.env, input=look[2].encode(), capture_output=True, timeout=20)
-        self.assertTrue(p.stdout.endswith(f"{where} {where}\nmine\n".encode()), p)
+        self.assertRegex(self.machine("ssh", "dev", data=look[2].encode()).decode(), f"{where} {where}\nmine\n$")
         # The compiler in the workspace builds the test program, for glibc this time.
         files = subprocess.run(["/usr/bin/tar", "c", "-C", HERE / "gpu", "guest_test.c", "guest_test.h", "-C", headers(), "vulkan", "vk_video"], capture_output=True, check=True, env={**os.environ, "COPYFILE_DISABLE": "1"}).stdout
         self.guest("sh", "-c", "mkdir t && tar x -C t 2>/dev/null; cc -O2 -It -o t/t t/guest_test.c -ldl", data=files)

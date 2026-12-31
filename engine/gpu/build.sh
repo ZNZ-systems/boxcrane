@@ -11,14 +11,15 @@
 #   gpu/build.sh [--force]
 #
 # Needs Xcode, not only its command line tools, and a Python from 3.10 on, which PYTHON can name.
-# ../build.sh has to have run. Nothing of this goes into the main archive: pack.sh makes a download
+# ../agents.sh has to have run, for the ramdisk and for a Linux to build in (or name one in BUILDER, see
+# ../builder.sh, and run only ../build.sh). Nothing of this goes into the main archive: pack.sh makes a download
 # of its own of it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
 out="$PWD/out"
 made="$out/gpu"
-[[ -f "$out/ramdisk" ]] || { echo 'Run engine/build.sh first.' >&2; exit 1; }
+[[ -f "$out/ramdisk" ]] || { echo 'Run engine/agents.sh first.' >&2; exit 1; }
 mkdir -p "$made/worker" "$out/cache"
 
 # Both have no release with what we need: that a guest and the GPU can use the same memory.
@@ -59,9 +60,10 @@ if [[ "${1:-}" == --force || ! -d "$cached" ]]; then
   source_of "$stage/MoltenVK" https://github.com/KhronosGroup/MoltenVK.git "$moltenvk"
   (
     cd "$stage/MoltenVK"
-    ./fetchDependencies --macos > ../moltenvk.log 2>&1
-    xcodebuild build -quiet -project MoltenVKPackaging.xcodeproj -scheme 'MoltenVK Package (macOS only)' -destination 'generic/platform=macOS' \
-      -derivedDataPath ../moltenvk-build ARCHS=arm64 ONLY_ACTIVE_ARCH=NO >> ../moltenvk.log 2>&1
+    # Joined, because bash does not stop at an error in here.
+    ./fetchDependencies --macos > ../moltenvk.log 2>&1 &&
+      xcodebuild build -quiet -project MoltenVKPackaging.xcodeproj -scheme 'MoltenVK Package (macOS only)' -destination 'generic/platform=macOS' \
+        -derivedDataPath ../moltenvk-build ARCHS=arm64 ONLY_ACTIVE_ARCH=NO >> ../moltenvk.log 2>&1
   ) || { tail -30 "$stage/moltenvk.log" >&2; exit 1; }
 
   new="$stage/new"
@@ -94,16 +96,18 @@ for file in boxcrane-gpu libMoltenVK.dylib; do
 done
 [[ "$(stat -f %z "$cached/capset")" == 160 ]] || { echo 'build: the capability set has another size than hv/render.blood expects' >&2; exit 1; }
 
+./kernel.sh --gpu
+gpu/drivers.sh
+
+# Everything is there, so nothing of an older pack stays beside it. Without VERSION it is no pack, see pack.sh.
+rm -f "$made/VERSION"
 # In place by rename: VMs that run keep the old files.
 place() { cp -c "$1" "$2.new" && mv -f "$2.new" "$2"; }
 place "$cached/boxcrane-gpu" "$made/worker/boxcrane-gpu"
 for file in libMoltenVK.dylib capset LICENSES.txt; do place "$cached/$file" "$made/$file"; done
 place gpu/worker.sb "$made/worker.sb"
+place "$out/kernel-gpu" "$made/kernel-gpu"
+gpu/ramdisk.sh
 # boxcrane takes only the pack of its own version, see src/gpu.blood.
 sed -n 's/.*VERSION: str = "\(.*\)".*/\1/p' ../src/version.blood > "$made/VERSION"
-
-./kernel.sh --gpu
-place "$out/kernel-gpu" "$made/kernel-gpu"
-gpu/drivers.sh
-gpu/ramdisk.sh
 echo "Built the GPU pack -> $made"

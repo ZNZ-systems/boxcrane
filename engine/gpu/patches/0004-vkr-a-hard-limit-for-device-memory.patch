@@ -4,26 +4,195 @@ Date: Thu, 31 Dec 2026 00:47:23 +0000
 Subject: [PATCH 4/7] vkr: a hard limit for device memory
 
 ---
- src/venus/vkr_device_memory.c   | 93 +++++++++++++++++++++++++++++++--
- src/venus/vkr_device_memory.h   |  6 +++
- src/venus/vkr_physical_device.c |  8 +++
- 3 files changed, 104 insertions(+), 3 deletions(-)
+ src/venus/vkr_context.c         |  47 +++++++++---
+ src/venus/vkr_context.h         |   7 ++
+ src/venus/vkr_device_memory.c   | 125 +++++++++++++++++++++++++++++++-
+ src/venus/vkr_device_memory.h   |  17 +++++
+ src/venus/vkr_physical_device.c |   8 ++
+ 5 files changed, 190 insertions(+), 14 deletions(-)
 
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index 6eb2e6e1..0c7af1fd 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -196,6 +196,7 @@ vkr_context_free_resource(struct hash_entry *entry)
+       close(res->u.fd);
+    else if (res->u.data)
+       munmap(res->u.data, res->size);
++   vkr_charge_drop(res->charge);
+    free(res);
+ }
+ 
+@@ -223,6 +224,17 @@ vkr_context_remove_resource(struct vkr_context *ctx, uint32_t res_id)
+    mtx_unlock(&ctx->resource_mutex);
+ }
+ 
++struct vkr_charge *
++vkr_context_share_charge(struct vkr_context *ctx, uint32_t res_id)
++{
++   mtx_lock(&ctx->resource_mutex);
++   const struct hash_entry *entry = _mesa_hash_table_search(ctx->resource_table, &res_id);
++   const struct vkr_resource *res = entry ? entry->data : NULL;
++   struct vkr_charge *charge = res ? vkr_charge_share(res->charge) : NULL;
++   mtx_unlock(&ctx->resource_mutex);
++   return charge;
++}
++
+ static bool
+ vkr_context_import_resource_internal(struct vkr_context *ctx,
+                                      uint32_t res_id,
+@@ -230,7 +242,8 @@ vkr_context_import_resource_internal(struct vkr_context *ctx,
+                                      enum virgl_resource_fd_type fd_type,
+                                      int fd,
+                                      void *mmap_ptr,
+-                                     struct AHardwareBuffer *ahb)
++                                     struct AHardwareBuffer *ahb,
++                                     struct vkr_charge *charge)
+ {
+    assert(!vkr_context_get_resource(ctx, res_id));
+ 
+@@ -241,6 +254,7 @@ vkr_context_import_resource_internal(struct vkr_context *ctx,
+    res->res_id = res_id;
+    res->fd_type = fd_type;
+    res->size = blob_size;
++   res->charge = charge;
+ 
+    /* fd and mmap_ptr cannot be valid at the same time, but allowed to be -1 and NULL */
+    assert(fd < 0 || !mmap_ptr);
+@@ -274,7 +288,7 @@ vkr_context_import_resource_from_shm(struct vkr_context *ctx,
+     * only hold the fd.
+     */
+    return vkr_context_import_resource_internal(ctx, res_id, blob_size,
+-                                               VIRGL_RESOURCE_FD_SHM, fd, NULL, NULL);
++                                               VIRGL_RESOURCE_FD_SHM, fd, NULL, NULL, NULL);
+ #else
+    /* The shm resource is imported for venus internal use (e.g. guest vram mode), and
+     * must only hold the mapping.
+@@ -283,8 +297,8 @@ vkr_context_import_resource_from_shm(struct vkr_context *ctx,
+    if (mmap_ptr == MAP_FAILED)
+       return false;
+ 
+-   if (!vkr_context_import_resource_internal(ctx, res_id, blob_size,
+-                                             VIRGL_RESOURCE_FD_SHM, -1, mmap_ptr, NULL)) {
++   if (!vkr_context_import_resource_internal(ctx, res_id, blob_size, VIRGL_RESOURCE_FD_SHM,
++                                             -1, mmap_ptr, NULL, NULL)) {
+       munmap(mmap_ptr, blob_size);
+       return false;
+    }
+@@ -308,20 +322,28 @@ vkr_context_create_resource_from_shm(struct vkr_context *ctx,
+    const size_t page_size = getpagesize();
+    const uint64_t alloc_size = (blob_size + page_size - 1) & ~(page_size - 1);
+ 
++   struct vkr_charge *charge = vkr_charge_take(alloc_size);
++   if (!charge)
++      return false;
++
+    int fd = os_create_anonymous_file(alloc_size, "vkr-shmem");
+-   if (fd < 0)
++   if (fd < 0) {
++      vkr_charge_drop(charge);
+       return false;
++   }
+ 
+    void *mmap_ptr = mmap(NULL, alloc_size, PROT_WRITE | PROT_READ, MAP_SHARED, fd, 0);
+    if (mmap_ptr == MAP_FAILED) {
+       close(fd);
++      vkr_charge_drop(charge);
+       return false;
+    }
+ 
+-   if (!vkr_context_import_resource_internal(ctx, res_id, alloc_size,
+-                                             VIRGL_RESOURCE_FD_SHM, -1, mmap_ptr, NULL)) {
++   if (!vkr_context_import_resource_internal(ctx, res_id, alloc_size, VIRGL_RESOURCE_FD_SHM,
++                                             -1, mmap_ptr, NULL, charge)) {
+       munmap(mmap_ptr, alloc_size);
+       close(fd);
++      vkr_charge_drop(charge);
+       return false;
+    }
+ 
+@@ -355,7 +377,7 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
+    if (blob.ahb) {
+       assert(blob.type == VIRGL_RESOURCE_FD_INVALID && mem->might_export_to_share);
+       if (!vkr_context_import_resource_internal(ctx, res_id, blob_size, blob.type, -1,
+-                                                NULL, blob.ahb)) {
++                                                NULL, blob.ahb, NULL)) {
+          vkr_ahb_release(blob.ahb);
+          return false;
+       }
+@@ -379,11 +401,14 @@ vkr_context_create_resource_from_device_memory(struct vkr_context *ctx,
+       }
+    }
+ 
++   /* The program can free the memory, and the resource still keeps it alive */
++   struct vkr_charge *charge = vkr_charge_share(mem->charge);
+    if (!vkr_context_import_resource_internal(ctx, res_id, blob_size, blob.type, res_fd,
+-                                             NULL, NULL)) {
++                                             NULL, NULL, charge)) {
+       if (res_fd >= 0)
+          close(res_fd);
+       close(blob.u.fd);
++      vkr_charge_drop(charge);
+       return false;
+    }
+ 
+@@ -421,14 +446,14 @@ vkr_context_import_resource(struct vkr_context *ctx,
+    if (ahb) {
+       assert(fd_type == VIRGL_RESOURCE_FD_INVALID && fd < 0);
+       return vkr_context_import_resource_internal(ctx, res_id, size, fd_type, -1, NULL,
+-                                                  ahb);
++                                                  ahb, NULL);
+    }
+ 
+    if (fd_type == VIRGL_RESOURCE_FD_SHM)
+       return vkr_context_import_resource_from_shm(ctx, res_id, size, fd);
+ 
+    return vkr_context_import_resource_internal(ctx, res_id, size, fd_type, fd, NULL,
+-                                               NULL);
++                                               NULL, NULL);
+ }
+ 
+ void
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 092c987c..dc656107 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -40,6 +40,9 @@ struct vkr_resource {
+    struct AHardwareBuffer *ahb;
+ 
+    size_t size;
++
++   /* see vkr_charge_take, or NULL */
++   struct vkr_charge *charge;
+ };
+ 
+ static inline bool
+@@ -169,6 +172,10 @@ vkr_context_get_resource(struct vkr_context *ctx, uint32_t res_id)
+    return likely(entry) ? entry->data : NULL;
+ }
+ 
++/* What the memory of a resource counts for, see vkr_charge_take. NULL if there is no such one */
++struct vkr_charge *
++vkr_context_share_charge(struct vkr_context *ctx, uint32_t res_id);
++
+ static inline void
+ vkr_context_set_fatal(struct vkr_context *ctx)
+ {
 diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
-index 162255e5..7a1899d2 100644
+index 162255e5..03c5abff 100644
 --- a/src/venus/vkr_device_memory.c
 +++ b/src/venus/vkr_device_memory.c
-@@ -642,11 +642,76 @@ vkr_fix_mappable_info(struct vkr_device *dev,
+@@ -642,11 +642,106 @@ vkr_fix_mappable_info(struct vkr_device *dev,
     return VK_SUCCESS;
  }
  
 +/* Several processes can share VKR_MEMORY_LIMIT, which is in bytes. The VMM lends all of them one
-+ * page, the descriptor VKR_MEMORY_LEDGER, with a place for each. In there is what the live
-+ * VkDeviceMemory of a process hold. Ours is VKR_MEMORY_PLACE, and the VMM clears it after our end.
-+ * macOS does not count memory that only the GPU uses for any process, so nobody can see it from
-+ * outside.
++ * page, the descriptor VKR_MEMORY_LEDGER, with a place for each. In there is how much memory a
++ * process keeps alive. Ours is VKR_MEMORY_PLACE, and the VMM clears it after our end. The last
++ * place is the VMM's own. macOS does not count memory that only the GPU uses for any process, so
++ * nobody can see it from outside.
 + */
-+#define VKR_MEMORY_PLACES 16
++#define VKR_MEMORY_PLACES 17
 +static _Atomic uint64_t vkr_memory_alone[VKR_MEMORY_PLACES];
 +static _Atomic uint64_t *vkr_memory_ledger;
 +static unsigned vkr_memory_place;
@@ -77,27 +246,57 @@ index 162255e5..7a1899d2 100644
 +   return false;
 +}
 +
-+static void
-+vkr_memory_give_back(uint64_t size)
++struct vkr_charge {
++   atomic_uint holders;
++   uint64_t size;
++};
++
++struct vkr_charge *
++vkr_charge_take(uint64_t size)
 +{
-+   if (size)
-+      atomic_fetch_sub(&vkr_memory_ledger[vkr_memory_place], size);
++   if (size < UINT64_MAX / 2)
++      size = align64(size, getpagesize());
++   struct vkr_charge *charge = malloc(sizeof(*charge));
++   if (!charge || !vkr_memory_take(size)) {
++      free(charge);
++      return NULL;
++   }
++   atomic_init(&charge->holders, 1);
++   charge->size = size;
++   return charge;
++}
++
++struct vkr_charge *
++vkr_charge_share(struct vkr_charge *charge)
++{
++   if (charge)
++      atomic_fetch_add(&charge->holders, 1);
++   return charge;
++}
++
++void
++vkr_charge_drop(struct vkr_charge *charge)
++{
++   if (!charge || atomic_fetch_sub(&charge->holders, 1) > 1)
++      return;
++   atomic_fetch_sub(&vkr_memory_ledger[vkr_memory_place], charge->size);
++   free(charge);
 +}
 +
 +static void
 +vkr_allocate_memory(struct vn_dispatch_context *dispatch,
 +                    struct vn_command_vkAllocateMemory *args,
-+                    uint64_t counted)
++                    struct vkr_charge *charge)
  {
 -   TRACE_FUNC();
     struct vkr_context *ctx = dispatch->data;
     struct vkr_device *dev = vkr_device_from_handle(args->device);
     struct vkr_physical_device *physical_dev = dev->physical_device;
-@@ -731,9 +796,30 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+@@ -731,9 +826,32 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
     mem->shm = blob_info.shm;
     mem->ahb = blob_info.ahb.buffer;
     mem->allocation_size = alloc_info->allocationSize;
-+   mem->counted = counted;
++   mem->charge = charge;
     mem->memory_type_index = alloc_info->memoryTypeIndex;
  }
  
@@ -106,49 +305,62 @@ index 162255e5..7a1899d2 100644
 +                              struct vn_command_vkAllocateMemory *args)
 +{
 +   TRACE_FUNC();
-+   /* An import maps memory that has been counted already */
-+   const bool is_import = vkr_find_struct(
++   const VkImportMemoryResourceInfoMESA *import = vkr_find_struct(
 +      args->pAllocateInfo->pNext, VK_STRUCTURE_TYPE_IMPORT_MEMORY_RESOURCE_INFO_MESA);
-+   const uint64_t size = args->pAllocateInfo->allocationSize;
-+   const uint64_t counted = is_import ? 0 : size > UINT64_MAX / 2 ? size : align64(size, getpagesize());
-+   if (!vkr_memory_take(counted)) {
++   /* An import keeps alive what is there already */
++   struct vkr_charge *charge =
++      import ? vkr_context_share_charge(dispatch->data, import->resourceId) : NULL;
++   if (!charge)
++      charge = vkr_charge_take(args->pAllocateInfo->allocationSize);
++   if (!charge) {
 +      args->ret = VK_ERROR_OUT_OF_DEVICE_MEMORY;
 +      return;
 +   }
 +
-+   vkr_allocate_memory(dispatch, args, counted);
++   vkr_allocate_memory(dispatch, args, charge);
 +   if (args->ret != VK_SUCCESS)
-+      vkr_memory_give_back(counted);
++      vkr_charge_drop(charge);
 +}
 +
  static void
  vkr_dispatch_vkFreeMemory(struct vn_dispatch_context *dispatch,
                            struct vn_command_vkFreeMemory *args)
-@@ -896,6 +982,7 @@ vkr_context_init_device_memory_dispatch(struct vkr_context *ctx)
- void
- vkr_device_memory_release(struct vkr_device_memory *mem)
- {
-+   vkr_memory_give_back(mem->counted);
-    if (mem->ahb)
-       vkr_ahb_release(mem->ahb);
-    vkr_shm_destroy(mem->shm);
+@@ -903,6 +1021,7 @@ vkr_device_memory_release(struct vkr_device_memory *mem)
+       vkr_gbm_bo_destroy(mem->gbm_bo);
+    if (mem->udmabuf_fd >= 0)
+       close(mem->udmabuf_fd);
++   vkr_charge_drop(mem->charge);
+ }
+ 
+ bool
 diff --git a/src/venus/vkr_device_memory.h b/src/venus/vkr_device_memory.h
-index f791a191..8e8033c0 100644
+index f791a191..7eb310f2 100644
 --- a/src/venus/vkr_device_memory.h
 +++ b/src/venus/vkr_device_memory.h
-@@ -34,6 +34,8 @@ struct vkr_device_memory {
+@@ -34,6 +34,7 @@ struct vkr_device_memory {
     struct AHardwareBuffer *ahb;
  
     uint64_t allocation_size;
-+   /* what this allocation holds of VKR_MEMORY_LIMIT */
-+   uint64_t counted;
++   struct vkr_charge *charge;
     uint32_t memory_type_index;
  
     bool exported;
-@@ -52,4 +54,8 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
+@@ -52,4 +53,20 @@ vkr_device_memory_export_blob(struct vkr_device_memory *mem,
                                uint32_t blob_flags,
                                struct virgl_context_blob *out_blob);
  
++/* A piece of memory that counts for VKR_MEMORY_LIMIT. All that keep it alive share one of these: the
++ * VkDeviceMemory, its resource, and other VkDeviceMemory that import that. NULL if it is too much.
++ */
++struct vkr_charge *
++vkr_charge_take(uint64_t size);
++
++struct vkr_charge *
++vkr_charge_share(struct vkr_charge *charge);
++
++void
++vkr_charge_drop(struct vkr_charge *charge);
++
 +/* What VKR_MEMORY_LIMIT says, or UINT64_MAX */
 +uint64_t
 +vkr_device_memory_limit(void);
