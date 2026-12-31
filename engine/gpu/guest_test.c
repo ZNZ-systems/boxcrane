@@ -29,6 +29,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -313,6 +314,7 @@ int main(int argc, char **argv) {
     }
     if (!strcmp(what, "hoard")) {
         const uint64_t size = strtoull(argv[2], NULL, 10) << 20;
+        const pid_t parent = getpid();
         pid_t child[1000];
         uint64_t n = 0;
         VkResult r = 0;
@@ -320,7 +322,12 @@ int main(int argc, char **argv) {
             struct buffer b;
             if ((r = make_buffer(&b, size, shared_type, 1))) break;
             for (uint64_t i = 0; i < size / 4; i += 4096) b.at[i] = 1;
-            if ((child[n] = fork()) == 0) { pause(); _exit(0); }
+            if ((child[n] = fork()) == 0) {
+                // Not longer than the program, also if that has ended already.
+                prctl(PR_SET_PDEATHSIG, SIGKILL);
+                if (getppid() == parent) pause();
+                _exit(0);
+            }
             if (child[n] < 0) { perror("fork"); break; }
             VK(vkDestroyBuffer)(device, b.buffer, NULL);
             VK(vkFreeMemory)(device, b.memory, NULL);
