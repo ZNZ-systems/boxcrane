@@ -509,56 +509,6 @@ priv fn handle_native_exec(vm_bin: str, home: str, call: Call, halted: () -> boo
     }
 }
 
-priv fn sandbox_claim_path(home: str, name: str) -> str {
-    "${machines_root(home)}/.claim-$name"
-}
-
-/// Acquires a non-blocking exclusive flock on `$machines_root/.claim-$name` — outside
-/// `$machines/$name` so engine `copy_as` (`bx fork`, snapshot sandboxes) sees an empty or absent
-/// target folder. Verifies inode identity after locking so unlinking on release cannot split locks.
-priv fn acquire_sandbox_claim(home: str, name: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.os.Libc } {
-    let _ = try std.sys.Fs.make_dir_all(machines_root(home))
-    let path = sandbox_claim_path(home, name)
-    for _ in 0..32 {
-        let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch { std.sys.IoError { .. } => return .None }
-        // LOCK_EX | LOCK_NB (6)
-        if (try std.os.Libc.flock(fd.borrow().raw_fd(), 6)).is_err() {
-            std.sys.Fs.close_quiet(move fd)
-            return .None
-        }
-        let same = match (try fd.fstat(), try std.os.lstat(path)) {
-            (.Ok(a), .Ok(b)) => std.sys.stat_ino(a) == std.sys.stat_ino(b) && std.sys.stat_dev(a) == std.sys.stat_dev(b),
-            _ => false,
-        }
-        if same { return .Some(move fd) }
-        std.sys.Fs.close_quiet(move fd)
-    }
-    .None
-}
-
-priv fn release_sandbox_claim(home: str, name: str, move fd: std.os.Fd) needs { std.sys.Fs } {
-    std.sys.Fs.remove(sandbox_claim_path(home, name)) ?? ()
-    std.sys.Fs.close_quiet(move fd)
-}
-
-/// Removes a sandbox workspace and its `sandbox.json` only when its `sandbox.json` carries
-/// `key == val`. Callers must hold the same-name claim lock.
-priv fn remove_if_labeled(vm_bin: str, home: str, name: str, key: str, val: str, force: bool, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failure } {
-    let dir = "${machines_root(home)}/$name"
-    if read_sandbox_labels(dir).lookup(key) != .Some(val.clone()) { return Ran { code: 0 } }
-    if has_disk(dir) {
-        if force {
-            let _ = try run_program(vm_bin, Call { args: ["--machine", "stop", name.clone()], timeout_ms: 15_000 }, halted)
-        }
-        let r = run_program(vm_bin, Call { args: ["--machine", "rm", name.clone(), "--yes"], timeout_ms: 15_000 }, halted) catch {
-            std.sys.IoError { .. } => fail failed("cannot remove $name")
-        }
-        if r.code != 0 { return r }
-    }
-    std.sys.Fs.remove("$dir/sandbox.json") ?? ()
-    Ran { code: 0 }
-}
-
 priv fn handle_native_run(vm_bin: str, home: str, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { Failure } {
     let (r, wrong) = read_run(call.args)
     if !wrong.is_empty() { return Ran { code: 1, err: "Error: $wrong" } }
