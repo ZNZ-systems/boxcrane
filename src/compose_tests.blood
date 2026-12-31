@@ -212,6 +212,8 @@ priv struct Yonder {
     list: str = ""
     /// Boxcrane's own engine, which opens ports itself.
     own: bool = false
+    /// When true, `list --strict` fails with a transport error.
+    strict_list_fail: bool = false
 }
 
 priv fn Yonder.listing(y: Yonder) -> str {
@@ -243,7 +245,10 @@ priv fn Yonder.answer(mut y: Yonder, call: Call) -> Ran {
     let line = std.text.join(call.args, " ")
     // Scripts are long, and what they do needs a real workspace.
     y.calls.push(if call.args.len() > 4 && call.args[4] == "sh" { "sh ${std.text.join(call.args.slice(std.num.min(call.args.len(), 8), call.args.len()), " ")}" } else if line.contains("python3") { call.args[1].clone() } else { line.clone() })
-    if call.args[0] == "list" { return Ran { code: 0, out: y.listing() } }
+    if call.args[0] == "list" {
+        if y.strict_list_fail && call.args.contains("--strict") { return Ran { code: 1, err: "Error: timed out querying compose-shop" } }
+        return Ran { code: 0, out: y.listing() }
+    }
     match call.args[1] {
         "note" => y.note = call.args[3].clone(),
         "start" => {
@@ -394,9 +399,84 @@ test "a port of a service is dialled where it is on the Mac" {
     assert dialled_port(web, 80) == .Some(8080) && dialled_port(web, 443).is_none()
     web.configuration.published_ports[0].host_port = 81
     assert dialled_port(web, 80).is_none() && web.summary().ports[0].url.is_empty()
-    let dev = RawContainer { id: "dev", configuration: RawConfiguration { published_ports: [RawPort { container_port: 22, host_port: 50022, proto: "tcp" }] }, status: RawStatus { state: "running", networks: [RawAddress { ipv4: "127.0.0.1" }] } }
-    assert dialled_port(dev, 22) == .Some(50022) && dialled_port(dev, 3000) == .Some(3000)
+    web.configuration.published_ports = [RawPort { container_port: 22, host_port: 22, proto: "tcp" }]
+    assert dialled_port(web, 22).is_none()
+
+    // Host-network containers get 127.0.0.1; isolated (`none`) containers get no guest IP.
+    let net_json = "[{\"Id\":\"h1\",\"Names\":[\"/shop-h-1\"],\"Image\":\"x\",\"Created\":1,\"Ports\":[],\"Labels\":{\"com.docker.compose.project\":\"shop\",\"com.docker.compose.service\":\"h\"},\"State\":\"running\",\"Status\":\"Up\",\"NetworkSettings\":{\"Networks\":{\"host\":{\"IPAddress\":\"\"}}},\"Mounts\":[]},{\"Id\":\"n1\",\"Names\":[\"/shop-n-1\"],\"Image\":\"x\",\"Created\":2,\"Ports\":[],\"Labels\":{\"com.docker.compose.project\":\"shop\",\"com.docker.compose.service\":\"n\"},\"State\":\"running\",\"Status\":\"Up\",\"NetworkSettings\":{\"Networks\":{\"none\":{\"IPAddress\":\"\"}}},\"Mounts\":[]}]"
+    let net_cs = decode_containers(net_json, "compose-shop", "shop")?
+    assert net_cs.len() == 2 && net_cs[0].guest_ips == ["127.0.0.1"] && net_cs[1].guest_ips.is_empty()
+    let dev = RawContainer { id: "dev", configuration: RawConfiguration { published_ports: [RawPort { container_port: 22, host_port: 50022, proto: "tcp" }, RawPort { container_port: 3000, host_port: 8080, proto: "tcp" }] }, status: RawStatus { state: "running", networks: [RawAddress { ipv4: "127.0.0.1" }] } }
+    assert dialled_port(dev, 22) == .Some(50022) && dialled_port(dev, 3000) == .Some(8080) && dialled_port(dev, 9999).is_none()
     // One with an address of its own.
     dev.status.networks[0].ipv4 = "10.0.0.2/24"
     assert dialled_port(dev, 22) == .Some(22)
+}
+
+test "partial down refuses to stop workspace when strict inventory fails" {
+    let y = Shared.new_mutex<Yonder>(Yonder {
+        exists: true, running: true,
+        note: std.json.encode(ComposeNote { project: "shop", ports: [] }),
+        now: [("db", "running", "1", 0), ("web", "running", "2", 8080)],
+        strict_list_fail: true,
+    })
+    defer Shared.release_mutex(move y)
+    provide { Quiet, Halt.Never, Steps.Quiet, Cli.Yonder(y.share()) } {
+        assert (try down(shop()?, ["web"], false)).is_err()
+    }
+    y.with_mutex { mut w =>
+        assert w.running && !w.calls.any({ c => c.starts_with("machine stop") })
+    }
+    assert (try decode_containers("", "compose-shop", "shop")).is_err()
+    assert (try decode_containers("curl: (7) failed", "compose-shop", "shop")).is_err()
+}
+
+@target(os: "macos")
+test "symlinked Compose file roots are dereferenced on pack and detect target edits" {
+    provide { std.sys.Host } {
+        let root = "/tmp/boxcrane-symroot-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        std.sys.Fs.make_dir_all("$root/src/env")?
+        std.sys.Fs.make_dir_all("$root/dst")?
+        std.sys.write_text("$root/src/env/dev.env", "FOO=one\n")?
+        let ln = std.sys.command("/bin/ln")
+        ln.args = ["-s", "env/dev.env", "$root/src/app.env"]
+        assert std.sys.Process.run_status(ln)?.status is .Code { code: 0 }
+
+        let entries = survey([Root { path: "$root/src/app.env" }])?
+        assert entries.len() == 1 && entries[0].path == "$root/src/app.env" && entries[0].deref && entries[0].mark.starts_with("h ")
+
+        // Even when a parent folder root is scanned first, a later single-file symlink root promotes it.
+        let folder_first = survey([Root { path: "$root/src" }, Root { path: "$root/src/app.env" }])?
+        let .Some(env_idx) = folder_first.find_index({ e => e.path == "$root/src/app.env" }) else { assert false; return }
+        assert folder_first[env_idx].deref && folder_first[env_idx].mark.starts_with("h ")
+
+        // Upgrading an existing workspace whose kept list has the pre-v0.10.0 `f ...` mark removes
+        // the old dangling symlink (`gone`) and re-sends the dereferenced file once.
+        let legacy_mark = "f${entries[0].mark[1..entries[0].mark.len()]}"
+        let legacy_kept: Map<str, str> = Map.new()
+        legacy_kept.insert(entries[0].path.clone(), move legacy_mark)
+        let (upgrade_moves, upgrade_send) = moves_between(legacy_kept, entries)
+        assert upgrade_moves.gone == [entries[0].path.clone()] && upgrade_send.len() == 1 && upgrade_send[0].deref
+
+        // Pack with PACK_FOLLOW (-h) and verify the archive contains a regular file, not a dangling symlink.
+        let rel = entries[0].path[1..entries[0].path.len()].clone()
+        let r = run_program("/bin/bash", Call {
+            args: ["-c", "export COPYFILE_DISABLE=1; /usr/bin/tar -chf - --no-recursion -C / --null -T - | /usr/bin/tar -xf - -C \"$$1\"", "boxcrane", "$root/dst"],
+            input: .Text { text: "$rel\0" },
+            timeout_ms: 5000,
+        }, { => false })?
+        assert r.code == 0
+        let extracted = "$root/dst/$rel"
+        assert std.sys.Fs.stat(extracted)?.kind == .File
+        assert std.sys.Fs.read_text(extracted)? == "FOO=one\n"
+
+        // Editing the symlink target changes the surveyed mark and overwrites in place (not in `gone`).
+        let (moves1, send1) = moves_between(Map.new(), entries)
+        assert send1.len() == 1
+        std.sys.write_text("$root/src/env/dev.env", "FOO=updated-two\n")?
+        let entries2 = survey([Root { path: "$root/src/app.env" }])?
+        let (moves2, send2) = moves_between(read_list(moves1.list), entries2)
+        assert moves2.gone.is_empty() && send2.len() == 1 && send2[0].deref
+    }
 }

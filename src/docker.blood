@@ -36,6 +36,8 @@ priv struct ApiPort {
 priv struct ApiNetwork {
     @std.Json(rename: "Gateway")
     gateway: str = ""
+    @std.Json(rename: "IPAddress")
+    ip_address: str = ""
 }
 
 @derive(std.Json)
@@ -87,12 +89,17 @@ priv struct ApiContainer {
 pub struct Inside {
     pub workspace: str
     pub name: str
+    pub guest_ips: Vec<str> = []
     pub raw: RawContainer
 }
 
 /// Turns Docker's answer into the containers of one project, oldest first.
-pub fn read_containers(text: str, workspace: str, project: str) -> Vec<Inside> {
-    let .Ok(found) = try std.json.decode<Vec<ApiContainer>>(text) else { return [] }
+/// Fails on empty or malformed JSON so callers requiring a verified inventory never confuse an error with empty.
+pub fn decode_containers(text: str, workspace: str, project: str) -> Vec<Inside> fails { Failure } {
+    if text.trim().is_empty() { fail failed("empty container inventory from $workspace") }
+    let found = std.json.decode<Vec<ApiContainer>>(text) catch {
+        std.json.Bad { .. } => fail failed("invalid container inventory from $workspace")
+    }
     let out: Vec<(i64, Inside)> = []
     for c in found {
         if c.names.is_empty() || (c.labels.lookup(LABEL_PROJECT) ?? "") != project { continue }
@@ -108,9 +115,18 @@ pub fn read_containers(text: str, workspace: str, project: str) -> Vec<Inside> {
         let running = c.state == "running"
         // From the Mac, only published ports can be reached, and those on its own address.
         let networks: Vec<RawAddress> = []
-        if running { for key in c.networks.by_name.keys_view() { networks.push(RawAddress { network: key.clone(), gateway: (c.networks.by_name.lookup(key) ?? ApiNetwork {}).gateway, ipv4: "127.0.0.1" }) } }
+        let guest_ips: Vec<str> = []
+        if running {
+            for key in c.networks.by_name.keys_view() {
+                let net = c.networks.by_name.lookup(key) ?? ApiNetwork {}
+                networks.push(RawAddress { network: key.clone(), gateway: net.gateway.clone(), ipv4: "127.0.0.1" })
+                // Host-network containers share the workspace loopback; isolated (`none`) containers have no IP.
+                let ip = if !net.ip_address.is_empty() { net.ip_address.clone() } else if key == "host" { "127.0.0.1" } else { "" }
+                if !ip.is_empty() && !guest_ips.contains(ip) { guest_ips.push(move ip) }
+            }
+        }
         out.push((c.created, Inside {
-            workspace: workspace.clone(), name: name.clone(),
+            workspace: workspace.clone(), name: name.clone(), guest_ips,
             raw: RawContainer {
                 id: name,
                 configuration: RawConfiguration {
@@ -135,6 +151,11 @@ pub fn read_containers(text: str, workspace: str, project: str) -> Vec<Inside> {
     }
     out.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.name.cmp(b.1.name) } }
     [one.clone() for (_, one) in out]
+}
+
+/// Best-effort container decoding for non-critical listings.
+pub fn read_containers(text: str, workspace: str, project: str) -> Vec<Inside> {
+    decode_containers(text, workspace, project) ?? []
 }
 
 /// The code in "Exited (1) 2 seconds ago".
@@ -208,26 +229,52 @@ priv fn api_words(paths: Vec<str>) -> Vec<str> {
 }
 
 /// Asks a running workspace something, over SSH if it does not take calls.
-priv fn ask_workspace(vm_bin: str, home: str, name: str, words: Vec<str>, halted: () -> bool) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc } {
-    if ask_inside(home, name, shell_line("exec", words)) is .Some(call) { return read_inside(move call, 10_000_000_000) ?? "" }
+/// Fails on transport error, timeout, cancellation or non-zero exit so strict callers never confuse errors with empty output.
+priv fn ask_workspace_checked(vm_bin: str, home: str, name: str, words: Vec<str>, halted: () -> bool, timeout_ms: u64 = 10_000) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc } fails { Failure } {
+    if halted() { fail failed("cancelled") }
+    let budget = std.num.max(timeout_ms, 100)
+    if ask_inside(home, name, shell_line("exec", words)) is .Some(call) {
+        if read_inside_checked(move call, budget * 1_000_000, halted) is .Some(out) { return out }
+        fail failed("timed out querying $name")
+    }
     let args: Vec<str> = ["--machine", "exec", name.clone(), "--"]
     args.append_cloned(words)
-    let ran = try run_program(vm_bin, Call { args, timeout_ms: 10_000 }, halted)
-    if ran is .Ok(r) && r.code == 0 { r.out.clone() } else { "" }
+    let ran = run_program(vm_bin, Call { args, timeout_ms: budget }, halted) catch {
+        std.sys.IoError { .. } => fail failed("cannot run $vm_bin to query $name")
+    }
+    if ran.code == 0 { ran.out.clone() } else { fail failed("failed querying $name") }
 }
 
-/// All containers of the projects whose workspaces run.
-pub fn inside_containers(vm_bin: str, home: str, halted: () -> bool) -> Vec<Inside> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } {
+/// Asks a running workspace something, over SSH if it does not take calls (best-effort).
+priv fn ask_workspace(vm_bin: str, home: str, name: str, words: Vec<str>, halted: () -> bool, timeout_ms: u64 = 10_000) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc } {
+    ask_workspace_checked(vm_bin, home, name, words, halted, timeout_ms) ?? ""
+}
+
+/// Collects Compose containers from running workspaces, qualifying any name that collides with
+/// a workspace, a saved Alpine VM disk, or another container. When `strict_ws` is `"*"` or matches
+/// a workspace name, any inventory transport or decode failure for that workspace fails instead of returning empty.
+priv fn collect_inside_containers(vm_bin: str, home: str, strict_ws: str, halted: () -> bool) -> Vec<Inside> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } fails { Failure } {
     let out: Vec<Inside> = []
     let root = machines_root(home)
     let taken = saved_disks(root)
     let workspaces = taken.len()
+    // Reserve saved Alpine VM disk names too so a Compose container never collides with one.
+    for vname in saved_disks(vms_root(home)) {
+        if !taken.contains(vname) { taken.push(vname.clone()) }
+    }
     for i in 0..workspaces {
         let workspace = taken[i].clone()
         let .Some(note) = read_note("$root/$workspace") else { continue }
         if !is_running("$root/$workspace") { continue }
-        for one in read_containers(ask_workspace(vm_bin, home, workspace, api_words(["containers/json?all=1"]), halted), workspace, note.project) {
-            // Docker knows nothing of the names of workspaces and of other projects.
+        let strict = strict_ws == "*" || strict_ws == workspace
+        let items = if strict {
+            let raw_json = ask_workspace_checked(vm_bin, home, workspace, api_words(["containers/json?all=1"]), halted)?
+            decode_containers(raw_json, workspace, note.project)?
+        } else {
+            read_containers(ask_workspace(vm_bin, home, workspace, api_words(["containers/json?all=1"]), halted), workspace, note.project)
+        }
+        for one in items {
+            // Docker knows nothing of the names of workspaces, Alpine VMs, or other projects.
             let c = one.clone()
             if taken.contains(c.raw.id) { c.raw.id = "$workspace/${c.name}" }
             taken.push(c.raw.id.clone())
@@ -237,11 +284,46 @@ pub fn inside_containers(vm_bin: str, home: str, halted: () -> bool) -> Vec<Insi
     out
 }
 
-/// The container with this name, unless it is a workspace.
+/// All containers of the projects whose workspaces run (best-effort for dashboard listing).
+pub fn inside_containers(vm_bin: str, home: str, halted: () -> bool) -> Vec<Inside> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } {
+    collect_inside_containers(vm_bin, home, "", halted) ?? []
+}
+
+/// All containers of the projects whose workspaces run, failing if `strict_ws` (or `"*"`) inventory cannot be read.
+pub fn inside_containers_strict(vm_bin: str, home: str, strict_ws: str, halted: () -> bool) -> Vec<Inside> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } fails { Failure } {
+    collect_inside_containers(vm_bin, home, strict_ws, halted)?
+}
+
+/// The container with this name, unless it is a workspace or saved Alpine VM.
 pub fn find_inside(vm_bin: str, home: str, name: str, halted: () -> bool) -> Option<Inside> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } {
-    if has_disk("${machines_root(home)}/$name") || has_disk("${vms_root(home)}/$name") { return .None }
+    if valid_vm_name(name) && (has_disk("${machines_root(home)}/$name") || has_disk("${vms_root(home)}/$name")) { return .None }
     for one in inside_containers(vm_bin, home, halted) { if one.raw.id == name { return .Some(one.clone()) } }
     .None
+}
+
+const GUEST_TCP_PROBE: str = """
+import socket, sys
+port = int(sys.argv[1])
+timeout = float(sys.argv[2]) / 1000.0
+for ip in sys.argv[3:]:
+    try:
+        with socket.create_connection((ip, port), timeout):
+            print("OPEN")
+            sys.exit(0)
+    except OSError:
+        pass
+sys.exit(1)
+"""
+
+/// Probes `port` directly inside Linux (bypassing Mac-side forwarding relays) against `ips`.
+/// Returns false immediately when a container has no reachable guest IP (e.g. `--network none`).
+pub fn probe_guest_tcp(vm_bin: str, home: str, workspace: str, ips: Vec<str>, port: u16, timeout_ms: u64, halted: () -> bool) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc } {
+    if ips.is_empty() { return false }
+    let per_ip = std.num.max(timeout_ms / (ips.len() * 2), 50)
+    let sock_ms = std.num.min(per_ip, 1_000)
+    let words: Vec<str> = ["python3", "-c", GUEST_TCP_PROBE.clone(), "$port", "$sock_ms"]
+    for ip in ips { words.push(ip.clone()) }
+    ask_workspace(vm_bin, home, workspace, words, halted, timeout_ms).trim() == "OPEN"
 }
 
 /// The load of the running containers, or of one.

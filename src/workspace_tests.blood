@@ -83,4 +83,70 @@ test "build_ws_argv wires import pipe, tty ssh, and exec cleanly" {
     assert exec_argv[7].contains("mount -t tmpfs")
     // What this hides is tested in a real VM, in engine/machine_test.py.
     assert exec_argv[7].contains("--pid") && exec_argv[7].contains("--map-user")
+
+    // S3: workspace removal uses tmux exact-target syntax (=ws-$ws) to avoid prefix matches.
+    let p_rm = parse_ws(["rm", "dev", "agent", "--yes"])?
+    assert p_rm.guest_args[2].contains("tmux kill-session -t \"=ws-$$ws\"")
+}
+
+test "WS_DIFF_SCRIPT preserves in-progress Git merge metadata while exporting all changes" {
+    provide { std.sys.Host } {
+        let root = "/tmp/boxcrane-ws-diff-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let ws = "$root/workspaces/agent"
+        std.sys.Fs.make_dir_all(ws)?
+        let setup = std.sys.command("/bin/sh")
+        setup.args = ["-c", """
+set -eu
+cd "$$1"
+git init -q -b main
+git config user.email a@b.c
+git config user.name test
+printf 'base\n' > f.txt
+printf 'del\n' > gone.txt
+printf '*.ignored\n' > .gitignore
+git add -A && git commit -qm base
+git tag boxcrane-base
+git checkout -qb side
+printf 'side\n' > f.txt
+git commit -qam side
+git checkout -q main
+printf 'main\n' > f.txt
+git commit -qam main
+git merge --no-commit side >/dev/null 2>&1 || true
+rm -f gone.txt
+printf 'new\n' > fresh.txt
+printf 'skip\n' > nope.ignored
+""", "sh", ws.clone()]
+        assert std.sys.Process.run_status(setup)?.status is .Code { code: 0 }
+
+        let merge_before = std.sys.Fs.read_text("$ws/.git/MERGE_HEAD")?
+        let orig_before = std.sys.Fs.read_text("$ws/.git/ORIG_HEAD")?
+        let head_before = std.sys.Fs.read_text("$ws/.git/HEAD")?
+        let idx_before = std.sys.Fs.read("$ws/.git/index")?
+
+        let diff_cmd = std.sys.command("/bin/sh")
+        diff_cmd.args = ["-c", "export HOME=\"$$1\"; shift; ${WS_DIFF_SCRIPT.clone()}", "boxcrane", root.clone(), "agent"]
+        let res = std.sys.Process.run(diff_cmd)?
+        assert res.status is .Code { code: 0 }
+        assert res.stdout.contains("fresh.txt") && res.stdout.contains("gone.txt") && res.stdout.contains("f.txt")
+        assert !res.stdout.contains("nope.ignored")
+        // MERGE_HEAD, ORIG_HEAD, HEAD, and original .git/index are completely preserved.
+        assert std.sys.Fs.read_text("$ws/.git/MERGE_HEAD")? == merge_before
+        assert std.sys.Fs.read_text("$ws/.git/ORIG_HEAD")? == orig_before
+        assert std.sys.Fs.read_text("$ws/.git/HEAD")? == head_before
+        assert std.sys.Fs.read("$ws/.git/index")? == idx_before
+
+        // Also check normal dirty/staged state with no ORIG_HEAD: read-tree --reset keeps it absent.
+        let clean = std.sys.command("/bin/sh")
+        clean.args = ["-c", "cd \"$$1\" && git merge --abort && rm -f .git/ORIG_HEAD && printf 'staged\\n' > f.txt && git add f.txt && printf 'worktree\\n' > f.txt", "sh", ws.clone()]
+        assert std.sys.Process.run_status(clean)?.status is .Code { code: 0 }
+        let idx_staged = std.sys.Fs.read("$ws/.git/index")?
+        let diff2 = std.sys.command("/bin/sh")
+        diff2.args = ["-c", "export HOME=\"$$1\"; shift; ${WS_DIFF_SCRIPT.clone()}", "boxcrane", root.clone(), "agent"]
+        let res2 = std.sys.Process.run(diff2)?
+        assert res2.status is .Code { code: 0 } && res2.stdout.contains("worktree")
+        assert !(std.sys.Fs.exists("$ws/.git/ORIG_HEAD") ?? false)
+        assert std.sys.Fs.read("$ws/.git/index")? == idx_staged
+    }
 }

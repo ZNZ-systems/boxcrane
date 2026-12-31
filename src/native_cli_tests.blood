@@ -285,11 +285,12 @@ test "run refuses what it cannot do instead of dropping it" {
     }
 }
 
-/// An engine that only writes down what it is asked. A start and a fork make a disk.
+/// An engine that only writes down what it is asked. A start and a fork make a disk,
+/// and `fork` rejects any non-empty destination folder just like `engine/host/disks.blood` `copy_as`.
 priv fn engine_stub(home: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let engine = "$home/.local/share/boxcrane/agents/boxcrane-vm"
     std.sys.Fs.make_dir_all(std.path.parent(engine) ?? "")?
-    std.sys.write_text(engine, "#!/bin/bash\nm='${machines_root(home)}'\ncase $$2 in start) mkdir -p \"$$m/$$3\"; echo d >\"$$m/$$3/root.img\";; fork) mkdir -p \"$$m/$$4\"; echo d >\"$$m/$$4/root.img\";; exec) cat >/dev/null;; esac\nprintf %s \"$$*\" | tr '\\n' ' ' >>'$home/orders'\necho >>'$home/orders'\n")?
+    std.sys.write_text(engine, "#!/bin/bash\nm='${machines_root(home)}'\ncase $$2 in\n  start) mkdir -p \"$$m/$$3\"; echo d >\"$$m/$$3/root.img\";;\n  fork)\n    if [ -d \"$$m/$$4\" ] && [ -n \"$$(ls -A \"$$m/$$4\")\" ]; then\n      echo \"cannot make $$m/$$4. If it holds files but no disk, remove $$4 first\" >&2\n      exit 1\n    fi\n    mkdir -p \"$$m/$$4\"; echo d >\"$$m/$$4/root.img\";;\n  exec) cat >/dev/null;;\nesac\nprintf %s \"$$*\" | tr '\\n' ' ' >>'$home/orders'\necho >>'$home/orders'\n")?
     let chmod = std.sys.command("/bin/chmod")
     chmod.args = ["+x", engine.clone()]
     let _ = std.sys.Process.run(chmod)?
@@ -322,6 +323,17 @@ test "a sandbox gets its image and variables, and a snapshot starts others" {
             let copy = create_sandbox(SandboxRequest { name: "b", image: "saved" }, "me")?
             assert copy.image == "saved" && std.sys.Fs.read_text("$home/orders")?.contains("--machine fork saved b\n--machine start b --docker\n")
             assert std.sys.Fs.read_text("$home/orders")?.contains("boxcrane-snapshot -c") && !std.sys.Fs.read_text("$home/orders")?.contains("pull")
+            // No claim file is ever created inside $machines/NAME or left behind in $machines_root.
+            for n in ["a", "b"] {
+                assert !(std.sys.Fs.exists("$root/$n/.sandbox-claim") ?? false)
+                assert !(std.sys.Fs.exists("$root/.claim-$n") ?? false)
+            }
+            // A failed fork (stray file in target folder) leaves no claim file behind either.
+            std.sys.Fs.make_dir_all("$root/dirty")?
+            std.sys.write_text("$root/dirty/stray", "x")?
+            assert (try create_sandbox(SandboxRequest { name: "dirty", image: "saved" }, "me")).is_err()
+            assert !(std.sys.Fs.exists("$root/dirty/.sandbox-claim") ?? false)
+            assert !(std.sys.Fs.exists("$root/.claim-dirty") ?? false)
             // It is no sandbox, so neither its time nor a prune ends it.
             assert (try delete_sandbox("saved")) is .Err(f) && f.code == "not_a_sandbox"
             std.sys.Fs.remove("$home/orders")?
@@ -354,5 +366,193 @@ test "the folders of a sandbox go into its container" {
             assert orders.contains(" sh /srv/sandbox/0 \n") && orders.contains(" sh /srv/sandbox/1 6")
             assert orders.contains("--workdir /w --network host --entrypoint /bin/sh --volume /srv/sandbox/0:/w:ro --volume /srv/sandbox/1:/etc/f python:3")
         }
+    }
+}
+
+test "missing-disk workspace is refused before writing sandbox labels and survives disk restore" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let home = "/tmp/boxcrane-s1-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let _ = engine_stub(home)?
+        let dir = "${machines_root(home)}/lost"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/settings.json", "{\"cpus\":4,\"memory\":8192}")?
+
+        provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+            assert (try create_sandbox(SandboxRequest { name: "lost", ttl_ms: 1000 }, "me")) is .Err(f) && f.message.contains("lost already exists")
+            assert !(std.sys.Fs.exists("$dir/sandbox.json") ?? false)
+            assert std.sys.Fs.exists("$dir/settings.json") ?? false
+
+            // Restore root.img and verify listing does not auto-delete the workspace.
+            std.sys.write_text("$dir/root.img", "work")?
+            let found = list()?
+            assert found.any { c => c.name == "lost" }
+            assert std.sys.Fs.read_text("$dir/root.img")? == "work"
+        }
+    }
+}
+
+test "sandbox creation claim lock blocks concurrent same-name creator without touching winner" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let home = "/tmp/boxcrane-q2-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let _ = engine_stub(home)?
+        let root = machines_root(home)
+        let dir = "$root/race"
+        std.sys.Fs.make_dir_all(dir)?
+        let .Some(claim) = acquire_sandbox_claim(home, "race") else {
+            assert false
+            return
+        }
+        let winner_labels: Map<str, str> = Map.new()
+        winner_labels.insert(LABEL_SANDBOX.clone(), "true")
+        winner_labels.insert(LABEL_CREATE.clone(), "winner-aaa")
+        write_sandbox_labels(dir, winner_labels)
+
+        let res = provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+            let busy = try Cli.run(Call { args: ["delete", "--force", "--if-label", "$LABEL_CREATE=winner-aaa", "race"], timeout_ms: 5000 })
+            assert busy is .Ok(r) && r.code != 0
+            try create_sandbox(SandboxRequest { name: "race" }, "loser")
+        }
+        release_sandbox_claim(home, "race", move claim)
+        assert res is .Err(f) && f.message.contains("race already exists")
+        // Winner's labels remain untouched; loser never called boxcrane-vm; no claim files remain.
+        assert read_sandbox_labels(dir).lookup(LABEL_CREATE) == .Some("winner-aaa")
+        assert !(std.sys.Fs.exists("$home/orders") ?? false)
+        assert !(std.sys.Fs.exists("$dir/.sandbox-claim") ?? false)
+        assert !(std.sys.Fs.exists("$root/.claim-race") ?? false)
+
+        // Ownership-checked cleanup (--if-label) rejects malformed specs, respects the label, and cleans up its claim file.
+        provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+            let bad_if: Vec<Vec<str>> = [
+                ["delete", "--force", "--if-label", "malformed", "race"],
+                ["delete", "--force", "--if-label", "=val", "race"],
+                ["delete", "--force", "--if-label"],
+            ]
+            for bad in bad_if {
+                assert Cli.run(Call { args: bad.clone(), timeout_ms: 5000 })?.code != 0
+            }
+            assert read_sandbox_labels(dir).lookup(LABEL_CREATE) == .Some("winner-aaa")
+            assert Cli.run(Call { args: ["delete", "--force", "--if-label", "$LABEL_CREATE=wrong", "race"], timeout_ms: 5000 })?.code == 0
+            assert read_sandbox_labels(dir).lookup(LABEL_CREATE) == .Some("winner-aaa")
+            assert Cli.run(Call { args: ["delete", "--force", "--if-label", "$LABEL_CREATE=winner-aaa", "race"], timeout_ms: 5000 })?.code == 0
+            assert read_sandbox_labels(dir).is_empty()
+            assert !(std.sys.Fs.exists("$root/.claim-race") ?? false)
+        }
+    }
+}
+
+test "Compose container named like a saved Alpine disk gets distinct id and deleting it spares the Alpine disk" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let home = "/tmp/boxcrane-q1-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let engine = "$home/.local/share/boxcrane/agents/boxcrane-vm"
+        let ws_dir = "${machines_root(home)}/compose-app"
+        let vm_dir = "${vms_root(home)}/db"
+        for d in [std.path.parent(engine) ?? "", ws_dir.clone(), vm_dir.clone()] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("$ws_dir/root.img", "ws")?
+        std.sys.write_text("$ws_dir/compose.json", "{\"project\":\"app\",\"ports\":[]}")?
+        std.sys.write_text("$vm_dir/root.img", "alpine-data")?
+        // Stub boxcrane-vm returns a Compose container named /db on curl containers/json and logs docker rm.
+        std.sys.write_text(engine, "#!/bin/sh\necho \"$$*\" >>'$home/orders'\ncase \"$$*\" in\n  *containers/json*) printf '[{\"Id\":\"cid1\",\"Names\":[\"/db\"],\"Image\":\"pg\",\"Command\":\"pg\",\"Created\":1,\"Ports\":[],\"Labels\":{\"com.docker.compose.project\":\"app\",\"com.docker.compose.service\":\"db\"},\"State\":\"running\",\"Status\":\"Up\",\"NetworkSettings\":{\"Networks\":{}},\"Mounts\":[]}]' ;;\nesac\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["+x", engine.clone()]
+        assert std.sys.Process.run_status(chmod)?.status is .Code { code: 0 }
+
+        // Hold folder lock so compose-app appears running.
+        let held = std.sys.Fs.open(ws_dir, .ReadNonBlockNoFollow)?
+        let locked = (try std.os.Libc.flock(held.borrow().raw_fd(), 6)).is_ok()
+        let ok = provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+            try {
+                let cs = list()?
+                assert cs.any { c => c.name == "db" && c.image == "boxcrane/alpine" }
+                assert cs.any { c => c.name == "compose-app/db" && c.image == "pg" }
+                // Delete the Compose container target; Alpine disk db/root.img must survive.
+                let r = Cli.run(Call { args: ["delete", "--force", "compose-app/db"], timeout_ms: 5000 })?
+                assert r.code == 0
+                true
+            }
+        }
+        std.sys.Fs.close_quiet(move held)
+        assert locked && ok?
+        assert std.sys.Fs.read_text("$vm_dir/root.img")? == "alpine-data"
+        assert std.sys.Fs.read_text("$home/orders")?.contains("docker rm --force db")
+    }
+}
+
+test "native backend rejects unsupported volume, network, registry and builder mutations" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let home = "/tmp/boxcrane-q5-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let _ = engine_stub(home)?
+        let bad_cmds: Vec<Vec<str>> = [
+            ["volume", "create", "pgdata"],
+            ["volume", "delete", "pgdata"],
+            ["volume", "prune"],
+            ["network", "create", "backend"],
+            ["network", "delete", "backend"],
+            ["network", "prune"],
+            ["registry", "login", "ghcr.io"],
+            ["registry", "logout", "ghcr.io"],
+            ["builder", "start"],
+            ["builder", "stop"],
+            ["builder", "delete", "--force"],
+        ]
+        provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+            for args in bad_cmds {
+                let r = Cli.run(Call { args: args.clone(), timeout_ms: 5000 })?
+                assert r.code != 0 && !r.err.is_empty()
+            }
+            assert Cli.run(Call { args: ["volume", "list"], timeout_ms: 5000 })?.code == 0
+            assert Cli.run(Call { args: ["network", "list"], timeout_ms: 5000 })?.code == 0
+            assert Cli.run(Call { args: ["registry", "list"], timeout_ms: 5000 })?.code == 0
+            assert Cli.run(Call { args: ["builder", "status", "--format", "json"], timeout_ms: 5000 })?.code == 0
+        }
+    }
+}
+
+test "active bx forward files verify start-time via engine --list and skip spawning when none are alive" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        assert parse_forward_file("3000 12345 100.2 direct\n") == .Some((3000, 12345))
+        assert parse_forward_file("bad") is .None
+        let parsed = parse_forward_list("127.0.0.1:8080 -> 3000\n127.0.0.1:5432 -> 5432  over SSH\nbad line\n")
+        assert parsed.len() == 2 && parsed[0].host_port == 5432 && parsed[0].container_port == 5432
+        assert parsed[1].host_port == 8080 && parsed[1].container_port == 3000
+
+        let home = "/tmp/boxcrane-fwd-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let engine = "$home/.local/share/boxcrane/agents/boxcrane-vm"
+        let dir = "${machines_root(home)}/dev"
+        std.sys.Fs.make_dir_all(std.path.parent(engine) ?? "")?
+        std.sys.Fs.make_dir_all(dir)?
+        // Stub verifies BEGAN via --list: only 8080 -> 3000 is truly live; 7070 (reused live PID) is rejected.
+        std.sys.write_text(engine, "#!/bin/sh\necho \"$$*\" >>'$home/orders'\nif [ \"$$2\" = forward ] && [ \"$$4\" = --list ]; then printf '127.0.0.1:8080 -> 3000\\n'; fi\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["+x", engine.clone()]
+        assert std.sys.Process.run_status(chmod)?.status is .Code { code: 0 }
+
+        std.sys.write_text("$dir/root.img", "work")?
+        // Only a dead forward file: must NOT spawn boxcrane-vm.
+        std.sys.write_text("$dir/forward-9090", "4000 999999999 1.0 direct\n")?
+        let held = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+        let locked = (try std.os.Libc.flock(held.borrow().raw_fd(), 6)).is_ok()
+        let ok = try {
+            let dead_only = load_native_containers(engine, home, { => false })
+            assert dead_only.len() == 1 && dialled_port(dead_only[0], 4000).is_none()
+            assert !(std.sys.Fs.exists("$home/orders") ?? false)
+
+            // Live PID on 8080 (verified by --list) + reused live PID on 7070 (rejected by --list).
+            std.sys.write_text("$dir/forward-8080", "3000 ${std.sys.Process.pid()} 1.0 direct\n")?
+            std.sys.write_text("$dir/forward-7070", "7777 ${std.sys.Process.pid()} 99999.0 direct\n")?
+            let found = load_native_containers(engine, home, { => false })
+            assert found.len() == 1
+            assert dialled_port(found[0], 3000) == .Some(8080)
+            assert dialled_port(found[0], 7777).is_none()
+            assert dialled_port(found[0], 4000).is_none()
+            assert (std.sys.Fs.read_text("$home/orders") ?? "").contains("--machine forward dev --list")
+            true
+        }
+        std.sys.Fs.close_quiet(move held)
+        assert locked && ok?
     }
 }

@@ -341,6 +341,19 @@ priv fn boot(request: SandboxRequest, owner: str) -> Sandbox needs { Cli, Halt, 
     }
 }
 
+priv fn random_token() -> str needs { std.sys.Random } fails { Failure } {
+    let bytes = random_bytes(8)?
+    let hex = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 15).to_u64()
+        out.push(hex[hi..hi + 1])
+        out.push(hex[lo..lo + 1])
+    }
+    out
+}
+
 priv fn start_vm(request: SandboxRequest, mounts: Mounts, ttl_ms: u64, owner: str) -> Sandbox needs { Cli, Halt, std.sys.Clock, std.sys.Random } fails { Failure } {
     let started = std.sys.Clock.now()
     let expires = std.time.format_rfc3339(std.time.Timestamp {
@@ -362,18 +375,14 @@ priv fn start_vm(request: SandboxRequest, mounts: Mounts, ttl_ms: u64, owner: st
 
     for attempt in 0..5u64 {
         let name = if request.name.is_empty() { random_name(attempt)? } else { request.name.clone() }
-        let args: Vec<str> = ["run", "--detach", "--name", name.clone()]
+        let token = random_token()?
+        let args: Vec<str> = ["run", "--detach", "--name", name.clone(), "--label", "$LABEL_CREATE=$token"]
         args.append_cloned(options)
         if (try ask(Call { args, timeout_ms: IMAGE_MS })) is .Err(f) {
-            // A name already in use is not ours to clean up. A made up one is worth
-            // another try.
-            if f.message.ends_with("already exists") {
-                if request.name.is_empty() { continue }
-                fail f.clone()
-            }
-            // Interrupted halfway, the CLI leaves a container that never ran, and so
-            // has no timer to remove it.
-            discard(name)
+            // Only remove a partially created sandbox that carries this attempt's creation token.
+            // Another creator's workspace or sandbox cannot match this token, regardless of error text.
+            discard(name, token)
+            if request.name.is_empty() && f.message.ends_with("already exists") { continue }
             if f.code == "timeout" { fail Failure { hint: "A large image can take longer than this to download. Try again with a smaller one, or make a snapshot of a sandbox that has it", ..f.clone() } }
             fail f.clone()
         }
@@ -385,11 +394,16 @@ priv fn start_vm(request: SandboxRequest, mounts: Mounts, ttl_ms: u64, owner: st
     fail failed("no name was free for the sandbox")
 }
 
-/// Deletes a sandbox even when the caller has given up. The CLI may still be
-/// finishing its creation, so it tries more than once.
-priv fn discard(name: str) needs { Cli, Halt, std.sys.Clock } {
+/// Deletes a sandbox even when the caller has given up. When `token` is non-empty, only removes
+/// a partially created sandbox whose `LABEL_CREATE` matches `token`.
+priv fn discard(name: str, token: str = "") needs { Cli, Halt, std.sys.Clock } {
     for _ in 0..3 {
-        let call = Call { args: ["delete", "--force", name.clone()], timeout_ms: 7000, finish: true }
+        let args: Vec<str> = if token.is_empty() {
+            ["delete", "--force", name.clone()]
+        } else {
+            ["delete", "--force", "--if-label", "$LABEL_CREATE=$token", name.clone()]
+        }
+        let call = Call { args, timeout_ms: 7000, finish: true }
         if (try Cli.run(call)) is .Ok(ran) && ran.code == 0 || Halt.over() { return }
         std.sys.Clock.sleep(std.time.millis(300))
     }

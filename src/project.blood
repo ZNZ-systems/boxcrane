@@ -51,6 +51,10 @@ priv fn everything() -> Vec<RawContainer> needs { Cli, Halt } fails { Failure } 
     ask_json<Vec<RawContainer>>(["list", "--all", "--format", "json"])?
 }
 
+priv fn everything_strict(workspace: str) -> Vec<RawContainer> needs { Cli, Halt } fails { Failure } {
+    ask_json<Vec<RawContainer>>(["list", "--all", "--strict", workspace.clone(), "--format", "json"])?
+}
+
 /// The workspace of a project. Its names have no underscore and at most 48 characters.
 pub fn workspace_of(project: str) -> str {
     let name = "compose-${project.replace("_", "-")}"
@@ -153,18 +157,19 @@ pub fn up(plan: Plan, names: Vec<str>) -> Outcome needs { Cli, Halt, Steps, std.
         Steps.step(workspace, "copying ${send.len()} ${if send.len() == 1 { "file" } else { "files" }} from the Mac, ${size(bytes.to_i64())}")
     }
     // Only in memory, because both can hold secrets.
-    let _ = inside(workspace, ["sh", "-c", "umask 077; cat >\"$$1\"", "sh", plan_file.clone()], .Text { text: std.json.encode(moves) })?
     let _ = inside(workspace, ["sh", "-c", "umask 077; cat >\"$$1\"", "sh", env_file.clone()], .Text { text: env_text(variables_for(luggage.texts)) })?
-    let unpack: Vec<str> = ["sudo", "-n", "python3", "-c", UNPACK.clone(), "$folder/files", plan_file]
-    if send.is_empty() {
-        let _ = inside(workspace, unpack)?
+    let unpack: Vec<str> = ["sudo", "-n", "python3", "-c", UNPACK.clone(), "$folder/files", plan_file.clone()]
+    let deref_send = send.filter { e => e.deref }
+    let normal_send = send.filter { e => !e.deref }
+    if !deref_send.is_empty() && !normal_send.is_empty() {
+        // Two passes: dereference symlinked file roots first (after removals and folders) without
+        // saving `kept`, then unpack normal paths without `-h` and commit `notes` + `kept`.
+        let first_moves = Moves { gone: moves.gone.clone(), folders: moves.folders.clone(), count: deref_send.len(), save: false }
+        send_unpack(workspace, plan_file, unpack.clone(), first_moves, deref_send, true)?
+        let second_moves = Moves { count: normal_send.len(), list: moves.list.clone(), notes: moves.notes.clone(), save: true }
+        send_unpack(workspace, plan_file, unpack, second_moves, normal_send, false)?
     } else {
-        let args: Vec<str> = ["machine", "unpack", workspace.clone(), "--"]
-        args.append_move(move unpack)
-        // As tar reads them: from the root of the disk, with a zero after each.
-        let paths = ""
-        for e in send { paths.push("${e.path[1..e.path.len()]}\0") }
-        ended_well(Cli.run(Call { args, input: .Text { text: paths }, timeout_ms: IMAGE_MS })?, workspace)?
+        send_unpack(workspace, plan_file, unpack, moves, send, !deref_send.is_empty())?
     }
 
     let words: Vec<str> = ["sh", "-c", COMPOSE.clone(), "sh", p.dir.clone(), env_file, Account.stated_home(), "--project-name", p.name.clone(), "--project-directory", p.dir.clone()]
@@ -184,6 +189,22 @@ pub fn up(plan: Plan, names: Vec<str>) -> Outcome needs { Cli, Halt, Steps, std.
     }
     open_ports(p.name, ports, after, mut out.notes)?
     out
+}
+
+/// Writes `moves` to `plan_file` and streams `entries` (if any) into `UNPACK` inside `workspace`.
+priv fn send_unpack(workspace: str, plan_file: str, unpack: Vec<str>, moves: Moves, entries: Vec<Entry>, follow: bool) needs { Cli, Halt } fails { Failure } {
+    let _ = inside(workspace, ["sh", "-c", "umask 077; cat >\"$$1\"", "sh", plan_file.clone()], .Text { text: std.json.encode(moves) })?
+    if entries.is_empty() {
+        let _ = inside(workspace, unpack)?
+        return
+    }
+    let verb = if follow { "unpack-follow" } else { "unpack" }
+    let args: Vec<str> = ["machine", verb, workspace.clone(), "--"]
+    args.append_cloned(unpack)
+    // As tar reads them: from the root of the disk, with a zero after each.
+    let paths = ""
+    for e in entries { paths.push("${e.path[1..e.path.len()]}\0") }
+    ended_well(Cli.run(Call { args, input: .Text { text: paths }, timeout_ms: IMAGE_MS })?, workspace)?
 }
 
 /// Runs Docker Compose and passes on what it says.
@@ -366,7 +387,7 @@ pub fn down(plan: Plan, names: Vec<str>, volumes: bool) -> Outcome needs { Cli, 
         Steps.step(service, REMOVED)
         out.services.push(Done { service, container: c.name(), result: REMOVED.clone() })
     }
-    let left = containers_in(everything()?, p.name)
+    let left = containers_in(everything_strict(workspace)?, p.name)
     if left.is_empty() {
         // Its ports close with it.
         let _ = ask(Call { args: ["machine", "stop", workspace], timeout_ms: WORK_MS })?
