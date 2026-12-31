@@ -675,7 +675,17 @@ volumes: {{data: {{}}}}
             inside(*run)
             self.assertLess(time.time() - began, 3)
             inside("rm", "-f", "told")
-            inside("network", "rm", "fixed")
+            # Also if it only leaves for another network, and its ports go along.
+            inside("network", "create", "--subnet", "10.79.2.0/24", "beside")
+            for _ in range(4):
+                inside(*run)
+                inside("network", "connect", "beside", "told")
+                inside("network", "disconnect", "fixed", "told")
+                began = time.time()
+                inside("run", "--rm", "--network", "fixed", "--ip", "10.79.1.5", ALPINE, "true")
+                self.assertLess(time.time() - began, 3)
+                inside("rm", "-f", "told")
+            inside("network", "rm", "fixed", "beside")
 
         # Again, then with something changed, then a part of it.
         self.assertEqual(up(GREETING="hello there"), {"web": "already running", "db": "already running", "six": "already running", "job": "finished"})
