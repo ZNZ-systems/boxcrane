@@ -231,12 +231,12 @@ class Gpu(smoke.Case):
 
     def test_a_lot_of_work_that_gets_done(self):
         """Longer than an endless shader may run. But one part after the other is finished, also if nobody asks."""
-        s = Session(self, "/tmp/t backlog 90; echo backlog $?; /tmp/t rounds 100")
+        s = Session(self, "/tmp/t backlog 56; echo backlog $?; /tmp/t rounds 100")
         self.assertEqual(s.end(200), 0)
-        took = re.search(r"^45 parts after ([\d.]+) s\nall done: 1, after (\d+) s\nbacklog 0\n100 rounds of 1024 values, 0 wrong", s.said)
+        took = re.search(r"^28 parts of \d+ after ([\d.]+) s\nall done: 1, after (\d+) s\nbacklog 0\n100 rounds of 1024 values, 0 wrong", s.said)
         self.assertTrue(took, (s.said, s.errors))
         self.assertLess(float(took[1]), 5, "the parts have not waited at once")
-        self.assertGreater(int(took[2]), 36)
+        self.assertGreater(int(took[2]), 40, s.said)
         self.assertEqual(s.errors, b"")
 
     def test_memory_limit(self):

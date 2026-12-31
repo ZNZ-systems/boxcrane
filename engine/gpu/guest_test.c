@@ -343,12 +343,15 @@ int main(int argc, char **argv) {
         MUST_MAKE(&work, 256ull << 20, private_type, 0);
         MUST_MAKE(&flag, 4096, shared_type, 1);
         flag.at[0] = 0;
-        // How often the GPU can fill the memory in two seconds.
+        // How often the GPU can fill the memory in two seconds. It gets faster only once it has something to do.
         int often = 20;
-        const double before = now();
-        fill(work.buffer, often, 0);
-        finish();
-        often = (int)(often * 2 / (now() - before));
+        for (double took = 0; took < 1;) {
+            const double before = now();
+            fill(work.buffer, often, 0);
+            finish();
+            took = now() - before;
+            often = (int)(often * 2 / took);
+        }
         const int parts = atoi(argv[2]) / 2;
         // The same commands each time. None of them has a fence, and nor has the last one, which sets the flag.
         fill(work.buffer, often, VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
@@ -358,7 +361,7 @@ int main(int argc, char **argv) {
         make_commands();
         fill(flag.buffer, 1, 0);
         submit(VK_NULL_HANDLE);
-        printf("%d parts after %.1f s\n", parts, now() - first);
+        printf("%d parts of %d after %.1f s\n", parts, often, now() - first);
         while (!*(volatile uint32_t *)&flag.at[0] && now() - first < 120) usleep(100000);
         printf("all done: %u, after %.0f s\n", flag.at[0], now() - first);
         return !flag.at[0];
