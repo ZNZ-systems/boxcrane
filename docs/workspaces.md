@@ -29,7 +29,7 @@ Your Mac checkout stays untouched until you inspect and apply the patch from `bx
 
 ## Shared-VM multi-agent workspaces (`bx ws`)
 
-Run multiple coding agents in parallel inside one running VM—sharing one kernel, one Linux page cache, one pnpm/cargo store, and one Docker daemon—at **0 MB extra VM RAM**:
+Run multiple coding agents in parallel inside one running VM—sharing one kernel, one Linux page cache, one pnpm/cargo store, and one Docker engine—at **0 MB extra VM RAM**:
 
 ```sh
 bx ws import dev agent-a .

@@ -30,6 +30,16 @@ PANIC = """echo 2 >/proc/sys/vm/panic_on_oom
 cd /sys/fs/cgroup; echo +memory >cgroup.subtree_control; mkdir small
 echo 4M >small/memory.max; echo $$ >small/cgroup.procs; tail /dev/zero"""
 
+# Whether this run asks for Docker's own engine. Tests that need one of the two say so themselves.
+MOBY = CHOICE.get("BOXCRANE_DOCKER") == "moby"
+
+# An image that needs no network: it only has links into the /usr of the workspace, which each container mounts.
+IMPORT = "mkdir -p image/usr && cd image && ln -s usr/bin bin && ln -s usr/lib lib && tar -c . | docker import - guest\n"
+
+# An image, a volume with a file and a container that has ended.
+STORE = IMPORT + """docker volume create kept
+docker run --name once --network none -v /usr:/usr:ro -v kept:/data guest sh -c 'echo saved >/data/file'"""
+
 # For each line with a number N it replies with N small writes. Python leaves Nagle on.
 PIECES = b"""import socketserver
 class Handler(socketserver.StreamRequestHandler):
@@ -76,6 +86,28 @@ class Workspace(smoke.Case):
 
     def guest(self, *args, name="dev", **kw):
         return self.machine("exec", name, "--", *args, **kw)
+
+    def start(self, name, *args, engine=None):
+        """Starts a workspace, perhaps with BOXCRANE_DOCKER, and answers what its user is told."""
+        env = {**self.env, **({"BOXCRANE_DOCKER": engine} if engine else {})}
+        p = subprocess.run([self.box, "machine", "start", name, *args], env=env, capture_output=True, timeout=90)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stderr.decode()
+
+    def engine(self, name="dev"):
+        """Who runs the containers of a workspace: dockerd, which starts with the first question, or our own engine."""
+        return self.guest("sh", "-c", """docker ps -q >/dev/null || exit
+            pgrep -x dockerd >/dev/null && echo moby
+            [ ! -e /run/boxcrane/engine.ready ] || echo native""", name=name).decode().strip()
+
+    def stored(self, name="dev"):
+        """Whether all that STORE has made is there, and of use."""
+        out = self.guest("sh", "-ec", """docker images -q guest | wc -l; docker ps -aq --filter name=once | wc -l
+            docker run --rm --network none -v /usr:/usr:ro -v kept:/data guest cat /data/file""", name=name)
+        return out == b"1\n1\nsaved\n"
+
+    def socket_on_the_mac(self, name="dev"):
+        return self.home / "Library/Application Support/boxcrane/machines" / name / "docker.sock"
 
     def shutdown(self):
         # A signal to all of us must not end the stop. After one there is little time, see end_rest().
@@ -1934,18 +1966,12 @@ except OSError as e: print(e.strerror)"""
         time.sleep(1)
         self.assertEqual(after & orphans() - before, set())
 
-    def test_memory_returns(self):
-        m = self.machine
-
-        def guest(*args, **kw):
-            return self.guest(*args, name="returns", **kw)
-
-        m("start", "returns", "--cpus", "2", "--memory", "2048")
-        disk = Path(m("config", "returns").decode().strip()).with_name("root.img")
+    def memory_of(self, name):
+        """A function that says how many MB macOS would have to compress or swap to get them back from this VM."""
+        disk = Path(self.machine("config", name).decode().strip()).with_name("root.img")
         pids = subprocess.check_output(["/usr/sbin/lsof", "-t", "--", str(disk)], text=True).split()
 
         def held():
-            """MB that macOS would have to compress or swap to get back from the VM."""
             if not APPLE:
                 # vmmap does not count the memory that only Linux has touched, but this does.
                 out = subprocess.run(["/usr/bin/footprint", *(x for pid in pids for x in ("-p", pid))], capture_output=True, text=True).stdout
@@ -1959,6 +1985,17 @@ except OSError as e: print(e.strerror)"""
                         most = max(most, dirty + swapped)
                         break
             return most
+
+        return held
+
+    def test_memory_returns(self):
+        m = self.machine
+
+        def guest(*args, **kw):
+            return self.guest(*args, name="returns", **kw)
+
+        m("start", "returns", "--cpus", "2", "--memory", "2048")
+        held = self.memory_of("returns")
 
         fill = "b = b'x' * (1200 << 20); assert b.count(b'x') == len(b)"
         guest("python3", "-c", fill)
@@ -2250,21 +2287,26 @@ regions = [mmap.mmap(-1, mmap.PAGESIZE, private, i % 2 + 1) for i in range(10000
                 self.assertTrue(s.recv(64).startswith(b"SSH-2.0-"))
         self.assertEqual(self.guest("echo", "alive"), b"alive\n")
 
-    def test_docker_stop(self):
+    def until_ready(self, name, times=1):
+        self.guest("sh", "-c", f"until [ $(docker logs {name} | grep -c ready) = {times} ]; do sleep .05; done")
+
+    def begin_to_stop(self):
+        """A workspace with a container that never hears its stop signal, and three that take a second for it. Answers
+        what tells how they are, and what stops the workspace and says how long that took."""
         m = self.machine
         m("start", "dev", "--memory", "1536", "--docker")
-        # No network needed: the image holds only links into the guest's own /usr.
-        self.guest("sh", "-ec", """
-            mkdir -p image/usr && cd image && ln -s usr/bin bin && ln -s usr/lib lib
-            tar -c . | docker import - guest
+        self.guest("sh", "-ec", IMPORT + """
             run() { name=$1; shift; docker run -d --network none -v /usr:/usr:ro --name $name "$@"; }
             run plain --restart always guest /usr/local/bin/node -e 'setInterval(() => {}, 1000)'
             run once guest /usr/local/bin/node -e '
-                process.once("SIGTERM", () => setTimeout(() => process.exit(3), 1000)); setInterval(() => {}, 1000)'
-            run init --init guest sh -c 'trap "sleep 1; exit 4" TERM; while :; do sleep .1; done'
+                process.once("SIGTERM", () => setTimeout(() => process.exit(3), 1000)); setInterval(() => {}, 1000); console.log("ready")'
+            run init --init guest sh -c 'trap "sleep 1; exit 4" TERM; echo ready; while :; do sleep .1; done'
             run saves --restart unless-stopped -v "$HOME:/data" guest sh -c '
-                trap "sleep 1; echo saved >> /data/log; exit 0" TERM; while :; do sleep .1; done'
+                trap "sleep 1; echo saved >> /data/log; exit 0" TERM; echo ready; while :; do sleep .1; done'
         """)
+        # Before that they cannot hear the signal either.
+        for name in ("once", "init", "saves"):
+            self.until_ready(name)
 
         def containers():
             out = self.guest("docker", "inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}",
@@ -2278,6 +2320,38 @@ regions = [mmap.mmap(-1, mmap.PAGESIZE, private, i % 2 + 1) for i in range(10000
             time.sleep(.5)  # the Mac may hold the disk a moment longer
             return took
 
+        return containers, stop
+
+    @unittest.skipIf(MOBY, "about our own engine")
+    def test_docker_stop(self):
+        """Whoever hears the stop signal has the time to act on it, and nobody waits for a container that cannot hear it."""
+        m = self.machine
+        containers, stop = self.begin_to_stop()
+        # Docker gives the deaf one ten seconds, at least while it is young.
+        self.assertLess(stop(), 6)
+        m("start", "dev")
+        self.assertEqual(containers(), ["true 0", "false 3", "false 4", "true 0"])
+        self.assertEqual(self.guest("cat", "log"), b"saved\n")
+        took = json.loads(self.guest("python3", "-c", """
+import subprocess, time
+began = time.monotonic()
+subprocess.run(["docker", "stop", "plain"], check=True, stdout=subprocess.DEVNULL)
+print(time.monotonic() - began)"""))
+        self.assertLess(took, 2)
+        self.assertEqual(containers()[0], "false 137")
+        self.guest("docker", "start", "plain")
+        self.until_ready("saves", 2)
+        # Also if the engine has just been killed. Another one takes over, and the containers do not notice.
+        self.guest("sudo", "pkill", "-KILL", "-x", "boxcrane-docker")
+        self.assertLess(stop(), 6)
+        m("start", "dev")
+        self.assertEqual(containers()[::3], ["true 0", "true 0"])
+        self.assertEqual(self.guest("cat", "log"), b"saved\nsaved\n")
+
+    def test_moby_stop(self):
+        self.env["BOXCRANE_DOCKER"] = "moby"
+        m = self.machine
+        containers, stop = self.begin_to_stop()
         time.sleep(31)  # a younger container may still be setting itself up
         self.assertLess(stop(), 6)
         m("start", "dev")
@@ -2307,8 +2381,30 @@ CMD ["/busybox", "cat", "installed", "server.js"]
         self.assertEqual(self.guest("docker", "run", "--rm", "--network", "none", "app"), b"one\ntwo\n")
         self.guest("sh", "-ec", "cp /bin/true tool; sudo setcap cap_net_raw+ep tool; getcap tool | grep cap_net_raw")
 
+    @unittest.skipIf(MOBY, "about our own engine")
     def test_docker_gives_memory_back(self):
+        """What a container has used belongs to the Mac again soon after its end, while others run on."""
+        self.machine("start", "dev", "--memory", "2048", "--docker")
+        held = self.memory_of("dev")
+        self.guest("sh", "-ec", IMPORT + "docker run -d --name idle --network none -v /usr:/usr:ro guest sleep 9999")
+        fill = "b = b'x' * (1000 << 20); assert b.count(b'x') == len(b); print('full', flush=True); import time; time.sleep(999)"
+        self.guest("docker", "run", "-d", "--name", "big", "--network", "none", "-v", "/usr:/usr:ro", "guest", "python3", "-c", fill)
+        self.guest("sh", "-c", "until docker logs big | grep -q full; do sleep .1; done")
+        self.assertGreater(held(), 1000)
+        self.guest("docker", "rm", "-f", "big")
+        for _ in range(60):
+            time.sleep(.5)
+            if held() < 350:
+                break
+        else:
+            self.fail(f"{held():.0f} MB still held 30 s after the container was removed")
+        self.assertEqual(self.guest("docker", "exec", "idle", "echo", "here"), b"here\n")
+        # There is no daemon of Docker's that could need any.
+        self.guest("pgrep", "-x", "dockerd|containerd", code=1)
+
+    def test_moby_gives_memory_back(self):
         """In our own VM Docker's programs leave the memory of a quiet workspace once, and nothing else does."""
+        self.env["BOXCRANE_DOCKER"] = "moby"
         self.machine("start", "dev", "--memory", "2048", "--docker")
         group = "/sys/fs/cgroup/boxcrane-docker"
         lists = "/proc/sys/vm/percpu_pagelist_high_fraction"
@@ -2367,20 +2463,15 @@ print(pages >> 6)
         self.guest("docker", "ps")
         self.assertLess(cached(*programs), 60)
 
-    def test_docker_starts_when_used(self):
-        m = self.machine
-        running = "pgrep -xc dockerd || true"
+    def restart(self):
+        self.machine("stop", "dev")  # fails if the disk could not be made read-only
+        time.sleep(.5)  # the Mac may hold the disk a moment longer
+        self.machine("start", "dev")
 
-        def restart():
-            m("stop", "dev")  # fails if the disk could not be made read-only
-            time.sleep(.5)  # the Mac may hold the disk a moment longer
-            m("start", "dev")
-
-        m("start", "dev", "--memory", "1536", "--docker")
+    def many_first_clients(self):
+        """All at once, straight to the socket and as impatient as Go."""
         self.assertEqual(self.guest("stat", "-c", "%F %U %G %a", "/run/docker.sock"), b"socket root docker 660\n")
-        self.assertEqual(self.guest("sh", "-c", running), b"0\n")
-        # Many first clients at once, straight to the socket and as impatient as Go.
-        self.assertEqual(self.guest("python3", "-c", """
+        self.assertRegex(self.guest("python3", "-c", """
 import socket
 clients = [socket.socket(socket.AF_UNIX) for _ in range(200)]
 for c in clients:
@@ -2390,11 +2481,47 @@ for c in clients:
 for c in clients:
     c.settimeout(30)
 print({c.recv(12) for c in clients})
-"""), b"{b'HTTP/1.0 200'}\n")
+"""), rb"\A{b'HTTP/1.[01] 200'}\n\Z")
+
+    def stop_while_docker_starts(self):
+        self.machine("stop", "dev")
+        time.sleep(.5)
+        for wait in (0, .05, .1):
+            self.machine("start", "dev")
+            client = subprocess.Popen([BOX, "machine", "exec", "dev", "--", "docker", "ps"], env=self.env,
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(wait)
+            self.machine("stop", "dev")
+            client.wait(timeout=10)
+            time.sleep(.5)
+
+    @unittest.skipIf(MOBY, "about our own engine")
+    def test_docker_starts_when_used(self):
+        """Our own engine is there when the start ends, and so are the containers that start with the workspace."""
+        self.machine("start", "dev", "--memory", "1536", "--docker")
+        self.many_first_clients()
+        self.guest("sh", "-ec", IMPORT + """
+            run() { docker run -d --init --network none -v /usr:/usr:ro "$@"; }
+            run --name web --restart always guest sleep 1000; run --name not guest sleep 2000
+            run --name stopped --restart unless-stopped guest sleep 3000; docker stop stopped""")
+        self.restart()
+        # Nobody has asked the engine for anything yet.
+        self.assertEqual(self.guest("pgrep", "-fx", "-a", "sleep [123]000").split()[1:], [b"sleep", b"1000"])
+        self.assertTrue(self.guest("sh", "-c", "cat /proc/$(pgrep -fxo 'sleep 1000')/cgroup").startswith(b"0::/docker/"))
+        self.assertEqual(self.guest("docker", "ps", "--format", "{{.Names}}"), b"web\n")
+        self.guest("docker", "rm", "-f", "web", "not", "stopped")
+        self.stop_while_docker_starts()
+
+    def test_moby_starts_when_used(self):
+        self.env["BOXCRANE_DOCKER"] = "moby"
+        m, restart = self.machine, self.restart
+        running = "pgrep -xc dockerd || true"
+        m("start", "dev", "--memory", "1536", "--docker")
+        self.assertEqual(self.guest("sh", "-c", running), b"0\n")
+        self.many_first_clients()
 
         # Only containers that restart by themselves bring dockerd up with the VM.
-        self.guest("sh", "-ec", """
-            mkdir -p image/usr && cd image && ln -s usr/bin bin && ln -s usr/lib lib && tar -c . | docker import - guest
+        self.guest("sh", "-ec", IMPORT + """
             docker run -d --init --network none -v /usr:/usr:ro --name web guest sleep 1000""")
         restart()
         self.assertEqual(self.guest("sh", "-c", running), b"0\n")
@@ -2423,17 +2550,93 @@ print({c.recv(12) for c in clients})
         time.sleep(3.1)
         self.assertEqual(self.guest("docker", "ps", "-q"), b"")
 
-        # Stopped in the middle of a start.
+        self.stop_while_docker_starts()
+
+    def test_docker_by_default(self):
+        """Nobody has to choose: a new workspace and its forks get our own engine, with all that is stored in there."""
+        self.env.pop("BOXCRANE_DOCKER", None)
+        m = self.machine
+        self.assertNotIn("boxcrane:", self.start("dev", "--memory", "1536", "--docker"))
+        self.assertEqual(self.engine(), "native")
+        self.guest("test", "!", "-e", "/var/lib/docker")
+        # It answers on the Mac, too.
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(10)
+            s.connect(str(self.socket_on_the_mac()))
+            s.sendall(b"GET /_ping HTTP/1.0\r\n\r\n")
+            self.assertRegex(s.recv(12), rb"HTTP/1.[01] 200")
+        self.guest("sh", "-ec", STORE)
+        m("fork", "dev", "live")
         m("stop", "dev")
-        time.sleep(.5)
-        for wait in (0, .05, .1):
-            m("start", "dev")
-            client = subprocess.Popen([BOX, "machine", "exec", "dev", "--", "docker", "ps"], env=self.env,
-                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            time.sleep(wait)
-            m("stop", "dev")
-            client.wait(timeout=10)
-            time.sleep(.5)
+        m("fork", "dev", "copy")
+        for name in ("dev", "live", "copy"):
+            self.assertNotIn("boxcrane:", self.start(name, "--memory", "1536", "--docker"))
+            self.assertEqual((self.engine(name), self.stored(name)), ("native", True))
+            m("stop", name)
+
+    def test_moby_data_stays(self):
+        """A workspace whose images, containers and volumes belong to Docker's own engine keeps that one, until its user moves them."""
+        self.env.pop("BOXCRANE_DOCKER", None)
+        m = self.machine
+        p = subprocess.run([BOX, "machine", "start", "dev", "--docker"], env={**self.env, "BOXCRANE_DOCKER": "podman"}, capture_output=True, timeout=60)
+        self.assertEqual((p.returncode, p.stderr), (125, b"engine: BOXCRANE_DOCKER is \"podman\". Use native for Boxcrane's own engine, or moby for Docker's\n"))
+
+        def begin(name, engine=None):
+            """Starts it and answers who runs its containers, and whether its user was told that Docker's engine stays."""
+            said = self.start(name, "--memory", "1536", "--docker", engine=engine)
+            if said:
+                self.assertRegex(said, rf"\Aboxcrane: {name} stays on Docker's own engine \(Moby\).*docker save.*\n\Z")
+            found = self.engine(name)
+            self.assertEqual(self.socket_on_the_mac(name).exists(), found == "native")
+            return found, bool(said)
+
+        def again(name, engine=None):
+            m("stop", name)
+            return begin(name, engine)
+
+        self.assertEqual(begin("dev", "moby"), ("moby", False))
+        # dockerd has made its folders by now, but nobody has stored anything.
+        self.guest("sudo", "test", "-e", "/var/lib/docker/volumes/metadata.db")
+        self.assertEqual(again("dev"), ("native", False))
+        self.assertEqual(again("dev", "moby"), ("moby", False))
+        self.guest("sh", "-ec", STORE)
+        self.assertEqual(again("dev"), ("moby", True))
+        self.assertTrue(self.stored())
+        m("fork", "dev", "copy")
+        m("stop", "dev")
+        self.assertEqual(begin("copy"), ("moby", True))
+        self.assertTrue(self.stored("copy"))
+
+        # What the message says: whoever asks for our engine gets it, and moves the images. Nothing goes away by itself.
+        self.guest("docker", "save", "-o", "guest.tar", "guest", name="copy")
+        self.assertEqual(again("copy", "native"), ("native", False))
+        self.assertEqual(self.guest("sh", "-ec", "docker images -q; docker ps -aq; docker volume ls -q", name="copy"), b"")
+        self.guest("docker", "load", "-i", "guest.tar", name="copy")
+        self.assertEqual(again("copy"), ("moby", True))
+        self.assertTrue(self.stored("copy"))
+        m("stop", "copy")
+        self.start("copy", engine="native")
+        self.guest("sudo", "rm", "-rf", "/var/lib/docker", name="copy")
+        self.assertEqual(again("copy"), ("native", False))
+        self.assertEqual(self.guest("docker", "run", "--rm", "--network", "none", "-v", "/usr:/usr:ro", "guest", "echo", "moved", name="copy"), b"moved\n")
+
+        # Docker kept images in another way before version 29, and still does where it began like that.
+        self.guest("sudo", "sh", "-c", """echo '{"storage-driver": "overlay2"}' >/etc/docker/daemon.json""", name="copy")
+        self.assertEqual(again("copy", "moby"), ("moby", False))
+        self.guest("sh", "-ec", "tar -C image -c . | docker import - guest; docker info -f '{{.Driver}}' | grep -qx overlay2", name="copy")
+        self.assertEqual(again("copy"), ("moby", True))
+
+        # And with userns-remap all of it is one folder further down.
+        m("stop", "copy")
+        self.start("copy", engine="native")
+        self.guest("sudo", "sh", "-c", """rm -rf /var/lib/docker; echo '{"userns-remap": "default"}' >/etc/docker/daemon.json""", name="copy")
+        self.assertEqual(again("copy", "moby"), ("moby", False))
+        self.assertEqual(again("copy"), ("native", False))
+        self.assertEqual(again("copy", "moby"), ("moby", False))
+        self.guest("docker", "volume", "create", "db", name="copy")
+        self.guest("sudo", "sh", "-ec", "ls -d /var/lib/docker/*.*/volumes/db; test ! -e /var/lib/docker/volumes/db", name="copy")
+        self.assertEqual(again("copy"), ("moby", True))
+        self.assertEqual(self.guest("docker", "volume", "ls", "-q", name="copy"), b"db\n")
 
     def test_container_removal_is_quick(self):
         # Linux waits for several timer ticks when a container's network goes away.
@@ -2586,7 +2789,8 @@ volumes: {{data: {{}}}}
         self.assertEqual(self.guest("curl", "-s", "localhost:8000/file", name=name), b"one")
         box("snapshot", name, "saved")
         self.assertEqual(box("run", "--image", "saved", "--env", "WORD=c", "--", "sh", "-c", "cat /made/it; echo $WORD; ls /workspace"), "textc\n")
-        self.assertIn("does not exist", box("run", "--image", "nope/does-not-exist:1", "--", "true", code=1))
+        why = box("run", "--image", "nope/does-not-exist:1", "--", "true", code=1)
+        self.assertIn("does not exist" if MOBY else "the registry says 401 for nope/does-not-exist:1: authentication required", why)
         self.assertNotIn(b"sbx-", self.machine("list").replace(name.encode(), b""))
         box("rm", name)
 

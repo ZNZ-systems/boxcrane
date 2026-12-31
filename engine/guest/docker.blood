@@ -1,3 +1,6 @@
+/// For workspaces that use Docker's own engine (Moby), see docker_engine() in ../host/docker.blood. All others have
+/// ../container.
+///
 /// Holds Docker's socket and starts dockerd once somebody connects, as systemd
 /// does. An unused dockerd costs about 400 MB of the Mac's memory.
 ///
@@ -36,6 +39,65 @@ const AROUND: str = "/sys/block/vda/queue/read_ahead_kb"
 
 @derive(std.Json)
 struct Refusal { message: str }
+
+/// Whether the Mac has put this word among the arguments of the kernel.
+pub fn was_told(word: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.read_text("/proc/cmdline") ?? "").trim().split(" ").any({ w => w == word })
+}
+
+/// Of /etc/docker/daemon.json.
+@derive(std.Json)
+struct DaemonFile { @std.Json(rename: "data-root") root: str = "" }
+
+/// Whether the disk has images, containers, volumes or services of Docker's own engine. That this has run is not enough:
+/// dockerd makes all its folders when it starts, also if nobody ever pulls an image. A new workspace has none of them.
+///
+/// `top` is where the disk is, for tests.
+pub fn has_moby_data(top: str) -> bool needs { std.sys.Fs } {
+    // What cannot be read may be data.
+    finds_data(top) catch { std.sys.IoError { .. } => true }
+}
+
+priv fn finds_data(top: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let roots: Vec<str> = ["/var/lib/docker"]
+    let text = "{}"
+    match try std.sys.Fs.read("$top/etc/docker/daemon.json") {
+        .Ok(found) => text = std.sys.decode_utf8_lossy(found),
+        .Err(e) => if !(e.kind is .NotFound) { fail e.clone() },
+    }
+    // dockerd would not start with one that is no JSON.
+    let file = std.json.decode<DaemonFile>(text) catch { std.json.Bad { .. } => DaemonFile {} }
+    if file.root.starts_with("/") { roots.push(file.root.clone()) }
+    for root in roots {
+        if is_store("$top$root")? { return true }
+        // With `userns-remap`, all of it is one folder further down, named after the user and the group: 231072.231072.
+        for name in names_in("$top$root")? { if are_numbers(name) && is_store("$top$root/$name")? { return true } }
+    }
+    false
+}
+
+priv fn is_store(at: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    // The two files in `volumes` are dockerd's own.
+    if names_in("$at/volumes")?.any({ n => n != "metadata.db" && n != "backingFsBlockDev" }) { return true }
+    // Images, and what builds have kept: with the store of containerd, and with the older one, which has a folder for each driver.
+    let places: Vec<str> = ["containers", "swarm", "containerd/daemon/io.containerd.content.v1.content/blobs/sha256"]
+    for driver in names_in("$at/image")? { places.push("image/$driver/imagedb/content/sha256") }
+    for place in places { if !names_in("$at/$place")?.is_empty() { return true } }
+    false
+}
+
+/// What is in this folder. Nothing, if there is none.
+priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.list(folder) {
+        .Ok(items) => [i.name.clone() for i in items],
+        .Err(e) => if e.kind is .NotFound { [] } else { fail e.clone() },
+    }
+}
+
+priv fn are_numbers(name: str) -> bool {
+    let parts = name.split(".")
+    parts.len() == 2 && parts.all({ p => !p.is_empty() && std.bytes.of_str(p).all({ c => c >= '0' && c <= '9' }) })
+}
 
 /// struct sockaddr_un: family and path. A name that starts with 0 is no file.
 priv fn unix_address(path: str) -> std.bytes.Bytes {
@@ -95,7 +157,7 @@ pub fn hold_docker(args: Vec<str>) needs { Linux, Pty, Daemon, wire.Sockets, std
     must(Linux.listen(listener, 4096), "listening")?
     let wanted = args[0] == "now"
     // Only our own VM trims Docker, see engine/ubuntu/start.
-    let own = (std.sys.Fs.read_text("/proc/cmdline") ?? "").trim().split(" ").any({ word => word == "boxcrane.own" })
+    let own = was_told("boxcrane.own")
     let command = args.slice(1, args.len())
     let buffer = Vec.filled<u8>(4096, 0)
     while wanted || readable(listener, -1) {

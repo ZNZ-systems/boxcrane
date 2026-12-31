@@ -232,7 +232,10 @@ class Containers(More, unittest.TestCase):
             cls.addClassCleanup(temp.cleanup)
         cls.home = Path(kept or temp.name)
         cls.home.mkdir(exist_ok=True)
-        cls.env = {"HOME": str(cls.home), "PATH": "/usr/bin:/bin", "BOXCRANE_DOCKER": "native", "BOXCRANE_NO_AUTO_INIT": "1", "BOXCRANE_VM": os.environ.get("BOXCRANE_VM", "")}
+        cls.env = {"HOME": str(cls.home), "PATH": "/usr/bin:/bin", "BOXCRANE_NO_AUTO_INIT": "1", "BOXCRANE_VM": os.environ.get("BOXCRANE_VM", "")}
+        # A new home shows that nobody has to choose this engine. One that is kept may have data of Docker's from a run before.
+        if kept:
+            cls.env["BOXCRANE_DOCKER"] = "native"
         if not cls.env["BOXCRANE_VM"]:
             del cls.env["BOXCRANE_VM"]
         cls.addClassCleanup(lambda: cls.machine("stop", check=False))

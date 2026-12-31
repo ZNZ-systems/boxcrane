@@ -1,6 +1,6 @@
 # Run coding agents on Apple silicon
 
-Keep your editor on the Mac and put the working tree, compilers, dependencies, Docker daemon and long-running processes on an Ubuntu ext4 disk. Boxcrane uses Apple silicon hardware virtualization. The VM runs arm64 Linux with its own kernel. macOS still hosts the VM.
+Keep your editor on the Mac and put the working tree, compilers, dependencies, containers and long-running processes on an Ubuntu ext4 disk. Boxcrane uses Apple silicon hardware virtualization. The VM runs arm64 Linux with its own kernel. macOS still hosts the VM.
 
 ## Set up a Mac once
 
@@ -95,9 +95,11 @@ If you start several background jobs on one line of Bash, give each one `</dev/n
 
 A command that ends by itself never takes anything with it. Three kinds run on without their client: commands that have to go through SSH, for example because 64 others are running ([all cases](#connect-an-editor-or-another-mac)), commands with `bx --host`, and processes of root if `agent` may no longer use `sudo` without a password.
 
-Leave the last command running and visit http://127.0.0.1:8080 for a service listening on guest port 3000. Press Ctrl-C to close the tunnel. For a container, publish its service to the guest loopback interface. Docker Engine, Compose and Buildx run in Ubuntu. No Docker Desktop or Apple container daemon is needed for this workflow.
+Leave the last command running and visit http://127.0.0.1:8080 for a service listening on guest port 3000. Press Ctrl-C to close the tunnel. A port that a container publishes with `-p` is open on the Mac without that. Containers, Compose and builds run in Ubuntu. No Docker Desktop or Apple container daemon is needed for this workflow.
 
-With `--docker`, the Docker socket is there from the start, but `dockerd` starts when something first connects to it. Until then Docker takes about 4 MB of the Mac's memory. After that a new workspace with one idle container takes about 400 MB. The first command waits about 0.2 seconds longer.
+With `--docker`, Boxcrane's own engine runs the containers. It is ready when `bx start` ends, and so are containers with `--restart always` or `unless-stopped`. A workspace with one idle Ubuntu container takes about 110 MB of the Mac's memory. [Who runs the containers](README.md#who-runs-the-containers) says what it can do and how to use Docker's own engine instead. The rest of this section is about that one, which also goes on in workspaces that have images, containers or volumes from it.
+
+Its socket is there from the start, but `dockerd` starts when something first connects to it. Until then it takes about 4 MB of the Mac's memory. After that a new workspace with one idle container takes about 400 MB. The first command waits about 0.2 seconds longer.
 
 In Boxcrane's own VM, `dockerd`, `containerd` and their helpers leave the memory again that their program files take, once Docker has had no work for 40 seconds, and at most every five minutes. The same workspace then takes about 230 MB, and more if it has built many images, because Docker keeps a list of all their parts in memory. The next Docker command then takes 10 to 15 ms longer, and those after it do not. Work is everything that takes Docker 200 ms of CPU within 10 seconds, such as a build, and every container that is new or gone. Health checks and `docker exec` are too small to count, and so is a very slow pull. Files of images and containers stay where they are. If `daemon.json` sets `data-root`, only builds and other larger work count. In this VM each CPU also sets fewer free pages aside for itself, with or without Docker.
 
@@ -152,7 +154,7 @@ bx ws rm dev agent-b --yes
 
 With `--isolated` the command sees only its own workspace, its own processes and its own `/tmp`. Other workspaces and `~/project` are hidden. It runs as `agent`, and `sudo` does not work inside. The rest of the home folder, network ports and Docker stay shared. This prevents accidents between agents, but it is not a security boundary. See [what `--isolated` does](../docs/workspaces.md#what---isolated-does).
 
-Use `bx fork` + `bx start` when you want full kernel/disk VM isolation; use `bx ws` when parallel agents can share one kernel, Linux page cache, pnpm/cargo store, and Docker daemon.
+Use `bx fork` + `bx start` when you want full kernel/disk VM isolation; use `bx ws` when parallel agents can share one kernel, Linux page cache, pnpm/cargo store, and Docker engine.
 
 ## Target an always-on Mac mini or Studio (`bx remote`)
 
@@ -219,7 +221,7 @@ Each workspace keeps its MAC address, so it normally gets the same IP address at
 
 macOS can make about 250 network interfaces for the VMs of all apps. It never removes one if the VM ended while the interface was still being made. Boxcrane avoids that, but a VM that is killed in its first moment can still leave one behind. So can a VM that starts or stops at the same moment as one of another app, or of an older Boxcrane. If none is left, `bx start` says so. Restart the Mac, or run `sudo killall InternetSharing`, which also cuts off the network of every running VM until you stop and start that VM. `ifconfig -l` lists the interfaces as `vmenet`.
 
-Docker containers get their stop signal and up to 10 seconds, or their own stop timeout. A container that has run for more than 30 seconds and has no handler for the signal would never notice it, so it is ended as soon as the other containers have stopped. Restart policies apply again at the next start.
+Docker containers get their stop signal and up to 10 seconds, or their own stop timeout. A container that has no handler for the signal would never notice it, so it is ended at once. With Docker's own engine, that is so if it has run for more than 30 seconds, and as soon as the other containers have stopped. Restart policies apply again at the next start.
 
 Use trusted workloads. The guest user has passwordless sudo, Docker access when enabled and outbound networking through NAT, including access to reachable LAN services. SSH and Boxcrane tunnels bind only to loopback. Other services started inside the VM choose their own bind addresses.
 

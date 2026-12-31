@@ -13,21 +13,22 @@ stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 source ./fetch.sh
 
-if [[ ! -f musl/.alpine-3.25 ]]; then
+# The mark has the version in its name, so that a new one also replaces what an older checkout has.
+if [[ ! -f musl/.musl-dev-1.2.6-r9 ]]; then
   repo=https://dl-cdn.alpinelinux.org/alpine/v3.25/main/aarch64
-  fetch musl-dev-1.2.6-r7.apk "$repo/musl-dev-1.2.6-r7.apk" 65ae46cabebe8c72e99a81ffcdff53529b4850877dc362e4571f4879e9693cd7
+  fetch musl-dev-1.2.6-r9.apk "$repo/musl-dev-1.2.6-r9.apk" 27fa499db0309fe7e44be2e60491fcd70b4011b52c4ec3dc92714c7e043c511c
   fetch gcc-15.2.0-r9.apk "$repo/gcc-15.2.0-r9.apk" 74eaab24cd8cc657bb1294db398c3e4848503e575caf3cd6d4b794823fcc48dc
   fetch libgcc-static-15.2.0-r9.apk "$repo/libgcc-static-15.2.0-r9.apk" 430d9bf8e23b7361e98b792d99dabff9ea0a380ac548a7b36b178cd5bff1776d
   lib=musl/usr/lib/aarch64-linux-musl
   gcc="$stage/usr/lib/gcc/aarch64-alpine-linux-musl/15.2.0"
   mkdir -p "$lib" musl/usr/include
-  tar xf "$out/cache/musl-dev-1.2.6-r7.apk" -C "$stage" usr/include usr/lib
+  tar xf "$out/cache/musl-dev-1.2.6-r9.apk" -C "$stage" usr/include usr/lib
   for package in gcc libgcc-static; do
     tar xf "$out/cache/$package-15.2.0-r9.apk" -C "$stage" usr/lib/gcc
   done
   cp "$stage"/usr/lib/*.o "$stage"/usr/lib/*.a "$gcc"/libgcc*.a "$gcc"/crt*.o "$lib/"
   cp -R "$stage/usr/include/." musl/usr/include/
-  touch musl/.alpine-3.25
+  touch musl/.musl-dev-1.2.6-r9
 fi
 
 blood pkg fetch >/dev/null

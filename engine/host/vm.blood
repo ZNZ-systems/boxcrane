@@ -198,6 +198,8 @@ pub struct Machine {
     pub ssh: bool = false
     /// It has our own engine for containers. The Mac's side of its socket is in the folder of the workspace.
     pub containers: bool = false
+    /// Nobody has said which engine to take. If the disk has data of Docker's own, that one goes on, and not ours.
+    pub ask_moby: bool = false
     pub publish: u16 = 0
     pub folder: str = ""
     pub network: bool = false
@@ -220,8 +222,8 @@ const PORT: u32 = 1024
 
 /// The socket to the program inside a VM, and where to read what Linux said if
 /// it hung up because it ended: one line about why, then the console.
-/// credit is -1 if the guest does not know it.
-pub struct Line { pub vm: Vm, pub fd: i32, pub credit: i32, pub story: i32 }
+/// credit is -1 if the guest does not know it. moby: Docker's own engine has to run, see Machine.ask_moby.
+pub struct Line { pub vm: Vm, pub fd: i32, pub credit: i32, pub story: i32, pub moby: bool = false }
 
 /// A VM that runs. Whoever holds it can connect to the programs in it. One of Apple's may
 /// only be touched on its own queue.
@@ -256,7 +258,7 @@ pub fn power_on(m: Machine) -> Booting needs { Mac, objc.BlockRuntime, std.sys.S
 priv fn power_on_apple(m: Machine) -> Booting needs { Mac, objc.BlockRuntime, std.sys.Stdio, hv.net.Vmnet, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { Failure } {
     let loader = Mac.loader(Mac.alloc(Mac.c_loader()), Mac.url(Mac.c_url(), ns(m.kernel)))
     Mac.set_ramdisk(loader, Mac.url(Mac.c_url(), ns(m.ramdisk)))
-    Mac.set_command_line(loader, ns(arguments("hvc0")))
+    Mac.set_command_line(loader, ns(arguments("hvc0", m.ask_moby)))
 
     // The console: the guest writes one letter there once it listens.
     let ends: [i32; 2] = [0, 0]
@@ -319,12 +321,13 @@ const LATE_BIRTH: u64 = 100_000_000
 /// After this, in nanoseconds, the user has noticed that something took longer.
 const NOTICED: u64 = 1_000_000_000
 
-/// Waits until Linux is up, and answers its VM, its console and its memory.
+/// Waits until Linux is up, and answers its VM, its console, its memory, and whether its disk has data of Docker's own
+/// engine, if somebody has asked for that.
 ///
 /// If one of ours does not get as far as BORN, or macOS refuses it a network by then, Apple's
 /// framework starts the VM. Until then no command has run, and ours has let go of the disk. From
 /// then on something may have run, so never do it again.
-priv fn await_linux(b: Booting, m: Machine) -> (Vm, i32, Memory) needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { Failure } {
+priv fn await_linux(b: Booting, m: Machine) -> (Vm, i32, Memory, bool) needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { Failure } {
     let vm = b.vm
     let console = b.console
     let memory = b.memory
@@ -371,7 +374,14 @@ priv fn await_linux(b: Booting, m: Machine) -> (Vm, i32, Memory) needs { Mac, hv
             }
             fail Failure { message: both(trouble, ours), early: m.network && vm is .Apple { .. } }
         }
-        if letter[0] == 'R' && born { return (vm, console, memory) }
+        if letter[0] == 'R' && born {
+            let moby = said.contains(wire.HAS_MOBY)
+            // Never guess: with the wrong engine, all images and volumes of the user would seem to be gone.
+            if m.ask_moby && !moby && !said.contains(wire.NO_MOBY) {
+                fail Failure { message: "${m.ramdisk} is of another version and cannot say whose containers are on this disk. ${if m.gpu.is_some() { "Run: bx gpu install --force" } else { "Install Boxcrane again" }}, or choose with BOXCRANE_DOCKER=native or moby", early: m.network && vm is .Apple { .. } }
+            }
+            return (vm, console, memory, moby)
+        }
         said.push(std.sys.decode_utf8_lossy([letter[0]]))
         if said.ends_with(wire.BORN) {
             if born { fail Failure { message: "the VM did not start: ${verdict(said)}", early: m.network && vm is .Apple { .. } } }
@@ -419,11 +429,11 @@ priv fn note_apple(m: Machine, why: str, slow: bool) needs { std.sys.Clock, std.
 
 /// Waits until Linux is up, and calls it.
 pub fn call(b: Booting, m: Machine) -> Line needs { std.Unsafe, wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { Failure } {
-    let (vm, console, memory) = await_linux(b, m)?
-    try { dial(vm, console, memory, b.door, m)? } catch { Failure { message, .. } => fail Failure { message, early: m.network && vm is .Apple { .. } } }
+    let (vm, console, memory, moby) = await_linux(b, m)?
+    try { dial(vm, console, memory, b.door, m, moby)? } catch { Failure { message, .. } => fail Failure { message, early: m.network && vm is .Apple { .. } } }
 }
 
-priv fn dial(vm: Vm, console: i32, memory: Memory, door: i32, m: Machine) -> Line needs { std.Unsafe, wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { Failure } {
+priv fn dial(vm: Vm, console: i32, memory: Memory, door: i32, m: Machine, moby: bool) -> Line needs { std.Unsafe, wire.Sockets, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { Failure } {
     let fd = connect_port(vm, PORT) catch { Failure { message, .. } => fail Failure { message: reason(vm, console) ?? message } }
     let credit = connect_port(vm, wire.CREDIT) ?? -1
     let slots = open_slots(memory, m.memory)
@@ -433,8 +443,9 @@ priv fn dial(vm: Vm, console: i32, memory: Memory, door: i32, m: Machine) -> Lin
         defer { if claim >= 0 { let _ = Mac.close(claim) } }
         publish(vm, listen_early(m.publish)?, wire.WIDE, slots)?
     }
-    if m.ssh { serve_forwards(vm, std.path.parent(m.disk) ?? "", slots, m.containers) }
-    if m.containers { serve_docker(vm, std.path.parent(m.disk) ?? "") }
+    let containers = m.containers && !moby
+    if m.ssh { serve_forwards(vm, std.path.parent(m.disk) ?? "", slots, containers) }
+    if containers { serve_docker(vm, std.path.parent(m.disk) ?? "") }
     if vm is .Own(own) && own.network {
         let waiter = Mac.once() { own.explain_refusal() }
         Mac.submit(Mac.queue(c"boxcrane.refusal", .None), waiter)
@@ -453,7 +464,7 @@ priv fn dial(vm: Vm, console: i32, memory: Memory, door: i32, m: Machine) -> Lin
     let watcher = Mac.once() { lookout(vm, console, fd, tell) }
     Mac.submit(Mac.queue(c"boxcrane.console", .Some(Mac.queue_attr_qos(.None, 0x21, 0))), watcher)
     objc.once_block_release(move watcher)
-    Line { vm, fd, credit, story: story[0] }
+    Line { vm, fd, credit, story: story[0], moby }
 }
 
 /// A connection to a port of the VM, as a descriptor of ours.
