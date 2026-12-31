@@ -1,0 +1,85 @@
+/// The GPU of the workspace for a container (--gpus): who asks for it, what the container gets, and what is said
+/// when it is lost. The GPU itself is ../hv/gpu.blood. Who may open its device is in confine.blood.
+namespace container
+
+const GPU_DEVICE: str = "/dev/dri/renderD128"
+/// The Vulkan drivers, one for each C library. Init has put them there, see lend_drivers() in ../guest/main.blood.
+const GPU_DRIVERS: str = "/dev/boxcrane-gpu"
+
+/// How programs find the drivers: the same as driver_settings() in ../host/gpu.blood says for the workspace.
+const GPU_SETTINGS: [str; 3] = [
+    "VK_DRIVER_FILES=/dev/boxcrane-gpu/glibc.json:/dev/boxcrane-gpu/musl.json",
+    "VK_ICD_FILENAMES=/dev/boxcrane-gpu/glibc.json:/dev/boxcrane-gpu/musl.json",
+    "VN_PERF=no_async_mem_alloc",
+]
+
+const NO_GPU: str = "this workspace has no GPU. Stop it, and start it with one: bx start NAME --gpu. That is a Vulkan GPU, CUDA does not run there"
+const ONE_GPU: str = "there is one GPU here, and its number is 0. Ask for it with --gpus all, --gpus 1 or --gpus device=0"
+
+/// Whether a HostConfig asks for the GPU, by --gpus or by `devices` in a Compose file. Everything that this GPU is not is
+/// an error: another program than the one that runs here would look for it in vain.
+pub fn gpu_of(host: std.json.Value) -> Result<bool, str> {
+    let .Some(all) = host.get_view("DeviceRequests") else { return .Ok(false) }
+    if all.len() == 0 { return .Ok(false) }
+    if all.len() > 1 { return .Err(ONE_GPU) }
+    let .Some(r) = all.at_view(0) else { return .Ok(false) }
+    if !r.is_object() { return .Err("DeviceRequests must be a list of objects") }
+    if r.get_view("Driver") is .Some(d) { if !d.is_null() && !d.is_str() { return .Err("Driver must be a string") } }
+    let driver = txt(r, "Driver")
+    if driver == "nvidia" { return .Err("this is a Vulkan GPU, CUDA does not run here. If the image can use Vulkan, ask for the GPU without driver=nvidia") }
+    if !driver.is_empty() { return .Err("there is no driver \"$driver\" for a GPU here. Leave it out") }
+    if unknown_wish(r, ["Driver", "Count", "DeviceIDs", "Capabilities"]) is .Some(key) { return .Err("the GPU here knows no $key") }
+    if has_other_than_text(r, ["DeviceIDs"]) is .Some(why) { return .Err(why) }
+    let (count, ids) = (num(r, "Count"), texts(r, "DeviceIDs"))
+    if ids.is_empty() && count == 0 { return .Err("--gpus 0 asks for no GPU at all, because that is how many and not which one. The first GPU is --gpus device=0") }
+    if ids.is_empty() && count != 1 && count != -1 || !ids.is_empty() && (count != 0 || ids != ["0"]) { return .Err(ONE_GPU) }
+    can_be_used_for(r)
+}
+
+/// Capabilities are a list of lists: one of these has to fit as a whole.
+priv fn can_be_used_for(r: std.json.Value) -> Result<bool, str> {
+    let known: Vec<str> = ["gpu", "compute", "graphics", "utility"]
+    let missing = ""
+    if r.get_view("Capabilities") is .Some(any) {
+        if !any.is_null() && !any.is_array() { return .Err("Capabilities must be a list of lists") }
+        for i in 0..any.len() {
+            let .Some(all) = any.at_view(i) else { continue }
+            if !all.is_array() { return .Err("Capabilities must be a list of lists") }
+            let strange = ""
+            for k in 0..all.len() {
+                let .Some(word) = all.at_view(k) else { continue }
+                let .Some(use_) = word.as_str() else { return .Err("Capabilities must be lists of strings") }
+                if !known.contains(use_) && strange.is_empty() { strange = use_.clone() }
+            }
+            if strange.is_empty() && all.len() > 0 { return .Ok(true) }
+            if missing.is_empty() { missing = strange }
+        }
+    }
+    .Err(if missing.is_empty() { "a request for a GPU has to say what for: capabilities=gpu" } else { "the GPU here has no capability \"$missing\", only ${std.text.join(known, ", ")}" })
+}
+
+/// Whether this start of the workspace has one. Both are files in memory, so this never waits for the disk.
+priv fn has_gpu() -> bool needs { std.sys.Fs } { (std.sys.Fs.exists(GPU_DEVICE) ?? false) && (std.sys.Fs.exists("$GPU_DRIVERS/glibc.json") ?? false) }
+
+/// Puts the device and the drivers into a new /dev. Every user of the container may open the device, not only root. That no
+/// other container can is up to device_rules().
+priv fn lend_gpu(dev: str, mut a: Area) needs { Kernel, std.Unsafe } fails { Trouble } {
+    let _ = make_dir(mut a, "$dev/dri")
+    let _ = must(ask(MKNODAT, HERE, text(mut a, "$dev${GPU_DEVICE[4..GPU_DEVICE.len()]}"), 0o020666, GPU_MAJOR.to_u64() << 8 | GPU_MINOR.to_u64()), "cannot make $GPU_DEVICE")?
+    // An overlay without a folder to write to. A copy of the mount could be made writable again by a container with
+    // CAP_SYS_ADMIN, and all others use the same files. Linux wants two folders for this, so one is empty. Unlike the
+    // rest of /dev, programs may be there, or no driver could be loaded.
+    let (to, empty) = ("$dev${GPU_DRIVERS[4..GPU_DRIVERS.len()]}", "$ROOT/empty")
+    for dir in [to.clone(), empty.clone()] { let _ = make_dir(mut a, dir) }
+    let _ = must(mount(mut a, "overlay", to, "overlay", READ_ONLY | NO_SUID | NO_DEVICES, "lowerdir=$GPU_DRIVERS:$empty"), "cannot mount the drivers of the GPU")?
+}
+
+const LOST_GPU: str = "boxcrane: ended by SIGBUS (135). With --gpus that mostly means that the program has lost the GPU, because its process on the Mac has ended. boot.log of the workspace says why"
+
+/// Linux cannot tell a program that its GPU is gone, so all that its user would see is the exit code. This says what it
+/// means, where the program itself would have said it: never in its output, unless a terminal has both in one. True if so.
+priv fn note_lost_gpu(mut e: Engine, t: u64) -> bool needs { Kernel, std.Unsafe } {
+    if !e.tasks[t].setup.plan.gpu || e.tasks[t].code != 135 { return false }
+    if !e.tasks[t].check { if e.tasks[t].setup.plan.tty { show(mut e, t, 1, "\r\n$LOST_GPU\r\n") } else { show(mut e, t, 2, "$LOST_GPU\n") } }
+    true
+}

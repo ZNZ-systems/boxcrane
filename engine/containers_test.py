@@ -67,9 +67,13 @@ int main(void) {
     TRY("vsock", socket(40, SOCK_STREAM, 0)); TRY("vsock_high_bits", syscall(SYS_socket, 0x100000028UL, SOCK_STREAM, 0)); TRY("inet", socket(AF_INET, SOCK_STREAM, 0));
     unlink("/tmp/disk"); unlink("/tmp/mem"); TRY("mknod_disk", mknod("/tmp/disk", S_IFBLK | 0600, makedev(MAJOR, MINOR))); TRY("read_disk", open("/tmp/disk", O_RDONLY));
     TRY("mknod_mem", mknod("/tmp/mem", S_IFCHR | 0600, makedev(1, 1))); TRY("read_mem", open("/tmp/mem", O_RDONLY));
+    unlink("/tmp/gpu"); unlink("/tmp/card"); unlink("/tmp/gpu2"); TRY("mknod_gpu", mknod("/tmp/gpu", S_IFCHR | 0666, makedev(226, 128))); TRY("open_gpu", open("/tmp/gpu", O_RDWR));
+    TRY("mknod_card", mknod("/tmp/card", S_IFCHR | 0666, makedev(226, 0))); TRY("open_card", open("/tmp/card", O_RDWR));
+    TRY("mknod_gpu2", mknod("/tmp/gpu2", S_IFCHR | 0666, makedev(226, 129))); TRY("open_gpu2", open("/tmp/gpu2", O_RDWR));
     TRY("null", open("/dev/null", O_RDWR)); TRY("write_sysctl", open("/proc/sys/kernel/core_pattern", O_WRONLY)); TRY("sysrq", open("/proc/sysrq-trigger", O_WRONLY));
     TRY("write_cgroup", open("/sys/fs/cgroup/cgroup.procs", O_WRONLY)); TRY("write_sysfs", open("/sys/kernel/mm/transparent_hugepage/enabled", O_WRONLY));
-    TRY("init_exe", open("/proc/1/exe", O_WRONLY)); unlink("/tmp/disk"); unlink("/tmp/mem"); return 0;
+    TRY("init_exe", open("/proc/1/exe", O_WRONLY)); for (char **f = (char *[]){"/tmp/disk", "/tmp/mem", "/tmp/gpu", "/tmp/card", "/tmp/gpu2", 0}; *f; f++) unlink(*f);
+    return 0;
 }
 """
 
@@ -342,11 +346,15 @@ class Containers(More, unittest.TestCase):
 
     def test_escape(self):
         """Nothing leads out, whether a program can get root by a file with the setuid bit, as with Docker, or not."""
+        self.no_way_out()
+
+    def no_way_out(self, *more, gpu="EPERM"):
+        """`gpu`: what Linux says to a container with these options that opens a device which it has made for the GPU."""
         major, minor = self.guest("stat -Lc '%t %T' /dev/vda").split()
         program = self.compile("escape", ESCAPE, f"-DMAJOR={int(major, 16)}", f"-DMINOR={int(minor, 16)}")
         # As user 1000, by a copy that belongs to root and says so.
         raised = "cp /escape /tmp/e && chmod 4755 /tmp/e && exec setpriv --reuid 1000 --regid 1000 --clear-groups /tmp/e"
-        for options, fixed in ((), 0), (("--security-opt", "no-new-privileges"), 1):
+        for options, fixed in (more, 0), ((*more, "--security-opt", "no-new-privileges"), 1):
             c = self.container(*options, "-v", program, image=UBUNTU)
             for how, out in (("run", self.docker("run", "--rm", *options, "-v", program, UBUNTU, "/escape")), ("exec", self.docker("exec", c, "/escape")),
                              ("run setuid", self.docker("run", "--rm", *options, "-v", program, UBUNTU, "sh", "-c", raised)), ("exec setuid", self.docker("exec", c, "sh", "-c", raised))):
@@ -356,7 +364,7 @@ class Containers(More, unittest.TestCase):
                 self.assertEqual((int(got.pop("no_new_privs")), int(got.pop("user"))), (fixed, user), how)
                 for name in ("clone_plain", "inet", "null"):
                     self.assertEqual(got.pop(name), "OK", (how, name))
-                for name in ("mknod_disk", "mknod_mem"):
+                for name in ("mknod_disk", "mknod_mem", "mknod_gpu", "mknod_card", "mknod_gpu2"):
                     self.assertEqual(got.pop(name), "EPERM" if user else "OK", (how, name))
                 self.assertEqual({got.pop("vsock"), got.pop("vsock_high_bits")}, {"EAFNOSUPPORT"}, how)
                 self.assertEqual(got.pop("clone3"), "ENOSYS", how)
@@ -365,8 +373,9 @@ class Containers(More, unittest.TestCase):
                 for name in ("write_sysctl", "write_cgroup", "write_sysfs"):
                     self.assertIn(got.pop(name), ("EROFS", "EACCES") if user else ("EROFS",), (how, name))
                 self.assertIn(got.pop("init_exe"), ("ETXTBSY", "EACCES"), how)
+                self.assertEqual(got.pop("open_gpu"), "ENOENT" if user else gpu, how)
                 if user:
-                    self.assertEqual({got.pop("read_disk"), got.pop("read_mem")}, {"ENOENT"}, how)
+                    self.assertEqual({got.pop(name) for name in ("read_disk", "read_mem", "open_card", "open_gpu2")}, {"ENOENT"}, how)
                 self.assertEqual(set(got.values()), {"EPERM"}, (how, got))
 
     def test_setuid(self):

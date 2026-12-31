@@ -123,9 +123,10 @@ Any program that uses Vulkan, compute or graphics without a window, runs on the 
 - **Work without an end:** macOS lets a shader run for as long as it likes, and everything else on the screen gets slow. So who finishes nothing for about 30 s loses the GPU. Each queue counts by itself, also if it only waits for the program or for another queue. Otherwise a program could keep the GPU with such a shader in one queue and a little work in a second one.
 - **Memory:** all programs of a VM together get 5/9 of the Mac's memory, or what `--gpu-memory MiB` says. Vulkan answers `VK_ERROR_OUT_OF_DEVICE_MEMORY` beyond that. It is not part of the VM's own memory. What the processes on the Mac need for themselves has the same limit: a program that makes objects without end loses the GPU.
 - **At most 16 programs at once.** They cannot share memory of the GPU with each other.
+- **Containers** get it with `docker run --gpus all`, see [In containers](workspaces.md#in-containers). All others cannot open it, but for those with `--privileged`.
 - **No buffer device addresses.** MoltenVK computes wrong results with them ([issue 2876](https://github.com/KhronosGroup/MoltenVK/issues/2876)), so programs do not see that feature. `BOXCRANE_GPU_DRIVER=/path/to/libvulkan_kosmickrisp.dylib` tries another Vulkan driver for the Mac.
 
-`gpu_test.py` tests all that in real VMs.
+`gpu_test.py` tests all that in real VMs, and `containers_gpu_test.py` in containers.
 
 ## Who runs the containers
 
