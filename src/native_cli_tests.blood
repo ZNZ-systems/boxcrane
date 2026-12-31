@@ -614,6 +614,16 @@ test "interrupted snapshot fork after disk publication rolls back disk so same n
             std.sys.write_text("$root/sbx-keep/root.img", "precious")?
             assert (try ask(Call { args: ["run", "--detach", "--name", "other", "--label", "$LABEL_SANDBOX=true", "--label", "$LABEL_CREATE=keep", "saved"] })).is_err()
             assert std.sys.Fs.read_text("$root/sbx-keep/root.img")? == "precious"
+
+            // A direct snapshot run without LABEL_CREATE also stages cleanly and leaves no unlabeled
+            // destination disk or stray sbx-* stage when destination already exists or fails publishing.
+            std.sys.Fs.make_dir_all("$root/taken")?
+            std.sys.write_text("$root/taken/root.img", "existing")?
+            assert (try ask(Call { args: ["run", "--detach", "--name", "taken", "--label", "$LABEL_SANDBOX=true", "saved"] })).is_err()
+            assert std.sys.Fs.read_text("$root/taken/root.img")? == "existing"
+            for item in std.sys.Fs.list(root) ?? [] {
+                assert item.name == "sbx-keep" || !item.name.starts_with("sbx-")
+            }
         }
     }
 }
@@ -642,7 +652,7 @@ test "strict Compose listing fails when target workspace metadata is unreadable 
 
 priv layer Reach.Always: Reach {
     fn dials(address: str, port: u16, timeout_ms: u64) -> bool { true }
-    fn get(address: str, port: u16, path: str) -> Option<str> { .Some("200 OK") }
+    fn get(address: str, port: u16, path: str, timeout_ms: u64) -> Option<str> { .Some("200 OK") }
 }
 
 test "wait enforces its deadline across delayed Compose inventory discovery during guest TCP probe" {
@@ -702,5 +712,42 @@ test "wait enforces its deadline on a delayed initial Compose inventory lookup w
         assert waited is .Err(f) && f.code == "timeout"
         assert elapsed_ms < 1_500
         assert !(std.sys.Fs.read_text("$home/orders") ?? "").contains("python3")
+    }
+}
+
+test "bounded list times out across stalled native forwards and handles huge timeouts without overflow" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let home = "/tmp/boxcrane-list-budget-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let engine = "$home/.local/share/boxcrane/agents/boxcrane-vm"
+        let ws_dir = "${machines_root(home)}/compose-shop"
+        for d in [std.path.parent(engine) ?? "", ws_dir.clone()] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("$ws_dir/root.img", "ws")?
+        std.sys.write_text("$ws_dir/compose.json", "{\"project\":\"shop\",\"ports\":[8080]}")?
+        std.sys.write_text("$ws_dir/forward-8080", "80 ${std.sys.Process.pid()} 1.0 direct\n")?
+        // Stall forward --list for 3s when gate file exists; otherwise return fast JSON.
+        std.sys.write_text("$home/stall-fwd", "1")?
+        std.sys.write_text(engine, "#!/bin/sh\necho \"$$*\" >>'$home/orders'\ncase \"$$*\" in\n  *forward*--list*)\n    if [ -f '$home/stall-fwd' ]; then sleep 3; fi\n    printf '127.0.0.1:8080 -> 80\\n' ;;\n  *containers/json*)\n    printf '[{\"Id\":\"w1\",\"Names\":[\"/shop-web-1\"],\"Image\":\"nginx\",\"Created\":1,\"Ports\":[{\"PrivatePort\":80,\"PublicPort\":8080,\"Type\":\"tcp\"}],\"Labels\":{\"com.docker.compose.project\":\"shop\",\"com.docker.compose.service\":\"web\"},\"State\":\"running\",\"Status\":\"Up\",\"NetworkSettings\":{\"Networks\":{\"shop_default\":{\"IPAddress\":\"172.18.0.2\"}}},\"Mounts\":[]}]' ;;\nesac\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["+x", engine.clone()]
+        assert std.sys.Process.run_status(chmod)?.status is .Code { code: 0 }
+
+        let held = std.sys.Fs.open(ws_dir, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move held)
+        assert (try std.os.Libc.flock(held.borrow().raw_fd(), 6)).is_ok()
+        provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+            let started = std.sys.Clock.now()
+            let timed = Cli.run(Call { args: ["list", "--all", "--format", "json"], timeout_ms: 400 })?
+            let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000
+            assert timed.code == 124 && timed.timed_out
+            assert elapsed_ms < 1_500
+            // Stalled native forward lookup consumed the budget, so Compose lookup never started.
+            assert !(std.sys.Fs.read_text("$home/orders") ?? "").contains("containers/json")
+
+            // Without the stall, a huge timeout_ms must saturate cleanly and return Compose containers.
+            std.sys.Fs.remove("$home/stall-fwd")?
+            let huge = Cli.run(Call { args: ["list", "--all", "--format", "json"], timeout_ms: std.u64.MAX })?
+            assert huge.code == 0 && !huge.timed_out && huge.out.contains("shop-web-1")
+        }
     }
 }

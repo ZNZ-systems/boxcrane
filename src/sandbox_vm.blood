@@ -118,28 +118,20 @@ pub fn start_sandbox_vm(vm_bin: str, home: str, r: RunRequest, call: Call, halte
                 if s.is_empty() { return Ran { code: 1, err: "Error: invalid creation token" } }
                 s
             },
-            .None => "",
+            .None => "sbx-${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000_000}",
         }
-        if !stage.is_empty() {
-            let sdir = "$root/$stage"
-            if has_disk(sdir) || misses_disk(home, stage) || (std.sys.Fs.exists(sdir) ?? true) {
-                return Ran { code: 1, err: "Error: cannot stage snapshot for ${r.name}" }
-            }
-            let copied = try engine_call(vm_bin, ["fork", r.image.clone(), stage.clone()], call, halted)
-            let fork_ok = match copied { .Ok(ran) => ran.code == 0, .Err(_) => false }
-            if !fork_ok {
-                cleanup_stage(vm_bin, home, stage)
-                return copied?
-            }
-            let published = publish_staged_snapshot(home, stage, r.name, labels)
-            cleanup_stage(vm_bin, home, stage)
-            if published is .Some(err) { return Ran { code: 1, err } }
-        } else {
-            let copied = engine_call(vm_bin, ["fork", r.image.clone(), r.name.clone()], call, halted)?
-            if copied.code != 0 { return copied }
-            if !write_sandbox_labels(dir, labels) {
-                return Ran { code: 1, err: "Error: cannot write sandbox labels for ${r.name}" }
-            }
+        let sdir = "$root/$stage"
+        if has_disk(sdir) || misses_disk(home, stage) || (std.sys.Fs.exists(sdir) ?? true) {
+            return Ran { code: 1, err: "Error: cannot stage snapshot for ${r.name}" }
+        }
+        let copied = try engine_call(vm_bin, ["fork", r.image.clone(), stage.clone()], call, halted)
+        let fork_ok = match copied { .Ok(ran) => ran.code == 0, .Err(_) => false }
+        if !fork_ok {
+            cleanup_stage(home, stage)
+            return copied?
+        }
+        if publish_staged_snapshot(home, stage, r.name, labels) is .Some(err) {
+            return Ran { code: 1, err }
         }
     } else {
         // Before it runs, or a boxcrane that dies now would leave one behind that nobody deletes.
@@ -315,14 +307,38 @@ priv fn fork_stage_name(token: str) -> str {
     if valid_vm_name(name) { name } else { "" }
 }
 
+/// Removes a locked staging directory's own unlabeled `root.img` (if still present) and the
+/// empty directory itself, never touching directories that carry workspace settings or labels.
+priv fn discard_locked_stage(sdir: str) needs { std.sys.Fs } {
+    if read_sandbox_labels(sdir).is_empty() && !(std.sys.Fs.exists("$sdir/settings.json") ?? true) {
+        std.sys.Fs.remove("$sdir/root.img") ?? ()
+    }
+    std.sys.Fs.remove(sdir) ?? ()
+}
+
 /// Publishes `$root/$stage/root.img` and `labels` into `$root/$name` while preserving the inode
 /// (and thus `mac_of` guest MAC address) of an existing empty `$root/$name` directory.
-/// Takes the same folder `flock` as `engine/host/disks.blood` `reserve(dir, true)`, verifies `dir`
-/// is empty, and writes `sandbox.json` before moving `root.img`.
+/// Holds non-blocking `flock`s on both `$root/$stage` and `$root/$name`, verifies `$root/$name`
+/// is empty, writes `sandbox.json` before moving `root.img`, and removes only the now-empty
+/// staging directory while still holding its lock (never touching any later workspace reusing that name).
 priv fn publish_staged_snapshot(home: str, stage: str, name: str, labels: Map<str, str>) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
     let root = machines_root(home)
     let sdir = "$root/$stage"
     let dir = "$root/$name"
+    let slock = std.sys.Fs.open(sdir, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { .. } => return .Some("Error: cannot publish sandbox $name"),
+    }
+    defer std.sys.Fs.close_quiet(move slock)
+    if (try std.os.Libc.flock(slock.borrow().raw_fd(), 6)).is_err() {
+        return .Some("Error: cannot publish sandbox $name")
+    }
+    if !has_disk(sdir) || !read_sandbox_labels(sdir).is_empty() || (std.sys.Fs.exists("$sdir/settings.json") ?? true) {
+        return .Some("Error: cannot publish sandbox $name")
+    }
+    let moved = false
+    defer {
+        if moved { std.sys.Fs.remove(sdir) ?? () } else { discard_locked_stage(sdir) }
+    }
     if (try std.sys.Fs.make_dir_all(dir)).is_err() {
         let collision = std.sys.Fs.exists(dir) ?? false
         return .Some(if collision { "Error: $name already exists" } else { "Error: cannot create $dir" })
@@ -330,36 +346,30 @@ priv fn publish_staged_snapshot(home: str, stage: str, name: str, labels: Map<st
     let lock = std.sys.Fs.open(dir, .ReadNonBlockNoFollow) catch {
         std.sys.IoError { .. } => return .Some("Error: $name already exists"),
     }
+    defer std.sys.Fs.close_quiet(move lock)
     if (try std.os.Libc.flock(lock.borrow().raw_fd(), 6)).is_err() {
-        std.sys.Fs.close_quiet(move lock)
         return .Some("Error: $name already exists")
     }
-    let empty = (try std.sys.Fs.list(dir)) is .Ok(files) && files.is_empty()
-    if !empty {
-        std.sys.Fs.close_quiet(move lock)
+    if !((try std.sys.Fs.list(dir)) is .Ok(files) && files.is_empty()) {
         return .Some("Error: $name already exists")
     }
     if !write_sandbox_labels(dir, labels) {
-        std.sys.Fs.close_quiet(move lock)
         return .Some("Error: cannot write sandbox labels for $name")
     }
     if (try std.sys.Fs.rename("$sdir/root.img", "$dir/root.img")).is_err() {
         std.sys.Fs.remove("$dir/sandbox.json") ?? ()
-        std.sys.Fs.close_quiet(move lock)
         return .Some("Error: cannot publish sandbox $name")
     }
-    std.sys.Fs.close_quiet(move lock)
+    moved = true
     .None
 }
 
-/// Cleans up a staging directory created by this attempt's snapshot fork (caller already verified
-/// the staging path was absent before invoking `fork`).
-priv fn cleanup_stage(vm_bin: str, home: str, stage: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+/// Cleans up a failed snapshot fork's staging directory under its directory lock.
+priv fn cleanup_stage(home: str, stage: str) needs { std.sys.Fs, std.os.Libc } {
     let sdir = "${machines_root(home)}/$stage"
-    if has_disk(sdir) {
-        let r = try run_program(vm_bin, Call { args: ["--machine", "rm", stage.clone(), "--yes"], timeout_ms: 15_000 }, { => false })
-        if r is .Ok(ran) && ran.code == 0 { std.sys.Fs.remove_tree(sdir) ?? () }
-    } else if std.sys.Fs.exists(sdir) ?? false {
-        std.sys.Fs.remove_tree(sdir) ?? ()
+    let slock = std.sys.Fs.open(sdir, .ReadNonBlockNoFollow) catch { std.sys.IoError { .. } => return }
+    if (try std.os.Libc.flock(slock.borrow().raw_fd(), 6)).is_ok() {
+        discard_locked_stage(sdir)
     }
+    std.sys.Fs.close_quiet(move slock)
 }

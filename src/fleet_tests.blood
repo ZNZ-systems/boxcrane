@@ -283,7 +283,7 @@ test "MCP drains queued burst of tool calls on clean EOF without dropping replie
 /// Reach stub where Mac forwarding port 8080 and unrelated Mac port 3000 both accept TCP.
 priv layer Reach.MacRelay: Reach {
     fn dials(address: str, port: u16, timeout_ms: u64) -> bool { port == 8080 || port == 3000 }
-    fn get(address: str, port: u16, path: str) -> Option<str> { if port == 8080 { .Some("200 OK") } else { .None } }
+    fn get(address: str, port: u16, path: str, timeout_ms: u64) -> Option<str> { if port == 8080 { .Some("200 OK") } else { .None } }
 }
 
 test "Mac-relayed Compose and workspace ports require real guest readiness and resolved forwarding" {
@@ -364,4 +364,33 @@ test "concurrent sandbox creation loser cannot delete winning sandbox" {
         assert [c.name.clone() for c in list()?] == ["race"]
     }
     w.with_mutex { mut x => assert x.calls.any { c => c.contains("--if-label") && c.contains(LABEL_CREATE) } }
+}
+
+test "wait enforces its deadline on a silent HTTP endpoint and skips overdue sandbox pruning" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?.to_i64()
+
+        let expired_labels: Map<str, str> = Map.new()
+        expired_labels.insert(LABEL_SANDBOX.clone(), "true")
+        expired_labels.insert(LABEL_EXPIRES.clone(), "2020-01-01T00:00:00Z")
+        let w = world(World {
+            containers: [
+                FakeContainer { name: "web", ipv4: "127.0.0.1", port: port, host_port: port },
+                FakeContainer { name: "old-sbx", labels: expired_labels },
+            ],
+        })
+        defer Shared.release_mutex(move w)
+        let started = std.sys.Clock.now()
+        let waited = provide { Halt.Never, Account.Fake, Reach.Live, Cli.Fake(w.share()) } {
+            try wait(WaitRequest { name: "web", http: "/health", timeout_ms: 400 })
+        }
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000
+        assert waited is .Err(f) && f.code == "timeout"
+        // Must honor the 400ms wait deadline instead of blocking for the 3s default HTTP read timeout.
+        assert elapsed_ms < 1_500
+        // Wait discovery must not issue overdue sandbox deletes.
+        w.with_mutex { mut x => assert x.called("delete") == 0 }
+    }
 }
