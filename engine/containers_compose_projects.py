@@ -295,6 +295,12 @@ volumes:
         self.docker("exec", "keeps-four-1", "sh", "-ec", "[ $(cat /f/index.html) = one ]; echo new > /f/made")
         self.assertEqual(self.guest(f"cat {d}/site/made"), "new\n")
         self.assertEqual(json.loads(self.docker("volume", "inspect", "keeps_folder"))[0]["Options"], {"type": "none", "o": "bind", "device": f"{d}/site"})
+        # A volume that is empty stays so: what another image has at that place is no reason to fill it.
+        self.addCleanup(self.run_docker, "rm", "-fv", "keeps-empty")
+        self.docker("run", "-d", "--name", "keeps-empty", "--mount", "type=volume,target=/etc/apk,volume-nocopy", ALPINE, "sleep", "999")
+        for how in ("", ":ro"):
+            self.assertEqual(self.docker("run", "--rm", "--volumes-from", f"keeps-empty{how}", ALPINE, "ls", "-A", "/etc/apk"), "")
+        self.assertEqual(self.docker("exec", "keeps-empty", "ls", "-A", "/etc/apk"), "")
         kinds = {m["Destination"]: (m["Type"], m["RW"]) for m in self.shown("keeps-one-1")["Mounts"]}
         self.assertEqual({k: kinds[k] for k in ("/data", "/site", "/index", "/out", "/nameless")}, {"/data": ("volume", True), "/site": ("bind", False), "/index": ("bind", False), "/out": ("volume", True), "/nameless": ("volume", True)})
         self.assertEqual([(m["Type"], m["Destination"], m["RW"]) for m in self.shown("keeps-three-1")["Mounts"]], [("tmpfs", "/mem", True)])
@@ -408,9 +414,8 @@ services:
             self.write(d, {"compose.yaml": text.replace("OTHER", "old")})
             up("up", "-d")
             web = self.shown("days-web-1")["Id"]
-            words, how = self.words(d, "logs", "-f", "--no-log-prefix", "--tail", "2", "web", mac=mac)
-            follows = subprocess.Popen(words, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **how)
-            seen = [follows.stdout.readline() for _ in range(8)]
+            follows = self.begin(d, "logs", "-f", "--no-log-prefix", "--tail", "2", "web", mac=mac)
+            seen = self.said_until(follows, lambda out: out.count(b"\n") >= 8).splitlines()[:8]
             self.assertEqual([int(x.split()[1]) for x in seen], list(range(int(seen[0].split()[1]), int(seen[0].split()[1]) + 8)))
             self.assertEqual(up("exec", "-T", "web", "sh", "-c", "echo $A; cat; exit 7", code=7, data=b"given\n", split=True), "1\ngiven\n")
             self.assertEqual(up("exec", "-T", "-e", "B=2", "-w", "/tmp", "-u", "1000", "web", "sh", "-c", "echo $B; pwd; id -u", split=True), "2\n/tmp\n1000\n")
@@ -433,8 +438,7 @@ services:
             follows.wait(20)
             self.assertEqual([json.loads(x)["ExitCode"] for x in up("ps", "-a", "--format", "json", "web", split=True).splitlines()], [0])
             up("start", "web")
-            words, how = self.words(d, "wait", "old", mac=mac)
-            waits = subprocess.Popen(words, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **how)
+            waits = self.begin(d, "wait", "old", mac=mac)
             # It has to be there before the end, and says nothing about that.
             time.sleep(1)
             self.assertIsNone(waits.poll())
@@ -472,11 +476,8 @@ services:
             self.assertEqual(self.names("front"), [])
             up("up", "--abort-on-container-failure", code=4, CODE="4")
             if mac:
-                words, how = self.words(d, "up", mac=mac, env={"CODE": "0"})
-                p = subprocess.Popen(words, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **how)
-                out = b""
-                while b"tested" not in out:
-                    out += p.stdout.readline()
+                p = self.begin(d, "up", mac=mac, env={"CODE": "0"})
+                self.said_until(p, lambda out: b"tested" in out)
                 self.assertEqual(self.names("front"), ["front-server-1"])
                 p.send_signal(signal.SIGINT)
                 p.communicate(timeout=20)
@@ -566,7 +567,7 @@ services:
 
     def test_boxcrane_up(self):
         """`boxcrane up`, `ps`, `wait` and `down`: the project has a workspace of its own, and its ports are for this Mac alone."""
-        port, more, names = self.port(), self.port(), self.port()
+        port, more, names, six, pair = (self.port() for _ in range(5))
         d = self.home / "a mart"
         text = f"""name: mart
 services:
@@ -575,12 +576,13 @@ services:
     command: python /srv/api.py
     volumes: ["./srv:/srv:ro"]
     environment: [GREETING, HIDDEN=x]
-    ports: ["{port}:8000", "0.0.0.0:{more}:8000", "{names}:53/udp", "88:8000"]
+    ports: ["{port}:8000", "0.0.0.0:{more}:8000", "{names}:53/udp", "88:8000", "127.0.0.1:{pair}:8000", "[::1]:{pair}:8000"]
     healthcheck: {{test: "wget -qO- http://127.0.0.1:8000/health", interval: 200ms, retries: 50}}
     depends_on: {{db: {{condition: service_healthy}}, job: {{condition: service_completed_successfully}}}}
     init: true
   db: {{image: {REDIS}, volumes: ["data:/data"], healthcheck: {{test: redis-cli ping, interval: 200ms, retries: 50}}}}
   job: {{image: {ALPINE}, command: "sh -c 'ping -c1 db && echo made'", depends_on: {{db: {{condition: service_healthy}}}}}}
+  six: {{image: {PYTHON}, command: python -m http.server 8000, init: true, ports: ["[::1]:{six}:8000"]}}
   extra: {{image: {ALPINE}, command: sleep 999, profiles: [extra]}}
 volumes: {{data: {{}}}}
 """
@@ -603,13 +605,17 @@ volumes: {{data: {{}}}}
 
         up = lambda *a, **env: {x["service"]: x["result"] for x in json.loads(self.box(d, "up", "--json", *a, **env))["services"]}
         out = json.loads(self.box(d, "up", "--json", GREETING="hello there"))
-        self.assertEqual({x["service"]: x["result"] for x in out["services"]}, {"web": "started", "db": "started", "job": "finished"})
+        self.assertEqual({x["service"]: x["result"] for x in out["services"]}, {"web": "started", "db": "started", "six": "started", "job": "finished"})
         notes = " ".join(out["warnings"])
         self.assertIn("macOS reserves ports below 1024", notes)
         self.assertEqual("/udp is open in compose-mart only" in notes, MOBY, notes)
         self.box(d, "wait", "mart-web-1", "--http", "/health", "--timeout", "9s")
-        for p in (port, more):
+        for p in (port, more, pair):
             self.assertEqual(self.get("/", p, True), "hello there")
+        # One that is only named with IPv6 is where all others are, and where `wait` looks.
+        self.box(d, "wait", "mart-six-1", "--port", "8000", "--timeout", "9s")
+        self.box(d, "wait", "mart-six-1", "--http", "/", "--timeout", "9s")
+        self.assertIn("Directory listing", self.get("/", six, True))
         # Not for others in the network of this Mac.
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("192.0.2.1", 9))
@@ -629,7 +635,7 @@ volumes: {{data: {{}}}}
         self.assertRegex(inside("exec", "mart-web-1", "grep", "host.docker.internal", "/etc/hosts") if not self.no_network("compose-mart") else "1.2.3.4\thost.docker.internal", r"^[\d.]+\s+host\.docker\.internal")
 
         # Again, then with something changed, then a part of it.
-        self.assertEqual(up(GREETING="hello there"), {"web": "already running", "db": "already running", "job": "finished"})
+        self.assertEqual(up(GREETING="hello there"), {"web": "already running", "db": "already running", "six": "already running", "job": "finished"})
         self.assertEqual(up(GREETING="changed")["web"], "recreated")
         self.box(d, "wait", "mart-web-1", "--http", "/health", "--timeout", "9s")
         self.assertEqual(self.get("/", port, True), "changed")

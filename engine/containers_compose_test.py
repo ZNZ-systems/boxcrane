@@ -9,6 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import subprocess
 import tarfile
@@ -88,6 +89,27 @@ class Compose(Projects, base.Containers):
         """The client of the Mac and that of the workspace are not the same version, and ask for different things."""
         for mac in ([True, False] if self.on_the_mac else [False]):
             yield mac
+
+    def begin(self, d, *args, **kw):
+        """A command of Compose that goes on. It ends with the test at the latest."""
+        words, how = self.words(d, *args, **kw)
+        p = subprocess.Popen(words, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **how)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        return p
+
+    def said_until(self, p, enough, seconds=30):
+        """What it has printed once `enough` says that this will do. If it ends before that, or says nothing more, the test fails."""
+        out, end = b"", time.time() + seconds
+        while not enough(out):
+            ready = select.select([p.stdout], [], [], max(end - time.time(), 0))[0]
+            piece = os.read(p.stdout.fileno(), 65536) if ready else b""
+            if not piece:
+                p.kill()
+                self.fail(f"{'it has ended' if ready else f'nothing more within {seconds} s'}, exit code {p.wait()}: {out.decode(errors='replace')[-2500:]}")
+            out += piece
+        return out
 
     def shown(self, name):
         return json.loads(self.docker("inspect", name))[0]
@@ -280,6 +302,32 @@ class Compose(Projects, base.Containers):
         self.wait_for(lambda: self.health(c)["FailingStreak"] > 3)
         self.assertEqual(self.docker("exec", c, "sh", "-c", "ps -o args | grep -c '^sleep 8888'").strip(), "1")
 
+    def test_checks_that_leave_something_each_time(self):
+        """However many earlier ones have left something running, one that takes too long is ended as a whole, and only that one."""
+        c = self.container("--health-cmd", "[ ! -e /hang ] || { sleep 7777 & sleep 7777; }; [ -e /enough ] || sleep 8888 >/dev/null 2>&1 &", "--health-interval", "20ms", "--health-timeout", "300ms", "--health-retries", "1")
+        self.wait_for(lambda: self.asleep(8888) >= 14)
+        self.docker("exec", c, "touch", "/hang")
+        self.wait_for(lambda: self.health(c)["FailingStreak"] >= 3)
+        left = self.asleep(8888)
+        self.assertGreaterEqual(left, 14)
+        self.assertEqual(self.shown(c)["State"]["Status"], "running")
+        if not MOBY:
+            # One that is under way has two, and its shell has these words, too.
+            self.assertLessEqual(self.asleep(7777), 3)
+            # The next engine knows which is which.
+            self.end("docker")
+            self.docker("exec", c, "rm", "/hang")
+            self.wait_for(lambda: self.health(c)["Status"] == "healthy")
+            self.assertEqual(self.asleep(7777), 0)
+            self.assertGreaterEqual(self.asleep(8888), left)
+            # Cgroups that are empty go again.
+            self.assertGreaterEqual(len(self.groups()), left)
+            self.docker("exec", c, "touch", "/enough")
+            time.sleep(.2)
+            # Linux does not let the first program of a container hear this from within.
+            self.docker("exec", c, "killall", "sleep")
+            self.wait_for(lambda: len(self.groups()) <= 1)
+
     def test_health_of_an_image(self):
         """What the image says counts, field by field, unless the container says something else. But not its SHELL."""
         d = self.project({"Dockerfile": f"FROM {ALPINE}\nSHELL [\"/bin/sh\", \"-uc\"]\nHEALTHCHECK --interval=400ms --timeout=2s --retries=4 --start-period=1s CMD echo $0 by $PPID $-\nCMD [\"sleep\", \"999\"]\n"})
@@ -292,8 +340,23 @@ class Compose(Projects, base.Containers):
             self.assertEqual(self.health(c) is None, args == ("--no-healthcheck",))
         c = self.container("--health-start-interval", "200ms", image="with-health", command=())
         self.assertRegex(self.wait_for(lambda: self.health(c)["Log"])[-1]["Output"], r"^/bin/sh by 0 c$")
+        made = lambda: json.loads(self.docker("image", "inspect", "with-more"))[0]["Config"]["Healthcheck"]
         self.docker("commit", "--change", "HEALTHCHECK --interval=9s CMD exit 0", c, "with-more")
-        self.assertEqual(json.loads(self.docker("image", "inspect", "with-more"))[0]["Config"]["Healthcheck"]["Interval"], 9_000_000_000)
+        self.assertEqual(made()["Interval"], 9_000_000_000)
+        if MOBY:
+            return
+        # What the request says comes first, field by field, then what the container has. A change comes before both.
+        commit = lambda body, more="": self.api("POST", f"/commit?container={c}&repo=with-more{more}", body)
+        self.assertEqual(commit(None)[0], 201)
+        self.assertEqual(made(), {**usual, "StartInterval": 200_000_000})
+        self.assertEqual(commit({"Healthcheck": {"Test": ["NONE"]}})[0], 201)
+        self.assertEqual(made()["Test"], ["NONE"])
+        self.assertIsNone(self.health(self.container(image="with-more", command=())))
+        self.assertEqual(commit({"Healthcheck": {"Retries": 8}})[0], 201)
+        self.assertEqual((made()["Test"], made()["Retries"]), (usual["Test"], 8))
+        self.assertEqual(commit({"Healthcheck": {"Test": ["NONE"]}}, "&changes=HEALTHCHECK%20CMD%20changed")[0], 201)
+        self.assertEqual(made()["Test"], ["CMD-SHELL", "changed"])
+        self.assertEqual(commit({"Healthcheck": {"Interval": 5}})[0], 400)
 
     @unittest.skipIf(MOBY, "about our own answers")
     def test_wrong_wishes_about_health(self):
@@ -333,6 +396,24 @@ class Compose(Projects, base.Containers):
         self.wait_for(lambda: [x for x in self.health(c)["Log"] if x["Start"][:19] >= time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(since + 1)) and x["ExitCode"] == 0], 10)
         self.docker("rm", "-f", c, gone)
         self.assertEqual(self.groups(), [])
+
+    @unittest.skipIf(MOBY, "kills parts of our engine")
+    def test_failures_count_on_with_the_next_engine(self):
+        """Two failures of three, and then the engine ends in the middle of the next check: that one never was, and one more makes
+        the container unhealthy."""
+        c = self.container("--name", "counts", "--health-cmd", "echo looks; [ ! -e /hang ] || sleep 7777; [ ! -e /bad ]", "--health-interval", "700ms", "--health-timeout", "20s", "--health-retries", "3")
+        self.wait_for(lambda: self.health(c)["Status"] == "healthy")
+        self.docker("exec", c, "touch", "/bad")
+        self.wait_for(lambda: self.health(c)["FailingStreak"] == 2, every=.02)
+        self.docker("exec", c, "touch", "/hang")
+        self.wait_for(lambda: self.asleep(7777))
+        before = self.health(c)
+        self.assertEqual((before["Status"], before["FailingStreak"], [x["ExitCode"] for x in before["Log"][-2:]]), ("healthy", 2, [1, 1]))
+        self.end("docker")
+        self.assertEqual(self.health(c), before)
+        self.docker("exec", c, "rm", "/hang")
+        after = self.wait_for(lambda: (h := self.health(c))["FailingStreak"] == 3 and h, every=.02)
+        self.assertEqual((after["Status"], after["Log"][-3:-1]), ("unhealthy", before["Log"][-2:]))
 
     def test_health_when_the_container_ends(self):
         """In the middle of a check, by itself, by `docker rm -f` and with a restart."""

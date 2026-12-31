@@ -53,6 +53,9 @@ pub struct Health {
     start: str = ""
     said: std.bytes.Bytes = std.bytes.Bytes.new()
     more: bool = false
+    /// The number of its cgroup, and those of earlier ones that may still have something in them.
+    number: u64 = 0
+    left: Vec<u64> = []
 }
 
 const KEPT_CHECKS: u64 = 5
@@ -61,8 +64,7 @@ const KEPT_WORDS: u64 = 4096
 const LOUD: u64 = 1_000_000
 /// A container that somebody has stand still for a moment is looked at again after so long.
 const STILL: u64 = 20_000_000
-/// So many cgroups for checks one container may have. Each but the last has something that an earlier check has left running.
-const CHECK_GROUPS: u64 = 8
+const CHECK_GROUP: str = "boxcrane-check"
 const LEFT_RUNNING: str = "trusted.boxcrane.left"
 
 // ---- What is wanted
@@ -178,7 +180,7 @@ priv fn health_note(e: Engine, c: u64) -> str {
 /// just started, so nothing is known about it.
 priv fn begin_checks(mut e: Engine, c: u64, anew: bool) {
     if !e.tasks[e.boxes[c].task].setup.check.on { return }
-    if anew { e.boxes[c].health.vital = .Starting; e.boxes[c].health.streak = 0 }
+    if anew { e.boxes[c].health.vital = .Starting; e.boxes[c].health.streak = 0; e.boxes[c].health.number = 0; e.boxes[c].health.left = [] }
     let me = (c, e.boxes[c].turn)
     if !e.checked.contains(me) { e.checked.push(me) }
     plan_check(mut e, c)
@@ -234,19 +236,28 @@ priv fn is_over(e: Engine, c: u64, now: u64) -> bool { now >= time_limit(e, c) }
 
 // ---- One check
 
-/// A cgroup for the next one. If something that an earlier one has started still runs in the last one, that stays there.
-/// The container's own if there is no other, for example because it has forbidden more of them.
-priv fn check_group(mut a: Area, id: str) -> str needs { Kernel, std.Unsafe } {
-    let all = group_of(id)
-    let before = a.used
-    for k in 0..CHECK_GROUPS {
-        let path = "$all/boxcrane-check$k"
-        let _ = ask(UNLINKAT, HERE, text(mut a, path), 0x200)
-        let r = make_dir(mut a, path)
-        a.used = before
-        if r == 0 { return path }
+/// A cgroup for the next one, which is alone in there: what an earlier one has left running stays in that one's. None if Linux
+/// gives none, for example because the container has forbidden more of them. Then there is no check either, because nobody could
+/// end it as a whole.
+priv fn check_group(mut e: Engine, c: u64) -> Option<str> needs { Kernel, std.Unsafe } {
+    let all = group_of(e.boxes[c].id)
+    let before = e.area.used
+    // Some may be empty by now. A few each time, so that they go sooner than they come.
+    for _ in 0..std.num.min(e.boxes[c].health.left.len(), 4) {
+        let n = e.boxes[c].health.left.remove(0) ?? 0
+        if ask(UNLINKAT, HERE, text(mut e.area, "$all/$CHECK_GROUP$n"), 0x200) == -16 { e.boxes[c].health.left.push(n) }
+        e.area.used = before
     }
-    all
+    // Somebody in the container may have made one with this name.
+    for _ in 0..16 {
+        let path = "$all/$CHECK_GROUP${e.boxes[c].health.number}"
+        let r = make_dir(mut e.area, path)
+        e.area.used = before
+        if r == 0 { return .Some(path) }
+        if r != -17 { return .None }
+        e.boxes[c].health.number += 1
+    }
+    .None
 }
 
 priv fn begin_check(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
@@ -262,11 +273,12 @@ priv fn begin_check(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.sys.F
         .Ok(s) => s.clone(),
         .Err(why) => { let why = why.clone(); note_check(mut e, c, -1, why); return },
     }
+    let .Some(group) = check_group(mut e, c) else { note_check(mut e, c, -1, "cannot make a cgroup for the check"); return }
     let id = new_id(mut e.area)
     let t = new_task(mut e, move setup, c, id, true)
     e.tasks[t].check = true
     e.boxes[c].health.task = t
-    e.boxes[c].health.group = check_group(mut e.area, e.boxes[c].id)
+    e.boxes[c].health.group = group
     note_command(mut e, t, "exec_create", [])
     begin_task(mut e, t, [])
 }
@@ -301,7 +313,7 @@ priv fn check_ended(mut e: Engine, t: u64, code: i64) needs { Kernel, std.Unsafe
     forget_check(mut e, t)
     if e.boxes[c].health.task != t { return }
     e.boxes[c].health.task = NONE
-    if e.boxes[c].health.group != group_of(e.boxes[c].id) { leave_group(mut e.area, e.boxes[c].health.group) }
+    leave_group(mut e, c)
     let said = check_said(e, c)
     note_check(mut e, c, code, said)
 }
@@ -324,11 +336,10 @@ priv fn drop_check(mut e: Engine, c: u64) needs { Kernel, std.Unsafe } {
     let t = e.boxes[c].health.task
     if t == NONE { return }
     e.boxes[c].health.task = NONE
-    let group = e.boxes[c].health.group.clone()
-    // Not the container itself, should the check have no cgroup of its own.
-    if group != group_of(e.boxes[c].id) { let _ = tell(mut e.area, "$group/cgroup.kill", "1") }
-    end_process(e.tasks[t].fd)
+    let _ = tell(mut e.area, "${e.boxes[c].health.group}/cgroup.kill", "1")
     forget_check(mut e, t)
+    // It takes a moment until they are gone.
+    keep_group(mut e, c)
 }
 
 /// Unlike other commands it is not kept for clients that ask how it has ended.
@@ -341,24 +352,38 @@ priv fn forget_check(mut e: Engine, t: u64) needs { Kernel } {
     e.tasks[t].setup = Setup { plan: Plan {} }
 }
 
-/// A check is over, and its cgroup goes. What it has left running stays, as with Docker: some checks start again what they find
-/// missing. The mark says so to the next engine, see end_old_checks().
-priv fn leave_group(mut a: Area, path: str) needs { Kernel, std.Unsafe } {
-    let before = a.used
-    let at = text(mut a, path)
-    if ask(UNLINKAT, HERE, at, 0x200) == -16 { let _ = ask(5, at, text(mut a, LEFT_RUNNING), text(mut a, "1"), 1, 0) } // setxattr
-    a.used = before
+/// The next check gets another cgroup, and this one goes later.
+priv fn keep_group(mut e: Engine, c: u64) {
+    let n = e.boxes[c].health.number
+    e.boxes[c].health.left.push(n)
+    e.boxes[c].health.number = n + 1
 }
 
-/// The last engine may have ended in the middle of a check. Nobody will ever hear how that ends, so it ends now.
-priv fn end_old_checks(mut a: Area, id: str) needs { Kernel, std.Unsafe } {
-    for k in 0..CHECK_GROUPS {
-        let path = "${group_of(id)}/boxcrane-check$k"
-        let before = a.used
+/// A check is over, and its cgroup goes. What it has left running stays, as with Docker: some checks start again what they find
+/// missing. The mark says so to the next engine, see end_old_checks().
+priv fn leave_group(mut e: Engine, c: u64) needs { Kernel, std.Unsafe } {
+    let before = e.area.used
+    let at = text(mut e.area, e.boxes[c].health.group)
+    if ask(UNLINKAT, HERE, at, 0x200) == -16 {
+        let _ = ask(5, at, text(mut e.area, LEFT_RUNNING), text(mut e.area, "1"), 1, 0) // setxattr
+        keep_group(mut e, c)
+    }
+    e.area.used = before
+}
+
+/// The last engine may have ended in the middle of a check. Nobody will ever hear how that ends, so it ends now. All others that
+/// are still there have a mark.
+priv fn end_old_checks(mut e: Engine, c: u64) needs { Kernel, std.Unsafe, std.sys.Fs } {
+    let all = group_of(e.boxes[c].id)
+    for item in std.sys.Fs.list(all) ?? [] {
+        if item.kind != .Dir || !item.name.starts_with(CHECK_GROUP) { continue }
+        let .Some(n): Option<u64> = try std.num.parse_u64(item.name[CHECK_GROUP.len()..item.name.len()]) else { continue }
+        let before = e.area.used
         // getxattr
-        let left = ask(8, text(mut a, path), text(mut a, LEFT_RUNNING), 0, 0) >= 0
-        a.used = before
-        if !left { let _ = tell(mut a, "$path/cgroup.kill", "1") }
+        if ask(8, text(mut e.area, "$all/${item.name}"), text(mut e.area, LEFT_RUNNING), 0, 0) < 0 { let _ = tell(mut e.area, "$all/${item.name}/cgroup.kill", "1") }
+        e.area.used = before
+        e.boxes[c].health.left.push(n)
+        e.boxes[c].health.number = std.num.max(e.boxes[c].health.number, n.saturating_add(1))
     }
 }
 
@@ -370,11 +395,11 @@ priv fn note_check(mut e: Engine, c: u64, code: i64, output: str) needs { Kernel
     let x = Checked { start: e.boxes[c].health.start.clone(), end: stamp(), code, output: output.clone() }
     count_check(mut e.boxes[c].health, x, most, began - std.num.min(began, started) >= grace)
     e.boxes[c].health.said.clear()
+    // The next engine goes on counting from here. The disk need not know: after the end of the VM nothing of this counts any
+    // more. Checks go on for as long as the workspace runs, so they may not fill the memory with old notes.
+    jot(mut e, c)
+    if e.notes_size > e.checks_limit { e.notes_limit = 0 }
     let now = e.boxes[c].health.vital
-    if now != was {
-        // For the next engine. The disk need not know: after its end nothing of this counts any more.
-        jot(mut e, c)
-        note_box(mut e, c, "health_status: ${vital_word(now)}", [])
-    }
+    if now != was { note_box(mut e, c, "health_status: ${vital_word(now)}", []) }
     plan_check(mut e, c)
 }
