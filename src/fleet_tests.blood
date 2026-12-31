@@ -279,3 +279,89 @@ test "MCP drains queued burst of tool calls on clean EOF without dropping replie
         }
     }
 }
+
+/// Reach stub where Mac forwarding port 8080 and unrelated Mac port 3000 both accept TCP.
+priv layer Reach.MacRelay: Reach {
+    fn dials(address: str, port: u16) -> bool { port == 8080 || port == 3000 }
+    fn get(address: str, port: u16, path: str) -> Option<str> { if port == 8080 { .Some("200 OK") } else { .None } }
+}
+
+test "Mac-relayed Compose and workspace ports require real guest readiness and resolved forwarding" {
+    let svc_labels: Map<str, str> = Map.new()
+    svc_labels.insert(LABEL_SERVICE.clone(), "web")
+    let svc = FakeContainer { name: "svc", ipv4: "127.0.0.1", port: 80, host_port: 8080, labels: svc_labels }
+    let dev = FakeContainer { name: "dev", ipv4: "127.0.0.1", port: 3000, host_port: 8080 }
+    let w = world(World { containers: [svc, dev] })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        provide { Reach.MacRelay } {
+            // S5: Mac relay 8080 accepts TCP, but nothing listens on port 80 inside the container -> must fail.
+            assert (try wait(WaitRequest { name: "svc", port: 80, timeout_ms: 120 })) is .Err(f) && f.code == "timeout"
+            let d_down = diagnose("svc")?
+            assert d_down.findings.any { f => f.message.starts_with("Nothing accepts connections on port 80") }
+
+            // Q6: Unrelated Mac server listens on 3000, dev forwards 8080->3000, guest 3000 is down -> must fail.
+            assert (try wait(WaitRequest { name: "dev", port: 3000, timeout_ms: 120 })) is .Err(f) && f.code == "timeout"
+
+            // Once guest applications listen on their real ports, both wait and diagnose succeed on 127.0.0.1:8080.
+            w.with_mutex { mut x =>
+                x.containers[0].probe_ports = [80]
+                x.containers[1].probe_ports = [3000]
+            }
+            assert wait(WaitRequest { name: "svc", port: 80 })?.detail == "127.0.0.1:8080"
+            let d_up = diagnose("svc")?
+            assert d_up.findings.any { f => f.level == "ok" && f.message.contains("Port 80 accepts connections") }
+            assert wait(WaitRequest { name: "dev", port: 3000 })?.detail == "127.0.0.1:8080"
+        }
+    }
+}
+
+test "native status derives nonzero CPU utilization from cumulative counters and omits unavailable CPU" {
+    let sample1 = "[{\"id\":\"dev\",\"cpuUsageUsec\":100000,\"memoryUsageBytes\":512,\"numProcesses\":4},{\"id\":\"app-web-1\",\"cpuUsageUsec\":50000,\"memoryUsageBytes\":256,\"numProcesses\":2}]"
+    let sample2 = "[{\"id\":\"dev\",\"cpuUsageUsec\":225000,\"memoryUsageBytes\":512,\"numProcesses\":4},{\"id\":\"app-web-1\",\"cpuUsageUsec\":175000,\"memoryUsageBytes\":256,\"numProcesses\":2},{\"id\":\"fresh\",\"cpuUsageUsec\":10000,\"memoryUsageBytes\":128,\"numProcesses\":1}]"
+    // Direct unit check on pure delta calculation over 250 ms (= 250,000 usec).
+    let b = std.json.decode<Vec<RawLoad>>(sample1)?
+    let a = std.json.decode<Vec<RawLoad>>(sample2)?
+    let derived = derive_cpu_utilization(b, a, 250_000_000)
+    assert derived[0].cpu_utilization == .Some(0.5)
+    assert derived[1].cpu_utilization == .Some(0.5)
+    assert derived[2].cpu_utilization is .None
+
+    // NativeUsage omits cpuUtilization when unmeasured instead of serializing 0.0.
+    assert !std.json.encode(NativeUsage { id: "dev", cpu_usage_usec: 100_000 }).contains("cpuUtilization")
+
+    // End-to-end fleet status() with two consecutive native counter samples (Clock.Test advances by 250 ms sleep).
+    let w = world(World {
+        containers: [
+            FakeContainer { name: "dev" },
+            FakeContainer { name: "app-web-1" },
+            FakeContainer { name: "fresh" },
+        ],
+        stats_seq: [sample1, sample2],
+    })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        let s = status()?
+        let dev_c = s.containers.filter { c => c.name == "dev" }[0].clone()
+        let web_c = s.containers.filter { c => c.name == "app-web-1" }[0].clone()
+        let fresh_c = s.containers.filter { c => c.name == "fresh" }[0].clone()
+        assert dev_c.cpu_percent == .Some(50.0)
+        assert web_c.cpu_percent == .Some(50.0)
+        assert fresh_c.cpu_percent is .None
+    }
+}
+
+test "concurrent sandbox creation loser cannot delete winning sandbox" {
+    let winner = FakeContainer { name: "race" }
+    winner.labels.insert(LABEL_SANDBOX.clone(), "true")
+    winner.labels.insert(LABEL_EXPIRES.clone(), "2099-01-01T00:00:00Z")
+    winner.labels.insert(LABEL_CREATE.clone(), "winner-token-1111")
+    // Engine rejects concurrent loser with "is already running" (not "already exists").
+    let w = world(World { containers: [winner], run_err: "Error: race is already running" })
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()) } {
+        assert (try create_sandbox(SandboxRequest { name: "race" }, "loser")).is_err()
+        assert [c.name.clone() for c in list()?] == ["race"]
+    }
+    w.with_mutex { mut x => assert x.calls.any { c => c.contains("--if-label") && c.contains(LABEL_CREATE) } }
+}

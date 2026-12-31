@@ -8,6 +8,9 @@ pub struct FakeContainer {
     pub labels: Map<str, str> = Map.new()
     pub created: str = "2026-01-01T00:00:00Z"
     pub port: i64 = 0
+    pub host_port: i64 = 0
+    pub ipv4: str = "10.0.0.2/24"
+    pub probe_ports: Vec<u16> = []
     pub logs: str = ""
     pub boot: str = ""
 }
@@ -17,8 +20,12 @@ pub struct World {
     pub calls: Vec<str> = []
     /// What the next commands in a container answer.
     pub exec: Ran = Ran { code: 0 }
+    /// Optional sequence of JSON stats responses (one per `stats` call); falls back to default when empty.
+    pub stats_seq: Vec<str> = []
     /// Everything fails with this.
     pub broken: str = ""
+    /// Optional failure returned by `run` without removing existing containers.
+    pub run_err: str = ""
     /// `run` leaves the container behind and never answers, until it is given up on.
     pub slow_run: bool = false
     /// So does `exec`.
@@ -48,14 +55,15 @@ pub fn World.called(w: World, start: str) -> u64 {
 priv fn listing(w: World) -> str {
     let raw: Vec<RawContainer> = []
     for c in w.containers {
+        let hp = if c.host_port > 0 { c.host_port } else { c.port + 8000 }
         raw.push(RawContainer {
             id: c.name.clone(),
             configuration: RawConfiguration {
                 creation_date: c.created.clone(), image: RawImage { reference: "alpine" }, labels: c.labels.clone(),
-                published_ports: if c.port == 0 { [] } else { [RawPort { container_port: c.port, host_port: c.port + 8000, proto: "tcp" }] },
+                published_ports: if c.port == 0 { [] } else { [RawPort { container_port: c.port, host_port: hp, proto: "tcp" }] },
                 resources: RawResources { memory_in_bytes: 1000 },
             },
-            status: RawStatus { state: c.state.clone(), networks: if c.state == "running" { [RawAddress { ipv4: "10.0.0.2/24" }] } else { [] } },
+            status: RawStatus { state: c.state.clone(), networks: if c.state == "running" { [RawAddress { ipv4: c.ipv4.clone() }] } else { [] } },
         })
     }
     std.json.encode(raw)
@@ -70,8 +78,26 @@ priv fn World.answer(mut w: World, call: Call) -> Ran {
     match call.args[0] {
         "list" => Ran { code: 0, out: listing(w) },
         "system" => Ran { code: 0, out: "{\"status\":\"running\",\"server\":{\"version\":\"1.8.0\"},\"images\":{\"sizeInBytes\":1000,\"reclaimable\":400}}" },
-        "stats" => Ran { code: 0, out: "[{\"id\":\"web\",\"cpuUtilization\":0.254,\"memoryUsageBytes\":950,\"numProcesses\":3}]" },
+        "stats" => {
+            if !w.stats_seq.is_empty() {
+                let first = w.stats_seq[0].clone()
+                if w.stats_seq.len() > 1 { let _ = try w.stats_seq.remove(0) }
+                return Ran { code: 0, out: first }
+            }
+            Ran { code: 0, out: "[{\"id\":\"web\",\"cpuUtilization\":0.254,\"memoryUsageBytes\":950,\"numProcesses\":3}]" }
+        },
+        "probe" => {
+            if call.args.len() < 3 { return Ran { code: 1 } }
+            let pname = call.args[1].clone()
+            let pport = (std.num.parse_u64(call.args[2]) ?? 0).to_u16()
+            if w.containers.find_index({ c => c.name == pname }) is .Some(i) && w.containers[i].probe_ports.contains(pport) {
+                Ran { code: 0 }
+            } else {
+                Ran { code: 1 }
+            }
+        },
         "run" => {
+            if !w.run_err.is_empty() { return Ran { code: 1, err: w.run_err.clone() } }
             let made = FakeContainer { name: "" }
             for i in 0..call.args.len() - 1 {
                 if call.args[i] == "--name" { made.name = call.args[i + 1].clone() }
@@ -84,13 +110,30 @@ priv fn World.answer(mut w: World, call: Call) -> Ran {
             Ran { code: 0 }
         },
         "delete" => {
-            let ids = [a.clone() for a in call.args.slice(1, call.args.len()) if !a.starts_with("-")]
+            let if_key = ""
+            let if_val = ""
+            let ids: Vec<str> = []
+            let idx: u64 = 1
+            while idx < call.args.len() {
+                if call.args[idx] == "--if-label" && idx + 1 < call.args.len() {
+                    let spec = call.args[idx + 1].clone()
+                    if (try spec.find("=")) is .Ok(eq) {
+                        if_key = spec[0..eq].clone()
+                        if_val = spec[eq + 1..spec.len()].clone()
+                    }
+                    idx += 2
+                    continue
+                }
+                if !call.args[idx].starts_with("-") { ids.push(call.args[idx].clone()) }
+                idx += 1
+            }
             if ids.is_empty() { return missing }
             let missing_id = ""
             for id in ids {
                 if w.containers.find_index({ c => c.name == id }) is .Some(i) {
+                    if !if_key.is_empty() && w.containers[i].labels.lookup(if_key) != .Some(if_val.clone()) { continue }
                     let _ = try w.containers.remove(i)
-                } else if missing_id.is_empty() {
+                } else if if_key.is_empty() && missing_id.is_empty() {
                     missing_id = id.clone()
                 }
             }

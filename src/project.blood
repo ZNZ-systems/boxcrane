@@ -51,6 +51,10 @@ priv fn everything() -> Vec<RawContainer> needs { Cli, Halt } fails { Failure } 
     ask_json<Vec<RawContainer>>(["list", "--all", "--format", "json"])?
 }
 
+priv fn everything_strict(workspace: str) -> Vec<RawContainer> needs { Cli, Halt } fails { Failure } {
+    ask_json<Vec<RawContainer>>(["list", "--all", "--strict", workspace.clone(), "--format", "json"])?
+}
+
 /// The workspace of a project. Its names have no underscore and at most 48 characters.
 pub fn workspace_of(project: str) -> str {
     let name = "compose-${project.replace("_", "-")}"
@@ -153,18 +157,46 @@ pub fn up(plan: Plan, names: Vec<str>) -> Outcome needs { Cli, Halt, Steps, std.
         Steps.step(workspace, "copying ${send.len()} ${if send.len() == 1 { "file" } else { "files" }} from the Mac, ${size(bytes.to_i64())}")
     }
     // Only in memory, because both can hold secrets.
-    let _ = inside(workspace, ["sh", "-c", "umask 077; cat >\"$$1\"", "sh", plan_file.clone()], .Text { text: std.json.encode(moves) })?
     let _ = inside(workspace, ["sh", "-c", "umask 077; cat >\"$$1\"", "sh", env_file.clone()], .Text { text: env_text(variables_for(luggage.texts)) })?
-    let unpack: Vec<str> = ["sudo", "-n", "python3", "-c", UNPACK.clone(), "$folder/files", plan_file]
+    let unpack: Vec<str> = ["sudo", "-n", "python3", "-c", UNPACK.clone(), "$folder/files", plan_file.clone()]
+    let deref_send = send.filter { e => e.deref }
+    let normal_send = send.filter { e => !e.deref }
     if send.is_empty() {
+        let _ = inside(workspace, ["sh", "-c", "umask 077; cat >\"$$1\"", "sh", plan_file.clone()], .Text { text: std.json.encode(moves) })?
         let _ = inside(workspace, unpack)?
-    } else {
+    } else if deref_send.is_empty() {
+        let _ = inside(workspace, ["sh", "-c", "umask 077; cat >\"$$1\"", "sh", plan_file.clone()], .Text { text: std.json.encode(moves) })?
         let args: Vec<str> = ["machine", "unpack", workspace.clone(), "--"]
         args.append_move(move unpack)
         // As tar reads them: from the root of the disk, with a zero after each.
         let paths = ""
-        for e in send { paths.push("${e.path[1..e.path.len()]}\0") }
+        for e in normal_send { paths.push("${e.path[1..e.path.len()]}\0") }
         ended_well(Cli.run(Call { args, input: .Text { text: paths }, timeout_ms: IMAGE_MS })?, workspace)?
+    } else if normal_send.is_empty() {
+        let _ = inside(workspace, ["sh", "-c", "umask 077; cat >\"$$1\"", "sh", plan_file.clone()], .Text { text: std.json.encode(moves) })?
+        let args: Vec<str> = ["machine", "unpack-follow", workspace.clone(), "--"]
+        args.append_move(move unpack)
+        let paths = ""
+        for e in deref_send { paths.push("${e.path[1..e.path.len()]}\0") }
+        ended_well(Cli.run(Call { args, input: .Text { text: paths }, timeout_ms: IMAGE_MS })?, workspace)?
+    } else {
+        // Two passes: dereference symlinked file roots first (after removals and folders) without
+        // saving `kept`, then unpack normal paths without `-h` and commit `notes` + `kept`.
+        let first_moves = Moves { gone: moves.gone.clone(), folders: moves.folders.clone(), count: deref_send.len(), save: false }
+        let _ = inside(workspace, ["sh", "-c", "umask 077; cat >\"$$1\"", "sh", plan_file.clone()], .Text { text: std.json.encode(first_moves) })?
+        let first_args: Vec<str> = ["machine", "unpack-follow", workspace.clone(), "--"]
+        first_args.append_cloned(unpack)
+        let first_paths = ""
+        for e in deref_send { first_paths.push("${e.path[1..e.path.len()]}\0") }
+        ended_well(Cli.run(Call { args: first_args, input: .Text { text: first_paths }, timeout_ms: IMAGE_MS })?, workspace)?
+
+        let second_moves = Moves { count: normal_send.len(), list: moves.list.clone(), notes: moves.notes.clone(), save: true }
+        let _ = inside(workspace, ["sh", "-c", "umask 077; cat >\"$$1\"", "sh", plan_file.clone()], .Text { text: std.json.encode(second_moves) })?
+        let second_args: Vec<str> = ["machine", "unpack", workspace.clone(), "--"]
+        second_args.append_move(move unpack)
+        let second_paths = ""
+        for e in normal_send { second_paths.push("${e.path[1..e.path.len()]}\0") }
+        ended_well(Cli.run(Call { args: second_args, input: .Text { text: second_paths }, timeout_ms: IMAGE_MS })?, workspace)?
     }
 
     let words: Vec<str> = ["sh", "-c", COMPOSE.clone(), "sh", p.dir.clone(), env_file, Account.stated_home(), "--project-name", p.name.clone(), "--project-directory", p.dir.clone()]
@@ -366,7 +398,7 @@ pub fn down(plan: Plan, names: Vec<str>, volumes: bool) -> Outcome needs { Cli, 
         Steps.step(service, REMOVED)
         out.services.push(Done { service, container: c.name(), result: REMOVED.clone() })
     }
-    let left = containers_in(everything()?, p.name)
+    let left = containers_in(everything_strict(workspace)?, p.name)
     if left.is_empty() {
         // Its ports close with it.
         let _ = ask(Call { args: ["machine", "stop", workspace], timeout_ms: WORK_MS })?

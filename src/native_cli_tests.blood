@@ -356,3 +356,144 @@ test "the folders of a sandbox go into its container" {
         }
     }
 }
+
+test "missing-disk workspace is refused before writing sandbox labels and survives disk restore" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let home = "/tmp/boxcrane-s1-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let _ = engine_stub(home)?
+        let dir = "${machines_root(home)}/lost"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/settings.json", "{\"cpus\":4,\"memory\":8192}")?
+
+        provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+            assert (try create_sandbox(SandboxRequest { name: "lost", ttl_ms: 1000 }, "me")) is .Err(f) && f.message.contains("lost already exists")
+            assert !(std.sys.Fs.exists("$dir/sandbox.json") ?? false)
+            assert std.sys.Fs.exists("$dir/settings.json") ?? false
+
+            // Restore root.img and verify listing does not auto-delete the workspace.
+            std.sys.write_text("$dir/root.img", "work")?
+            let found = list()?
+            assert found.any { c => c.name == "lost" }
+            assert std.sys.Fs.read_text("$dir/root.img")? == "work"
+        }
+    }
+}
+
+test "sandbox creation claim lock blocks concurrent same-name creator without touching winner" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let home = "/tmp/boxcrane-q2-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let _ = engine_stub(home)?
+        let dir = "${machines_root(home)}/race"
+        std.sys.Fs.make_dir_all(dir)?
+        let claim = std.sys.Fs.open("$dir/.sandbox-claim", .ReadWriteCreate)?
+        let locked = (try std.os.Libc.flock(claim.borrow().raw_fd(), 6)).is_ok()
+        let winner_labels: Map<str, str> = Map.new()
+        winner_labels.insert(LABEL_SANDBOX.clone(), "true")
+        winner_labels.insert(LABEL_CREATE.clone(), "winner-aaa")
+        write_sandbox_labels(dir, winner_labels)
+
+        let res = provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+            try create_sandbox(SandboxRequest { name: "race" }, "loser")
+        }
+        std.sys.Fs.close_quiet(move claim)
+        assert locked
+        assert res is .Err(f) && f.message.contains("race already exists")
+        // Winner's labels remain untouched; loser never called boxcrane-vm.
+        assert read_sandbox_labels(dir).lookup(LABEL_CREATE) == .Some("winner-aaa")
+        assert !(std.sys.Fs.exists("$home/orders") ?? false)
+    }
+}
+
+test "Compose container named like a saved Alpine disk gets distinct id and deleting it spares the Alpine disk" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let home = "/tmp/boxcrane-q1-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let engine = "$home/.local/share/boxcrane/agents/boxcrane-vm"
+        let ws_dir = "${machines_root(home)}/compose-app"
+        let vm_dir = "${vms_root(home)}/db"
+        for d in [std.path.parent(engine) ?? "", ws_dir.clone(), vm_dir.clone()] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("$ws_dir/root.img", "ws")?
+        std.sys.write_text("$ws_dir/compose.json", "{\"project\":\"app\",\"ports\":[]}")?
+        std.sys.write_text("$vm_dir/root.img", "alpine-data")?
+        // Stub boxcrane-vm returns a Compose container named /db on curl containers/json and logs docker rm.
+        std.sys.write_text(engine, "#!/bin/sh\necho \"$$*\" >>'$home/orders'\ncase \"$$*\" in\n  *containers/json*) printf '[{\"Id\":\"cid1\",\"Names\":[\"/db\"],\"Image\":\"pg\",\"Command\":\"pg\",\"Created\":1,\"Ports\":[],\"Labels\":{\"com.docker.compose.project\":\"app\",\"com.docker.compose.service\":\"db\"},\"State\":\"running\",\"Status\":\"Up\",\"NetworkSettings\":{\"Networks\":{}},\"Mounts\":[]}]' ;;\nesac\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["+x", engine.clone()]
+        assert std.sys.Process.run_status(chmod)?.status is .Code { code: 0 }
+
+        // Hold folder lock so compose-app appears running.
+        let held = std.sys.Fs.open(ws_dir, .ReadNonBlockNoFollow)?
+        let locked = (try std.os.Libc.flock(held.borrow().raw_fd(), 6)).is_ok()
+        let ok = provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+            try {
+                let cs = list()?
+                assert cs.any { c => c.name == "db" && c.image == "boxcrane/alpine" }
+                assert cs.any { c => c.name == "compose-app/db" && c.image == "pg" }
+                // Delete the Compose container target; Alpine disk db/root.img must survive.
+                let r = Cli.run(Call { args: ["delete", "--force", "compose-app/db"], timeout_ms: 5000 })?
+                assert r.code == 0
+                true
+            }
+        }
+        std.sys.Fs.close_quiet(move held)
+        assert locked && ok?
+        assert std.sys.Fs.read_text("$vm_dir/root.img")? == "alpine-data"
+        assert std.sys.Fs.read_text("$home/orders")?.contains("docker rm --force db")
+    }
+}
+
+test "native backend rejects unsupported volume, network, registry and builder mutations" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let home = "/tmp/boxcrane-q5-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let _ = engine_stub(home)?
+        let bad_cmds: Vec<Vec<str>> = [
+            ["volume", "create", "pgdata"],
+            ["volume", "delete", "pgdata"],
+            ["volume", "prune"],
+            ["network", "create", "backend"],
+            ["network", "delete", "backend"],
+            ["network", "prune"],
+            ["registry", "login", "ghcr.io"],
+            ["registry", "logout", "ghcr.io"],
+            ["builder", "start"],
+            ["builder", "stop"],
+            ["builder", "delete", "--force"],
+        ]
+        provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+            for args in bad_cmds {
+                let r = Cli.run(Call { args: args.clone(), timeout_ms: 5000 })?
+                assert r.code != 0 && !r.err.is_empty()
+            }
+            assert Cli.run(Call { args: ["volume", "list"], timeout_ms: 5000 })?.code == 0
+            assert Cli.run(Call { args: ["network", "list"], timeout_ms: 5000 })?.code == 0
+            assert Cli.run(Call { args: ["registry", "list"], timeout_ms: 5000 })?.code == 0
+            assert Cli.run(Call { args: ["builder", "status", "--format", "json"], timeout_ms: 5000 })?.code == 0
+        }
+    }
+}
+
+test "active bx forward files are loaded into workspace published ports" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        assert parse_forward_file("3000 12345 100.2 direct\n") == .Some((3000, 12345))
+        assert parse_forward_file("bad") is .None
+
+        let home = "/tmp/boxcrane-fwd-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let _ = engine_stub(home)?
+        let dir = "${machines_root(home)}/dev"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/root.img", "work")?
+        std.sys.write_text("$dir/forward-8080", "3000 ${std.sys.Process.pid()} 1.0 direct\n")?
+        std.sys.write_text("$dir/forward-9090", "4000 999999999 1.0 direct\n")?
+        let held = std.sys.Fs.open(dir, .ReadNonBlockNoFollow)?
+        let locked = (try std.os.Libc.flock(held.borrow().raw_fd(), 6)).is_ok()
+        let found = load_native_containers(home)
+        std.sys.Fs.close_quiet(move held)
+        assert locked && found.len() == 1
+        assert dialled_port(found[0], 3000) == .Some(8080)
+        assert dialled_port(found[0], 4000).is_none()
+    }
+}
