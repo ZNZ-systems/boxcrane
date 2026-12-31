@@ -1,3 +1,6 @@
+/// For workspaces that use Docker's own engine (Moby), see docker_engine() in ../host/docker.blood. All others have
+/// ../container.
+///
 /// Holds Docker's socket and starts dockerd once somebody connects, as systemd
 /// does. An unused dockerd costs about 400 MB of the Mac's memory.
 ///
@@ -36,6 +39,39 @@ const AROUND: str = "/sys/block/vda/queue/read_ahead_kb"
 
 @derive(std.Json)
 struct Refusal { message: str }
+
+/// Whether the Mac has put this word among the arguments of the kernel.
+pub fn was_told(word: str) -> bool needs { std.sys.Fs } {
+    (std.sys.Fs.read_text("/proc/cmdline") ?? "").trim().split(" ").any({ w => w == word })
+}
+
+/// Of /etc/docker/daemon.json.
+@derive(std.Json)
+struct DaemonFile { @std.Json(rename: "data-root") root: str = "" }
+
+/// Whether the disk has images, containers, volumes or services of Docker's own engine. That this has run is not enough:
+/// dockerd makes all its folders when it starts, also if nobody ever pulls an image. A new workspace has none of them.
+///
+/// `top` is where the disk is, for tests.
+pub fn has_moby_data(top: str) -> bool needs { std.sys.Fs } {
+    let roots: Vec<str> = ["/var/lib/docker"]
+    let file = std.json.decode<DaemonFile>(std.sys.Fs.read_text("$top/etc/docker/daemon.json") ?? "{}") catch { std.json.Bad { .. } => DaemonFile {} }
+    if file.root.starts_with("/") { roots.push(file.root.clone()) }
+    for root in roots {
+        let at = "$top$root"
+        if holds("$at/containers", []) || holds("$at/volumes", ["metadata.db", "backingFsBlockDev"]) || holds("$at/swarm", []) { return true }
+        // Images, and what builds have kept: with the store of containerd, and with the older one, which has a folder for each driver.
+        if holds("$at/containerd/daemon/io.containerd.content.v1.content/blobs/sha256", []) { return true }
+        for driver in std.sys.Fs.list("$at/image") ?? [] { if holds("$at/image/${driver.name}/imagedb/content/sha256", []) { return true } }
+    }
+    false
+}
+
+/// Whether there is anything in this folder but what dockerd always puts there. If Linux cannot say so, there may be.
+priv fn holds(folder: str, usual: Vec<str>) -> bool needs { std.sys.Fs } {
+    let items = std.sys.Fs.list(folder) catch { std.sys.IoError { kind, .. } => return !(kind is .NotFound) }
+    items.any({ i => !usual.contains(i.name) })
+}
 
 /// struct sockaddr_un: family and path. A name that starts with 0 is no file.
 priv fn unix_address(path: str) -> std.bytes.Bytes {
@@ -95,7 +131,7 @@ pub fn hold_docker(args: Vec<str>) needs { Linux, Pty, Daemon, wire.Sockets, std
     must(Linux.listen(listener, 4096), "listening")?
     let wanted = args[0] == "now"
     // Only our own VM trims Docker, see engine/ubuntu/start.
-    let own = (std.sys.Fs.read_text("/proc/cmdline") ?? "").trim().split(" ").any({ word => word == "boxcrane.own" })
+    let own = was_told("boxcrane.own")
     let command = args.slice(1, args.len())
     let buffer = Vec.filled<u8>(4096, 0)
     while wanted || readable(listener, -1) {

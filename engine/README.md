@@ -129,15 +129,41 @@ Any program that uses Vulkan, compute or graphics without a window, runs on the 
 
 ## Who runs the containers
 
-`bx start NAME --docker` starts Docker's own engine in the workspace. There is also an engine of our own, `container/`. It is not finished, so it only runs if you ask for it:
+`bx start NAME --docker` gives a workspace the `docker` command, and an engine of our own answers it, `container/`:
 
 ```sh
-BOXCRANE_DOCKER=native bx start dev --docker
+bx start dev --docker
 export DOCKER_HOST="unix://$HOME/Library/Application Support/boxcrane/machines/dev/docker.sock"
 docker run --rm alpine echo hello   # on the Mac
 ```
 
-- **No daemon on the Mac.** `docker.sock` is there as long as the workspace runs. The VM socket device answers it, so nothing lies between the `docker` command and the engine. In a VM of Apple's framework a relay does that. At most 24 clients fit in there at once, and one `docker run` is up to three of them. Whoever finds no place within two seconds is told so.
+Docker's own engine (Moby) is in the workspace too. Which one runs is decided at each start:
+
+| | |
+| --- | --- |
+| A new workspace | our own |
+| One with images, containers, volumes or Swarm services of Docker's engine | Docker's, so that nothing seems to be gone. `bx start` says so |
+| `BOXCRANE_DOCKER=moby bx start dev` | Docker's, for this start |
+| `BOXCRANE_DOCKER=native bx start dev` | our own, for this start |
+
+What is on the disk decides, and not a setting, so a fork goes on as its original does. Before the Mac chooses, the first process in the VM looks into `/var/lib/docker`, or where `data-root` in `/etc/docker/daemon.json` says (`has_moby_data` in `guest/docker.blood`). It does not count that Docker's engine has merely run there.
+
+**To move a workspace to our own engine,** take the images along. Containers have to be made anew.
+
+```sh
+bx exec dev -- sh -c 'docker save -o images.tar $(docker images --format "{{.Repository}}:{{.Tag}}")'
+bx stop dev && BOXCRANE_DOCKER=native bx start dev
+bx exec dev -- docker load -i images.tar
+# For each volume:
+bx exec dev -- docker volume create db
+bx exec dev -- sudo cp -a /var/lib/docker/volumes/db/_data/. /var/lib/boxcrane/docker/volumes/db/_data/
+```
+
+The old data stays, and as long as it does, a start without `BOXCRANE_DOCKER` goes back to Docker's engine. Once you miss nothing, `sudo rm -rf /var/lib/docker` in the workspace deletes it for good.
+
+About our own engine:
+
+- **No daemon on the Mac.** `docker.sock` is there as long as the workspace runs, but not with Docker's own engine. The VM socket device answers it, so nothing lies between the `docker` command and the engine. In a VM of Apple's framework a relay does that. At most 24 clients fit in there at once, and one `docker run` is up to three of them. Whoever finds no place within two seconds is told so.
 - **Containers do not depend on the engine.** If it crashes, `keeper.blood` starts the next one, which goes on with all containers that have run for more than 2 ms: their output, input, exit codes and logs. Commands of `docker exec` go on too, but nobody hears what they print from then on. What the engine writes about itself is in `/var/log/boxcrane-docker.log` in the workspace.
 - **Rights are those of Docker:** 14 capabilities, no devices of the workspace, and a filter for system calls. Programs with the setuid bit, such as `sudo`, work. `--security-opt no-new-privileges` prevents that.
 - **`docker build` works**, see below.
@@ -148,13 +174,12 @@ docker run --rm alpine echo hello   # on the Mac
 - **Networks of your own are kept apart** by rules of nftables that go by interface and not by address, see `walls.blood`. An `--internal` one reaches nothing outside, not by asking for names either.
 - **Names:** on a network of your own, containers find each other by name, alias and short number (`dns.blood`). `host.docker.internal` is the Mac, on the usual network as well. It reaches what listens on all addresses of the Mac, not what listens only on the Mac's `127.0.0.1`.
 - **Volumes** are folders below `/var/lib/boxcrane/docker/volumes`. An empty one gets what the image has at that place.
-- **It has a store of its own** below `/var/lib/boxcrane/docker`. It does not see the images and containers of Docker's engine, and does not touch them.
+- **It has a store of its own** below `/var/lib/boxcrane/docker`. It does not see the images and containers of Docker's engine, and does not touch them. Nor does it read `/etc/docker/daemon.json`.
 - **An image, a container, a network or a volume is there as a whole or not at all,** also if the Mac loses its power in the middle. What a client was told is on the disk by then. Only containers with `--rm` are not kept, and what a container writes, or `docker cp` puts into it, gets there when Linux writes it, as with any program. If the disk of the workspace is full, whoever changes a container or an image hears that it is not saved yet.
 - **Layers are shared by what is in them,** however they were packed and wherever they came from. `save` and `push` put the archive of a layer together again, byte for byte.
 - **`bx start` waits for containers that start with the workspace** (`--restart always` and `unless-stopped`). They get the DNS servers of now, but the first packets may still have to wait for macOS.
 - **A container that cannot hear its stop signal is ended at once,** where Docker waits ten seconds. That is so if its first program does not handle the signal, or, with nothing else running, hands it on to itself, as Node does.
 - **`docker cp` and archives from others:** whoever unpacks one has made the target its root before, and has only the rights to change files there. Devices in an archive are never made.
-- A workspace does not remember the choice. `BOXCRANE_DOCKER=moby` is Docker's engine, as without the variable.
 
 ### Health checks and Compose
 

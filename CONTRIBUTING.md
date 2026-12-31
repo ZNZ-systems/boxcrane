@@ -28,11 +28,13 @@ for vm in hv vz; do
 done
 ```
 
+Docker's own engine stays for workspaces that have its data, so after a change to `--docker` also run the tests that use it with `BOXCRANE_DOCKER=moby`, for example `Workspace.test_compose`, `Workspace.test_compose_project` and `Workspace.test_docker_build`.
+
 Each round uses about 40 of the 253 network addresses that macOS lends to VMs for an hour.
 
 After a change to `engine/hv`, `engine/gpu` or a kernel, build the GPU pack with `engine/gpu/build.sh` and run `TEST_NET=1 python3 engine/gpu_test.py`.
 
-After a change to `engine/container`, also run `containers_test.py`, `containers_compose_test.py`, `containers_build_test.py`, `containers_fuzz.py` and `containers_stress.py` in `engine/` with both VM programs, and `machine_test.py Workspace.test_compose Workspace.test_compose_project` with `TEST_NET=1 BOXCRANE_DOCKER=native`. They need a `docker` command, see [Who runs the containers](engine/README.md#who-runs-the-containers).
+After a change to `engine/container`, also run `containers_test.py`, `containers_compose_test.py`, `containers_build_test.py`, `containers_fuzz.py` and `containers_stress.py` in `engine/` with both VM programs, and `machine_test.py`. They need a `docker` command, see [Who runs the containers](engine/README.md#who-runs-the-containers).
 
 ## Where things are
 

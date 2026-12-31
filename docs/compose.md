@@ -45,14 +45,14 @@ Of the Mac's environment, only variables whose names occur in these files go to 
 
 ## Ports
 
-Every TCP port that a service publishes opens on `127.0.0.1` of the Mac. Other computers cannot reach it, even if the file says `0.0.0.0`.
+Every port that a service publishes opens on `127.0.0.1` of the Mac. Other computers cannot reach it, even if the file says `0.0.0.0`.
 
 - macOS reserves ports below 1024. Publish `8080:80` and not `80:80`. `up` says so and carries on.
-- UDP ports are open in the workspace only. `up` says so too.
-- If a port is in use on the Mac, the services run and `up` fails with the name of the port.
-- With Boxcrane's own engine for containers (`BOXCRANE_DOCKER=native`) the engine opens the ports itself, UDP ones as well, also only on `127.0.0.1`. If one is in use, the service that publishes it does not start, and `up` fails with the name of the port.
+- UDP ports open as well.
+- If a port is in use on the Mac, the service that publishes it does not start, and `up` fails with the name of the port.
 - With `network_mode: host` nothing is published. Use `bx forward compose-shop 3000:3000`.
-- The ports close when the workspace stops. After `bx start compose-shop`, run `boxcrane up` to open them again.
+- The ports close when the workspace stops. After `bx start compose-shop`, run `boxcrane up` to start the services again. Those with `restart: always` or `unless-stopped` start by themselves, and their ports open with them.
+- A project whose images and volumes are from Boxcrane 0.9 or older stays on Docker's own engine, and `up` says so. There, UDP ports are open in the workspace only, and if a port is in use on the Mac, the services run and `up` fails with the name of the port. `boxcrane up` opens the ports again after each start. [How to move it](https://github.com/ZNZ-systems/boxcrane/blob/main/engine/README.md#who-runs-the-containers).
 
 A container reaches the Mac as `host.docker.internal`. The program there has to listen on `0.0.0.0`, not only on `127.0.0.1`. Services that come from an `include` do not get that name.
 

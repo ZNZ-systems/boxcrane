@@ -35,7 +35,7 @@ If images or SSH config are missing on first use, run `bx init` (downloads and S
 
 - **Existing workspace:** start it only if stopped (`bx start NAME`). Check `bx run NAME -- git status --short --branch` before editing and preserve existing changes. Remember `bx import` is a snapshot, so Mac and guest can diverge.
 - **New workspace:** inspect `git status --short` and `git rev-parse HEAD` in the Mac repo first. `bx import` copies **committed `HEAD` only** (including tracked secrets; excluding local edits, Git history, remotes, submodule contents, and export-ignored files; Git LFS may leave pointers). Resolve missing uncommitted files with the user before proceeding.
-- Pick an unused name (1–48 lowercase letters, digits, or hyphens; no leading hyphen). Add `--docker` to `bx start` if Docker Engine / Compose is needed; pass `--cpus N --memory MiB` for large builds.
+- Pick an unused name (1–48 lowercase letters, digits, or hyphens; no leading hyphen). Add `--docker` to `bx start` if Docker or Compose is needed; pass `--cpus N --memory MiB` for large builds.
 
 ```sh
 bx start task-1 --docker
@@ -68,7 +68,7 @@ bx forward task-1 --stop 8080
 
 ## 2. Parallel shared-VM workspaces (`bx ws`)
 
-When multiple agents work in parallel and should share one VM's RAM, Linux page cache, pnpm/cargo/uv store, and Docker daemon (0 MB extra VM RAM):
+When multiple agents work in parallel and should share one VM's RAM, Linux page cache, pnpm/cargo/uv store, and Docker engine (0 MB extra VM RAM):
 
 ```sh
 bx ws import dev agent-a .
