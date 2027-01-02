@@ -1,0 +1,129 @@
+/// The patch that comes back from the sandbox of an agent.
+namespace engine
+
+/// The largest patch and the longest time to make it.
+const PATCH_BOUNDS: Bounds = Bounds { bytes: 268435456, ms: 120_000, patch: true }
+
+/// As PATCH in project.blood, against the commit $1. Git works in a new folder of its own and
+/// borrows only objects, refs and the index from the agent's repository. So no setting, hook or
+/// filter that the agent configured has any effect.
+const GIVE_OUT: str = """
+set -eu
+cd "$$HOME/project"
+work=$$PWD
+theirs=$$work/.git
+[ -d "$$theirs/objects" ] || { echo 'The Git objects of the project are gone.' >&2; exit 1; }
+stage=$$(mktemp -d)
+trap 'rm -rf -- "$$stage"' EXIT
+export PATH=/usr/bin:/bin HOME=$$stage XDG_CONFIG_HOME=$$stage GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1
+git init -q --bare --template= "$$stage/git"
+echo "$$theirs/objects" >"$$stage/git/objects/info/alternates"
+[ ! -d "$$theirs/refs" ] || cp -r "$$theirs/refs/." "$$stage/git/refs/"
+for f in packed-refs info/exclude; do [ ! -f "$$theirs/$$f" ] || { mkdir -p "$$stage/git/info"; cp "$$theirs/$$f" "$$stage/git/$$f"; }; done
+head=$$(head -c 1024 "$$theirs/HEAD" 2>/dev/null || true)
+case "$$head" in "ref: refs/"*|[0-9a-f]*) printf '%s\\n' "$$head" >"$$stage/git/HEAD" ;; esac
+export GIT_DIR=$$stage/git GIT_WORK_TREE=$$work GIT_INDEX_FILE=$$stage/index
+g() { git -c core.bare=false -c core.hooksPath=/dev/null -c core.quotePath=true -c core.autocrlf=false -c core.excludesFile=/dev/null -c core.attributesFile=/dev/null "$$@"; }
+base=$$(g rev-parse --verify "$$1^{commit}")
+# What the agent's commits track stays tracked, also where .gitignore would leave it out.
+now=$$(g rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null) || now=$$base
+index=$$theirs/index
+[ ! -f "$$theirs/boxcrane-index" ] || index=$$theirs/boxcrane-index
+if [ -f "$$index" ] && cp -p "$$index" "$$GIT_INDEX_FILE" && g read-tree --reset "$$now" 2>/dev/null; then :; else
+  rm -f "$$GIT_INDEX_FILE"
+  g read-tree "$$now"
+fi
+g add --all
+g diff --cached --binary --no-color --no-ext-diff --no-textconv --no-relative --src-prefix=a/ --dst-prefix=b/ "$$base" --
+"""
+
+priv fn collect_patch(dir: str, base: str, out: i32, bell: i32) -> Inside needs { Mac, std.sys.Clock } fails { Failure } {
+    inside_within(dir, 'R', line_of(["/bin/bash", "--norc", "--noprofile", "-c", GIVE_OUT, "give", base.clone()]), out, bell, PATCH_BOUNDS)?
+}
+
+/// Files that run by themselves when somebody enters the folder, opens it in an editor, commits or
+/// pushes.
+const RUNS_ITSELF: [str; 24] = [
+    ".envrc", ".env", ".npmrc", ".yarnrc", ".yarnrc.yml", ".pnpmfile.cjs", ".mcp.json", ".gitattributes", ".gitmodules", ".pre-commit-config.yaml",
+    ".gitlab-ci.yml", ".travis.yml", "lefthook.yml", ".lefthook.yml", ".mise.toml", "mise.toml", ".tool-versions", ".exrc", ".nvimrc", ".lazy.lua",
+    "rust-toolchain.toml", ".bazelrc", "conftest.py", "sitecustomize.py",
+]
+const RUNS_BELOW: [str; 12] = [".husky", ".githooks", ".vscode", ".idea", ".devcontainer", ".claude", ".codex", ".cursor", ".github", ".circleci", ".cargo", ".yarn"]
+
+priv fn runs_itself(path: str) -> bool {
+    let parts = std.text.lower(path).split("/")
+    for i in 0..parts.len() {
+        for d in RUNS_BELOW { if parts[i] == d { return true } }
+    }
+    for f in RUNS_ITSELF { if parts[parts.len() - 1] == f { return true } }
+    false
+}
+
+/// Whether a link at `path` that points to `to` leaves the repository.
+priv fn leaves(path: str, to: str) -> bool {
+    if to.starts_with("/") || to.starts_with("~") || to.starts_with("\"") { return true }
+    let depth = path.split("/").len() - 1
+    for part in to.split("/") {
+        if part == ".." {
+            if depth == 0 { return true }
+            depth -= 1
+        } else if !part.is_empty() && part != "." { depth += 1 }
+    }
+    false
+}
+
+/// Watches a patch as it passes for what deserves a warning.
+priv struct Watch {
+    line: std.bytes.Bytes = std.bytes.Bytes.new()
+    path: str = ""
+    link: bool = false
+    gone: bool = false
+    body: bool = false
+    found: Vec<str> = []
+}
+
+priv fn watch_patch(mut w: Watch, data: [u8]) {
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+        let room = 4096u64.saturating_sub(w.line.len())
+        w.line.push_bytes(data[at..at + std.num.min(end - at, room)])
+        if end == data.len() { return }
+        at = end + 1
+        let first = if w.line.is_empty() { 0u8 } else { w.line.byte(0) }
+        if first == 'd' || first == '+' && w.link || !w.body && first != '-' { watch_line(mut w, std.text.from_utf8_lossy(w.line.view_of())) }
+        w.line.clear()
+    }
+}
+
+priv fn warn(mut w: Watch, text: str) { if w.found.len() < 20 { w.found.push(text.clone()) } }
+
+priv fn watch_line(mut w: Watch, line: str) {
+    if line.starts_with("diff --git ") {
+        w.path = ""
+        w.link = false
+        w.gone = false
+        w.body = false
+        // Both halves are the same path.
+        let rest = w.line.len() - 11
+        w.path = if rest > 5 && line.starts_with("diff --git a/") { std.text.from_utf8_lossy(w.line.view_range(13, 11 + rest / 2)) } else { line[11..line.len()].clone() }
+        return
+    }
+    if line.starts_with("@@") {
+        w.body = true
+        if !w.gone && runs_itself(w.path) { warn(mut w, "${w.path} can run code or change settings by itself") }
+        return
+    }
+    if w.body {
+        if w.link && line.starts_with("+") {
+            let to = line[1..line.len()].clone()
+            if leaves(w.path, to) { warn(mut w, "${w.path} is a link that points outside the repository, to $to") }
+            w.link = false
+        }
+        return
+    }
+    if line.starts_with("deleted file mode") { w.gone = true }
+    if line.starts_with("rename to ") { w.path = line[10..line.len()].clone(); if runs_itself(w.path) { warn(mut w, "${w.path} can run code or change settings by itself"); w.gone = true } }
+    if line.starts_with("GIT binary patch") { w.body = true; if !w.gone && runs_itself(w.path) { warn(mut w, "${w.path} can run code or change settings by itself") } }
+    if line.ends_with(" 120000") && (line.starts_with("new ") || line.starts_with("index ")) { w.link = true }
+}

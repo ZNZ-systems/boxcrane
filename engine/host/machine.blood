@@ -593,7 +593,7 @@ priv fn settle(dir: str, name: str) -> i32 needs { Mac, std.sys.Fs, std.sys.Proc
 }
 
 pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>, own: Option<Own>, arrival: Arrival) -> u8
-    needs { std.Unsafe, Mac, hv.Own, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, wire.Sockets, objc.BlockRuntime } fails { Failure } {
+    needs { Walls, std.sys.Random, std.Unsafe, Mac, hv.Own, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, wire.Sockets, objc.BlockRuntime } fails { Failure } {
     if root.contains("\n") || root.contains("\r") { fail Failure { message: "invalid HOME for SSH configuration" } }
     std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => fail Failure { message: "cannot create $root" } }
     let json = args.len() == 3 && args[2] == "--json"
@@ -620,17 +620,20 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>, own: Optio
         }
         return 0
     }
+    if args[0] == "--machine" && args.len() > 1 && coder(args[1]).is_some() { return run_agent(folder, root, args.slice(1, args.len()))? }
     if args.len() < 3 { fail Failure { message: "missing machine name. See boxcrane machine --help" } }
     if !valid_name(args[2]) { fail Failure { message: "\"${args[2]}\" is not a machine name. Use 1–48 lowercase letters, numbers or hyphens" } }
     let name = args[2].clone()
     let dir = "$root/$name"
     if args[0] == "--serve" {
         reserve(dir, true)?
+        if !is_sandbox_start(args) { guard_untrusted(dir, name, "start")? }
         if is_sandbox_start(args) { return run_sandbox(dir, folder, args, own, arrival) catch { Failure { message, early, .. } => fail Failure { message, early: early || own is .None && wants_network(args) } } }
         // Nobody waits for this process, so after any failure it can stay a moment.
         return run_machine(dir, folder, args, env, own, arrival) catch { Failure { message, early, .. } => fail Failure { message, early: early || own is .None } }
     }
     limit_files()
+    guard_untrusted(dir, name, args[1])?
     if args[1] == "start" { std.sys.Fs.create_dir_mode(dir, 448) ?? () }
     let .Ok(info) = try std.sys.Fs.stat(dir) else { fail Failure { message: "no machine named $name" } }
     if info.kind != .Dir { fail Failure { message: "not a machine directory" } }
@@ -645,13 +648,14 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>, own: Optio
         for file in ["identity", "identity.pub", "identity.new", "identity.new.pub", "known_hosts", "ssh_config", "ssh_shared", "boot.log", "settings.json", "pending", "stopped", "host", "host.pub", "forward.sock", "docker.sock", "ssh-failed", "no-network", SANDBOX_MARK, DIRECT_SOCKET] {
             std.sys.Fs.remove("$dir/$file") ?? ()
         }
-        for f in std.sys.Fs.list(dir) ?? [] { if f.name.starts_with("start-") { std.sys.Fs.remove("$dir/${f.name}") ?? () } }
+        for f in std.sys.Fs.list(dir) ?? [] { if f.name.starts_with("start-") || is_way(f.name) { std.sys.Fs.remove("$dir/${f.name}") ?? () } }
         forget_forwards(dir)
         return code
     }
     if !saved_disk("$dir/root.img")? { fail Failure { message: "no machine named $name" } }
     if args[1] == "forward" && args.len() == 4 && args[3] == "--list" { list_forwards(dir)?; return 0 }
     if args[1] == "forward" && args.len() == 5 && args[3] == "--stop" { stop_forward(dir, args[4])?; return 0 }
+    if is_untrusted(dir) && !active(dir) { return recover(dir, name, args)? }
     if is_sandbox(dir) { if tend_sandbox(dir, name, args)? is .Some(code) { return code } }
     let live = active(dir)
     let config = "$dir/ssh_config"
@@ -661,6 +665,7 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>, own: Optio
         let held = settle(dir, name)?
         defer { if held >= 0 { let _ = Mac.close(held) } }
         if !saved_disk("$dir/root.img")? { fail Failure { message: "no machine named $name" } }
+        guard_untrusted(dir, name, "fork")?
         copy_as("$dir/root.img", root, args[3])?
         return 0
     }

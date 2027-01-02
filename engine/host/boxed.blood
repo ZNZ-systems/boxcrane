@@ -1,0 +1,200 @@
+/// Sandboxes that a command of this program starts for itself, see agent.blood.
+namespace engine
+
+/// Among the labels of such a sandbox. Its value is the process that owns it.
+const OWNER: str = "dev.boxcrane.agent"
+
+/// Starts a sandbox with a proxy. It carries the labels of ../../src/sandbox.blood, so that
+/// `boxcrane sandbox` lists and removes it.
+priv fn launch_boxed(dir: str, name: str, args: Vec<str>, wishes: EgressWishes, purpose: str, env: Vec<str>, bell: i32) -> std.sys.IoChild
+    needs { Mac, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let child = begin_boxed(dir, name, args, wishes, purpose, env)?
+    ready_boxed(move child, dir, name, bell)?
+}
+
+priv fn ready_boxed(move child: std.sys.IoChild, dir: str, name: str, bell: i32) -> std.sys.IoChild needs { Mac, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { Failure } {
+    match try await_boxed(mut child, dir, bell) {
+        .Ok(_) => child,
+        .Err(e) => { drop_boxed(move child, dir, name); fail e },
+    }
+}
+
+/// Starts a sandbox without waiting for it.
+priv fn begin_boxed(dir: str, name: str, args: Vec<str>, wishes: EgressWishes, purpose: str, env: Vec<str>) -> std.sys.IoChild
+    needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Failure } {
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { _ => fail unwritable(dir) }
+    errdefer clear_boxed(dir)
+    let token = random_hex(8)?
+    let labels: Map<str, str> = Map.new()
+    let expires = std.time.format_rfc3339(std.time.Timestamp { ns: (std.sys.Clock.wall().ns / 1_000_000_000 + 86400) * 1_000_000_000 })
+    labels.insert("dev.boxcrane.sandbox", "true")
+    labels.insert("dev.boxcrane.light", "proxy")
+    labels.insert("dev.boxcrane.create", token.clone())
+    labels.insert("dev.boxcrane.expires", expires)
+    labels.insert("dev.boxcrane.purpose", purpose.clone())
+    if wishes.bound { labels.insert(OWNER.clone(), "${std.sys.Process.pid()}") }
+    note("$dir/sandbox.json", std.json.encode(labels))?
+    let cmd = std.sys.command(std.sys.Process.self_path() ?? "")
+    cmd.args = ["--egress", "start", name.clone(), "--sandbox"]
+    cmd.args.append_cloned(args)
+    cmd.cwd = "/"
+    cmd.env = .Some(env.clone())
+    let log = "$dir/boot.log"
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .File { path: log.clone(), append: false }, own_group: true, reset_sigpipe: true, detached: !wishes.bound }) catch {
+        std.sys.IoError { .. } => fail Failure { message: "cannot launch the VM host" }
+    }
+    let w = wishes.clone()
+    w.token = token
+    child.write_all("${std.json.encode(w)}\n") ?? ()
+    child
+}
+
+/// Waits until the sandbox that begin_boxed() started is ready.
+priv fn await_boxed(mut child: std.sys.IoChild, dir: str, bell: i32) needs { Mac, std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let said = std.bytes.Bytes.new()
+    let end = std.sys.Clock.now() + 60_000_000_000
+    let stopped = false
+    loop {
+        let got = child.read_stdout_within(mut said, 20_000_000) catch { std.sys.IoError { kind, .. } => if kind is .TimedOut { 1u64 } else { 0 } }
+        if std.text.from_utf8_lossy(said.view_of()) == wire.READY { return }
+        let fds: [u64; 1] = [watch(bell)]
+        stopped = bell >= 0 && Mac.poll(mut fds, 1, 0) > 0
+        if got == 0 || stopped || std.sys.Clock.now() > end { break }
+    }
+    if stopped { fail Failure { message: "stopped" } }
+    let why = ""
+    for line in (std.sys.Fs.read_text("$dir/boot.log") ?? "").lines() { if line.starts_with("engine: ") { why = line[8..line.len()].clone() } }
+    fail Failure { message: if why.is_empty() { "the sandbox did not start" } else { why } }
+}
+
+priv fn end_boxed(move child: std.sys.IoChild, dir: str, name: str) needs { Mac, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    child.close_stdin()
+    let _ = try end_sandbox(dir, name)
+    if (child.wait_within(3_000_000_000) ?? .None).is_none() {
+        let _ = std.sys.ProcSys.kill(child.pid().to_i32(), std.sys.SIGKILL)
+    }
+    let _ = try child.wait()
+}
+
+priv fn drop_boxed(move child: std.sys.IoChild, dir: str, name: str) needs { Mac, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } {
+    end_boxed(move child, dir, name)
+    clear_boxed(dir)
+}
+
+/// The names are random, so the folder goes too.
+priv fn clear_boxed(dir: str) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    let .Ok(lock) = try lock_folder(dir) else { return }
+    std.sys.Fs.remove_tree(dir) ?? ()
+    let _ = Mac.close(lock)
+}
+
+/// What commands have left that were killed.
+priv fn sweep_agents(root: str) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    for d in std.sys.Fs.list(root) ?? [] {
+        if !(d.name.starts_with("claude-") || d.name.starts_with("codex-")) || !valid_name(d.name) { continue }
+        let dir = "$root/${d.name}"
+        let labels = std.json.decode<Map<str, str>>(std.sys.Fs.read_text("$dir/sandbox.json") ?? "{}") ?? Map.new()
+        let owner = std.num.parse_u64(labels.lookup(OWNER) ?? "") ?? 0
+        if owner > 0 && owner < 0x7FFF_FFFF && began(owner.to_i32()).is_empty() && !active(dir) { clear_boxed(dir) }
+    }
+}
+
+/// As root in the sandbox that installs an agent. $1 is the package, $2 its version.
+const INSTALL: str = """
+set -euo pipefail
+npm install -g --no-fund --no-audit --loglevel=error --allow-scripts="$$1" "$$1@$$2" >/dev/null
+npm cache clean --force >/dev/null 2>&1 || true
+rm -rf /root/.npm /root/.cache
+"$$3" --version >/dev/null
+"""
+
+priv fn base_name(folder: str, root: str, c: Coder) -> str needs { std.sys.Fs } {
+    let store = images_root(root)
+    // Another Ubuntu needs another disk. The superblock of ext4 tells which one it is, by its UUID
+    // and the times of its writes. gather_pieces() replaces the file and keeps these bytes.
+    let stamp = ""
+    if (try std.sys.Fs.open("$folder/ubuntu.img", .Read)) is .Ok(fd) {
+        stamp = std.text.to_hex(std.sys.Fs.read_exact_at(fd, 1024, 1024) ?? [])
+        std.sys.Fs.close_quiet(move fd)
+    }
+    let sum = std.path.file_name(image_place(store, "${c.package}@${c.version} $stamp $INSTALL")) ?? ""
+    "agent-${c.name}-${sum[0..16]}"
+}
+
+/// One installation of an agent at a time. drop_abandoned() pairs these two names, so it leaves
+/// the stage alone while the lock is held.
+priv fn agent_turn(c: Coder) -> str { "agent-${c.name}" }
+priv fn agent_stage(store: str, c: Coder) -> str { "$store/.new-${agent_turn(c)}" }
+
+/// Whether prepare_base() has nothing to install.
+priv fn base_is_there(folder: str, root: str, c: Coder) -> bool needs { Mac, std.sys.Fs } {
+    c.package.is_empty() || (saved_disk("${images_root(root)}/${base_name(folder, root, c)}/root.img") ?? false)
+}
+
+/// The prepared disk with this agent, made on first use. "" if Ubuntu has the agent already.
+priv fn prepare_base(folder: str, root: str, c: Coder, id: str, env: Vec<str>, bell: i32) -> str
+    needs { Mac, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random } fails { Failure } {
+    if c.package.is_empty() { return "" }
+    let store = images_root(root)
+    let name = base_name(folder, root, c)
+    let place = "$store/$name"
+    if saved_disk("$place/root.img")? { return name }
+    std.sys.Fs.make_dir_all(store) catch { _ => fail unwritable(store) }
+    let turn = std.sys.Fs.open("$store/${agent_turn(c)}.lock", .ReadWriteCreate) catch { _ => fail unwritable(store) }
+    defer std.sys.Fs.close_quiet(move turn)
+    while Mac.lock(turn.borrow().raw_fd(), OWN) != 0 {
+        let fds: [u64; 1] = [if bell >= 0 { watch(bell) } else { 0xFFFF_FFFF }]
+        if Mac.poll(mut fds, 1, 50) > 0 { fail Failure { message: "stopped" } }
+    }
+    if saved_disk("$place/root.img")? { return name }
+    tell("installing ${c.title} ${c.version} once. Later starts reuse it")
+    let box = "$id-setup"
+    let dir = "$root/$box"
+    let wishes = EgressWishes { bound: true, egress: egress.Config { allow: ["registry.npmjs.org"] } }
+    let child = launch_boxed(dir, box, ["--cpus", "4", "--memory", "4096"], wishes, "installing ${c.title}", env, bell)?
+    let stage = agent_stage(store, c)
+    std.sys.Fs.remove_tree(stage) ?? ()
+    defer std.sys.Fs.remove_tree(stage) ?? ()
+    let made = try {
+        let done = inside(dir, 'A', line_of(["/bin/bash", "-c", INSTALL, "install", c.package.clone(), c.version.clone(), c.name.clone()]), .Nothing, 2, bell)?
+        if done.stopped { fail Failure { message: "stopped" } }
+        if done.code != 0 { fail Failure { message: "cannot install ${c.title}" } }
+        std.sys.Fs.create_dir_mode(stage, 0o700) catch { _ => fail unwritable(stage) }
+        copy_still(dir, "$stage/root.img")?
+    }
+    drop_boxed(move child, dir, box)
+    made?
+    secure("$stage/root.img", IN_ORDER)?
+    std.sys.Fs.remove_tree(place) ?? ()
+    std.sys.Fs.rename(stage, place) catch { _ => fail unwritable(place) }
+    drop_old_bases(store, c, name)
+    name
+}
+
+/// Keeps the prepared disk `name` in place until the descriptor is closed. -1 if there is none.
+priv fn hold_base(root: str, name: str) -> i32 needs { Mac, std.sys.Fs, std.sys.Clock } fails { Failure } {
+    if name.is_empty() { return -1 }
+    let place = "${images_root(root)}/$name"
+    let held = lock_folder(place, READ) catch { Failure { .. } => fail Failure { message: "the prepared disk $name was replaced meanwhile. Try again" } }
+    if saved_disk("$place/root.img") ?? false { return held }
+    let _ = Mac.close(held)
+    fail Failure { message: "the prepared disk $name was replaced meanwhile. Try again" }
+}
+
+/// Older disks go, unless a start is about to use one.
+priv fn drop_old_bases(store: str, c: Coder, name: str) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    for d in std.sys.Fs.list(store) ?? [] {
+        if !d.name.starts_with("agent-${c.name}-") || d.name == name || d.kind != .Dir { continue }
+        let .Ok(lock) = try lock_folder("$store/${d.name}") else { continue }
+        std.sys.Fs.remove_tree("$store/${d.name}") ?? ()
+        let _ = Mac.close(lock)
+    }
+}
+
+/// Copies the disk of a running sandbox while Linux holds it still.
+priv fn copy_still(dir: str, to: str) needs { Mac } fails { Failure } {
+    let .Some(held) = hold_disk(dir) else { fail Failure { message: HUNG_UP } }
+    if held < 0 { fail Failure { message: UNSAVED } }
+    defer { let _ = Mac.close(held) }
+    clone_disk("$dir/root.img", to)?
+}

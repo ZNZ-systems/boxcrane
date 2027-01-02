@@ -1,0 +1,269 @@
+/// The fixed reverse proxies for model APIs. The guest sends plain HTTP to one port of its own
+/// loopback and shows a placeholder. Here the placeholder becomes the key, and the request goes to
+/// the one server of that API, over TLS. Only the paths that a coding agent needs are open, so the
+/// key cannot administer the account or mint other keys.
+namespace egress
+
+@derive(Copy, Eq, Show)
+pub enum Api { Anthropic, OpenAi }
+
+pub fn Api.named(name: str) -> Option<Api> {
+    match name { "anthropic" => .Some(.Anthropic), "openai" => .Some(.OpenAi), _ => .None }
+}
+
+pub fn Api.name(a: Api) -> str { match a { .Anthropic => "anthropic", .OpenAi => "openai" } }
+
+pub fn Api.host(a: Api) -> str { match a { .Anthropic => "api.anthropic.com", .OpenAi => "api.openai.com" } }
+
+/// Where the server of an API is.
+pub struct Upstream {
+    pub host: str
+    pub port: u16 = 443
+    pub tls: bool = true
+    /// Before every path, without a slash at its end.
+    pub prefix: str = ""
+    /// A server on this Mac, which whoever started the sandbox has named.
+    pub local: bool = false
+}
+
+/// The usual server, or another one: `https://HOST[:PORT][/PREFIX]`, or for tests on this Mac
+/// `http://127.0.0.1:PORT[/PREFIX]`.
+pub fn upstream_of(api: Api, url: str) -> Upstream fails { Refusal } {
+    if url.is_empty() { return Upstream { host: api.host() } }
+    let wrong = Refusal { code: 400, why: "\"$url\" is no address for a model API. Use https://HOST[:PORT][/PATH] or http://127.0.0.1:PORT" }
+    let tls = url.starts_with("https://")
+    if !tls && !url.starts_with("http://") { fail wrong }
+    let from: u64 = if tls { 8 } else { 7 }
+    let rest = url[from..url.len()].clone()
+    let end = rest.find("/") ?? rest.len()
+    let .Some(t) = Target.parse(rest[0..end], if tls { 443 } else { 0 }) else { fail wrong }
+    let prefix = rest[end..rest.len()].clone()
+    while prefix.ends_with("/") { prefix = prefix[0..prefix.len() - 1].clone() }
+    if !prefix.is_empty() {
+        if !plain_path(prefix) { fail wrong }
+    }
+    let local = t.host == "127.0.0.1"
+    if !tls && !local { fail wrong }
+    Upstream { host: t.host.clone(), port: t.port, tls, prefix, local }
+}
+
+/// What stands in for the key inside the guest. It looks like a key, because agents check that.
+pub fn placeholder(api: Api, oauth: bool, random: str) -> str {
+    match api {
+        .Anthropic => "sk-ant-${if oauth { "oat01" } else { "api03" }}-boxcrane-placeholder-$random",
+        .OpenAi => "sk-boxcrane-placeholder-$random",
+    }
+}
+
+pub fn is_oauth(key: str) -> bool { key.starts_with("sk-ant-oat") }
+
+/// Whether this can go into a field of a head.
+pub fn usable_key(key: str) -> bool { key.len() >= 8 && key.len() <= 4096 && is_visible(key) }
+
+/// A path that every server reads in the same way: no escapes, no dots that climb, no empty parts.
+priv fn plain_path(path: str) -> bool {
+    if !path.starts_with("/") || path.len() > 512 { return false }
+    for part in path[1..path.len()].clone().split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c == '.') { return false }
+        }
+    }
+    true
+}
+
+/// `base` itself, or one name below it.
+priv fn one_below(path: str, base: str) -> bool {
+    path.len() > base.len() + 1 && path.starts_with(base) && path.byte(base.len()) == '/' && !path[base.len() + 1..path.len()].contains("/")
+}
+
+pub fn Api.opens(a: Api, method: str, path: str) -> bool {
+    if !plain_path(path) { return false }
+    let get = method == "GET"
+    let post = method == "POST"
+    if get && (path == "/v1/models" || one_below(path, "/v1/models")) { return true }
+    match a {
+        .Anthropic => post && (path == "/v1/messages" || path == "/v1/messages/count_tokens"),
+        .OpenAi => {
+            if post && (path == "/v1/responses" || path == "/v1/responses/compact" || path == "/v1/responses/input_tokens" || path == "/v1/chat/completions" || path == "/v1/embeddings") { return true }
+            if get && one_below(path, "/v1/responses") { return true }
+            if !path.starts_with("/v1/responses/") { return false }
+            let parts = path.split("/")
+            parts.len() == 5 && (post && parts[4] == "cancel" || get && parts[4] == "input_items")
+        },
+    }
+}
+
+/// Fields of the guest that go on to the API. All others stay behind, above all credentials,
+/// cookies and whatever could choose another account or another method.
+priv fn passes(a: Api, name: str) -> bool {
+    match name {
+        "accept" | "user-agent" | "accept-language" => return true,
+        _ => (),
+    }
+    if name.starts_with("x-stainless-") { return true }
+    match a {
+        .Anthropic => name == "anthropic-version" || name == "anthropic-beta" || name == "anthropic-dangerous-direct-browser-access" || name.starts_with("x-claude-code-") || name == "x-app" || name == "x-client-request-id" || name == "x-anthropic-additional-protection",
+        .OpenAi => name == "openai-beta" || name == "originator" || name == "session_id" || name == "session-id" || name == "thread-id" || name == "version" || name == "x-client-request-id" || name.starts_with("x-codex-") || name == "x-openai-subagent" || name == "x-openai-memgen-request" || name == "x-responsesapi-include-timing-metrics" || name == "x-oai-attestation" || name == "x-openai-internal-codex-responses-lite",
+    }
+}
+
+/// One API with its key.
+pub struct Gate {
+    pub api: Api
+    pub upstream: Upstream
+    pub key: str
+    pub shown: str
+}
+
+priv fn shows(h: Head, shown: str) -> bool {
+    h.get("x-api-key") == shown || h.get("authorization") == "Bearer $shown"
+}
+
+priv fn path_of(h: Head) -> str { h.second[0..h.second.find("?") ?? h.second.len()].clone() }
+
+/// The id of an earlier answer that `path` names, or "".
+priv fn named_id(path: str) -> str {
+    if !path.starts_with("/v1/responses/") || !shape_for(path).is_empty() { return "" }
+    path.split("/")[3].clone()
+}
+
+/// Only what lists models and switches on betas.
+priv fn check_query(h: Head) fails { Refusal } {
+    let cut = h.second.find("?") ?? h.second.len()
+    if cut == h.second.len() { return }
+    for pair in h.second[cut + 1..h.second.len()].clone().split("&") {
+        let name = pair[0..pair.find("=") ?? pair.len()].clone()
+        let fine = match name {
+            "" | "beta" => true,
+            "limit" | "after_id" | "before_id" | "client_version" | "include" | "include[]" | "include%5B%5D" | "after" | "order" | "starting_after" => h.first == "GET",
+            _ => false,
+        }
+        if !fine { fail Refusal { why: "the parameter ${plain_name(name)} is not open to this sandbox" } }
+    }
+}
+
+/// The head that goes to the API for a request of the guest whose checked body has `len` bytes.
+pub fn Gate.head(g: Gate, h: Head, len: u64 = 0) -> std.bytes.Bytes fails { Refusal } {
+    if !h.second.starts_with("/") || h.second.contains("#") { fail bad("expected a path") }
+    if h.count("upgrade") > 0 || h.says("connection", "upgrade") { fail Refusal { code: 426, why: "WebSockets are not offered here. Use plain HTTP requests" } }
+    let path = path_of(h)
+    if !g.api.opens(h.first, path) { fail Refusal { why: "${h.first} $path is not open to this sandbox" } }
+    if !shows(h, g.shown) { fail Refusal { why: "this request does not carry the placeholder of this sandbox" } }
+    check_query(h)?
+    let coding = std.text.lower(h.get("content-encoding"))
+    if h.count("content-encoding") > 1 || !coding.is_empty() && coding != "identity" { fail Refusal { code: 415, why: "compressed requests are not taken here" } }
+    let kind = std.text.lower(h.get("content-type"))
+    if h.count("content-type") > 1 || !kind.is_empty() && kind != "application/json" && !kind.starts_with("application/json;") { fail Refusal { code: 415, why: "only application/json is taken here" } }
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("${h.first} ${g.upstream.prefix}${h.second} HTTP/1.1\r\n")
+    field(mut out, "host", authority(Target { host: g.upstream.host.clone(), port: g.upstream.port }, if g.upstream.tls { 443 } else { 80 }))
+    let beta = false
+    let oauth = g.api == .Anthropic && is_oauth(g.key)
+    for (k, v) in h.fields {
+        if !passes(g.api, k) || h.is_hop(k) { continue }
+        check_betas(k, v)?
+        if oauth && k == "anthropic-beta" {
+            if beta { continue }
+            beta = true
+            field(mut out, k, if v.contains(OAUTH_BETA) { v.clone() } else { "$v,$OAUTH_BETA" })
+            continue
+        }
+        field(mut out, k, v)
+    }
+    if oauth && !beta { field(mut out, "anthropic-beta", OAUTH_BETA) }
+    if g.api == .Anthropic && !oauth { field(mut out, "x-api-key", g.key) } else { field(mut out, "authorization", "Bearer ${g.key}") }
+    // Uncompressed, so that a key in the answer can be found.
+    field(mut out, "accept-encoding", "identity")
+    if h.first == "POST" {
+        if len > 0 { field(mut out, "content-type", "application/json") }
+        field(mut out, "content-length", "$len")
+    }
+    out.push_str("\r\n")
+    out
+}
+
+const OAUTH_BETA: str = "oauth-2025-04-20"
+
+/// A refusal in the form that clients of the API read.
+priv fn api_refusal(api: Api, r: Refusal) -> str {
+    let text = std.json.encode("boxcrane: ${r.why}")
+    // Clients look for these words at the beginning.
+    let said = if r.code == 400 { std.json.encode(r.why.clone()) } else { text }
+    let kind = if r.code == 400 { "invalid_request_error" } else if r.code == 403 { "permission_error" } else if r.code == 413 { "request_too_large" } else { "api_error" }
+    let body = match api {
+        .Anthropic => "{\"type\":\"error\",\"error\":{\"type\":\"$kind\",\"message\":$said}}",
+        .OpenAi => "{\"error\":{\"type\":\"$kind\",\"message\":$said,\"param\":null,\"code\":null}}",
+    }
+    "HTTP/1.1 ${r.code} ${reason(r.code)}\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n$body"
+}
+
+/// The head of the API's answer for the guest. `chunked`: the body follows in chunks.
+pub fn Gate.answer(g: Gate, h: Head, chunked: bool, keep: bool) -> std.bytes.Bytes fails { Refusal } {
+    let coding = std.text.lower(h.get("content-encoding"))
+    if !coding.is_empty() && coding != "identity" { fail Refusal { code: 502, why: "the model API sent a compressed answer" } }
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("HTTP/1.1 ${h.second} ${h.third.replace(g.key, g.shown)}\r\n")
+    for (k, v) in h.fields {
+        if h.is_hop(k) || k == "set-cookie" || k == "alt-svc" || k == "content-encoding" { continue }
+        field(mut out, k.replace(std.text.lower(g.key), "x-hidden"), v.replace(g.key, g.shown))
+    }
+    if chunked { field(mut out, "transfer-encoding", "chunked") } else if h.body is .Length(n) && (n > 0 || h.count("content-length") > 0 && h.status() != 304 && h.status() != 204) {
+        field(mut out, "content-length", "$n")
+    }
+    if !keep { field(mut out, "connection", "close") }
+    out.push_str("\r\n")
+    out
+}
+
+/// Overwrites the key wherever it appears in a stream, also across pieces. The length stays.
+///
+/// How much is held back depends only on the bytes that no key can contain. Everything after the
+/// last such byte waits, up to one byte less than the key is long. So an event, which ends with a
+/// line feed, passes at once, and what waits says nothing about the key.
+pub struct Scrubber { key: Vec<u8>, held: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+pub fn Scrubber.new(key: str) -> Scrubber { Scrubber { key: std.bytes.of_str(key) } }
+
+pub fn Scrubber.take(mut s: Scrubber, data: [u8], mut out: std.bytes.Bytes) {
+    let from = out.len()
+    out.push_bytes(data)
+    s.pass(mut out, from, false)
+}
+
+pub fn Scrubber.finish(mut s: Scrubber, mut out: std.bytes.Bytes) { s.pass(mut out, out.len(), true) }
+
+/// usable_key() admits only these.
+priv fn key_byte(c: u8) -> bool { c > ' ' && c < 127 }
+
+/// The same for the bytes of `out` from `from` on.
+pub fn Scrubber.pass(mut s: Scrubber, mut out: std.bytes.Bytes, from: u64, last: bool) {
+    let n = s.key.len()
+    if n == 0 { return }
+    let held = s.held.len()
+    if held > 0 {
+        let len = out.len()
+        out.resize(len + held, 0)
+        out.copy_within(from + held, from, len - from)
+        out.copy_from_slice(from, s.held.view_of(), 0, held)
+        s.held.clear()
+    }
+    let len = out.len()
+    let i = from
+    while i + n <= len {
+        i = std.bytes.find_byte(out.view_of(), i, len - n + 1, s.key[0])
+        if i + n > len { break }
+        if !std.bytes.eq(out.view_range(i, i + n), s.key.view_of()) { i += 1; continue }
+        for k in i..i + n { out.set(k, '*') }
+        i += n
+    }
+    if last { return }
+    let least = std.num.max(from, len.saturating_sub(n - 1))
+    let cut = len
+    while cut > least && key_byte(out.byte(cut - 1)) { cut -= 1 }
+    if cut < len {
+        s.held.push_bytes(out.view_range(cut, len))
+        out.truncate(cut)
+    }
+}

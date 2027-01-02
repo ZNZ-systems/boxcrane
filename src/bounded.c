@@ -132,3 +132,18 @@ void boxcrane_guard_end(uint64_t guard) {
     pthread_mutex_destroy(&g->lock);
     free(g);
 }
+
+// Puts `len` bytes, fewer than a pipe holds, into a new pipe whose reading end is descriptor 3 and
+// stays open across exec. 0, or -1.
+int boxcrane_guard_hand(const unsigned char *data, size_t len) {
+    int p[2];
+    if (len > 8192 || pipe(p) != 0) return -1;
+    ssize_t n = len ? write(p[1], data, len) : 0;
+    close(p[1]);
+    if (n != (ssize_t)len) { close(p[0]); return -1; }
+    if (p[0] != 3) {
+        if (dup2(p[0], 3) < 0) { close(p[0]); return -1; }
+        close(p[0]);
+    }
+    return fcntl(3, F_SETFD, 0);
+}

@@ -11,7 +11,7 @@ blood run -- --demo    # the interface on made-up containers
 Before opening a pull request, run `blood check && blood test`. On Apple silicon macOS, also check the VM engine:
 
 ```sh
-(cd engine && blood pkg fetch && blood check engine.main && blood check guest.main && blood check wire && blood check pair && blood check hv && blood check container && blood test wire && blood test hv && blood test container)
+(cd engine && blood pkg fetch && blood check engine.main && blood check guest.main && blood check wire && blood check pair && blood check hv && blood check egress && blood check container && blood test wire && blood test hv && blood test egress && blood test container)
 (cd tools/site && blood pkg fetch && blood check && blood test && blood run)
 ```
 
@@ -26,6 +26,7 @@ for vm in hv vz; do
   BOXCRANE_VM=$vm TEST_NET=1 python3 engine/smoke.py
   BOXCRANE_VM=$vm TEST_NET=1 python3 engine/machine_test.py
   BOXCRANE_VM=$vm TEST_NET=1 python3 engine/sandbox_test.py
+  BOXCRANE_VM=$vm TEST_NET=1 python3 engine/egress_test.py
 done
 ```
 

@@ -1,0 +1,183 @@
+namespace engine
+
+priv fn claude() -> Coder { coder("claude") ?? Coder { name: "", title: "", api: .Anthropic, keys: [], missing: "", free: "" } }
+priv fn codex() -> Coder { coder("codex") ?? claude() }
+
+test "options of bx come first, the rest is the agent's" {
+    let a = read_agent_ask(["--allow-host", "example.com", "--only-model", "--cpus", "2", "--memory", "2048", "--patch", "x.patch", "--model", "m", "--keep"])?
+    assert a.allow == ["example.com"] && a.only_model && a.cpus == 2 && a.memory == 2048 && a.patch == "x.patch" && !a.keep
+    assert a.rest == ["--model", "m", "--keep"]
+    assert read_agent_ask(["--", "--keep"])?.rest == ["--keep"]
+    for bad in ["--prompt", "--cpus 0", "--memory 10", "--allow-host"] { assert (try read_agent_ask(bad.split(" "))).is_err() }
+    assert coder("other").is_none()
+}
+
+test "agents reach GitHub and registries unless told otherwise" {
+    let all = allowed_hosts(AgentAsk { allow: ["example.com"] })
+    assert all.contains("registry.npmjs.org") && all.contains("github.com") && all.contains("example.com")
+    assert !all.contains("api.anthropic.com") && !all.contains("api.openai.com")
+    assert (try egress.Policy.parse(all)).is_ok()
+    assert allowed_hosts(AgentAsk { only_model: true }).is_empty()
+    for h in DEV_HOSTS { assert !h.contains("*") && h != "api.github.com" && h != "camo.githubusercontent.com" && h != "proxy.golang.org" }
+    assert reach_note(AgentAsk {}).contains("could send your files") && reach_note(AgentAsk { only_model: true, allow: ["a.io"] }).contains("a.io")
+    assert !reach_note(AgentAsk { only_model: true }).contains("could send")
+}
+
+test "the command line of each agent" {
+    assert agent_words(claude(), AgentAsk {}) == ["claude", "--dangerously-skip-permissions", "--disallowedTools=WebSearch"]
+    assert agent_words(claude(), AgentAsk { ask: true, prompt: "-x", rest: ["--model", "m"] }) == ["claude", "--disallowedTools=WebSearch", "--print", "--model", "m", "--", "-x"]
+    assert agent_words(codex(), AgentAsk { prompt: "fix" }) == ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--", "fix"]
+    assert agent_words(codex(), AgentAsk { rest: ["exec", "fix"] }) == ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "fix"]
+}
+
+test "the guest gets the placeholder and the address of the proxy" {
+    let shown = egress.placeholder(.Anthropic, false, "0123456789abcdef0123456789abcdef")
+    let env = agent_env(claude(), shown, false, "xterm")
+    assert env.contains("ANTHROPIC_API_KEY=$shown") && env.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:3129") && env.contains("TERM=xterm")
+    assert agent_env(claude(), shown, true, "").contains("CLAUDE_CODE_OAUTH_TOKEN=$shown")
+    assert agent_setup(claude(), shown, false).contains("hasCompletedOnboarding")
+    assert agent_setup(codex(), shown, false).contains("http://127.0.0.1:3129/v1")
+}
+
+test "the process of the VM inherits no keys" {
+    assert bare_env(["HOME=/h", "OPENAI_API_KEY=sk", "PATH=/evil", "BOXCRANE_VM=hv", "AWS_SECRET_ACCESS_KEY=x"]) == ["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/h", "BOXCRANE_VM=hv"]
+}
+
+test "a sandbox behind a proxy has no network card" {
+    let args = "--serve start a --sandbox --egress egress-12.sock --base agent-claude-1".split(" ")
+    assert !wants_network(args) && suits(args, "", 27, false)? == .Some(false)
+    assert suits("--egress start a --sandbox".split(" "), "", 27, true)?.is_none()
+    let s = read_sandbox_start(args)?
+    let m = sandbox_machine("/rt", "/d", s)
+    assert s.egress == .Proxy && !m.network && m.way == "egress-12.sock" && s.base == "agent-claude-1"
+    for bad in ["--egress ../x.sock", "--egress forward.sock", "--egress egress-1.sock --net", "--net --egress egress-1.sock", "--base ../x"] {
+        assert (try read_sandbox_start("--serve start a --sandbox $bad".split(" "))).is_err()
+    }
+}
+
+test "the walls deny by default" {
+    assert WALLS.contains("(deny default)") && !WALLS.contains("(allow default)") && !WALLS.contains("process-exec") && !WALLS.contains("remote ip")
+    assert !WALLS.contains("(allow sysctl-read)") && !WALLS.contains("\"kern.proc") && !WALLS.contains("\"kern.\"")
+    assert !WALLS.contains("localhost") && !WALLS.contains("network-bind") && !WALLS.contains("AF_INET")
+}
+
+test "text from the guest cannot control the terminal" {
+    assert harmless("a\u{1b}[2Jb\u{9b}c\nd é") == "a[2Jbc\nd é"
+    assert is_object("0123456789abcdef0123456789abcdef01234567") && !is_object("--output=x")
+    assert line_of(["echo", "it's"]) == "exec 'echo' 'it'\\''s'"
+}
+
+test "a finished patch never replaces another file" {
+    provide { Mac, Walls, std.sys.Host } {
+        let top = "/tmp/bx-publish-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(top)?
+        defer std.sys.Fs.remove_tree(top) ?? ()
+        note("$top/one", "one")?
+        note("$top/two", "two")?
+        place_patch("$top/one", "$top/p")?
+        assert (try place_patch("$top/two", "$top/p")) is .Err(e) && e.message.contains("while the agent worked")
+        assert std.sys.Fs.read_text("$top/p")? == "one"
+    }
+}
+
+test "an installed agent outlives the gathering of Ubuntu's pieces, and its stage other downloads" {
+    provide { Mac, hv.Mac, std.sys.Host } {
+        let top = "/tmp/bx-base-${std.sys.Process.pid()}"
+        let store = "$top/images"
+        let root = "$top/machines"
+        std.sys.Fs.make_dir_all(store)?
+        defer std.sys.Fs.remove_tree(top) ?? ()
+        let disk = "$top/ubuntu.img"
+        let fd = std.sys.Fs.open(disk, .ReadWriteCreateNew)?
+        let gap: u64 = 1 << 20
+        let _ = try std.sys.Fs.truncate(fd, gap * (MANY_PIECES + 10))
+        let page = Vec.filled<u8>(65536, 7)
+        for i in 0..MANY_PIECES + 5 { let _ = try std.sys.Fs.write_at(fd, i * gap, page) }
+        std.sys.Fs.close_quiet(move fd)
+        let name = base_name(top, root, claude())
+        gather_pieces(disk, store)
+        assert base_name(top, root, claude()) == name
+        let other = std.sys.Fs.open(disk, .ReadWrite)?
+        let _ = try std.sys.Fs.write_at(other, 1128, [9u8])
+        std.sys.Fs.close_quiet(move other)
+        assert base_name(top, root, claude()) != name
+
+        std.sys.Fs.make_dir_all(agent_stage(store, claude()))?
+        let turn = std.sys.Fs.open("$store/${agent_turn(claude())}.lock", .ReadWriteCreate)?
+        let locked = Mac.lock(turn.borrow().raw_fd(), OWN) == 0
+        drop_abandoned(store)
+        let kept = std.sys.Fs.exists(agent_stage(store, claude())) ?? false
+        std.sys.Fs.close_quiet(move turn)
+        assert locked && kept
+        drop_abandoned(store)
+        assert !std.sys.Fs.exists(agent_stage(store, claude()))?
+    }
+}
+
+test "the disk of an agent keeps its mark and boots only confined" {
+    provide { Mac, std.sys.Host } {
+        let top = "/tmp/bx-mark-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all("$top/a")?
+        defer std.sys.Fs.remove_tree(top) ?? ()
+        let disk = "$top/a/root.img"
+        note(disk, "disk")?
+        assert untrusted(disk)?.is_none() && (try guard_untrusted("$top/a", "a", "start")).is_ok()
+        let base = "0123456789abcdef0123456789abcdef01234567"
+        distrust(disk, Untrusted { user: "agent", base: base.clone() })?
+        copy_as(disk, top, "b")?
+        assert untrusted("$top/b/root.img")? is .Some(u) && u.user == "agent" && u.base == base
+        for no in ["start", "fork", "exec-root", "forward", "shell", "import", "config"] { assert (try guard_untrusted("$top/b", "b", no)).is_err() }
+        for yes in ["exec", "diff", "stop", "rm"] { assert (try guard_untrusted("$top/b", "b", yes)).is_ok() }
+        assert (try may_boot(Machine { kernel: "", ramdisk: "", disk: disk.clone() })).is_err()
+        let m = sandbox_machine("/rt", disk, SandboxStart {})
+        assert (try may_boot(m)).is_err()
+        m.walled = true
+        assert (try may_boot(m)).is_ok()
+        m.network = true
+        assert (try may_boot(m)).is_err()
+    }
+}
+
+priv fn warnings(patch: str) -> Vec<str> {
+    let w = Watch {}
+    let b: [u8] = patch
+    watch_patch(mut w, b[0..7])
+    watch_patch(mut w, b[7..b.len()])
+    w.found
+}
+
+test "a patch that adds links out of the repository or files that run by themselves gets a warning" {
+    let link = "diff --git a/d/l b/d/l\nnew file mode 120000\nindex 0000000..1111111\n--- /dev/null\n+++ b/d/l\n@@ -0,0 +1 @@\n"
+    assert warnings("$link+../x\n").is_empty()
+    assert warnings("$link+../../x\n").len() == 1 && warnings("$link+/etc/passwd\n")[0].contains("/etc/passwd")
+    let file = "new file mode 100644\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+x\n"
+    assert warnings("diff --git a/.envrc b/.envrc\n$file").len() == 1
+    assert warnings("diff --git a/s/.vscode/tasks.json b/s/.vscode/tasks.json\n$file").len() == 1
+    assert warnings("diff --git a/src/main.c b/src/main.c\n$file").is_empty()
+    assert warnings("diff --git a/.envrc b/.envrc\ndeleted file mode 100644\n@@ -1 +0,0 @@\n-x\n").is_empty()
+}
+
+test "an older prepared disk stays while a start uses it" {
+    provide { Mac, std.sys.Host } {
+        let top = "/tmp/bx-pin-${std.sys.Process.pid()}"
+        let store = "$top/images"
+        std.sys.Fs.make_dir_all("$store/agent-claude-old")?
+        defer std.sys.Fs.remove_tree(top) ?? ()
+        note("$store/agent-claude-old/root.img", "disk")?
+        let held = hold_base("$top/machines", "agent-claude-old")?
+        drop_old_bases(store, claude(), "agent-claude-new")
+        let _ = Mac.close(held)
+        assert std.sys.Fs.exists("$store/agent-claude-old/root.img")?
+        drop_old_bases(store, claude(), "agent-claude-new")
+        assert !std.sys.Fs.exists("$store/agent-claude-old")?
+        assert (try hold_base("$top/machines", "agent-claude-old")).is_err()
+    }
+}
+
+test "leftover processes of the agent are killed again until they are gone" {
+    provide { std.sys.Host } {
+        let script = "n=0; pkill() { n=$$((n+1)); echo k; }; pgrep() { [ $$n -lt 3 ]; }; sleep() { :; }; $END_LEFTOVERS"
+        let o = host_run(["/bin/sh", "-c", script], ["PATH=/usr/bin:/bin"])?
+        assert o.stdout == "k\nk\nk\n"
+    }
+}

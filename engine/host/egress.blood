@@ -1,0 +1,194 @@
+/// A sandbox whose only way out is a proxy, see ../egress.
+///
+/// `boxcrane-vm --egress start NAME --sandbox ...` takes the place of `--serve`. Its input also
+/// holds what the proxy shall allow and the key of a model API. This process keeps both and starts
+/// the process of the VM as its child, which gets neither the key nor the variables of the user.
+/// Calls of the guest reach the proxy through a Unix socket in the folder of the sandbox. The proxy
+/// ends with the VM.
+namespace engine
+
+/// What comes on standard input for `--egress`.
+@derive(std.Json)
+priv struct EgressWishes { env: Vec<str> = [], cwd: str = "/", token: str = "", user: str = "", bound: bool = false, egress: egress.Config = egress.Config {} }
+
+/// The variables that the process of a confined VM inherits.
+priv fn bare_env(all: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin"]
+    for entry in all {
+        let key = entry[0..entry.find("=") ?? 0].clone()
+        if key == "HOME" || key == "TMPDIR" || key == "USER" || key == "BOXCRANE_VM" || key == "BOXCRANE_BX" { out.push(entry.clone()) }
+    }
+    out
+}
+
+priv fn all_env() -> Vec<str> needs { std.sys.Env } {
+    [ "${std.sys.decode_utf8_lossy(e.key.view_of().to_vec())}=${std.sys.decode_utf8_lossy(e.value.view_of().to_vec())}" for e in std.sys.Env.vars_bytes() ]
+}
+
+priv fn way_address(name: str) -> std.bytes.Bytes {
+    let addr = std.bytes.Bytes.new()
+    addr.push_bytes([106, 1])
+    addr.push_str(name)
+    while addr.len() < 106 { addr.push_bytes([0]) }
+    addr
+}
+
+priv fn is_way(name: str) -> bool { name.starts_with("egress-") && name.ends_with(".sock") && valid_name(name[0..name.len() - 5]) }
+
+/// One line of JSON from standard input.
+priv fn input_line() -> str needs { Mac } fails { Failure } {
+    let all = std.bytes.Bytes.new()
+    let part: [u8; 16384] = [0; 16384]
+    loop {
+        let n = Mac.read(0, mut part, 16384)
+        if n <= 0 { break }
+        all.push_bytes(part[0..n.to_u64()])
+        if part[n.to_u64() - 1] == '\n' { break }
+        if all.len() > 1_048_576 { fail Failure { message: "too many variables for a sandbox" } }
+    }
+    if all.is_empty() { return "{}" }
+    all.to_str() ?? ""
+}
+
+/// For tests and for other servers of the same APIs. Only whoever starts the sandbox sets these.
+priv fn with_settings(move c: egress.Config) -> egress.Config needs { std.sys.Env } {
+    if !c.api.is_empty() {
+        let name = "BOXCRANE_${std.text.upper(c.api)}_URL"
+        if c.url.is_empty() { c.url = std.sys.Env.var(name) ?? "" }
+        if c.anchor.is_empty() && !c.url.is_empty() { c.anchor = std.sys.Env.var("BOXCRANE_EGRESS_ANCHOR") ?? "" }
+    }
+    let dns = std.num.parse_u64(std.sys.Env.var("BOXCRANE_EGRESS_DNS") ?? "") ?? 0
+    if c.dns == 0 && dns <= 65535 { c.dns = dns.to_u16() }
+    c
+}
+
+priv fn serve_egress(root: str, args: Vec<str>) -> u8 needs { Mac, Walls, objc.BlockRuntime, egress.Os, std.sys.Dns, std.sys.Threads, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { Failure } {
+    let inner = args.clone()
+    inner[0] = "--serve"
+    if !is_sandbox_start(inner) || args[1] != "start" || !valid_name(args[2]) { fail Failure { message: "use --egress start NAME --sandbox" } }
+    let dir = "$root/${args[2]}"
+    let text = input_line()?
+    let wishes = std.json.decode<EgressWishes>(text) catch { std.json.Bad { .. } => fail Failure { message: "cannot read what the sandbox is to have" } }
+    let config = with_settings(wishes.egress.clone())
+    egress.check(config) catch { egress.Refusal { why, .. } => fail Failure { message: why } }
+    let labels = std.json.decode<Map<str, str>>(std.sys.Fs.read_text("$dir/sandbox.json") ?? "{}") ?? Map.new()
+    if !wishes.token.is_empty() && (labels.lookup("dev.boxcrane.create") ?? "") != wishes.token { fail Failure { message: "the start of ${args[2]} was given up" } }
+    if saved_disk("$dir/root.img")? || active(dir) { fail Failure { message: "${args[2]} already exists" } }
+
+    // A name of its own, so that two starts never take each other's.
+    let way = "egress-${std.sys.Process.pid()}.sock"
+    let _ = door(dir)
+    let addr = way_address(way)
+    let listener = Mac.socket(1, 1, 0)
+    let _ = try Mac.fcntl(listener, std.os.F_SETFD, 1)
+    if listener < 0 || Mac.bind(listener, addr.view_of(), 106) != 0 || Mac.listen(listener, 128) != 0 { fail Failure { message: "cannot open the socket of the proxy in $dir" } }
+    defer std.sys.Fs.remove("$dir/$way") ?? ()
+
+    inner.append_move(["--egress", way.clone()])
+    let cmd = std.sys.command(std.sys.Process.self_path() ?? "")
+    cmd.args = inner
+    cmd.cwd = "/"
+    cmd.env = .Some(bare_env(all_env()))
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: false }) catch {
+        std.sys.IoError { .. } => fail Failure { message: "cannot launch the VM host" }
+    }
+    let passed = SandboxWishes { env: wishes.env.clone(), cwd: wishes.cwd.clone(), token: wishes.token.clone(), user: wishes.user.clone(), bound: wishes.bound, model: !config.api.is_empty() }
+    child.write_all("${std.json.encode(passed)}\n") ?? ()
+    let said = std.bytes.Bytes.new()
+    let up = false
+    loop {
+        let got = child.read_stdout_within(mut said, 50_000_000) catch { std.sys.IoError { kind, .. } => if kind is .TimedOut { 1u64 } else { 0 } }
+        if std.text.from_utf8_lossy(said.view_of()) == wire.READY { up = true; break }
+        if got == 0 { break }
+        // Whoever started this has given up.
+        let fds: [u64; 1] = [watch(0)]
+        if !wishes.token.is_empty() && Mac.poll(mut fds, 1, 0) > 0 { break }
+    }
+    let pid = child.pid().to_i32()
+    let leash = if up { Walls.watch_exit(pid, if wishes.bound { 1 } else { 0 }) } else { -1 }
+    if leash < 0 || put(1, wire.READY) != 0 {
+        child.close_stdin()
+        if up { let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL) }
+        let _ = try child.wait_within(5_000_000_000)
+        child.abort()
+        return 125
+    }
+    let nothing = Mac.open(c"/dev/null", 2)
+    if !wishes.bound { let _ = Mac.dup2(nothing, 0) }
+    let _ = Mac.dup2(nothing, 1)
+    let _ = Mac.close(nothing)
+    let limits: [u64; 2] = [0, 0]
+    if Mac.limits(RLIMIT_NOFILE, mut limits) == 0 && limits[0] < DESCRIPTORS {
+        limits[0] = std.num.min(limits[1], DESCRIPTORS)
+        let _ = Mac.set_limits(RLIMIT_NOFILE, limits)
+    }
+    // Holding `child` keeps the input of the VM's process open. When this process ends, so does
+    // a VM that is bound to it.
+    let last = Mac.once() { leave_with(leash) }
+    Mac.submit(Mac.queue(c"boxcrane.leash", .None), last)
+    objc.once_block_release(move last)
+    let never: [i32; 2] = [-1, -1]
+    let _ = Mac.pipe(mut never)
+    let _ = try egress.serve(config, listener, never[0], 2)
+    let _ = std.sys.ProcSys.kill(pid, std.sys.SIGKILL)
+    child.abort()
+    125
+}
+
+/// In the folder of the sandbox.
+priv fn leave_with(leash: i32) needs { Mac, std.sys.Process } {
+    let fds: [u64; 1] = [watch(leash)]
+    while Mac.poll(mut fds, 1, -1) <= 0 {}
+    provide { std.mem.Arena } { let _ = Mac.unlink(std.ffi.CStr.from_str("egress-${Mac.own_process()}.sock") ?? c"") }
+    std.sys.Process.exit(0)
+}
+
+/// In the process of the VM: lets the guest call the proxy.
+priv fn open_way(vm: Vm, way: str) needs { Mac, Walls, objc.BlockRuntime, std.Unsafe, wire.Sockets, std.sys.Clock } fails { Failure } {
+    // One of ours has it from the start, see obey().
+    let .Apple { vm: machine, queue } = vm else { return }
+    let calls: [i32; 2] = [-1, -1]
+    let seats: [i32; 2] = [-1, -1]
+    if Mac.pipe(mut calls) != 0 || Mac.pipe(mut seats) != 0 || !set_nonblock(seats[0]) { fail Failure { message: "no pipe for the proxy" } }
+    for _ in 0..wire.OUT_MOST_FRAMED { let _ = Mac.write(seats[1], [0], 1) }
+    let (tell, heard, free, back) = (calls[1], calls[0], seats[0], seats[1])
+    let go = Mac.once() {
+        if Mac.first(Mac.sockets(machine)) is .Some(device) { let _ = Walls.apple_listen(device.raw, wire.OUT, tell, free) }
+    }
+    Mac.sync(queue, go)
+    objc.once_block_release(move go)
+    let addr: [u8; 106] = [0; 106]
+    let bytes = way_address(way)
+    for i in 0..106 { addr[i] = bytes.byte(i) }
+    let work = Mac.once() { carry_out(heard, back, addr) }
+    Mac.submit(Mac.queue(c"boxcrane.egress", .Some(Mac.queue_attr_qos(.None, 0x21, 0))), work)
+    objc.once_block_release(move work)
+}
+
+priv fn carry_out(heard: i32, back: i32, addr: [u8; 106]) needs { Mac, objc.BlockRuntime, std.Unsafe, wire.Sockets, std.sys.Clock } {
+    loop {
+        let b: [u8; 4] = [0; 4]
+        if Mac.read(heard, mut b, 4) != 4 { return }
+        let peer = std.bytes.load_u32_le(b, 0).to_i32()
+        let _ = Mac.option(peer, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
+        let near = Mac.socket(1, 1, 0)
+        if near < 0 || Mac.connect_to(near, addr, 106) != 0 {
+            let _ = Mac.close(near)
+            let _ = Mac.close(peer)
+            let _ = Mac.write(back, [0], 1)
+            continue
+        }
+        let _ = Mac.option(near, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
+        let queue = Mac.queue(c"boxcrane.out", .Some(Mac.queue_attr_qos(.None, 0x21, 0)))
+        let work = Mac.once() {
+            let fds: [u64; 1] = [watch(peer)]
+            let first = if Mac.poll(mut fds, 1, 5000) > 0 { wire.started(peer) } else { 0 }
+            if (first == wire.TO_PROXY || first == wire.TO_MODEL) && Mac.write(near, [first], 1) == 1 { let _ = wire.relay(near, peer, wire.WIDE) } else { let _ = Mac.close(near) }
+            let _ = Mac.close(peer)
+            let _ = Mac.write(back, [0], 1)
+        }
+        Mac.submit(queue, work)
+        objc.once_block_release(move work)
+        Mac.release(queue)
+    }
+}

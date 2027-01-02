@@ -3,7 +3,8 @@
 /// This file only keeps the connections and decides. It touches no memory of the guest, no
 /// descriptor and no thread, so all of it can be tested without a VM.
 ///
-/// Only the Mac calls. Each connection has a slot in the table, and whoever uses the table
+/// The Mac calls. The guest may call only at the few ports where the Mac listens, see
+/// Table.listen(). Each connection has a slot in the table, and whoever uses the table
 /// has a descriptor for it. A connection has two ends that close on their own: the slot is
 /// free again once the guest has forgotten the connection and the descriptor is closed.
 ///
@@ -109,6 +110,7 @@ const OWES_RESET: u32 = 2
 const OWES_SHUTDOWN: u32 = 4
 const OWES_CREDIT: u32 = 8
 const OWES_QUESTION: u32 = 16
+const OWES_RESPONSE: u32 = 32
 
 @derive(Copy)
 priv struct Conn {
@@ -117,6 +119,8 @@ priv struct Conn {
     /// late packet of an old connection never reaches a new one, and nobody has to search.
     number: u32
     port: u32 = 0
+    /// The port of the Mac at which the guest has called, or 0 if the Mac has called.
+    called: u32 = 0
     owes: u32 = 0
     /// What each side has ended, in flags of SHUTDOWN, as seen from that side.
     mac_ended: u32 = 0
@@ -156,6 +160,7 @@ pub struct Table {
     priv strays: std.VecDeque<Stray> = std.VecDeque.new()
     /// No deadline is earlier.
     priv soon: u64 = NEVER
+    priv incoming: Incoming = Incoming {}
 }
 
 /// What a packet of the guest means for the descriptor of `slot`.
@@ -164,6 +169,9 @@ pub enum News {
     Nothing
     /// The guest has taken the call.
     Taken
+    /// The guest calls at port number `which` of those that listen(). Give the slot a descriptor,
+    /// or cut() and closed() it.
+    Called { which: u32 }
     /// So many bytes of data go to the descriptor. Say passed() when they are there.
     Data { len: u32 }
     /// The guest sends no more. The descriptor hears of it after all data.
@@ -226,17 +234,11 @@ priv fn free_if_done(mut t: Table, slot: u32) {
     let i = slot.to_u64()
     if !(t.all[i].phase is .Over) || !t.all[i].closed || t.all[i].owes != 0 { return }
     t.all[i].phase = .Free
+    if t.all[i].called != 0 { forget_caller(mut t, i) }
     t.free.push_back(slot)
 }
 
-priv fn set_deadline(mut t: Table, slot: u32, at: u64) {
-    t.all[slot.to_u64()].deadline = at
-    t.soon = std.num.min(t.soon, at)
-}
-
-/// Calls a port of the guest. None if there are too many connections. If the guest has not
-/// answered by `until`, expired() names the slot.
-pub fn Table.call(mut t: Table, port: u32, until: u64) -> Option<u32> {
+priv fn take_slot(mut t: Table, c: Conn) -> Option<u32> {
     let slot: u32 = 0
     if t.all.len() < MOST && (t.all.len() < SPREAD || t.free.is_empty()) {
         slot = t.all.len().to_u32()
@@ -248,7 +250,19 @@ pub fn Table.call(mut t: Table, port: u32, until: u64) -> Option<u32> {
     let i = slot.to_u64()
     let times = (t.all[i].number >> 16) + 1
     if times > 0x7FFF { times = 1 }
-    t.all[i] = Conn { phase: .Calling, number: (times << 16) | slot, port, owes: OWES_REQUEST, listed: t.all[i].listed }
+    t.all[i] = Conn { number: (times << 16) | slot, listed: t.all[i].listed, ..c }
+    .Some(slot)
+}
+
+priv fn set_deadline(mut t: Table, slot: u32, at: u64) {
+    t.all[slot.to_u64()].deadline = at
+    t.soon = std.num.min(t.soon, at)
+}
+
+/// Calls a port of the guest. None if there are too many connections. If the guest has not
+/// answered by `until`, expired() names the slot.
+pub fn Table.call(mut t: Table, port: u32, until: u64) -> Option<u32> {
+    let .Some(slot) = take_slot(mut t, Conn { phase: .Calling, number: 0, port, owes: OWES_REQUEST }) else { return .None }
     set_deadline(mut t, slot, until)
     enlist(mut t, slot)
     .Some(slot)
@@ -267,10 +281,16 @@ pub fn Table.receive(mut t: Table, h: Header, space: u64) -> Heard {
         return Heard {}
     }
     let slot = h.to & 0xFFFF
+    let number = h.to
+    if h.to < LOWEST && !t.incoming.ports.is_empty() {
+        if h.op == REQUEST && h.kind == STREAM { return take_call(mut t, h) }
+        slot = caller(t, h)
+        number = if slot.to_u64() < t.all.len() { t.all[slot.to_u64()].number } else { 0 }
+    }
     let i = slot.to_u64()
-    if h.kind != STREAM || i >= t.all.len() || t.all[i].number != h.to || t.all[i].port != h.from || !lives(t.all[i]) {
+    if h.kind != STREAM || i >= t.all.len() || t.all[i].number != number || t.all[i].port != h.from || !lives(t.all[i]) {
         // A connection that is over may still owe its reset. Then that is the answer.
-        let owed = i < t.all.len() && t.all[i].number == h.to && t.all[i].owes != 0
+        let owed = i < t.all.len() && t.all[i].number == number && t.all[i].owes != 0
         if h.op != RESET && !owed { refuse(mut t, h) }
         return Heard {}
     }
@@ -350,13 +370,14 @@ pub fn Table.next(mut t: Table) -> Next {
         let owes = t.all[i].owes
         // Data carries the credit along.
         let most = allowance(t.all[i])
-        if (owes & (OWES_RESET | OWES_REQUEST | OWES_SHUTDOWN)) == 0 && most > 0 { return .Read { slot, most } }
+        if (owes & (OWES_RESET | OWES_REQUEST | OWES_RESPONSE | OWES_SHUTDOWN)) == 0 && most > 0 { return .Read { slot, most } }
         if owes == 0 { continue }
         let op = CREDIT_REQUEST
         let flags: u32 = 0
         let paid = OWES_QUESTION | OWES_CREDIT
         if (owes & OWES_RESET) != 0 { op = RESET; paid = owes }
         else if (owes & OWES_REQUEST) != 0 { op = REQUEST; paid = OWES_REQUEST }
+        else if (owes & OWES_RESPONSE) != 0 { op = RESPONSE; paid = OWES_RESPONSE | OWES_CREDIT }
         else if (owes & OWES_SHUTDOWN) != 0 { op = SHUTDOWN; flags = t.all[i].mac_ended; paid = OWES_SHUTDOWN | OWES_CREDIT }
         else if (owes & OWES_QUESTION) == 0 { op = CREDIT_UPDATE }
         t.all[i].owes = owes & ~paid
@@ -374,7 +395,7 @@ priv fn header_of(mut t: Table, slot: u32, op: u16, len: u32) -> Header {
     let i = slot.to_u64()
     t.all[i].told = t.all[i].passed
     let c = t.all[i]
-    Header { from_cid: MAC, to_cid: guest, from: c.number, to: c.port, len, op, room: WINDOW, taken: c.passed }
+    Header { from_cid: MAC, to_cid: guest, from: if c.called != 0 { c.called } else { c.number }, to: c.port, len, op, room: WINDOW, taken: c.passed }
 }
 
 /// The header for one buffer of the guest that got `len` bytes. All of them together are at

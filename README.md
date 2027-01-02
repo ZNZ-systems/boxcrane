@@ -85,7 +85,8 @@ Your editor, your logins and your Git history stay on the Mac. Installs, builds,
 | Run the `compose.yaml` in this folder, with its ports on my Mac | `boxcrane up` ([more](docs/compose.md)) |
 | Use Docker Compose, in a workspace started with `--docker` | `bx run dev -- docker compose up -d` |
 | Run one command in a throwaway VM, without a network | `boxcrane vm -- uname -a` (add `--gpu` for Vulkan) |
-| Keep a throwaway sandbox for several commands | `boxcrane sandbox create` and `boxcrane sandbox exec NAME -- CMD` (add `--net` for a network) |
+| Keep a throwaway sandbox for several commands | `boxcrane sandbox create` and `boxcrane sandbox exec NAME -- CMD` (add `--net` for a network, or `--allow-host HOST` for single hosts) |
+| Run Claude Code or Codex on a copy of my repo and get a patch | `bx claude` or `bx codex --prompt '…'`. The API key stays on the Mac ([more](docs/workspaces.md)) |
 | See everything live | `boxcrane`, then `y` for the Yard |
 | Use the Mac mini in the corner | `bx remote add mini user@mac-mini` and `bx --host mini start dev` |
 | Connect an agent over MCP | `claude mcp add boxcrane -- boxcrane mcp` |

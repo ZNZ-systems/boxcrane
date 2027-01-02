@@ -1,0 +1,216 @@
+/// Which hosts a sandbox may reach, and at which addresses.
+///
+/// A rule is `example.com`, `*.example.com` (every name below it, not itself) or either with
+/// `:PORT`. Without a port it allows 443 and 80. Nothing else passes.
+///
+/// The name is looked up once for each connection, here on the Mac. Every address of the answer
+/// has to be a public one, and the connection goes to exactly one of those addresses. So a name
+/// that points elsewhere a moment later (DNS rebinding) changes nothing.
+namespace egress
+
+/// Why a connection is refused. `code` is the HTTP status for the guest.
+pub struct Refusal { pub code: u64 = 403, pub why: str }
+
+priv struct Rule { host: str, below: bool, port: u16 }
+
+pub struct Policy { priv rules: Vec<Rule> = [] }
+
+/// Where a request wants to go.
+@derive(Eq, Show)
+pub struct Target { pub host: str, pub port: u16 }
+
+/// A host name in lower case, without the dot at its end. None for anything that is no plain
+/// DNS name or IPv4 address.
+pub fn host_name(text: str) -> Option<str> {
+    let name = std.text.lower(text)
+    if name.ends_with(".") { name = name[0..name.len() - 1].clone() }
+    if name.is_empty() || name.len() > 253 { return .None }
+    let labels = name.split(".")
+    for label in labels {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return .None }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') { return .None }
+        }
+    }
+    // 127.1, 0x7f000001 and 2130706433 are addresses to some resolvers. Only the usual form passes.
+    let last = labels[labels.len() - 1].clone()
+    if (all_digits(last) || last.starts_with("0x")) && (try std.sys.Ipv4Addr.parse(name)).is_err() { return .None }
+    .Some(name)
+}
+
+priv fn all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    true
+}
+
+priv fn port_of(s: str) -> Option<u16> {
+    if !all_digits(s) || s.len() > 5 { return .None }
+    let n = std.num.parse_u64(s) ?? 0
+    if n == 0 || n > 65535 { .None } else { .Some(n.to_u16()) }
+}
+
+/// `host:port`, or `host` alone if `usual` is not 0.
+pub fn Target.parse(text: str, usual: u16 = 0) -> Option<Target> {
+    let at = text.find(":") ?? text.len()
+    let .Some(host) = host_name(text[0..at]) else { return .None }
+    if at == text.len() { return if usual == 0 { .None } else { .Some(Target { host, port: usual }) } }
+    let .Some(port) = port_of(text[at + 1..text.len()]) else { return .None }
+    .Some(Target { host, port })
+}
+
+priv fn rule_of(text: str) -> Option<Rule> {
+    let below = text.starts_with("*.")
+    let rest = if below { text[2..text.len()].clone() } else { text.clone() }
+    let at = rest.find(":") ?? rest.len()
+    let .Some(host) = host_name(rest[0..at]) else { return .None }
+    let literal = (try std.sys.Ipv4Addr.parse(host)).is_ok()
+    // `*.com` would be most of the internet.
+    if below && (literal || !host.contains(".")) { return .None }
+    let port: u16 = 0
+    if at < rest.len() {
+        let .Some(p) = port_of(rest[at + 1..rest.len()]) else { return .None }
+        port = p
+    }
+    .Some(Rule { host, below, port })
+}
+
+pub fn Policy.parse(rules: Vec<str>) -> Policy fails { Refusal } {
+    let p = Policy {}
+    for text in rules {
+        let .Some(rule) = rule_of(text) else { fail Refusal { code: 400, why: "\"$text\" is no host to allow. Use example.com, *.example.com or example.com:8443" } }
+        if (try std.sys.IpAddr.parse(rule.host)) is .Ok(ip) && !is_public(ip) { fail Refusal { code: 400, why: "${rule.host} is a private or local address, which no sandbox reaches" } }
+        p.rules.push(rule)
+    }
+    p
+}
+
+pub fn Policy.allows(p: Policy, t: Target) -> bool {
+    for r in p.rules {
+        if if r.port == 0 { t.port != 443 && t.port != 80 } else { t.port != r.port } { continue }
+        if !r.below { if t.host == r.host { return true }; continue }
+        if t.host.len() > r.host.len() + 1 && t.host.ends_with(r.host) && t.host.byte(t.host.len() - r.host.len() - 1) == '.' { return true }
+    }
+    false
+}
+
+/// Names that are worth looking up ahead.
+pub fn Policy.names(p: Policy) -> Vec<str> { [r.host.clone() for r in p.rules if !r.below] }
+
+priv fn within(ip: u32, net: u32, bits: u32) -> bool { (ip ^ net) >> (32 - bits) == 0 }
+
+priv fn public4(ip: u32) -> bool {
+    let closed: [(u32, u32); 16] = [
+        (0x0000_0000, 8), // this network
+        (0x0A00_0000, 8), // private
+        (0x6440_0000, 10), // carrier NAT, and 100.100.100.200, Alibaba's metadata
+        (0x7F00_0000, 8), // loopback
+        (0xA9FE_0000, 16), // link-local, and 169.254.169.254, the metadata of most clouds
+        (0xA83F_8110, 32), // 168.63.129.16, Azure's platform
+        (0xAC10_0000, 12), // private
+        (0xC000_0000, 24), // IETF, and 192.0.0.192, Oracle's metadata
+        (0xC000_0200, 24), // documentation
+        (0xC058_6300, 24), // 6to4 relays
+        (0xC0A8_0000, 16), // private
+        (0xC612_0000, 15), // benchmarking
+        (0xC633_6400, 24), // documentation
+        (0xCB00_7100, 24), // documentation
+        (0xE000_0000, 4), // multicast
+        (0xF000_0000, 4), // reserved, and broadcast
+    ]
+    for (net, bits) in closed { if within(ip, net, bits) { return false } }
+    true
+}
+
+/// Only global unicast, 2000::/3. That leaves out loopback, unique local (fd00:ec2::254),
+/// link-local, multicast, NAT64 and every form that carries an IPv4 address.
+priv fn public6(b: [u8; 16]) -> bool {
+    if b[0] & 0xE0 != 0x20 { return false }
+    let first = b[0].to_u32() << 8 | b[1].to_u32()
+    let second = b[2].to_u32() << 8 | b[3].to_u32()
+    if first == 0x2001 && second < 0x0200 { return false } // IETF, Teredo, ORCHID
+    if first == 0x2001 && second == 0x0DB8 { return false } // documentation
+    if first == 0x2002 { return false } // 6to4
+    if first == 0x3FFF && second < 0x1000 { return false } // documentation
+    true
+}
+
+/// Whether this is an address of the public internet.
+pub fn is_public(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => public4(a.bits()),
+        .V6(a) => public6(a.octets()),
+    }
+}
+
+/// An address of this Mac and how many of its first bits name its network.
+@derive(Copy)
+pub struct Near { pub ip: std.sys.IpAddr, pub bits: u64 }
+
+priv fn octets(ip: std.sys.IpAddr) -> Vec<u8> {
+    let out: Vec<u8> = []
+    match ip {
+        .V4(a) => for b in a.octets() { out.push(b) },
+        .V6(a) => for b in a.octets() { out.push(b) },
+    }
+    out
+}
+
+/// Whether `ip` is this Mac or lies in one of its own networks, which can have public addresses.
+pub fn is_near(ip: std.sys.IpAddr, near: Vec<Near>) -> bool {
+    let a = octets(ip)
+    for n in near {
+        let b = octets(n.ip)
+        if a.len() != b.len() { continue }
+        // A very short prefix is no local network. Then only the address itself counts.
+        let least: u64 = if a.len() == 4 { 8 } else { 32 }
+        let bits = if n.bits < least || n.bits > a.len() * 8 { a.len() * 8 } else { n.bits }
+        let same = true
+        for i in 0..a.len() {
+            if i * 8 >= bits { break }
+            let mask = (0xFF00u64 >> std.num.min(bits - i * 8, 8)) & 0xFF
+            if (a[i] ^ b[i]).to_u64() & mask != 0 { same = false; break }
+        }
+        if same { return true }
+    }
+    false
+}
+
+/// The addresses to connect to for `host`. One answer of the resolver, checked as a whole.
+pub fn resolve(host: str, near: Vec<Near>) -> Vec<std.sys.IpAddr> needs { std.sys.Dns } fails { Refusal } {
+    resolve_with(host, near) { name => std.sys.Dns.resolve(name) ?? [] }?
+}
+
+/// The same with another resolver, which answers nothing for a name that it does not know.
+pub fn resolve_with(host: str, near: Vec<Near>, ask: (str) -> Vec<str>) -> Vec<std.sys.IpAddr> fails { Refusal } {
+    let found: Vec<std.sys.IpAddr> = []
+    if (try std.sys.Ipv4Addr.parse(host)) is .Ok(a) {
+        found.push(.V4(a))
+    } else {
+        for text in ask(host) {
+            let ip = std.sys.IpAddr.parse(text) catch { std.Malformed { .. } => fail Refusal { why: "$host has an address that no sandbox reaches" } }
+            found.push(ip)
+        }
+    }
+    if found.is_empty() { fail Refusal { code: 502, why: "cannot find $host" } }
+    for ip in found {
+        if !is_public(ip) || is_near(ip, near) { fail Refusal { why: "$host leads to a private or local address" } }
+    }
+    found
+}
+
+/// The one way from a target to addresses.
+pub fn Policy.route(p: Policy, t: Target, near: Vec<Near>) -> Vec<std.sys.IpAddr> needs { std.sys.Dns } fails { Refusal } {
+    p.route_with(t, near) { name => std.sys.Dns.resolve(name) ?? [] }?
+}
+
+pub fn Policy.route_with(p: Policy, t: Target, near: Vec<Near>, ask: (str) -> Vec<str>) -> Vec<std.sys.IpAddr> fails { Refusal } {
+    p.admit(t)?
+    resolve_with(t.host, near, ask)?
+}
+
+/// Before any lookup, so that a refused name carries nothing out.
+pub fn Policy.admit(p: Policy, t: Target) fails { Refusal } {
+    if !p.allows(t) { fail Refusal { why: "${t.host}:${t.port} is not on the list of hosts that this sandbox may reach" } }
+}

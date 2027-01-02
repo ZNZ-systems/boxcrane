@@ -38,7 +38,7 @@ const DESCRIPTORS: u64 = 4096
 /// those. `left` has a byte for each command whose client has left while it still holds its
 /// place, and `asked` has one once the workspace shall stop. All forwards and commands share them.
 @derive(Copy)
-priv struct Shared { free: i32, back: i32, calls: i32, done: i32, news: i32, idle_r: i32, idle_w: i32, cap_r: i32, cap_w: i32, left: i32, leaving: i32, asked: i32, ask: i32, slots: Slots, end: i32 = -1 }
+priv struct Shared { free: i32, back: i32, calls: i32, done: i32, news: i32, idle_r: i32, idle_w: i32, cap_r: i32, cap_w: i32, left: i32, leaving: i32, asked: i32, ask: i32, slots: Slots, end: i32 = -1, walled: bool = false }
 
 /// The ports of 127.0.0.1 that containers of any workspace have. macOS lets a server for 127.0.0.1 take the place of one for
 /// all addresses, without a word to either. So whoever has a port for containers locks the byte with its number in this
@@ -79,7 +79,7 @@ priv fn door(dir: str) -> std.bytes.Bytes needs { Mac } {
 }
 
 /// False if it cannot. Without it `bx forward` uses SSH. `end` is the pipe that ends a sandbox.
-pub fn serve_forwards(vm: Vm, dir: str, slots: Slots, containers: bool = false, end: i32 = -1) -> bool needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Sockets, std.sys.Threads } {
+pub fn serve_forwards(vm: Vm, dir: str, slots: Slots, containers: bool = false, end: i32 = -1, walled: bool = false) -> bool needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Sockets, std.sys.Threads } {
     let limits: [u64; 2] = [0, 0]
     if Mac.limits(RLIMIT_NOFILE, mut limits) != 0 { return false }
     if limits[0] < DESCRIPTORS {
@@ -100,7 +100,7 @@ pub fn serve_forwards(vm: Vm, dir: str, slots: Slots, containers: bool = false, 
     for _ in 0..LINES { let _ = Mac.write(lines[1], [0], 1) }
     for _ in 0..CALLS { let _ = Mac.write(calls[1], [0], 1) }
     for _ in 0..POOL_LIMIT { let _ = Mac.write(cap[1], [0], 1) }
-    let shared = Shared { free: lines[0], back: lines[1], calls: calls[0], done: calls[1], news: news[1], idle_r: idle[0], idle_w: idle[1], cap_r: cap[0], cap_w: cap[1], left: leaving[0], leaving: leaving[1], asked: asked[0], ask: asked[1], slots, end }
+    let shared = Shared { free: lines[0], back: lines[1], calls: calls[0], done: calls[1], news: news[1], idle_r: idle[0], idle_w: idle[1], cap_r: cap[0], cap_w: cap[1], left: leaving[0], leaving: leaving[1], asked: asked[0], ask: asked[1], slots, end, walled }
     if containers {
         // O_APPEND makes it if need be. All others only open it.
         if (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/$CLAIMS_NEAR"), .Append, 0o600)) is .Ok(fd) { std.sys.Fs.close_quiet(move fd) }
@@ -186,7 +186,12 @@ priv fn admit(vm: Vm, caller: i32, qos: Obj, free: i32, back: i32, shared: Share
     // SO_RCVTIMEO of 5 s: callers that say nothing must not pile up, each holds a thread.
     let _ = Mac.option(caller, std.os.SOL_SOCKET, 0x1006, [5, 0, 0, 0], 16)
     let ports: [u8; 4] = [0, 0, 0, 0]
-    if Mac.read(caller, mut ports, 4) != 4 { return }
+    let given: i32 = -1
+    if shared.walled {
+        given = Mac.take(caller, mut ports)
+        if given == -2 { return }
+    } else if Mac.read(caller, mut ports, 4) != 4 { return }
+    defer { if given >= 0 { let _ = Mac.close(given) } }
     if (ports[0] | ports[1] | ports[2] | ports[3]) == 0 {
         // Linux can also have refused it because the stop has begun only just now.
         if !over(shared.asked) && command(vm, caller, shared) { return }
@@ -214,7 +219,7 @@ priv fn admit(vm: Vm, caller: i32, qos: Obj, free: i32, back: i32, shared: Share
     if (ports[0] | ports[1]) == 0 || (ports[2] | ports[3]) == 0 { return }
     let seat: [u8; 1] = [0]
     if Mac.read(free, mut seat, 1) != 1 { let _ = Mac.write(caller, [USE_SSH], 1); return }
-    forward(vm, caller, ports, qos, shared)
+    forward(vm, caller, ports, qos, shared, given)
     let _ = Mac.write(back, seat, 1)
 }
 
@@ -293,7 +298,8 @@ priv fn before_end(fd: i32, caller: i32) -> bool needs { Mac, wire.Sockets } {
     }
 }
 
-priv fn forward(vm: Vm, caller: i32, ports: [u8; 4], qos: Obj, shared: Shared) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
+/// `given`: the listening socket that the caller has opened, for a process that may open none.
+priv fn forward(vm: Vm, caller: i32, ports: [u8; 4], qos: Obj, shared: Shared, given: i32) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
     // A connection to the guest shows whether its program knows PORT. The first client
     // then gets it.
     let first = open_peer(vm)
@@ -304,16 +310,10 @@ priv fn forward(vm: Vm, caller: i32, ports: [u8; 4], qos: Obj, shared: Shared) n
     }
     return_peer(first, shared.idle_w, shared.cap_r, shared.cap_w)
     let port = ports[2].to_u16() | (ports[3].to_u16() << 8)
-    let addr: [u8; 16] = [16, 2, ports[1], ports[0], 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
-    let listener = Mac.socket(2, 1, 0)
-    let _ = Mac.option(listener, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, [1], 4)
+    let listener = if shared.walled { given } else { listen_forward(ports[0].to_u16() | ports[1].to_u16() << 8) }
     let slots: [i32; 2] = [-1, -1]
     let stop: [i32; 2] = [-1, -1]
-    // While this has the lock, no container can get the port.
-    let book = open_claims(CLAIMS_NEAR)
-    let ok = lock_port(book, ports[0].to_u16() | ports[1].to_u16() << 8, 3) && listener >= 0 && Mac.bind(listener, addr, 16) == 0 && Mac.listen(listener, 128) == 0 && set_nonblock(listener)
-        && Mac.pipe(mut slots) == 0 && Mac.pipe(mut stop) == 0
-    if book >= 0 { let _ = Mac.close(book) }
+    let ok = listener >= 0 && set_nonblock(listener) && Mac.pipe(mut slots) == 0 && Mac.pipe(mut stop) == 0
     let slots_r = slots[0]
     let slots_w = slots[1]
     let ended = stop[0]
@@ -343,12 +343,26 @@ priv fn forward(vm: Vm, caller: i32, ports: [u8; 4], qos: Obj, shared: Shared) n
             Mac.release(own)
         }
     }
-    let _ = Mac.close(listener)
+    if !shared.walled { let _ = Mac.close(listener) }
     // Closing this end wakes every relay. All of them are gone once each slot is back,
     // and only then may the descriptors they use be closed.
     let _ = Mac.close(stop[1])
     if ok { for _ in 0..SHARE { let _ = take_slot(slots_r) } }
     for fd in [slots_r, slots_w, ended] { if fd >= 0 { let _ = Mac.close(fd) } }
+}
+
+/// A socket that listens on 127.0.0.1:PORT, or -1. From the folder of the workspace.
+priv fn listen_forward(port: u16) -> i32 needs { Mac } {
+    let addr: [u8; 16] = [16, 2, (port >> 8).to_u8(), (port & 255).to_u8(), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    let listener = Mac.socket(2, 1, 0)
+    let _ = Mac.option(listener, std.os.SOL_SOCKET, std.os.SO_REUSEADDR, [1], 4)
+    // While this has the lock, no container can get the port.
+    let book = open_claims(CLAIMS_NEAR)
+    let ok = lock_port(book, port, 3) && listener >= 0 && Mac.bind(listener, addr, 16) == 0 && Mac.listen(listener, 128) == 0
+    if book >= 0 { let _ = Mac.close(book) }
+    if ok { return listener }
+    let _ = Mac.close(listener)
+    -1
 }
 
 priv fn serve_line(vm: Vm, client: i32, cached: i32, shared: Shared, slots_w: i32, port: u16, ended: i32) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
@@ -364,11 +378,20 @@ pub fn forward_ports(dir: str, name: str, spec: str) needs { Mac, std.sys.Stdio,
     let b = pair[1]
     let line = Mac.socket(1, 1, 0)
     defer { if line >= 0 { let _ = Mac.close(line) } }
+    let walled = is_walled(dir)
     let addr = door(dir)
     let answer: [u8; 1] = [USE_SSH]
-    if line >= 0 && Mac.connect_to(line, addr.view_of(), 106) == 0
-        && Mac.write(line, [(a & 255).to_u8(), (a >> 8).to_u8(), (b & 255).to_u8(), (b >> 8).to_u8()], 4) == 4 {
-        let _ = Mac.read(line, mut answer, 1)
+    let four: [u8; 4] = [(a & 255).to_u8(), (a >> 8).to_u8(), (b & 255).to_u8(), (b >> 8).to_u8()]
+    if line >= 0 && Mac.connect_to(line, addr.view_of(), 106) == 0 {
+        if walled {
+            // The process of this VM may open no port, so this command opens it.
+            let listener = listen_forward(a.to_u16())
+            if listener < 0 { answer[0] = TAKEN } else {
+                let handed = Mac.hand(line, four, listener) == 0
+                let _ = Mac.close(listener)
+                if handed { let _ = Mac.read(line, mut answer, 1) }
+            }
+        } else if Mac.write(line, four, 4) == 4 { let _ = Mac.read(line, mut answer, 1) }
     }
     if answer[0] == TAKEN { fail Failure { message: if a < 1024 { "cannot listen on 127.0.0.1:$a, macOS reserves ports below 1024" } else { "cannot listen on 127.0.0.1:$a, is it in use?" } } }
     remember_forward(dir, a, b, answer[0] != OPEN)

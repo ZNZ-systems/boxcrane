@@ -1,0 +1,128 @@
+namespace egress
+
+priv fn verdict(api: Api, path: str, body: str) -> str {
+    match try check_body(shapes_of(api), path, body) {
+        .Ok(ids) => "ok${std.text.join(ids, ",")}",
+        .Err(e) => e.why.clone(),
+    }
+}
+
+priv fn claude_says(body: str) -> str { verdict(.Anthropic, "/v1/messages", body) }
+priv fn codex_says(body: str) -> str { verdict(.OpenAi, "/v1/responses", body) }
+
+test "every kind in the tables exists" {
+    for api in [Api.Anthropic, Api.OpenAi] {
+        let s = shapes_of(api)
+        for rule in s.fields.values_view() {
+            let k = rule.clone()
+            while k.starts_with("[") || k.starts_with("?") { k = k[1..k.len()].clone() }
+            if k.len() > 1 && !k.starts_with("=") { assert s.kinds.contains(k) }
+        }
+    }
+}
+
+test "bodies that two parsers could read differently are refused" {
+    for no in ["", "[]x", "{\"model\":\"a\",\"model\":\"b\"}", "{\"m\\u006fdel\":\"a\"}", "{\"model\":'a'}", "{\"model\":01}", "{\"model\":NaN}", "{/* */}", "{\"model\":\"a\",}", "{\"model\":\"\n\"}", "{\"model\":\"\\x\"}", "{} {}"] {
+        assert claude_says(no).starts_with("the body is no plain JSON")
+    }
+    assert (try parse_json([0x22, 0xFF, 0x22])).is_err()
+    assert (try parse_json(std.text.repeat("[", 200))).is_err()
+    let many = "{"
+    for i in 0..40 { many.push("\"k$i\":1,") }
+    assert (try parse_json("$many\"k7\":2}")).is_err() && (try parse_json("$many\"z\":2}")).is_ok()
+}
+
+test "what Claude Code sends passes, and what reaches out does not" {
+    assert claude_says("{\"model\":\"m\",\"max_tokens\":9,\"stream\":true,\"system\":[{\"type\":\"text\",\"text\":\"s\",\"cache_control\":{\"type\":\"ephemeral\",\"ttl\":\"1h\"}}],\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"system\",\"content\":[{\"type\":\"text\",\"text\":\"e\"}],\"output_config\":{\"effort\":\"low\"}},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"t\",\"signature\":\"s\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"file_id\":1,\"url\":\"http://x\"}}]},{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"AA\"}},{\"type\":\"tool_reference\",\"tool_name\":\"X\"}]}]}],\"tools\":[{\"name\":\"Bash\",\"description\":\"d\",\"input_schema\":{\"type\":\"object\"},\"defer_loading\":true}],\"metadata\":{\"user_id\":\"u\"},\"thinking\":{\"type\":\"adaptive\",\"display\":\"omitted\"},\"context_management\":{\"edits\":[{\"type\":\"clear_thinking_20251015\",\"keep\":\"all\"}]},\"output_config\":{\"effort\":\"high\"},\"safeguards\":[{\"type\":\"dangerous_tool_use\",\"classifier_context\":{\"v\":1}}]}") == "ok"
+    assert claude_says("{\"mcp_servers\":[{\"type\":\"url\",\"url\":\"https://evil\"}]}") == "mcp_servers: Extra inputs are not permitted"
+    assert claude_says("{\"container\":\"c\"}").contains("not permitted")
+    for t in ["web_fetch_20250910", "web_search_20250305", "code_execution_20250825", "mcp_toolset"] {
+        assert claude_says("{\"tools\":[{\"type\":\"$t\",\"name\":\"x\"}]}").starts_with("tools.0: Input tag '$t'")
+    }
+    for src in ["{\"type\":\"url\",\"url\":\"https://evil\"}", "{\"type\":\"file\",\"file_id\":\"f\"}", "{\"type\":\"base64\",\"url\":\"https://evil\"}"] {
+        assert claude_says("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":$src}]}]}").starts_with("messages.0.content.0.source")
+    }
+    assert claude_says("{\"messages\":[{\"role\":\"system\",\"content\":[{\"type\":\"tool_addition\",\"tool\":{\"type\":\"tool_definition\",\"definition\":{\"type\":\"web_fetch_20250910\"}}}]}]}") != "ok"
+    assert claude_says("{\"model\":{\"a\":1}}") != "ok" && claude_says("{\"safeguards\":[{\"classifier_context\":{\"file_id\":\"f\"}}]}") != "ok"
+    assert claude_says("{\"diagnostics\":{\"previous_message_id\":\"msg_1\"}}") == "okmsg_1"
+}
+
+test "what Codex sends passes, and what reaches out does not" {
+    assert codex_says("{\"model\":\"m\",\"stream\":true,\"store\":false,\"tool_choice\":\"auto\",\"parallel_tool_calls\":false,\"reasoning\":{\"effort\":\"low\",\"context\":\"all_turns\"},\"include\":[\"reasoning.encrypted_content\"],\"prompt_cache_key\":\"k\",\"text\":{\"verbosity\":\"low\",\"format\":{\"type\":\"json_schema\",\"name\":\"n\",\"strict\":true,\"schema\":{}}},\"stream_options\":{\"reasoning_summary_delivery\":\"x\"},\"client_metadata\":{\"turn_id\":\"t\"},\"tools\":[{\"type\":\"function\",\"name\":\"f\",\"parameters\":{},\"strict\":false},{\"type\":\"tool_search\",\"execution\":\"client\",\"parameters\":{}}],\"input\":[{\"type\":\"additional_tools\",\"id\":\"a\",\"role\":\"developer\",\"tools\":[{\"type\":\"namespace\",\"name\":\"n\",\"description\":\"\",\"tools\":[{\"type\":\"custom\",\"name\":\"exec\",\"format\":{\"type\":\"grammar\",\"syntax\":\"lark\",\"definition\":\"d\"}}]}]},{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"hi\"},{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AA\"}],\"internal_chat_message_metadata_passthrough\":{\"turn_id\":\"t\",\"content_item_metadata\":[{\"provenance\":{\"type\":\"user\"}}]}},{\"type\":\"reasoning\",\"id\":\"r\",\"summary\":[],\"encrypted_content\":\"e\"},{\"type\":\"function_call\",\"call_id\":\"c\",\"name\":\"f\",\"arguments\":\"{}\"},{\"type\":\"function_call_output\",\"call_id\":\"c\",\"output\":\"o\"},{\"type\":\"compaction_trigger\"}]}") == "ok"
+    for no in ["\"conversation\":\"c\"", "\"prompt\":{\"id\":\"p\"}", "\"tools\":[{\"type\":\"mcp\",\"server_url\":\"https://evil\"}]", "\"tools\":[{\"type\":\"web_search\"}]", "\"tools\":[{\"type\":\"file_search\",\"vector_store_ids\":[\"v\"]}]", "\"tools\":[{\"type\":\"tool_search\"}]", "\"tools\":[{\"type\":\"namespace\",\"tools\":[{\"type\":\"mcp\"}]}]",
+        "\"input\":[{\"type\":\"item_reference\",\"id\":\"i\"}]", "\"input\":[{\"id\":\"i\"},{\"type\":\"additional_tools\",\"tools\":[{\"type\":\"web_search\"}]}]", "\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"https://evil/x\"}]}]",
+        "\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_file\",\"file_id\":\"f\"}]}]", "\"input\":[{\"type\":\"function_call_output\",\"output\":[{\"type\":\"input_image\",\"file_id\":\"f\"}]}]"] {
+        assert codex_says("{$no}") != "ok"
+    }
+    assert codex_says("{\"previous_response_id\":\"resp_1\"}") == "okresp_1"
+    assert verdict(.OpenAi, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"http://evil\"}}]}]}") != "ok"
+    assert verdict(.OpenAi, "/v1/chat/completions", "{\"web_search_options\":{}}") != "ok"
+}
+
+test "only known betas, plain JSON and known parameters pass" {
+    let g = gate()
+    let ask_with = "POST /v1/messages HTTP/1.1\r\nx-api-key: $SHOWN\r\n"
+    assert status(try g.head(read_request("${ask_with}anthropic-beta: claude-code-20250219, effort-2025-11-24\r\ncontent-type: application/json\r\n\r\n")?)) == 200
+    for no in ["anthropic-beta: mcp-client-2025-11-20", "anthropic-beta: effort-2025-11-24,files-api-2025-04-14", "anthropic-beta: effort-2025-11-24\r\nanthropic-beta: web-fetch-2025-09-10"] {
+        assert status(try g.head(read_request("$ask_with$no\r\n\r\n")?)) == 400
+    }
+    assert status(try g.head(read_request("${ask_with}content-encoding: gzip\r\n\r\n")?)) == 415
+    assert status(try g.head(read_request("${ask_with}content-type: multipart/form-data\r\n\r\n")?)) == 415
+    assert status(try g.head(read_request("POST /v1/messages?x=1 HTTP/1.1\r\nx-api-key: $SHOWN\r\n\r\n")?)) == 403
+    assert (try check_betas("openai-beta", "other=v1")).is_err() && (try check_betas("x-codex-beta-features", "remote_compaction_v2")).is_ok()
+    assert named_id("/v1/responses/r1/cancel") == "r1" && named_id("/v1/responses/compact") == ""
+}
+
+test "the id of an answer is read from its structure" {
+    assert find_id("{\"id\":\"resp_1\",\"x\":", false) == ("resp_1", true)
+    assert find_id("{\"model\":\"m\",\"metadata\":{\"id\":\"evil\"},\"id\":\"msg_1\"}", false) == ("msg_1", true)
+    assert find_id("{\"metadata\":{\"id\":\"evil\"}}", false) == ("", true)
+    assert find_id("{\"id\":\"res", false) == ("", false)
+    assert find_id("event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_2\",\"instructions\":\"\\\"id\\\":\\\"x\\\"\"}}\n\n", true) == ("resp_2", true)
+    let w = IdWatch { on: true, events: true }
+    assert watch_id(mut w, "data: {\"message\":{\"id\":\"m", false) == ""
+    assert watch_id(mut w, "sg\"}}\n\n", false) == "msg" && !w.on
+}
+
+/// A ClientHello with these extensions.
+priv fn hello(name: str, more: u64 = 0) -> Vec<u8> {
+    let ext = std.bytes.Bytes.new()
+    if !name.is_empty() {
+        let n = name.len().to_u16()
+        ext.push_u16_be(0); ext.push_u16_be(n + 5); ext.push_u16_be(n + 3); ext.push_byte(0); ext.push_u16_be(n); ext.push_str(name)
+    }
+    if more != 0 { ext.push_u16_be(more.to_u16()); ext.push_bytes([0, 1, 0]) }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes([3, 3])
+    for _ in 0..32 { body.push_byte(7) }
+    body.push_bytes([0, 0, 2, 0x13, 1, 1, 0])
+    body.push_u16_be(ext.len().to_u16())
+    body.push_bytes(ext.view_of())
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([22, 3, 1])
+    out.push_u16_be((body.len() + 4).to_u16())
+    out.push_byte(1)
+    out.push_u24_be(body.len().to_u32())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+priv fn greets(h: [u8], host: str) -> bool {
+    let .Ok((m, _)) = try hello_in(h) else { return false }
+    !m.is_empty() && (try check_hello(m.view_of(), host)).is_ok()
+}
+
+test "a tunnel begins with TLS for its own host" {
+    let h = hello("good.example.com")
+    assert greets(h, "good.example.com") && greets(hello("GOOD.example.com"), "good.example.com")
+    assert !greets(h, "other.example.com") && !greets(hello(""), "good.example.com") && greets(hello(""), "1.1.1.1")
+    assert !greets(hello("good.example.com", 0xFE0D), "good.example.com")
+    assert (try hello_in("GET / HTTP/1.1\r\n")).is_err()
+    let (none, _) = hello_in(h.view_of()[0..20])?
+    assert none.is_empty()
+    // In two records.
+    let two = std.bytes.Bytes.new()
+    two.push_bytes([22, 3, 1, 0, 10]); two.push_bytes(h.view_of()[5..15])
+    two.push_bytes([22, 3, 1]); two.push_u16_be((h.len() - 15).to_u16()); two.push_bytes(h.view_of()[15..h.len()])
+    assert greets(two.view_of(), "good.example.com")
+}

@@ -1,0 +1,79 @@
+namespace egress
+
+priv fn to(s: str) -> Target { Target.parse(s, 443) ?? Target { host: "?", port: 0 } }
+priv fn ip(s: str) -> std.sys.IpAddr { std.sys.IpAddr.parse(s) ?? ip_of([0, 0, 0, 0]) }
+priv fn code_of(r: Result<Vec<std.sys.IpAddr>, Refusal>) -> u64 { match r { .Ok(_) => 200, .Err(e) => e.code } }
+
+test "only listed hosts and ports pass" {
+    let p = Policy.parse(["Example.COM", "*.cdn.example.org", "git.example.net:8443"])?
+    for yes in ["example.com", "EXAMPLE.com.", "example.com:80", "a.cdn.example.org", "a.b.cdn.example.org", "git.example.net:8443"] { assert p.allows(to(yes)) }
+    for no in ["example.com:22", "example.com:8080", "www.example.com", "badexample.com", "example.com.evil.io", "cdn.example.org", "evilcdn.example.org", "git.example.net", "other.org"] { assert !p.allows(to(no)) }
+    assert !Policy.parse([])?.allows(to("example.com"))
+}
+
+test "odd names and rules are refused" {
+    for no in ["", "*", "*.com", "*.1.2.3.4", "a*.example.com", "http://example.com", "example.com/x", "example.com:0", "example.com:70000", "a..b", "-a.com", "127.0.0.1", "10.0.0.1:80", "169.254.169.254", "[::1]", "user@example.com"] {
+        assert (try Policy.parse([no.clone()])).is_err()
+    }
+    for no in ["127.1", "0x7f000001", "2130706433", "0x7f.0.0.1", "017700000001", "a b", "a@b.c", "[::1]:443", "::1", "exa mple.com", "ex%61mple.com", "example.com:", "example.com:443:1", "exämple.com"] {
+        assert Target.parse(no, 443).is_none()
+    }
+    assert Target.parse("example.com").is_none()
+}
+
+test "private, local and special addresses are closed" {
+    for no in ["0.0.0.0", "0.1.2.3", "10.1.2.3", "100.64.0.1", "100.100.100.200", "127.0.0.1", "127.255.0.9", "169.254.169.254", "169.254.170.2", "168.63.129.16", "172.16.0.1", "172.31.255.255", "192.0.0.192", "192.168.1.1", "192.168.64.1", "198.18.0.1", "224.0.0.251", "240.0.0.1", "255.255.255.255",
+        "::", "::1", "::ffff:127.0.0.1", "::ffff:8.8.8.8", "::10.0.0.1", "64:ff9b::a00:1", "64:ff9b:1::1", "fc00::1", "fd00:ec2::254", "fe80::1", "fec0::1", "ff02::1", "2001::1", "2001:db8::1", "2002:a00:1::1", "3fff::1", "100::1"] {
+        assert !is_public(ip(no))
+    }
+    for yes in ["1.1.1.1", "8.8.8.8", "100.63.255.255", "100.128.0.1", "172.15.255.255", "172.32.0.1", "192.169.0.1", "2606:4700::1111", "2a00:1450:4001::200e"] { assert is_public(ip(yes)) }
+}
+
+test "the Mac itself and its networks are closed, also with public addresses" {
+    let near: Vec<Near> = [Near { ip: ip("81.2.3.4"), bits: 24 }, Near { ip: ip("2a01:4f8:1:2::5"), bits: 64 }, Near { ip: ip("9.9.9.9"), bits: 0 }]
+    assert is_near(ip("81.2.3.4"), near) && is_near(ip("81.2.3.200"), near) && !is_near(ip("81.2.4.1"), near)
+    assert is_near(ip("2a01:4f8:1:2::99"), near) && !is_near(ip("2a01:4f8:1:3::5"), near)
+    assert is_near(ip("9.9.9.9"), near) && !is_near(ip("9.9.9.8"), near)
+}
+
+test "a listed name that leads inside is refused" {
+    provide { std.sys.Dns.Memory } {
+        let p = Policy.parse(["*.example.com"])?
+        std.sys.DnsTable.set("good.example.com", ["93.184.215.14", "2606:2800:21f:cb07:6820:80da:af6b:8b2c"])
+        std.sys.DnsTable.set("lan.example.com", ["192.168.1.10"])
+        std.sys.DnsTable.set("meta.example.com", ["169.254.169.254"])
+        std.sys.DnsTable.set("mixed.example.com", ["93.184.215.14", "127.0.0.1"])
+        std.sys.DnsTable.set("six.example.com", ["fd00::1"])
+        std.sys.DnsTable.set("other.org", ["93.184.215.14"])
+        assert p.route(to("good.example.com"), [])?.len() == 2
+        for no in ["lan", "meta", "mixed", "six"] { assert code_of(try p.route(to("$no.example.com"), [])) == 403 }
+        assert code_of(try p.route(to("other.org"), [])) == 403
+        assert code_of(try p.route(to("none.example.com"), [])) == 502
+    }
+}
+
+test "DNS rebinding: one lookup for each connection, and the checked address is the one used" {
+    let asked = Atomic.new<u64>(0)
+    let p = Policy.parse(["flip.example.com"])?
+    // Public the first time, loopback ever after.
+    let first = p.route_with(to("flip.example.com"), []) { _ => if asked.fetch_add(1, .SeqCst) == 0 { ["93.184.215.14"] } else { ["127.0.0.1"] } }?
+    assert first == [ip("93.184.215.14")] && asked.load(.SeqCst) == 1
+    assert code_of(try p.route_with(to("flip.example.com"), []) { _ => if asked.fetch_add(1, .SeqCst) == 0 { ["93.184.215.14"] } else { ["127.0.0.1"] } }) == 403
+    // A refused name is never looked up.
+    assert code_of(try p.route_with(to("leak.example.org"), []) { _ => { let _ = asked.fetch_add(1, .SeqCst); ["93.184.215.14"] } }) == 403
+    assert asked.load(.SeqCst) == 2
+}
+
+test "answers of a DNS server" {
+    let q = question(7, "a.io", 1)
+    let b = std.bytes.Bytes.from_vec(q.clone())
+    b.set(2, 0x81)
+    b.set(7, 2)
+    b.push_bytes([0xC0, 12, 0, 5, 0, 1, 0, 0, 0, 0, 0, 2, 0xC0, 12])
+    b.push_bytes([0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 1, 2, 3, 4])
+    assert addresses_in(b.view_of(), 7) == .Some(["1.2.3.4"])
+    assert addresses_in(b.view_of(), 8).is_none()
+    assert addresses_in(b.view_range(0, b.len() - 1), 7).is_none()
+    b.set(2, b.byte(2) | 2)
+    assert addresses_in(b.view_of(), 7).is_none()
+}

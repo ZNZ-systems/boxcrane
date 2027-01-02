@@ -1,0 +1,211 @@
+/// JSON as one reader sees it and no other could see otherwise. The bytes that were checked are
+/// the bytes that go on, so whatever two parsers could disagree about is refused: a key twice in
+/// one object, an escape in a key, text that is no UTF-8, comments, and anything after the value.
+namespace egress
+
+const DEEPEST: u64 = 96
+const MOST_NODES: u64 = 2_000_000
+const MOST_KEYS: u64 = 4096
+
+const J_NULL: u8 = 0
+const J_SCALAR: u8 = 1
+const J_TEXT: u8 = 2
+const J_LIST: u8 = 3
+const J_OBJECT: u8 = 4
+
+/// One value. Its children follow it, and `next` is the node after all of them. For a member of
+/// an object, `key`..`key_end` is its name.
+@derive(Copy)
+priv struct Node { kind: u8, from: u32, to: u32, next: u32, key: u32 = 0, key_end: u32 = 0 }
+
+priv struct Doc { nodes: Vec<Node> = [], at: u64 = 0 }
+
+priv fn no_json(what: str) -> Refusal { bad("the body is no plain JSON: $what") }
+
+priv fn parse_json(b: [u8]) -> Doc fails { Refusal } {
+    if !std.bytes.is_valid_utf8(b) { fail no_json("it is no UTF-8") }
+    let d = Doc { nodes: Vec.with_capacity<Node>(std.num.min(b.len() / 16 + 16, 65536)) }
+    json_value(mut d, b, 0, 0, 0)?
+    skip_space(mut d, b)
+    if d.at != b.len() { fail no_json("more follows the value") }
+    d
+}
+
+priv fn skip_space(mut d: Doc, b: [u8]) {
+    while d.at < b.len() {
+        let c = b[d.at]
+        if c != ' ' && c != '\n' && c != '\r' && c != '\t' { return }
+        d.at += 1
+    }
+}
+
+priv fn peek(d: Doc, b: [u8]) -> u8 { if d.at < b.len() { b[d.at] } else { 0 } }
+
+priv fn expect(mut d: Doc, b: [u8], c: u8) fails { Refusal } {
+    skip_space(mut d, b)
+    if peek(d, b) != c { fail no_json("unexpected character") }
+    d.at += 1
+}
+
+/// Reads a string whose quote is at d.at. Answers where its content is, and whether it has escapes.
+priv fn json_text(mut d: Doc, b: [u8]) -> (u64, u64, bool) fails { Refusal } {
+    let from = d.at + 1
+    let i = from
+    let escaped = false
+    loop {
+        i = std.bytes.find_byte2(b, i, b.len(), '"', '\\')
+        if i == b.len() { fail no_json("a string does not end") }
+        if b[i] == '"' { break }
+        escaped = true
+        if i + 1 >= b.len() { fail no_json("a string does not end") }
+        let e = b[i + 1]
+        if e == 'u' {
+            if i + 6 > b.len() { fail no_json("a wrong escape") }
+            for k in i + 2..i + 6 { if hex(b[k]) > 15 { fail no_json("a wrong escape") } }
+            i += 6
+        } else if e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't' { i += 2 }
+        else { fail no_json("a wrong escape") }
+    }
+    for k in from..i { if b[k] < 0x20 { fail no_json("a control character in a string") } }
+    d.at = i + 1
+    (from, i, escaped)
+}
+
+priv fn digits(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' { i += 1 }
+    i
+}
+
+priv fn json_number(mut d: Doc, b: [u8]) fails { Refusal } {
+    let i = d.at
+    if b[i] == '-' { i += 1 }
+    let end = digits(b, i)
+    if end == i || b[i] == '0' && end > i + 1 { fail no_json("a wrong number") }
+    i = end
+    if i < b.len() && b[i] == '.' {
+        end = digits(b, i + 1)
+        if end == i + 1 { fail no_json("a wrong number") }
+        i = end
+    }
+    if i < b.len() && (b[i] == 'e' || b[i] == 'E') {
+        i += 1
+        if i < b.len() && (b[i] == '+' || b[i] == '-') { i += 1 }
+        end = digits(b, i)
+        if end == i { fail no_json("a wrong number") }
+        i = end
+    }
+    if i - d.at > 64 { fail no_json("a number that is too long") }
+    d.at = i
+}
+
+priv fn json_word(mut d: Doc, b: [u8], word: [u8]) fails { Refusal } {
+    if d.at + word.len() > b.len() || !std.bytes.eq(b[d.at..d.at + word.len()], word) { fail no_json("an unknown word") }
+    d.at += word.len()
+}
+
+priv fn json_value(mut d: Doc, b: [u8], depth: u64, key: u64, key_end: u64) fails { Refusal } {
+    if depth > DEEPEST { fail no_json("nested too deeply") }
+    if d.nodes.len() >= MOST_NODES { fail Refusal { code: 413, why: "the request has too many values" } }
+    skip_space(mut d, b)
+    if d.at >= b.len() { fail no_json("it ends early") }
+    let me = d.nodes.len()
+    let c = b[d.at]
+    let node = Node { kind: J_SCALAR, from: d.at.to_u32(), to: 0, next: 0, key: key.to_u32(), key_end: key_end.to_u32() }
+    if c == '{' || c == '[' {
+        node.kind = if c == '{' { J_OBJECT } else { J_LIST }
+        d.nodes.push(node)
+        d.at += 1
+        let close: u8 = if c == '{' { '}' } else { ']' }
+        skip_space(mut d, b)
+        if peek(d, b) == close { d.at += 1 } else {
+            let count: u64 = 0
+            loop {
+                if c == '{' {
+                    skip_space(mut d, b)
+                    if peek(d, b) != '"' { fail no_json("expected a key") }
+                    let (k, e, escaped) = json_text(mut d, b)?
+                    if escaped { fail no_json("an escape in a key") }
+                    count += 1
+                    if count > MOST_KEYS { fail no_json("too many keys in one object") }
+                    expect(mut d, b, ':')?
+                    json_value(mut d, b, depth + 1, k, e)?
+                } else { json_value(mut d, b, depth + 1, 0, 0)? }
+                skip_space(mut d, b)
+                let n = peek(d, b)
+                d.at += 1
+                if n == close { break }
+                if n != ',' { fail no_json("expected a comma") }
+            }
+        }
+        d.nodes[me].to = d.at.to_u32()
+        d.nodes[me].next = d.nodes.len().to_u32()
+        if c == '{' { unique_keys(d, b, me)? }
+        return
+    }
+    if c == '"' {
+        let (from, to, _) = json_text(mut d, b)?
+        node.kind = J_TEXT
+        node.from = from.to_u32()
+        node.to = to.to_u32()
+    } else {
+        if c == 't' { json_word(mut d, b, "true")? }
+        else if c == 'f' { json_word(mut d, b, "false")? }
+        else if c == 'n' { json_word(mut d, b, "null")?; node.kind = J_NULL }
+        else if c == '-' || c >= '0' && c <= '9' { json_number(mut d, b)? }
+        else { fail no_json("unexpected character") }
+        node.to = d.at.to_u32()
+    }
+    node.next = (me + 1).to_u32()
+    d.nodes.push(node)
+}
+
+priv fn unique_keys(d: Doc, b: [u8], me: u64) fails { Refusal } {
+    let end = d.nodes[me].next.to_u64()
+    let keys: Vec<u64> = []
+    let i = me + 1
+    while i < end { keys.push(i); i = d.nodes[i].next.to_u64() }
+    if keys.len() <= 24 {
+        for x in 0..keys.len() {
+            let p = d.nodes[keys[x]]
+            for y in x + 1..keys.len() {
+                let q = d.nodes[keys[y]]
+                if p.key_end - p.key == q.key_end - q.key && std.bytes.eq(b[p.key.to_u64()..p.key_end.to_u64()], b[q.key.to_u64()..q.key_end.to_u64()]) { fail no_json("a key comes twice") }
+            }
+        }
+        return
+    }
+    let seen: Set<str> = Set.new()
+    for k in keys {
+        let name = key_of(d, b, k)
+        if seen.contains(name) { fail no_json("a key comes twice") }
+        seen.insert(name)
+    }
+}
+
+priv fn key_of(d: Doc, b: [u8], i: u64) -> str { std.text.from_utf8_lossy(b[d.nodes[i].key.to_u64()..d.nodes[i].key_end.to_u64()]) }
+
+priv fn kind_of(d: Doc, i: u64) -> u8 { d.nodes[i].kind }
+
+priv fn text_of(d: Doc, b: [u8], i: u64) -> str { std.text.from_utf8_lossy(b[d.nodes[i].from.to_u64()..d.nodes[i].to.to_u64()]) }
+
+priv fn children(d: Doc, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let end = d.nodes[i].next.to_u64()
+    let k = i + 1
+    while k < end { out.push(k); k = d.nodes[k].next.to_u64() }
+    out
+}
+
+/// The member `name` of object `i`, or 0, which is never a member.
+priv fn member(d: Doc, b: [u8], i: u64, name: [u8]) -> u64 {
+    if d.nodes[i].kind != J_OBJECT { return 0 }
+    let end = d.nodes[i].next.to_u64()
+    let k = i + 1
+    while k < end {
+        let n = d.nodes[k]
+        if std.bytes.eq(b[n.key.to_u64()..n.key_end.to_u64()], name) { return k }
+        k = n.next.to_u64()
+    }
+    0
+}

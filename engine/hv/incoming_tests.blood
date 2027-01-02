@@ -1,0 +1,95 @@
+namespace hv.vsock
+
+priv fn knocks(from: u32, to: u32, op: u16 = REQUEST, len: u32 = 0, flags: u32 = 0) -> Header {
+    Header { from_cid: GUEST, to_cid: MAC, from, to, len, op, flags, room: 262144 }
+}
+
+priv fn indexed(t: Table) -> bool {
+    let n: u64 = 0
+    for i in 0..t.all.len() {
+        let c = t.all[i]
+        if c.called == 0 || c.phase is .Free { continue }
+        n += 1
+        if caller(t, knocks(c.port, c.called)).to_u64() != i { return false }
+    }
+    n == t.incoming.count && n <= t.incoming.most && sound(t)
+}
+
+test "the guest calls a port of the Mac, talks both ways and hangs up" {
+    let t = Table.new(GUEST)
+    assert t.listen(2000, 8, 77) == .Some(0)
+    let heard = t.receive(knocks(50000, 2000), 0)
+    assert heard.news == .Called(0)
+    // Even with data waiting, the answer comes first.
+    t.readable(heard.slot)
+    let .Word(h) = t.next() else { assert false; return }
+    assert h.op == RESPONSE && h.from == 2000 && h.to == 50000 && h.from_cid == MAC && h.room == WINDOW
+    assert t.next() == Next.Read { slot: heard.slot, most: 262144 }
+    assert t.sent(heard.slot, 10).from == 2000
+    t.was_read(heard.slot, true)
+    assert t.receive(knocks(50000, 2000, DATA, 100), 100) == Heard { slot: heard.slot, news: .Data(100) }
+    t.passed(heard.slot, 100)
+    assert t.receive(knocks(50001, 2000, DATA, 100), 100).news is .Nothing
+    assert word(mut t) == RESET
+    assert t.receive(knocks(50000, 2000, SHUTDOWN, 0, BOTH), 0).news is .Over
+    t.closed(heard.slot, 0)
+    assert word(mut t) == RESET && t.count() == 0 && indexed(t)
+    // The same pair again.
+    assert t.receive(knocks(50000, 2000), 0).news == .Called(0)
+}
+
+test "the guest reaches only ports that listen, and only so often" {
+    let t = Table.new(GUEST)
+    assert t.listen(0, 2, 1).is_none() && t.listen(0x1_0000, 2, 1).is_none()
+    assert t.listen(2000, 2, 1) == .Some(0) && t.listen(2000, 2, 1).is_none() && t.listen(2001, 2, 1) == .Some(1)
+    assert t.receive(knocks(1, 2002), 0).news is .Nothing && word(mut t) == RESET
+    assert t.receive(knocks(1, 2000, REQUEST, 5), 5).news is .Nothing && word(mut t) == RESET
+    assert t.receive(Header { kind: 2, ..knocks(1, 2000) }, 0).news is .Nothing && word(mut t) == RESET
+    assert t.receive(knocks(1, 2000), 0).news == .Called(0)
+    assert t.receive(knocks(1, 2001), 0).news == .Called(1)
+    assert t.receive(knocks(2, 2000), 0).news is .Nothing && word(mut t) == RESET
+    // Calls of the Mac still work, and a packet for a low port does not reach them.
+    let mine = t.call(1024, LATER) ?? 99
+    assert t.receive(knocks(1024, mine, RESPONSE), 0).news is .Nothing
+    assert indexed(t)
+}
+
+test "a second call from the same port ends the first" {
+    let t = Table.new(GUEST)
+    let _ = t.listen(2000, 4, 5)
+    let first = t.receive(knocks(9, 2000), 0)
+    let _ = t.next()
+    assert t.receive(knocks(9, 2000), 0) == Heard { slot: first.slot, news: .Over }
+    assert word(mut t) == RESET
+    assert t.receive(knocks(9, 2000), 0).news is .Nothing && word(mut t) == RESET
+    t.closed(first.slot, 0)
+    assert t.receive(knocks(9, 2000), 0).news == .Called(0)
+    assert t.forgotten().len() == 1
+}
+
+test "random calls of a hostile guest" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let t = Table.new(GUEST)
+    let _ = t.listen(2000, 40, seed)
+    let _ = t.listen(2001, 40, seed)
+    for step in 0u64..30_000 {
+        let op = [REQUEST, REQUEST, DATA, DATA, SHUTDOWN, RESET, CREDIT_UPDATE, CREDIT_REQUEST, RESPONSE][r.below(9)]
+        let len: u32 = if op == DATA { r.below(5000).to_u32() } else { 0 }
+        let heard = t.receive(knocks(r.below(80).to_u32(), 2000 + r.below(3).to_u32(), op, len, r.below(4).to_u32()), len.to_u64())
+        match heard.news {
+            .Data { len } => t.passed(heard.slot, len.to_u64()),
+            .Over => t.closed(heard.slot, step),
+            .Called { .. } => if r.below(8) == 0 { t.cut(heard.slot); t.closed(heard.slot, step) } else { t.readable(heard.slot) },
+            _ => (),
+        }
+        match t.next() {
+            .Read { slot, most } => { let _ = t.sent(slot, std.num.min(most, 1000)); t.was_read(slot, true) },
+            _ => (),
+        }
+        while t.expired(step) is .Some(late) { t.closed(late, step) }
+        if step % 100 == 0 { assert indexed(t) }
+    }
+    for slot in t.forgotten() { t.closed(slot, 0) }
+    for i in 0..t.all.len() { if !t.all[i].closed { t.closed(i.to_u32(), 0) } }
+    assert t.count() == 0 && indexed(t)
+}

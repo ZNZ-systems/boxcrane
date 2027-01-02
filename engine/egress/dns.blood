@@ -1,0 +1,72 @@
+/// Names from one DNS server on this Mac instead of the resolver of macOS. Tests use it to let a
+/// name change its address. Whatever it answers is checked like any other answer.
+namespace egress
+
+/// The question for records of `kind` (1: A, 28: AAAA).
+priv fn question(id: u16, host: str, kind: u8) -> Vec<u8> {
+    let q = std.bytes.Bytes.new()
+    q.push_u16_be(id)
+    q.push_bytes([1, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+    for label in host.split(".") {
+        q.push_byte(label.len().to_u8())
+        q.push_str(label)
+    }
+    q.push_bytes([0, 0, kind, 0, 1])
+    q.into_vec()
+}
+
+priv fn skip_name(b: [u8], from: u64) -> Option<u64> {
+    let at = from
+    while at < b.len() {
+        let n = b[at].to_u64()
+        if n == 0 { return .Some(at + 1) }
+        if n & 0xC0 == 0xC0 { return if at + 1 < b.len() { .Some(at + 2) } else { .None } }
+        at += n + 1
+    }
+    .None
+}
+
+/// The addresses in an answer to question `id`. None if it is no such answer, or a truncated one.
+priv fn addresses_in(b: [u8], id: u16) -> Option<Vec<str>> {
+    if b.len() < 12 || std.bytes.load_u16_be(b, 0) != id || b[2] & 0x82 != 0x80 { return .None }
+    let out: Vec<str> = []
+    let at: u64 = 12
+    for _ in 0..std.bytes.load_u16_be(b, 4) {
+        let .Some(next) = skip_name(b, at) else { return .None }
+        at = next + 4
+    }
+    for _ in 0..std.bytes.load_u16_be(b, 6) {
+        let .Some(next) = skip_name(b, at) else { return .None }
+        if next + 10 > b.len() { return .None }
+        let kind = std.bytes.load_u16_be(b, next)
+        let len = std.bytes.load_u16_be(b, next + 8).to_u64()
+        at = next + 10 + len
+        if at > b.len() { return .None }
+        if kind == 1 && len == 4 || kind == 28 && len == 16 { out.push(ip_of(b[next + 10..at]).text()) }
+    }
+    .Some(out)
+}
+
+priv fn ask_at(port: u16, host: str) -> Vec<str> needs { Os } {
+    let fd = begin(ip_of([127, 0, 0, 1]), port, 2)
+    if fd < 0 { return [] }
+    defer { let _ = Os.close(fd) }
+    let seed: [u8; 2] = [0, 0]
+    Os.random(mut seed, 2)
+    let id = std.bytes.load_u16_be(seed, 0) & 0xFFFE
+    let all: Vec<str> = []
+    let b = Vec.filled<u8>(4096, 0)
+    for k in 0u16..2 {
+        let q = question(id + k, host, if k == 0 { 1 } else { 28 })
+        let _ = try Os.send(fd, q, q.len(), 0)
+        let n = get(fd, mut b.items.slice_mut(0, 4096), 3000)
+        if n <= 0 { return [] }
+        let .Some(some) = addresses_in(b.view_of()[0..n.to_u64()], id + k) else { return [] }
+        all.append_move(some)
+    }
+    all
+}
+
+priv fn lookup(dns: u16, host: str) -> Vec<str> needs { Os, std.sys.Dns } {
+    if dns != 0 { ask_at(dns, host) } else { std.sys.Dns.resolve(host) ?? [] }
+}

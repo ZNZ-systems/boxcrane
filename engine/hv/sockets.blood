@@ -57,6 +57,9 @@ pub shareable extern service Unix {
     fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
     fn close(fd: i32) -> i32 = "close";
     fn accept(fd: i32, address: Option<std.ffi.Ptr<u8>>, len: Option<std.ffi.Ptr<u8>>) -> i32 = "accept";
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket";
+    fn connect(fd: i32, @ptr address: [u8], len: u32) -> i32 = "connect";
+    fn random(@ptr mut into: [u64], n: u64) = "arc4random_buf";
     fn peer_user(fd: i32, @ptr mut uid: [u32], @ptr mut gid: [u32]) -> i32 = "getpeereid";
     fn my_user() -> u32 = "geteuid";
     fn read(fd: i32, @ptr mut into: [u8], n: u64) -> i64 fails { std.os.Errno } = "read";
@@ -97,7 +100,13 @@ pub struct Door {
     priv heard: i32
     /// Whether open connections end with the VM. If not, whoever has them sees to that.
     priv cuts: bool
+    /// Where calls of the guest go, see Door.answer().
+    priv way: Way = Way {}
 }
+
+/// A port of the Mac, the Unix socket behind it, and how many calls live at once.
+@derive(Copy)
+priv struct Way { port: u32 = 0, most: u64 = 0, address: [u8; 106] = [0; 106] }
 
 /// Data of the guest that comes back to it when the pieces before `end` are passed on.
 @derive(Copy)
@@ -286,7 +295,27 @@ pub fn Door.open(cuts: bool = true) -> Option<Door> needs { Unix } {
     .Some(Door { bell, calls: ends[1], heard: ends[0], cuts })
 }
 
-pub fn Device.new(door: Door) -> Device { Device { table: Table.new(GUEST), door } }
+pub fn Device.new(door: Door) -> Device needs { Unix } {
+    let table = Table.new(GUEST)
+    if door.way.port != 0 {
+        let secret: [u64; 1] = [0]
+        Unix.random(mut secret, 8)
+        let _ = table.listen(door.way.port, door.way.most, secret[0])
+    }
+    Device { table, door }
+}
+
+/// The same door, through which the guest may call `port`. Each call becomes a connection to the
+/// Unix socket at `path`, at most `most` at once. The device works on that socket itself. This has
+/// to come before the device is made. None if the port or the path cannot be.
+pub fn Door.answer(d: Door, port: u32, path: str, most: u64) -> Option<Door> {
+    if port == 0 || port >= LOWEST || path.is_empty() || path.len() > 103 { return .None }
+    let address: [u8; 106] = [0; 106]
+    address[0] = 106
+    address[1] = 1
+    for i in 0..path.len() { address[2 + i] = path.byte(i) }
+    .Some(Door { way: Way { port, most, address }, ..d })
+}
 
 /// No program that we start may keep a connection open.
 priv fn stay_ours(fd: i32) needs { Unix } { let _ = Unix.control(fd, std.os.F_SETFD, 1) }
@@ -539,12 +568,16 @@ priv fn Device.take_clients(mut d: Device, which: u64) needs { Unix } {
         let uid: [u32; 1] = [0]
         let gid: [u32; 1] = [0]
         if Unix.peer_user(fd, mut uid, mut gid) != 0 || uid[0] != Unix.my_user() { let _ = Unix.close(fd); continue }
-        let most = room(fd)
-        let _ = Unix.option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [most], 4)
-        let _ = Unix.option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, [most / 2], 4)
-        let _ = Unix.option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
+        widen(fd)
         d.connect(fd, port, true)
     }
+}
+
+priv fn widen(fd: i32) needs { Unix } {
+    let most = room(fd)
+    let _ = Unix.option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [most], 4)
+    let _ = Unix.option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, [most / 2], 4)
+    let _ = Unix.option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
 }
 
 priv fn Device.is_due(mut d: Device, slot: u32) {
@@ -573,6 +606,21 @@ priv fn Device.hear(mut d: Device, slot: u32, news: News) needs { Unix } {
                 d.wires[i].broken = true
                 d.is_due(slot)
             }
+        },
+        .Called { .. } => {
+            while d.wires.len() <= i { d.wires.push(Wire {}) }
+            let fd = Unix.socket(1, 1, 0)
+            if fd >= 0 { stay_ours(fd); never_block(fd) }
+            // macOS refuses at once if too many wait there.
+            if fd < 0 || Unix.connect(fd, d.door.way.address, 106) != 0 {
+                if fd >= 0 { let _ = Unix.close(fd) }
+                d.table.cut(slot)
+                d.table.closed(slot, std.perf.now_ns())
+                return
+            }
+            widen(fd)
+            d.wires[i].begin(fd, true)
+            d.hear(slot, .Taken)
         },
         .Mute => { d.wires[i].mute = true; d.is_due(slot) },
         .Deaf => {

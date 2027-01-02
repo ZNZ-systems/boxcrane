@@ -1,0 +1,192 @@
+/// The way out of a sandbox without a network card. Programs find an HTTP proxy at 127.0.0.1,
+/// and perhaps a model API beside it. Each connection there becomes a VM socket to the Mac, where
+/// the real proxy decides, see ../egress. Nothing here is trusted by the Mac.
+namespace guest
+
+/// How programs find the proxy.
+priv fn proxy_settings() -> Vec<str> {
+    let at = "http://127.0.0.1:${wire.PROXY_PORT}"
+    let out: Vec<str> = []
+    for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] { out.push("$name=$at") }
+    // The last one makes Node's own fetch use the proxy too.
+    out.append_move(["NO_PROXY=localhost,127.0.0.1,::1", "no_proxy=localhost,127.0.0.1,::1", "NODE_USE_ENV_PROXY=1"])
+    out
+}
+
+priv fn listen_here(port: u16) -> i32 needs { Linux } fails { Broken } {
+    let fd = Linux.socket(2, STREAM | CLOEXEC | 0x800, 0)
+    must(fd, "opening a socket for the proxy")?
+    let _ = Linux.option(fd, 1, 2, [1], 4) // SO_REUSEADDR
+    let address: [u8; 16] = [2, 0, (port >> 8).to_u8(), (port & 255).to_u8(), 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    must(Linux.bind(fd, address, 16), "binding the port of the proxy")?
+    must(Linux.listen(fd, 256), "listening for the proxy")?
+    fd
+}
+
+/// A connection to the proxy on the Mac, or -1.
+priv fn call_out() -> i32 needs { Linux, Pty } {
+    let fd = Linux.socket(VSOCK, STREAM | CLOEXEC, 0)
+    if fd < 0 { return -1 }
+    make_room(fd)
+    let address = std.bytes.Bytes.new()
+    address.push_u32_le(VSOCK.to_u32())
+    address.push_u32_le(wire.OUT)
+    address.push_u64_le(2)
+    if Linux.connect(fd, address.view_of(), 16) == 0 { return fd }
+    let _ = Pty.close(fd)
+    -1
+}
+
+pub fn open_egress(control: i32, clients: i32, model: bool) needs { Account, std.Unsafe, Linux, Pty, std.sys.Fs, std.sys.ProcSys, std.sys.Clock, wire.Sockets } fails { Broken } {
+    open_loopback()
+    let proxy = listen_here(wire.PROXY_PORT)?
+    let api = if model { listen_here(wire.MODEL_PORT)? } else { -1 }
+    let framed = !was_told("boxcrane.own")
+    let child = Linux.fork_child()
+    must(child, "starting the way out")?
+    if child == 0 {
+        let _ = Pty.close(control)
+        let _ = Pty.close(clients)
+        take_name("boxcrane-egress")
+        let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
+        // It needs no rights.
+        become_guest(Guest { user: 65534, group: 65534, bound: true })
+        if framed { carry_framed(proxy, api) } else { carry_all(proxy, api) }
+        Pty.exit(1)
+    }
+    let _ = Pty.close(proxy)
+    if api >= 0 { let _ = Pty.close(api) }
+}
+
+priv fn accept_here(listener: i32) -> i32 needs { Linux } {
+    let fd = Linux.accept(listener, .None, .None, CLOEXEC)
+    if fd >= 0 { let _ = Linux.option(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, [1], 4) }
+    fd
+}
+
+/// In a VM of Apple's, where one full VM socket stops all others.
+priv fn carry_framed(proxy: i32, api: i32) needs { std.Unsafe, Linux, Pty, std.sys.ProcSys, std.sys.Clock, wire.Sockets } {
+    let _ = std.sys.ProcSys.signal(std.os.SIGCHLD, std.os.SIG_DFL)
+    let live: u64 = 0
+    while proxy >= 0 {
+        let status: [i32; 1] = [0]
+        while live > 0 && Pty.wait(-1, mut status, if live >= wire.OUT_MOST_FRAMED { 0 } else { 1 }) > 0 { live -= 1 }
+        let fds: [u64; 2] = [watch(proxy, 1), watch(api, 1)]
+        if Pty.poll(mut fds, 2, -1) <= 0 { continue }
+        let second = fds[1] >> 48 != 0 && fds[0] >> 48 == 0
+        let tcp = accept_here(if second { api } else { proxy })
+        if tcp < 0 { continue }
+        let child = Linux.fork_child()
+        if child == 0 {
+            let _ = Pty.close(proxy)
+            if api >= 0 { let _ = Pty.close(api) }
+            let out = call_out()
+            if out >= 0 && wire.start(out, if second { wire.TO_MODEL } else { wire.TO_PROXY }) { let _ = wire.relay(tcp, out, wire.WIDE) }
+            Pty.exit(0)
+        }
+        if child > 0 { live += 1 }
+        let _ = Pty.close(tcp)
+    }
+}
+
+const CARRIED: u64 = 262144
+
+/// One direction of a connection.
+priv struct Flow { held: std.bytes.Bytes = std.bytes.Bytes.new(), at: u64 = 0, over: bool = false }
+
+priv struct Pair { tcp: i32, out: i32, up: Flow = Flow {}, down: Flow = Flow {} }
+
+priv fn waits(f: Flow) -> bool { f.at < f.held.len() }
+
+/// Moves what can move from `from` to `to`. False if the connection is broken.
+priv fn flow(mut f: Flow, from: i32, to: i32, mut buf: Vec<u8>) -> bool needs { Linux, wire.Sockets } {
+    if waits(f) {
+        let n = wire.Sockets.send(to, f.held.view_range(f.at, f.held.len()), f.held.len() - f.at, std.os.MSG_NOSIGNAL) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN || code == std.os.EINTR { return true }
+                f.over = true
+                (f.held.len() - f.at).to_i64()
+            },
+        }
+        f.at += n.to_u64()
+        if waits(f) { return true }
+        f.held = std.bytes.Bytes.new()
+        f.at = 0
+        return true
+    }
+    if f.over { return true }
+    for _ in 0..4 {
+        let n = Linux.read_try(from, mut buf.items.slice_mut(0, CARRIED), CARRIED) catch {
+            std.os.Errno { code } => return code == std.os.EAGAIN || code == std.os.EINTR
+        }
+        if n == 0 {
+            f.over = true
+            let _ = wire.Sockets.shutdown(to, 1)
+            return true
+        }
+        let len = n.to_u64()
+        let sent = wire.Sockets.send(to, buf.view_of()[0..len], len, std.os.MSG_NOSIGNAL) catch {
+            std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { 0i64 } else { -1 }
+        }
+        // Nobody reads there any more. What comes the other way still counts.
+        if sent < 0 { f.over = true; return true }
+        if sent < n {
+            f.held.push_bytes(buf.view_of()[sent.to_u64()..len])
+            return true
+        }
+        if len < CARRIED / 4 { return true }
+    }
+    true
+}
+
+priv fn wants(reading: Flow, writing: Flow) -> u64 {
+    (if !reading.over && !waits(reading) { 1u64 } else { 0 }) | (if waits(writing) { 4u64 } else { 0 })
+}
+
+/// All connections in one process, so that a new one costs no fork.
+priv fn carry_all(proxy: i32, api: i32) needs { Linux, Pty, wire.Sockets } {
+    let pairs: Vec<Pair> = []
+    let fds: Vec<u64> = []
+    let buf = Vec.filled<u8>(CARRIED, 0)
+    while proxy >= 0 {
+        fds.clear()
+        // More wait in the queue of the listener.
+        let room: u64 = if pairs.len() < wire.OUT_MOST { 1 } else { 0 }
+        fds.push(watch(proxy, room))
+        fds.push(watch(api, room))
+        for p in pairs {
+            fds.push(watch(p.tcp, wants(p.up, p.down)))
+            fds.push(watch(p.out, wants(p.down, p.up)))
+        }
+        let n = fds.len()
+        if Pty.poll(mut fds.items.slice_mut(0, n), n, -1) <= 0 { continue }
+        let i = pairs.len()
+        while i > 0 {
+            i -= 1
+            let (x, y) = (fds[2 + 2 * i] >> 48, fds[3 + 2 * i] >> 48)
+            if x | y == 0 { continue }
+            let (tcp, out) = (pairs[i].tcp, pairs[i].out)
+            let fine = true
+            if (if waits(pairs[i].up) { y } else { x }) != 0 { fine = flow(mut pairs[i].up, tcp, out, mut buf) }
+            if fine && (if waits(pairs[i].down) { x } else { y }) != 0 { fine = flow(mut pairs[i].down, out, tcp, mut buf) }
+            if fine && !(pairs[i].up.over && pairs[i].down.over) { continue }
+            let _ = Pty.close(tcp)
+            let _ = Pty.close(out)
+            let _ = try pairs.swap_remove(i)
+        }
+        for k in 0u64..2 {
+            if fds[k] >> 48 == 0 || pairs.len() >= wire.OUT_MOST { continue }
+            let tcp = accept_here(if k == 0 { proxy } else { api })
+            if tcp < 0 { continue }
+            let out = call_out()
+            let door: [u8; 1] = [if k == 0 { wire.TO_PROXY } else { wire.TO_MODEL }]
+            if out < 0 || Linux.write(out, door, 1) != 1 {
+                let _ = Pty.close(tcp)
+                if out >= 0 { let _ = Pty.close(out) }
+                continue
+            }
+            for fd in [tcp, out] { let _ = try wire.Sockets.fcntl(fd, std.os.F_SETFL, std.os.O_NONBLOCK | 2) }
+            pairs.push(Pair { tcp, out })
+        }
+    }
+}
