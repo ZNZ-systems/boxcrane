@@ -566,21 +566,23 @@ priv fn over_ssh(dir: str, name: str, line: str) -> u8 needs { std.sys.Process }
 
 /// Makes a disk fit to copy: a stopped one stays stopped, a running one writes out
 /// what it holds. Between the two, while a machine starts or stops, neither works.
-/// So ask again for as long as a normal stop takes.
-priv fn settle(dir: str, name: str) needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+/// So ask again for as long as a normal stop takes. A running sandbox holds its disk still until
+/// the connection that this answers is closed. Otherwise that is -1.
+priv fn settle(dir: str, name: str) -> i32 needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
     let end = std.sys.Clock.now() + 15_000_000_000
     loop {
-        if (try reserve(dir, false, READ)) is .Ok(_) { return }
+        if (try reserve(dir, false, READ)) is .Ok(_) { return -1 }
         if is_sandbox(dir) {
-            let answer = run_quietly(dir, "true", "S")
-            if answer is .Some(0) { return }
-            if answer is .Some(1) { fail Failure { message: "$UNSAVED, so a copy would lack what was written last${if_full(dir)}" } }
-            if std.sys.Clock.now() > end { fail Failure { message: "sandbox $name does not write out its disk" } }
+            if hold_disk(dir) is .Some(held) {
+                if held >= 0 { return held }
+                fail Failure { message: "$UNSAVED and hold it still, so a copy could be inconsistent${if_full(dir)}" }
+            }
+            if std.sys.Clock.now() > end { fail Failure { message: "sandbox $name does not hold its disk still" } }
             std.sys.Clock.sleep(std.time.millis(20))
             continue
         }
         let answer = try { if run_quietly(dir, WRITE_OUT) is .Some(code) { code } else { over_ssh(dir, name, WRITE_OUT)? } }
-        if answer is .Ok(0) { return }
+        if answer is .Ok(0) { return -1 }
         if answer is .Ok(1) { fail Failure { message: "$UNSAVED, so a copy would lack what was written last${if_full(dir)}. Stop and start $name first" } }
         if std.sys.Clock.now() > end {
             if answer is .Err(err) { fail err.clone() }
@@ -656,7 +658,8 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>, own: Optio
     if args[1] == "fork" {
         if args.len() != 4 || !valid_name(args[3]) { fail Failure { message: "use boxcrane machine fork FROM TO, with a new lowercase name for TO" } }
         if saved_disk("$root/${args[3]}/root.img")? { fail Failure { message: "destination already exists" } }
-        settle(dir, name)?
+        let held = settle(dir, name)?
+        defer { if held >= 0 { let _ = Mac.close(held) } }
         if !saved_disk("$dir/root.img")? { fail Failure { message: "no machine named $name" } }
         copy_as("$dir/root.img", root, args[3])?
         return 0

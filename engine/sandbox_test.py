@@ -301,6 +301,14 @@ class Sandbox(smoke.Case):
         self.inside("src", "echo one >/srv/f; (setsid sh -c 'while :; do date >>/srv/log; done' >/dev/null 2>&1 &)")
         both = [subprocess.Popen([BOX, "sandbox", "snapshot", "src", n], env=self.env, stdout=subprocess.DEVNULL) for n in ("s1", "s2")]
         self.assertEqual([p.wait(30) for p in both], [0, 0])
+        # While another copy is under way, boxcrane-vm makes this one, and freezes the disk too.
+        (self.store / "machines/.copy-other").mkdir()
+        self.box("snapshot", "src", "s0")
+        (self.store / "machines/.copy-other").rmdir()
+        for n in ("s0", "s1", "s2"):
+            with open(self.store / f"machines/{n}/root.img", "rb") as f:
+                f.seek(1024 + 0x60)
+                self.assertFalse(f.read(1)[0] & 4, f"the journal of {n} needs recovery")
         self.inside("src", "echo two >/srv/f")
         self.box("snapshot", "src", "s3")
         self.assertEqual(list((self.store / "machines").glob(".copy-*")), [])
@@ -345,6 +353,8 @@ class Sandbox(smoke.Case):
         self.box("snapshot", "one", "two")
         # A snapshot keeps the user and the variables of the image.
         self.assertEqual(self.box("run", "--image", "two", "--", "id -u; cat /var/cache/nginx/x; echo $NGINX_VERSION | cut -c1"), "101\nkept\n1\n")
+        # /tmp is the folder on the disk of the image.
+        self.assertEqual(self.box("run", "--image", "two", "--", "cat /tmp/x"), "kept\n")
         work = self.home / "work"
         work.mkdir()
         (work / "f").write_text("f")

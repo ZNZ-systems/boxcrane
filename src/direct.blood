@@ -353,6 +353,21 @@ priv fn stdin_kind() -> Stdin needs { std.os.Libc, std.sys.Fs } {
 
 priv fn unread(code: i32) -> str { "cannot read the input: ${std.os.Errno.message(std.os.Errno { code })}" }
 
+/// Sends what `door`, which never waits, takes now. What is left stays in `q`. False if nobody
+/// listens any more.
+priv fn pass_on(door: std.os.Fd, mut q: Heard) -> bool needs { std.os.Libc } {
+    while q.at < q.bytes.len() {
+        let n = std.os.send(door, q.bytes.view_range(q.at, q.bytes.len())) catch {
+            std.os.Errno { code } => return code == std.os.EAGAIN,
+        }
+        if n == 0 { return false }
+        q.at += n
+    }
+    q.bytes.clear()
+    q.at = 0
+    true
+}
+
 /// Runs `line` as `run_program` would run `boxcrane-vm --machine exec`, with the same limits. None
 /// if nothing has run: then that program has to do it.
 pub fn run_inside_now(home: str, name: str, line: str, call: Call, halted: () -> bool) -> Option<Ran> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, Guard } {
@@ -372,13 +387,17 @@ pub fn run_inside_now(home: str, name: str, line: str, call: Call, halted: () ->
     let guard = if call.pass { Guard.begin(call.timeout_ms, bell, if bell >= 0 { 0 } else { (SLICE_NS / 1_000_000).to_i32() }) } else { 0 }
     if call.pass && guard == 0 { return .None }
     defer unguard(guard)
+    if (try std.os.set_nonblocking(door)).is_err() { return .None }
+    if std.os.target() is .MacOs { std.os.set_option(door, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, 1) ?? () }
     let given: [u8] = match call.input { .Text { text } => text, _ => b"" }
     let at = std.num.min(given.len(), FRAME_LIMIT)
     let credit = INPUT_WINDOW - at
     let first = frame_of('R', line)
     if at > 0 { first.push_bytes(frame_of('I', given[0..at]).view_of()) }
     if at == given.len() && !typing { first.push_bytes(['I', 0, 0, 0, 0]) }
-    std.sys.Net.send(door, first.view_of()) ?? ()
+    // A guest that does not read must not hold up the end of the command.
+    let saying = Heard { bytes: move first }
+    let deaf = !pass_on(door, mut saying)
 
     let fd = door.borrow().raw_fd()
     let heard = Heard {}
@@ -396,7 +415,7 @@ pub fn run_inside_now(home: str, name: str, line: str, call: Call, halted: () ->
                     match kind {
                         'O' => if !call.pass { out.add(data) } else if out_lost == 0 {
                             out_lost = put_within(guard, 1, data, limit, bell, halted)
-                            if out_lost == std.os.EPIPE { std.sys.Net.send(door, ['X', 0, 0, 0, 0]) ?? () } else if out_lost > 0 && err_lost == 0 { err_lost = put_within(guard, 2, "boxcrane: ${unwritten(out_lost)}\n", limit, bell, halted) }
+                            if out_lost == std.os.EPIPE { saying.bytes.push_bytes(['X', 0, 0, 0, 0]) } else if out_lost > 0 && err_lost == 0 { err_lost = put_within(guard, 2, "boxcrane: ${unwritten(out_lost)}\n", limit, bell, halted) }
                         },
                         'E' => if !call.pass { err.add(data) } else if err_lost == 0 {
                             err_lost = put_within(guard, 2, data, limit, bell, halted)
@@ -417,16 +436,20 @@ pub fn run_inside_now(home: str, name: str, line: str, call: Call, halted: () ->
         if halted() { ran.code = 124; ran.halted = true; break }
         let now = std.sys.Clock.now()
         if now >= limit || out_lost < 0 || err_lost < 0 { ran.code = 124; ran.timed_out = true; break }
-        while at < given.len() && credit > 0 {
+        // If that fails, reading says so.
+        while !deaf {
+            deaf = !pass_on(door, mut saying)
+            if deaf || saying.bytes.len() > 0 || at == given.len() || credit == 0 { break }
             let n = std.num.min(std.num.min(given.len() - at, FRAME_LIMIT), credit)
-            std.sys.Net.send(door, frame_of('I', given[at..at + n]).view_of()) ?? ()
+            saying.bytes.push_bytes(frame_of('I', given[at..at + n]).view_of())
             at += n
             credit -= n
-            if at == given.len() { std.sys.Net.send(door, ['I', 0, 0, 0, 0]) ?? () }
+            if at == given.len() { saying.bytes.push_bytes(['I', 0, 0, 0, 0]) }
         }
-        let both = std.os.poll_batch(fd, std.os.POLLIN)
+        let waiting = !deaf && saying.bytes.len() > 0
+        let both = std.os.poll_batch(fd, if waiting { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN })
         both.items[1] = std.os.PollFd { fd: bell, events: std.os.POLLIN, revents: 0 }
-        both.items[2] = std.os.PollFd { fd: if typing && credit > 0 { 0 } else { -1 }, events: std.os.POLLIN, revents: 0 }
+        both.items[2] = std.os.PollFd { fd: if typing && credit > 0 && !waiting && !deaf { 0 } else { -1 }, events: std.os.POLLIN, revents: 0 }
         let ready = std.os.Libc.poll(mut both, std.ffi.CNfds.from_u64(3), patience(limit, now, bell)) catch {
             std.os.Errno { code } => if code == std.os.EINTR { 0 } else { -1 },
         }
@@ -440,13 +463,15 @@ pub fn run_inside_now(home: str, name: str, line: str, call: Call, halted: () ->
             // The command must not take the part it has for all of it. Hanging up ends it.
             if wrong != 0 { ran.code = 125; ran.err = unread(wrong); break }
             if n >= 0 {
-                std.sys.Net.send(door, frame_of('I', buffer.view_of()[0..n.to_u64()]).view_of()) ?? ()
+                saying.bytes.push_bytes(frame_of('I', buffer.view_of()[0..n.to_u64()]).view_of())
                 credit -= n.to_u64()
                 if n == 0 { typing = false }
             }
         }
-        if both.items[0].revents != 0 {
-            let got = std.sys.Net.recv_upto(door, mut heard.bytes, FRAME_LIMIT + 5) catch { std.sys.IoError { .. } => 0 }
+        if both.items[0].revents != 0 && both.items[0].revents != std.os.POLLOUT {
+            let got = std.sys.Net.recv_upto(door, mut heard.bytes, FRAME_LIMIT + 5) catch {
+                std.sys.IoError { kind, .. } => { if kind is .WouldBlock { continue }; 0 },
+            }
             if got == 0 { ran.err = lost_words(home, name); break }
         }
     }
