@@ -8,6 +8,20 @@ const OWNER: str = "dev.boxcrane.agent"
 /// `boxcrane sandbox` lists and removes it.
 priv fn launch_boxed(dir: str, name: str, args: Vec<str>, wishes: EgressWishes, purpose: str, env: Vec<str>, bell: i32) -> std.sys.IoChild
     needs { Mac, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let child = begin_boxed(dir, name, args, wishes, purpose, env)?
+    ready_boxed(move child, dir, name, bell)?
+}
+
+priv fn ready_boxed(move child: std.sys.IoChild, dir: str, name: str, bell: i32) -> std.sys.IoChild needs { Mac, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock } fails { Failure } {
+    match try await_boxed(mut child, dir, bell) {
+        .Ok(_) => child,
+        .Err(e) => { drop_boxed(move child, dir, name); fail e },
+    }
+}
+
+/// Starts a sandbox without waiting for it.
+priv fn begin_boxed(dir: str, name: str, args: Vec<str>, wishes: EgressWishes, purpose: str, env: Vec<str>) -> std.sys.IoChild
+    needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Failure } {
     std.sys.Fs.create_dir_mode(dir, 0o700) catch { _ => fail unwritable(dir) }
     errdefer clear_boxed(dir)
     let token = random_hex(8)?
@@ -32,20 +46,24 @@ priv fn launch_boxed(dir: str, name: str, args: Vec<str>, wishes: EgressWishes, 
     let w = wishes.clone()
     w.token = token
     child.write_all("${std.json.encode(w)}\n") ?? ()
+    child
+}
+
+/// Waits until the sandbox that begin_boxed() started is ready.
+priv fn await_boxed(mut child: std.sys.IoChild, dir: str, bell: i32) needs { Mac, std.sys.Fs, std.sys.Clock } fails { Failure } {
     let said = std.bytes.Bytes.new()
     let end = std.sys.Clock.now() + 60_000_000_000
     let stopped = false
     loop {
         let got = child.read_stdout_within(mut said, 20_000_000) catch { std.sys.IoError { kind, .. } => if kind is .TimedOut { 1u64 } else { 0 } }
-        if std.text.from_utf8_lossy(said.view_of()) == wire.READY { return child }
+        if std.text.from_utf8_lossy(said.view_of()) == wire.READY { return }
         let fds: [u64; 1] = [watch(bell)]
         stopped = bell >= 0 && Mac.poll(mut fds, 1, 0) > 0
         if got == 0 || stopped || std.sys.Clock.now() > end { break }
     }
-    end_boxed(move child, dir, name)
     if stopped { fail Failure { message: "stopped" } }
     let why = ""
-    for line in (std.sys.Fs.read_text(log) ?? "").lines() { if line.starts_with("engine: ") { why = line[8..line.len()].clone() } }
+    for line in (std.sys.Fs.read_text("$dir/boot.log") ?? "").lines() { if line.starts_with("engine: ") { why = line[8..line.len()].clone() } }
     fail Failure { message: if why.is_empty() { "the sandbox did not start" } else { why } }
 }
 
@@ -90,15 +108,25 @@ rm -rf /root/.npm /root/.cache
 "$$3" --version >/dev/null
 """
 
+priv fn base_name(folder: str, root: str, c: Coder) -> str needs { std.sys.Fs } {
+    let store = images_root(root)
+    // Another Ubuntu needs another disk.
+    let stamp = if (try std.sys.Fs.stat("$folder/ubuntu.img")) is .Ok(info) { "${info.inode}-${info.modified.ns}" } else { "" }
+    let sum = std.path.file_name(image_place(store, "${c.package}@${c.version} $stamp $INSTALL")) ?? ""
+    "agent-${c.name}-${sum[0..16]}"
+}
+
+/// Whether prepare_base() has nothing to install.
+priv fn base_is_there(folder: str, root: str, c: Coder) -> bool needs { Mac, std.sys.Fs } {
+    c.package.is_empty() || (saved_disk("${images_root(root)}/${base_name(folder, root, c)}/root.img") ?? false)
+}
+
 /// The prepared disk with this agent, made on first use. "" if Ubuntu has the agent already.
 priv fn prepare_base(folder: str, root: str, c: Coder, id: str, env: Vec<str>, bell: i32) -> str
     needs { Mac, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Random } fails { Failure } {
     if c.package.is_empty() { return "" }
     let store = images_root(root)
-    // Another Ubuntu needs another disk.
-    let stamp = if (try std.sys.Fs.stat("$folder/ubuntu.img")) is .Ok(info) { "${info.inode}-${info.modified.ns}" } else { "" }
-    let sum = std.path.file_name(image_place(store, "${c.package}@${c.version} $stamp $INSTALL")) ?? ""
-    let name = "agent-${c.name}-${sum[0..16]}"
+    let name = base_name(folder, root, c)
     let place = "$store/$name"
     if saved_disk("$place/root.img")? { return name }
     std.sys.Fs.make_dir_all(store) catch { _ => fail unwritable(store) }

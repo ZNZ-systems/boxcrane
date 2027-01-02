@@ -242,8 +242,11 @@ class Escape(Base):
 
     def test_other_vm_sockets_stay_closed(self):
         self.start("a", allow=["example.com"])
-        probe = "import socket,sys\nfor p in (22,80,1024,1027,1029,5000):\n s=socket.socket(40,socket.SOCK_STREAM); s.settimeout(5)\n try: s.connect((2,p)); print('open',p)\n except OSError: pass\n" \
-                "s=socket.socket(40,socket.SOCK_STREAM); s.connect((2,1028)); s.sendall(b'MGET /v1/models HTTP/1.1\\r\\n\\r\\n'); print(s.recv(100).split()[1].decode())"
+        probe = "import socket,sys\nfor p in (22,80,1024,1027,1029,5000):\n s=socket.socket(40,socket.SOCK_STREAM); s.settimeout(5)\n try: s.connect((2,p)); print('open',p)\n except OSError: pass\n"
+        # In a VM of Apple's a frame with its length carries the request.
+        head = "(len(r)).to_bytes(4,'little')" if APPLE else "b''"
+        probe += "r=b'GET /v1/models HTTP/1.1\\r\\n\\r\\n'\ns=socket.socket(40,socket.SOCK_STREAM); s.settimeout(10); s.connect((2,1028))\n" \
+                 f"s.sendall(b'M'+{head}+r); d=b''\nwhile b'HTTP/1.1 403' not in d: d+=s.recv(200) or sys.exit(1)\nprint(403)"
         self.assertEqual(self.inside("a", "python3 -c " + shlex.quote(probe)), "403\n")
 
     def test_key_stays_on_the_mac(self):

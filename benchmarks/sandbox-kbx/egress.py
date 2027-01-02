@@ -184,7 +184,8 @@ def net(o):
 
 
 def summary(raw):
-    return {k: stats(v) for k, v in raw.items() if v}
+    """Without the single runs, of which there are thousands."""
+    return {k: {f: x for f, x in stats(v).items() if f != 'runs'} for k, v in raw.items() if v}
 
 
 def local(o, home):
@@ -273,11 +274,16 @@ def scale(o, home):
     agent(o, home, where, mock)
     out = []
     for n in (1, 2, 4, 8, 16):
-        took, wall, errors = B.at_once([lambda: agent(o, home, where, mock, '--cpus', '2', '--memory', '2048')['total'] for _ in range(n)])
-        row = {'agents': n, 'wall': wall, 'each': stats(took) if took else {}, 'failures': len(errors)}
+        took, walls, errors = [], [], []
+        for _ in range(o.n):
+            t, wall, e = B.at_once([lambda: agent(o, home, where, mock, '--cpus', '2', '--memory', '2048')['total'] for _ in range(n)])
+            took += t
+            walls.append(wall)
+            errors += e
+        row = {'agents': n, 'wall': stats(walls), 'each': stats(took) if took else {}, 'failures': len(errors)}
         if errors:
             row['error'] = errors[0]
-        print('scale', n, wall, row['each'].get('p50'), len(errors), flush=True)
+        print('scale', n, row['wall']['p50'], row['each'].get('p50'), len(errors), flush=True)
         out.append(row)
     mock.close()
     return out

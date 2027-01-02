@@ -90,7 +90,7 @@ boxcrane has no fork command. Its fork is `sandbox snapshot` followed by `sandbo
 
 - **Floor:** macOS starts its DNS server 1 to 2 s after the first VM network. Docker Hub then needs four dependent requests (token, index, manifest, layer), about 1.2 s on reused connections at 110 ms round trip.
 - **Change:** DNS questions now wait in Linux until that server answers, where glibc used to retry after 5 s. A helper keeps connections to the registry, asks Docker Hub for the token first and fetches all layers alongside the configuration. With a VM network already up, alpine from Docker Hub takes 1.7 s (2.8 before) and ubuntu 2.2 s (3.2 before).
-- **Gap:** `npm ci` takes 0.97 s once a VM network is up, and 2.4 s otherwise. kbx sends traffic through a proxy on the Mac and has no such wait. Egress over vsock, which is not built yet, could avoid it here too.
+- **Gap:** `npm ci` takes 0.97 s once a VM network is up, and 2.4 s otherwise. kbx sends traffic through a proxy on the Mac and has no such wait. Egress over vsock avoids it here too, see [below](#egress-and-coding-agents).
 
 ## After a pause
 
@@ -111,10 +111,52 @@ Time until the last of N simultaneous commands ended, before → after. alpine, 
 
 64 creates in 249 ms is about 3.9 ms each. If each create cost 13 ms of one core and all 12 cores were equally fast, the limit would be 70 ms. Unlinking 32 written clones alone takes APFS 13 ms. kbx failed to start some boxes at 16 ("the box did not start"), so its run stopped there.
 
+## Egress and coding agents
+
+Measured later on the same day with `egress.py`, while other programs kept 2 to 6 cores busy. Raw data: [egress.json](egress.json). "Before" and "after" ran in turns. The local figures are the middle one of three rounds by the time of a new connection.
+
+| Measurement (p50 of 5) | boxcrane `--allow-host` | kbx 0.4.0 | Mac directly |
+|---|---|---|---|
+| `npm ci` in a fresh sandbox | 1.29 s | 1.27 s | – |
+| Download of 50 MB from registry.npmjs.org | 35.7 MB/s | 35.5 MB/s | 35.7 MB/s |
+
+With `--net` and no other VM network up, the same `npm ci` took 2.39 s. The proxy looks names up on the Mac, so the wait for macOS's DNS server for VMs is gone. The download is bound by the internet link.
+
+| Path | Floor | Before | After | Gap |
+|---|---|---|---|---|
+| New connection, refused by the proxy | 57 µs | 113 µs | 85 µs | 28 µs |
+| New connection with a model request | 96 µs | 115 µs | 117 µs | 21 µs |
+| Time to first byte on an open connection | 46 µs | 78 µs | 79 µs | 33 µs |
+| Throughput of the model proxy, 1 GiB | 13 GB/s | 5.1 GB/s | 9.3 GB/s | 3.7 GB/s |
+| Copy in, 400 files (8 MB) | 13 ms | 90 ms | 41 ms | 28 ms |
+| Copy in, 10,000 files (40 MB) | 45 ms | 347 ms | 81 ms | 36 ms |
+| Patch out, 400 files | 1.3 ms | 36 ms | 11 ms | 10 ms |
+| Patch out, 10,000 files | 6 ms | 24 ms | 16 ms | 10 ms |
+| One `bx codex --prompt` | 94 ms | 224 ms | 147 ms | 53 ms |
+| 8 at once | 133 ms | 437 ms | 347 ms | 214 ms |
+| 16 at once | 267 ms | 956 ms | 717 ms | 450 ms |
+
+For connections and throughput "before" is the first working version of the proxy, for copying and patches it is `bx import` and `bx diff` in a full workspace, and for whole runs the first version of `bx codex`.
+
+- **New connection.** Floor: TCP connect and answer on the guest's loopback 18 + vsock connect 32 + Unix connect and answer on the Mac 7. A model request adds the 39 µs that the proxy alone needs for it beyond a refusal (62 against 23). The name is now checked before the Mac's interfaces are listed, and that list (30 µs) is kept until macOS reports a change. The gap is the relay in the guest and the hand-over to a worker thread. The same server reached directly from the Mac takes 64 µs.
+- **Time to first byte.** Floor: guest loopback 12 + vsock 16 + a relay from a Unix socket to TCP 18. The proxy alone takes 36 µs, 18 above that relay, for parsing and rewriting both heads. The guest's relay adds 18 µs (60 over raw vsock, 78 through the relay in the same run), and the rest is the vsock hop under this load.
+- **Throughput.** Floor: 13 GB/s, which is what the server delivers over loopback on the Mac. Raw vsock carries 22 GB/s and one core copies 27. The body now goes straight into the outgoing buffer and the key is overwritten in place. The proxy alone reaches 12.2 GB/s. The rest is lost in the two further copies, into the VM and into the guest's TCP.
+- **Copy in.** Floor for 400 files: `git archive` 10 + transfer 0.6 + creating the files 2. For 10,000: `git pack-objects` 14 + creating the files 31. From 1,500 files on, and if no Git attributes change contents, Git's objects travel as a pack, which saves hashing every file in the guest (282 → 76 ms in a separate run). Git's 4 KiB writes are gathered into whole frames. The gap is Git's own work in the guest: hashing for small repositories, and `index-pack` and the index for large ones.
+- **Patch out.** Floor: one `stat` per file (0.2 or 4.6 ms) + three starts of Git 0.5 + exec 0.6. Git hashes files again that were written in the same second as the index. A copy of the index is refreshed in the background a second later, which took a separate run from 87 to 24 ms. The benchmark waits 1.5 s, as an agent would work. The gap is ending leftover processes and Git's own passes over the index.
+- **Many at once.** Floor for one run: create 9.4 + copy 3 + `codex exec` in a warm VM 79 + patch and removal 2. One run costs about 200 ms of CPU (150 in the VM, 80 of them in Codex), so N runs need N × 200 ms / 12 cores. Git now inspects the repository while the VM boots and with fewer processes, and Codex's native program starts without its Node launcher (30 ms and 90 MB less). The gap grows with N because only 6 of the 12 cores are fast ones and each VM reads about 300 MB of Codex into fresh memory. Smaller readahead saved memory and cost time, so it was left alone.
+
+| `bx codex` at once | 1 | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|---|
+| Before, all done (ms) | 224 | 260 | 295 | 437 | 956 |
+| After, all done (ms) | 147 | 179 | 223 | 347 | 717 |
+
+Each with 2 vCPUs and 2 GiB, 100 files and a mock model API. Median of five rounds. No run failed.
+
 ## Repeat
 
 ```sh
 python3 benchmarks/sandbox-kbx/bench.py --kiri /path/to/Kiri.app/Contents/MacOS/kiri [--registry mirror.gcr.io/library/]
+python3 benchmarks/sandbox-kbx/egress.py --kiri /path/to/Kiri.app/Contents/MacOS/kiri [--only net,local,copy,scale]
 python3 benchmarks/sandbox-kbx/parts.py --build before=OLD/out --build after=engine/out --hvboot ./hvboot
 clang -O2 -framework Hypervisor benchmarks/sandbox-kbx/floor.c -o floor
 codesign -s - -f --entitlements engine/host/engine.entitlements floor && ./floor [1]

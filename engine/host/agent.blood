@@ -112,6 +112,22 @@ priv fn agent_words(c: Coder, a: AgentAsk) -> Vec<str> {
     words
 }
 
+/// Codex comes with a launcher in Node, which costs 30 ms and 90 MB in each sandbox. This does
+/// what that launcher does, and leaves it to the launcher if the files lie elsewhere.
+const NATIVE_CODEX: str = """
+r=/usr/local/lib/node_modules/@openai/codex; b=$$r/node_modules/@openai/codex-linux-arm64/vendor/aarch64-unknown-linux-musl/bin/codex
+if [ -x "$$b" ]; then export CODEX_MANAGED_PACKAGE_ROOT=$$r CODEX_MANAGED_BY_NPM=1; else b=codex; fi
+exec "$$b"
+"""
+
+priv fn agent_line(c: Coder, a: AgentAsk) -> str {
+    let words = agent_words(c, a)
+    if c.api != .OpenAi { return line_of(words) }
+    let line = NATIVE_CODEX.trim().clone()
+    for i in 1..words.len() { line.push(" ${quoted(words[i])}") }
+    line
+}
+
 priv fn agent_env(c: Coder, shown: str, oauth: bool, term: str) -> Vec<str> {
     let at = "http://127.0.0.1:${wire.MODEL_PORT}"
     let env: Vec<str> = []
@@ -186,7 +202,9 @@ pub fn run_agent(folder: str, root: str, args: Vec<str>) -> u8
 
     let env = plain_env()
     let here = std.sys.Fs.resolve(".") catch { _ => fail Failure { message: "cannot tell the current folder" } }
-    let repo = find_repo(here, env)?
+    // The sandbox starts while Git looks at the repository, unless an agent has to be installed first.
+    let early = base_is_there(folder, root, c)
+    let repo = if early { Repo {} } else { find_repo(here, env)? }
     let id = "${c.name}-${random_hex(4)?}"
     let store = "${std.path.parent(root) ?? ""}/patches"
     let patch = if a.patch.is_empty() { "$store/$id.patch" } else if a.patch.starts_with("/") { a.patch.clone() } else { "$here/${a.patch}" }
@@ -194,7 +212,6 @@ pub fn run_agent(folder: str, root: str, args: Vec<str>) -> u8
         if (try std.sys.Fs.lstat(patch)).is_ok() { fail Failure { message: "$patch exists already" } }
         if !(std.sys.Fs.exists(std.path.parent(patch) ?? "/") ?? false) { fail Failure { message: "there is no folder for $patch" } }
     } else { std.sys.Fs.make_dir_all(store) catch { _ => fail unwritable(store) } }
-    if repo.dirty { tell("only committed files are copied. Uncommitted changes stay on this Mac") }
 
     let signals = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup]) catch { _ => fail Failure { message: "cannot watch for signals" } }
     defer std.sys.Signals.close(move signals) ?? ()
@@ -209,7 +226,15 @@ pub fn run_agent(folder: str, root: str, args: Vec<str>) -> u8
     if !base.is_empty() { words.append_move(["--base", base.clone()]) }
     if a.keep { words.append_move(["--ttl", "86400"]) }
     let dir = "$root/$id"
-    let child = launch_boxed(dir, id, words, wishes, c.title, env, bell)?
+    let begun = begin_boxed(dir, id, words, wishes, c.title, env)?
+    if early {
+        match try find_repo(here, env) {
+            .Ok(found) => repo = found,
+            .Err(e) => { drop_boxed(move begun, dir, id); fail e },
+        }
+    }
+    if repo.dirty { tell("only committed files are copied. Uncommitted changes stay on this Mac") }
+    let child = ready_boxed(move begun, dir, id, bell)?
     let unsaved = false
     let result = try agent_session(dir, id, c, a, repo, shown, patch, env, bell, mut unsaved)
     if a.keep {
@@ -233,29 +258,31 @@ pub fn run_agent(folder: str, root: str, args: Vec<str>) -> u8
     result?
 }
 
-priv struct Repo { top: str, prefix: str, head: str, tree: str, dirty: bool, packed: bool }
+priv struct Repo { top: str = "", prefix: str = "", head: str = "", tree: str = "", dirty: bool = false, packed: bool = false }
 
 /// From this many files on, Git's own objects travel faster than a tar archive, which the guest
 /// would have to hash file by file.
 const MANY_FILES: u64 = 1500
 
 /// $1 is the current folder. Prints top, prefix, commit, tree, whether there are changes, and
-/// whether the objects alone give the same files as `git archive`.
+/// whether the objects alone give the same files as `git archive`. Each start of Git takes
+/// milliseconds, so there are few, and some run side by side.
 const LOOK: str = """
 g() { /usr/bin/git -C "$$top" "$$@"; }
 top=$$1
-{ IFS= read -r top && IFS= read -r prefix && IFS= read -r attrs; } < <(g rev-parse --show-toplevel --show-prefix --git-path info/attributes 2>/dev/null) || exit 3
-[ -n "$$top" ] || exit 3
-{ read -r head; read -r tree; } < <(g rev-parse 'HEAD^{commit}' 'HEAD^{tree}' 2>/dev/null)
+{ IFS= read -r top && IFS= read -r prefix && IFS= read -r attrs && read -r head && read -r tree; } < <(g rev-parse --show-toplevel --show-prefix --git-path info/attributes 'HEAD^{commit}' 'HEAD^{tree}' 2>/dev/null)
+[ -n "$$attrs" ] || exit 3
 [ -n "$$head" ] && [ -n "$$tree" ] || exit 4
-dirty=0
-[ -z "$$(g --no-optional-locks status --porcelain --untracked-files=no --ignore-submodules 2>/dev/null | head -c1)" ] || dirty=1
-packed=0
 case "$$attrs" in /*) ;; *) attrs=$$1/$$attrs ;; esac
-if [ $${#tree} = 40 ] && [ ! -s "$$attrs" ] && [ ! -e "$${XDG_CONFIG_HOME:-$$HOME/.config}/git/attributes" ] && [ ! -e /etc/gitattributes ] && [ ! -e /usr/local/etc/gitattributes ] \\
-  && [ -z "$$(g config --get-regexp '^(core\\.(autocrlf|eol|attributesfile|safecrlf|sparsecheckout)|extensions\\.partialclone|remote\\..*\\.promisor)$$')" ]; then
-  packed=$$(g ls-tree -r "$$tree" | awk -F '\\t' -v least="$$2" '$$1 ~ /^160000/ || $$2 ~ /(^|\\/|")\\.gitattributes"?$$/ { no = 1 } END { print (no || NR < least) ? 0 : 1 }')
-fi
+exec 3< <([ -z "$$(g --no-optional-locks status --porcelain --untracked-files=no --ignore-submodules 2>/dev/null | head -c1)" ] && echo 0 || echo 1)
+packed=0
+{
+  if [ $${#tree} = 40 ] && [ ! -s "$$attrs" ] && [ ! -e "$${XDG_CONFIG_HOME:-$$HOME/.config}/git/attributes" ] && [ ! -e /etc/gitattributes ] && [ ! -e /usr/local/etc/gitattributes ]; then
+    packed=$$(g ls-tree -r "$$tree" | awk -F '\\t' -v least="$$2" '$$1 ~ /^160000/ || $$2 ~ /(^|\\/|")\\.gitattributes"?$$/ { no = 1 } END { print (no || NR < least) ? 0 : 1 }')
+    [ "$$packed" != 1 ] || [ -z "$$(g config --get-regexp '^(core\\.(autocrlf|eol|attributesfile|safecrlf|sparsecheckout)|extensions\\.partialclone|remote\\..*\\.promisor)$$')" ] || packed=0
+  fi
+}
+read -r dirty <&3
 printf '%s\\n' "$$top" "$$prefix" "$$head" "$$tree" "$$dirty" "$$packed"
 """
 
@@ -341,7 +368,7 @@ priv fn agent_session(dir: str, id: str, c: Coder, a: AgentAsk, repo: Repo, show
     let copied = std.sys.Clock.now()
 
     let where = if repo.prefix.is_empty() { PROJECT.clone() } else { "$PROJECT/${repo.prefix}" }
-    let line = "cd ${quoted(where)} 2>/dev/null || cd $PROJECT; ${line_of(agent_words(c, a))}"
+    let line = "cd ${quoted(where)} 2>/dev/null || cd $PROJECT; ${agent_line(c, a)}"
     let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
     tell("${c.title} runs in the sandbox $id. Its key stays on this Mac")
     let ran = if !a.prompt.is_empty() { inside(dir, 'R', "$line </dev/null", .Nothing, 1, bell)? }
