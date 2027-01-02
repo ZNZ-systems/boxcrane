@@ -25,6 +25,7 @@ CI starts a few VMs only if its Mac can run any. The job `engine` says so in the
 for vm in hv vz; do
   BOXCRANE_VM=$vm TEST_NET=1 python3 engine/smoke.py
   BOXCRANE_VM=$vm TEST_NET=1 python3 engine/machine_test.py
+  BOXCRANE_VM=$vm TEST_NET=1 python3 engine/sandbox_test.py
 done
 ```
 

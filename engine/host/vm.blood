@@ -44,6 +44,7 @@ pub shareable extern service Mac {
     @objc("stringWithUTF8String:") fn string(c: objc.ObjcClass, s: std.ffi.CStr) -> Obj
     @objc("fileURLWithPath:") fn url(c: objc.ObjcClass, path: Obj) -> Obj
     @objc("arrayWithObject:") fn array(c: objc.ObjcClass, item: Obj) -> Obj
+    @objc("arrayByAddingObject:") fn longer(a: Obj, item: Obj) -> Obj
     @objc("firstObject") fn first(a: Obj) -> Option<Obj>
     @objc("initWithFileDescriptor:") fn handle(h: Obj, fd: i32) -> Obj
     @objc("initWithKernelURL:") fn loader(l: Obj, kernel: Obj) -> Obj
@@ -154,6 +155,8 @@ pub shareable extern service Mac {
     fn option_of(fd: i32, layer: i32, name: i32, @ptr mut value: [i32], @ptr mut n: [u32]) -> i32 = "getsockopt";
     fn pipe(@ptr mut ends: [i32]) -> i32 = "pipe";
     fn dup(fd: i32) -> i32 = "dup";
+    fn dup2(fd: i32, to: i32) -> i32 = "dup2";
+    fn seek(fd: i32, to: i64, from: i32) -> i64 fails { std.os.Errno } = "lseek";
     fn chdir(path: std.ffi.CStr) -> i32 = "chdir";
     fn unlink(path: std.ffi.CStr) -> i32 = "unlink";
     fn connect_to(fd: i32, @ptr address: [u8], len: u32) -> i32 = "connect";
@@ -196,6 +199,11 @@ pub struct Machine {
     /// What the disk was cloned from just now, for one of our own VMs.
     pub source: Option<hv.Source> = .None
     pub ssh: bool = false
+    /// A sandbox, see sandbox.blood. A byte in the pipe `end` ends it.
+    pub sandbox: bool = false
+    pub end: i32 = -1
+    /// A second disk, which is kept although the first is not.
+    pub extra: str = ""
     /// It has our own engine for containers. The Mac's side of its socket is in the folder of the workspace.
     pub containers: bool = false
     /// Nobody has said which engine to take. If the disk has data of Docker's own, that one goes on, and not ours.
@@ -286,7 +294,12 @@ priv fn power_on_apple(m: Machine) -> Booting needs { Mac, objc.BlockRuntime, st
     Mac.set_ports(config, list(port))
     Mac.set_entropy(config, list(Mac.new(Mac.c_entropy())))
     Mac.set_sockets(config, list(Mac.new(Mac.c_socket())))
-    Mac.set_storage(config, list(Mac.block_device(Mac.alloc(Mac.c_block()), image)))
+    let disks = list(Mac.block_device(Mac.alloc(Mac.c_block()), image))
+    if !m.extra.is_empty() {
+        let .Some(extra) = Mac.image(Mac.alloc(Mac.c_image()), Mac.url(Mac.c_url(), ns(m.extra)), false, 2, 3, .None) else { fail Failure { message: "cannot use the disk ${m.extra}" } }
+        disks = Mac.longer(disks, Mac.block_device(Mac.alloc(Mac.c_block()), extra))
+    }
+    Mac.set_storage(config, disks)
     let memory = return_memory(config)
 
     if !m.folder.is_empty() {
@@ -300,7 +313,7 @@ priv fn power_on_apple(m: Machine) -> Booting needs { Mac, objc.BlockRuntime, st
         Mac.set_attachment(net, Mac.new(Mac.c_nat()))
         if Mac.mac(Mac.alloc(Mac.c_mac()), ns(m.mac)) is .Some(mac) { Mac.set_mac(net, mac) }
         Mac.set_network(config, list(net))
-        m.arrival.begin(m.ssh)
+        m.arrival.begin(m.ssh || m.sandbox)
     }
     if !Mac.validate(config, .None) { fail Failure { message: UNFIT } }
     let queue = Mac.queue(c"boxcrane.vm", .Some(Mac.queue_attr_qos(.None, 0x21, 0)))
@@ -444,8 +457,13 @@ priv fn dial(vm: Vm, console: i32, memory: Memory, door: i32, m: Machine, moby: 
         publish(vm, listen_early(m.publish)?, wire.WIDE, slots)?
     }
     let containers = m.containers && !moby
-    if m.ssh { serve_forwards(vm, std.path.parent(m.disk) ?? "", slots, containers) }
-    if containers { serve_docker(vm, std.path.parent(m.disk) ?? "") }
+    if m.ssh || m.sandbox {
+        let open = serve_forwards(vm, std.path.parent(m.disk) ?? "", slots, containers, m.end)
+        // A sandbox has no SSH to fall back on.
+        if m.sandbox && !open { fail Failure { message: "cannot open the control socket of the sandbox. It needs a limit of at least $DESCRIPTORS open files (ulimit -n)" } }
+    }
+    if m.sandbox { serve_direct(vm, std.path.parent(m.disk) ?? "") }
+    if containers && m.ssh { serve_docker(vm, std.path.parent(m.disk) ?? "") }
     if vm is .Own(own) && own.network {
         let waiter = Mac.once() { own.explain_refusal() }
         Mac.submit(Mac.queue(c"boxcrane.refusal", .None), waiter)

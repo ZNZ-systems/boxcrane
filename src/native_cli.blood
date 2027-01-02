@@ -102,6 +102,8 @@ priv fn read_sandbox_labels(dir: str) -> Map<str, str> needs { std.sys.Fs } {
 priv fn write_sandbox_labels(dir: str, labels: Map<str, str>) -> bool needs { std.sys.Fs } {
     if labels.is_empty() { return true }
     if (try std.sys.Fs.make_dir_all(dir)).is_err() { return false }
+    // claim_folder() orders the labels of a light sandbox before its disk.
+    if labels.contains(LABEL_LIGHT) && labels.contains(LABEL_SANDBOX) { return jot("$dir/sandbox.json", std.json.encode(labels)) }
     (try std.sys.write_text("$dir/sandbox.json", std.json.encode(labels))).is_ok()
 }
 
@@ -428,7 +430,7 @@ priv fn tail_lines_text(text: str, n: u64) -> str {
     std.text.join(kept, "\n")
 }
 
-priv fn handle_native_exec(vm_bin: str, home: str, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } fails { Failure } {
+priv fn handle_native_exec(vm_bin: str, home: str, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc, Guard } fails { Failure } {
     let args = call.args
     let i: u64 = 1
     let workdir = ""
@@ -449,6 +451,7 @@ priv fn handle_native_exec(vm_bin: str, home: str, call: Call, halted: () -> boo
     if i >= args.len() { return Ran { code: 1, err: "Error: exec requires a command" } }
     let cmd_args = args.slice(i, args.len())
     let boxed = if has_disk("${machines_root(home)}/$name") { read_sandbox_labels("${machines_root(home)}/$name") } else { Map.new() }
+    if boxed.contains(LABEL_SANDBOX) && boxed.contains(LABEL_LIGHT) { return exec_light(vm_bin, home, name, light_line(workdir, envs, cmd_args), tty, call, halted)? }
     let behind: Option<(str, str)> = if boxed.contains(LABEL_SANDBOX) {
         if boxed.contains(LABEL_IMAGE) { .Some((name.clone(), BOX.clone())) } else { .None }
     } else if find_inside(vm_bin, home, name, halted) is .Some(c) { .Some((c.workspace.clone(), c.name.clone())) } else { .None }
@@ -512,7 +515,7 @@ priv fn handle_native_exec(vm_bin: str, home: str, call: Call, halted: () -> boo
     }
 }
 
-priv fn handle_native_run(vm_bin: str, home: str, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { Failure } {
+priv fn handle_native_run(vm_bin: str, home: str, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } fails { Failure } {
     let (r, wrong) = read_run(call.args)
     if !wrong.is_empty() { return Ran { code: 1, err: "Error: $wrong" } }
     if r.name.is_empty() { r.name = "vm-${std.sys.Clock.now() % 1_000_000}" }
@@ -613,7 +616,7 @@ priv fn handle_native_logs(vm_bin: str, home: str, args: Vec<str>, halted: () ->
 }
 
 /// Dispatches a `Cli.start` request directly against Boxcrane's native Blood VM engine.
-pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } fails { Failure } {
+pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc, Guard } fails { Failure } {
     if call.args.is_empty() { return Ran { code: 1, err: "Error: empty command" } }
     let vm_bin = require_vm_engine(home)?
     let vm_dir = std.path.parent(vm_bin) ?? ""
@@ -763,6 +766,11 @@ pub fn native_cli_start(home: str, call: Call, halted: () -> bool) -> Ran needs 
                     let r = run_inside(vm_bin, c.workspace, docker_words(["delete"], c.name), call, halted)?
                     if r.code != 0 { return r }
                 } else if valid_vm_name(t) && (std.sys.Fs.exists("$mroot/$t/root.img") ?? false) {
+                    if is_light("$mroot/$t") {
+                        let r = drop_light(vm_bin, home, t, force, halted)?
+                        if r.code != 0 { return r }
+                        continue
+                    }
                     if force {
                         let _ = try run_program(vm_bin, Call { args: ["--machine", "stop", t.clone()], timeout_ms: 15_000 }, halted)
                     }
@@ -881,33 +889,6 @@ priv fn write_note(home: str, name: str, text: str) -> Ran needs { std.sys.Fs } 
     Ran { code: 0 }
 }
 
-/// Without what only macOS understands. Linux would get it as files with odd names.
-const PACK: str = """
-export COPYFILE_DISABLE=1 LC_ALL=en_US.UTF-8
-set -o pipefail
-from="$$1"
-shift
-/usr/bin/tar -cf - --no-recursion --no-xattrs --no-acls --no-fflags --no-mac-metadata -C "$$from" --null -T - | "$$@"
-"""
-
-const PACK_FOLLOW: str = """
-export COPYFILE_DISABLE=1 LC_ALL=en_US.UTF-8
-set -o pipefail
-from="$$1"
-shift
-/usr/bin/tar -chf - --no-recursion --no-xattrs --no-acls --no-fflags --no-mac-metadata -C "$$from" --null -T - | "$$@"
-"""
-
-/// Sends the files below `from` that the input names to a command in a workspace, as a tar archive.
-priv fn pack_into(vm_bin: str, name: str, from: str, words: Vec<str>, follow: bool, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock } fails { Failure } {
-    let script = if follow { PACK_FOLLOW.clone() } else { PACK.clone() }
-    let args: Vec<str> = ["-c", script, "boxcrane", from.clone(), vm_bin.clone(), "--machine", "exec", name.clone(), "--"]
-    args.append_cloned(words)
-    run_program("/bin/bash", Call { args, input: call.input.clone(), timeout_ms: call.timeout_ms }, halted) catch {
-        std.sys.IoError { .. } => fail failed("cannot launch /bin/bash")
-    }
-}
-
 /// Opens a port of a workspace on the Mac and leaves it open. The program that holds it ends with
 /// the workspace, or with `bx forward NAME --stop PORT`.
 priv fn keep_forward(vm_bin: str, name: str, spec: str, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock } fails { Failure } {
@@ -942,7 +923,7 @@ priv fn keep_forward(vm_bin: str, name: str, spec: str, halted: () -> bool) -> R
 }
 
 /// Dispatches a `Cli.stream` request directly against Boxcrane's native Blood VM engine.
-pub fn native_cli_stream(home: str, args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64 needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } fails { Failure } {
+pub fn native_cli_stream(home: str, args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64 needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc, Guard } fails { Failure } {
     if !args.is_empty() && args[0] == "logs" && args.contains("--follow") && !args.contains("--boot") {
         let vm_bin = require_vm_engine(home)?
         let tail_n: u64 = 200

@@ -1,0 +1,322 @@
+/// The sandbox mode of a workspace: a VM that nobody keeps.
+///
+/// `boxcrane sandbox create` starts this process itself, as `--serve start NAME --sandbox ...`, and
+/// hands it the variables and the folder on its standard input, one line of JSON. Once commands can
+/// run, it says `ready` on its standard output. Its standard error is the log.
+///
+/// It has no SSH keys and no network card unless asked for one. What Linux flushes is not forced
+/// onto the drive of the Mac. This process ends the VM at once when asked to, and when its time is up.
+namespace engine
+
+/// In the folder of a sandbox, from its start on. It says how the sandbox reaches the world.
+const SANDBOX_MARK: str = "sandbox.mode"
+const DIRECT_SOCKET: str = "exec.sock"
+
+/// What `start --sandbox` was asked for.
+priv struct SandboxStart {
+    cpus: u64 = 4
+    memory: u64 = 8192
+    /// Seconds, or 0 for no end.
+    ttl: u64 = 0
+    egress: wire.Egress = .Offline
+    /// The image of Docker whose disk to start from, see images.blood.
+    image: str = ""
+    /// The disk is one of an image already: a copy of a snapshot.
+    boxed: bool = false
+    /// The snapshot whose disk to start from.
+    from: str = ""
+}
+
+/// What comes on standard input, where other programs of the Mac cannot read it.
+@derive(std.Json)
+priv struct SandboxWishes { env: Vec<str> = [], cwd: str = "/", token: str = "" }
+
+priv fn is_sandbox_start(args: Vec<str>) -> bool { args.len() > 3 && args[0] == "--serve" && args[3] == "--sandbox" }
+
+priv fn read_sandbox_start(args: Vec<str>) -> SandboxStart fails { Failure } {
+    let s = SandboxStart {}
+    let i: u64 = 4
+    while i < args.len() {
+        let key = args[i].clone()
+        i += 1
+        if key == "--net" { s.egress = .Nat; continue }
+        if key == "--boxed" { s.boxed = true; continue }
+        if i == args.len() { fail Failure { message: "missing value for $key" } }
+        let value = args[i].clone()
+        i += 1
+        let n = std.num.parse_u64(value) ?? 0
+        match key {
+            "--cpus" => s.cpus = n,
+            "--memory" => s.memory = n,
+            "--ttl" => s.ttl = std.num.min(n, 7 * 86400),
+            "--image" => s.image = value,
+            "--from" => {
+                if !valid_name(value) { fail Failure { message: "\"$value\" is no name of a snapshot" } }
+                s.from = value
+            },
+            _ => fail Failure { message: "unknown option $key" },
+        }
+    }
+    if s.cpus == 0 || s.cpus > 128 || s.memory < 512 || s.memory > 524288 { fail Failure { message: "expected 1–128 CPUs and 512–524288 MiB" } }
+    s
+}
+
+/// The one place on the Mac that knows what each way out takes: whether the VM gets a network card.
+priv fn needs_card(egress: wire.Egress) -> bool {
+    match egress {
+        .Offline => false,
+        .Nat => true,
+    }
+}
+
+/// The VM of a sandbox. Nobody keeps its disk, and it has no SSH.
+priv fn sandbox_machine(folder: str, disk: str, s: SandboxStart) -> Machine {
+    Machine {
+        kernel: "$folder/kernel", ramdisk: "$folder/ramdisk", disk: disk.clone(), sandbox: true,
+        network: needs_card(s.egress), cpus: s.cpus, memory: s.memory * 1048576,
+    }
+}
+
+priv fn read_wishes() -> SandboxWishes needs { Mac } fails { Failure } {
+    let all = std.bytes.Bytes.new()
+    let part: [u8; 16384] = [0; 16384]
+    loop {
+        let n = Mac.read(0, mut part, 16384)
+        if n <= 0 { break }
+        all.push_bytes(part[0..n.to_u64()])
+        if part[n.to_u64() - 1] == '\n' { break }
+        if all.len() > 1_048_576 { fail Failure { message: "too many variables for a sandbox" } }
+    }
+    if all.is_empty() { return SandboxWishes {} }
+    std.json.decode<SandboxWishes>(all.to_str() ?? "") catch { std.json.Bad { .. } => fail Failure { message: "cannot read what the sandbox is to have" } }
+}
+
+priv fn run_sandbox(dir: str, folder: str, args: Vec<str>, own: Option<Own>, arrival: Arrival) -> u8
+    needs { std.Unsafe, Mac, hv.Own, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio, std.sys.Signals, wire.Sockets, objc.BlockRuntime, std.sys.Env } fails { Failure } {
+    let name = args[2].clone()
+    let s = read_sandbox_start(args)?
+    let wishes = read_wishes()?
+    // Whoever gave up may have cleaned this folder before this process had it.
+    let labels = std.json.decode<Map<str, str>>(std.sys.Fs.read_text("$dir/sandbox.json") ?? "{}") ?? Map.new()
+    if !wishes.token.is_empty() && (labels.lookup("dev.boxcrane.create") ?? "") != wishes.token { fail Failure { message: "the start of $name was given up" } }
+    let born = std.sys.Clock.now()
+    let born_at = std.sys.Clock.wall().ns
+    let disk = "$dir/root.img"
+    if saved_disk(disk)? {
+        // Somebody else's. Without our labels, whoever cleans up after this start leaves it alone.
+        std.sys.Fs.remove("$dir/sandbox.json") ?? ()
+        fail Failure { message: "$name already exists" }
+    }
+    let store = images_root(std.path.parent(dir) ?? "")
+    let base = "$folder/ubuntu.img"
+    if !s.image.is_empty() {
+        base = "${image_place(store, s.image)}/root.img"
+        if !saved_disk(base)? { fail Failure { message: "the image ${s.image} is not on this Mac yet" } }
+    }
+    let held: i32 = -1
+    let still = true
+    defer { if held >= 0 { let _ = Mac.close(held) } }
+    if !s.from.is_empty() {
+        let kept = "${std.path.parent(dir) ?? ""}/${s.from}"
+        // Nobody starts or removes it while it is copied.
+        held = lock_folder(kept, READ) catch { Failure { .. } => fail Failure { message: "the snapshot ${s.from} is in use or gone" } }
+        base = "$kept/root.img"
+        if !saved_disk(base)? { fail Failure { message: "there is no snapshot ${s.from}" } }
+        still = is_snapshot(kept)
+    }
+    let m = sandbox_machine(folder, disk, s)
+    m.own = own
+    m.arrival = arrival
+    if !saved_disk(base)? { fail Failure { message: "run engine/agents.sh once to prepare Ubuntu" } }
+    if s.image.is_empty() && s.from.is_empty() { gather_pieces(base, store) }
+    // Images are only ever replaced as a whole. announce_writes() sees to snapshots.
+    m.source = if own is .Some(_) && still { hv.Source.open(base) } else { Option<hv.Source>.None }
+    clone_disk(base, disk, m.source)?
+    if m.network {
+        // Sandboxes come and go under ever new names, so they share a few addresses.
+        m.mac = lend_mac(std.path.parent(dir) ?? "")
+        if own is .None {
+            let watcher = Mac.once() { end_workspace(.None, -1, born, arrival) }
+            Mac.submit(Mac.queue(c"boxcrane.end", .None), watcher)
+            objc.once_block_release(move watcher)
+        }
+    }
+    let ends: [i32; 2] = [-1, -1]
+    if Mac.pipe(mut ends) != 0 { fail Failure { message: "no pipe for the end of the sandbox" } }
+    m.end = ends[1]
+    if held >= 0 { let _ = Mac.lock(held, LET_GO) }
+    let vm = power_on(m)?
+    // All this fits into the time that Linux needs to start.
+    note("$dir/$SANDBOX_MARK", s.egress.name())?
+    note("$dir/settings.json", std.json.encode(Resources { cpus: s.cpus, memory: s.memory }))?
+    let box = wire.Sandbox { name, image: s.boxed || !s.image.is_empty(), egress: s.egress.name() }
+    let request = wire.Request { args: [], env: wishes.env.clone(), cwd: wishes.cwd.clone(), network: m.network, sandbox: .Some(box) }
+    let payload = std.json.encode(request)
+    if payload.len() > 1_048_576 { fail Failure { message: "too many variables for a sandbox" } }
+    let line = call(vm, m)?
+    send(line.fd, "R", payload)?
+    let connected = await_sandbox(line, ends[0], m, s.ttl, born_at, !wishes.token.is_empty())?
+    // leave() ends the VM. See run_machine() for a VM of Apple's that ends this early.
+    let young = if own is .Some(o) { o.apple_is_young() } else { is_young(born) }
+    if m.network && !connected && young {
+        let_go(true, [if own is .Some(o) { o.gate.fd } else { -1 }, arrival.gate.fd])
+        linger()
+    }
+    0
+}
+
+/// Waits until the sandbox is ready, and then until it shall end. Answers whether it had its network.
+priv fn await_sandbox(line: Line, end: i32, m: Machine, ttl: u64, born_at: i64, held: bool) -> bool needs { Mac, wire.Sockets, std.sys.Clock } fails { Failure } {
+    let connected = false
+    // Until it is ready, the end of the input means that nobody waits any more.
+    let watched = held
+    let said = ""
+    let until = born_at + ttl.to_i64() * 1_000_000_000
+    // The frame that is arriving: its head of five bytes, then `len` more. Each turn reads only
+    // what is there, so that a guest that stops in the middle holds up neither the end nor the time.
+    let frame = Vec.filled<u8>(5, 0)
+    let have: u64 = 0
+    loop {
+        let fds: [u64; 4] = [watch(line.fd), watch(end), watch(line.story), if watched { watch(0) } else { 0xFFFF_FFFF }]
+        let wait: i32 = -1
+        if ttl > 0 {
+            // By the clock on the wall, which goes on while the Mac sleeps.
+            let left = until - std.sys.Clock.wall().ns
+            if left <= 0 {
+                let _ = put(2, "The time of this sandbox is up.\n")
+                return connected
+            }
+            wait = std.num.min(left / 1_000_000 + 1, 10_000).to_i32()
+        }
+        if Mac.poll(mut fds, 4, wait) <= 0 { continue }
+        if fds[1] >> 48 != 0 || watched && fds[3] >> 48 != 0 { return connected }
+        if fds[0] >> 48 == 0 && fds[2] >> 48 == 0 { continue }
+        if fds[2] >> 48 != 0 { fail sandbox_lost(line, m, HUNG_UP) }
+        let want = frame.len() - have
+        let got = Mac.read(line.fd, mut frame.items.slice_mut(have, have + want), want)
+        if got <= 0 { fail sandbox_lost(line, m, HUNG_UP) }
+        have += got.to_u64()
+        if have < frame.len() { continue }
+        if have == 5 {
+            let len = frame[1].to_u64() | (frame[2].to_u64() << 8) | (frame[3].to_u64() << 16) | (frame[4].to_u64() << 24)
+            if len > 1_048_576 { fail Failure { message: "oversized guest frame" } }
+            if len > 0 { frame.append_move(Vec.filled<u8>(len, 0)); continue }
+        }
+        let data = std.sys.decode_utf8_lossy(frame.slice(5, frame.len()))
+        let kind = frame[0]
+        frame = Vec.filled<u8>(5, 0)
+        have = 0
+        match kind {
+            'N' => { connected = true; m.arrival.there() },
+            'E' => { said.push(data); let _ = put(2, data) },
+            'F' => fail Failure { message: if said.is_empty() { "guest setup failed" } else { said.trim().clone() } },
+            'O' => {
+                let _ = put(2, data)
+                if data == wire.READY {
+                    watched = false
+                    // Whoever started this is gone, so nobody will ever use or remove it.
+                    let heard = put(1, wire.READY) == 0
+                    let nothing = Mac.open(c"/dev/null", 2)
+                    if nothing >= 0 {
+                        for fd in [0i32, 1] { let _ = Mac.dup2(nothing, fd) }
+                        let _ = Mac.close(nothing)
+                    }
+                    if !heard { return connected }
+                }
+            },
+            _ => fail Failure { message: "the VM said something unknown" },
+        }
+    }
+}
+
+priv fn sandbox_lost(line: Line, m: Machine, message: str) -> Failure needs { Mac, wire.Sockets } {
+    let early = m.network && line.vm is .Apple { .. }
+    let fds: [u64; 1] = [watch(line.story)]
+    if Mac.poll(mut fds, 1, if line.vm is .Own(_) { 2000 } else { 0 }) <= 0 { return Failure { message: message.clone() } }
+    let bytes = Vec.filled<u8>(3 * LAST_WORDS, 0)
+    let n = gulp(line.story, mut bytes.items.slice_mut(0, bytes.len()))
+    let story = printable(bytes.view_of()[0..n])
+    let end = story.find("\n") ?? story.len()
+    let console: view str = story[end..story.len()]
+    if !console.trim().is_empty() { let _ = put(2, "The last console output:\n${console.trim()}\n") }
+    Failure { message: "${story[0..end]}", early }
+}
+
+priv fn is_sandbox(dir: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("$dir/$SANDBOX_MARK") ?? false }
+
+/// Ends the VM of a sandbox at once and waits until its folder is free.
+priv fn end_sandbox(dir: str, name: str) needs { Mac, std.sys.Clock } fails { Failure } {
+    let limit = std.sys.Clock.now() + 15_000_000_000
+    let told = false
+    while active(dir) {
+        if !told {
+            let call = Mac.socket(1, 1, 0)
+            told = call >= 0 && hears(call, dir, [0, 0, 1, 0]) == wire.STOP
+            let _ = Mac.close(call)
+        }
+        if std.sys.Clock.now() > limit { fail Failure { message: "$name does not end. See $dir/boot.log" } }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// What `bx` can do with a sandbox. None for what works as with any workspace.
+priv fn tend_sandbox(dir: str, name: str, args: Vec<str>) -> Option<u8> needs { Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Tty, wire.Sockets } fails { Failure } {
+    let action = args[1].clone()
+    if action == "fork" { return .None }
+    if action == "stop" && args.len() == 3 { end_sandbox(dir, name)?; return .Some(0) }
+    if !active(dir) { fail Failure { message: "sandbox $name has ended. ${last_words(dir)}".trim().clone() } }
+    if action == "exec" || action == "run" || action == "exec-root" || action == "exec-tty" {
+        let words = args.clone()
+        if action != "run" { words[1] = "exec" }
+        let line = command_line(words)?
+        if line.len() > wire.LINE_LIMIT { fail Failure { message: "the command is too long for a sandbox" } }
+        let code = if action == "exec-tty" { run_in_terminal(dir, name, line)? } else { run_direct(dir, name, line, if action == "exec-root" { "A" } else { "R" }) }
+        let .Some(done) = code else { fail Failure { message: "sandbox $name takes no more commands now" } }
+        return .Some(done)
+    }
+    if action == "forward" && args.len() == 4 { forward_ports(dir, name, args[3])? }
+    fail Failure { message: "$name is a sandbox and has no SSH. Use exec, run or forward, or make the sandbox with --full --net" }
+}
+
+/// A command in a terminal of the sandbox.
+priv fn run_in_terminal(dir: str, name: str, line: str) -> Option<u8> needs { Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Stdio, std.sys.Tty, wire.Sockets } fails { Failure } {
+    let stdin = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move stdin) }
+    let rows: u16 = 24
+    let cols: u16 = 80
+    if (try std.sys.Tty.winsize(stdin)) is .Ok(size) && size.rows > 0 && size.cols > 0 { rows = size.rows; cols = size.cols }
+    let saved = std.sys.Tty.raw_mode(stdin) catch { std.sys.IoError { .. } => fail Failure { message: "cannot enter raw mode" } }
+    defer std.sys.Tty.restore(stdin, saved) ?? ()
+    run_direct(dir, name, "$rows $cols\n$line", "T")
+}
+
+/// Commands go straight from their client to the server in the guest, without the threads and
+/// processes of forward.blood. VMs of Apple's keep the other way.
+priv fn serve_direct(vm: Vm, dir: str) needs { Mac, hv.vsock.Unix } {
+    let .Own(own) = vm else { return }
+    let _ = door(dir)
+    let addr = std.bytes.Bytes.new()
+    addr.push_bytes([106, 1])
+    addr.push_str(DIRECT_SOCKET)
+    while addr.len() < 106 { addr.push_bytes([0]) }
+    let _ = Mac.unlink(c"exec.sock")
+    let listener = Mac.socket(1, 1, 0)
+    if listener < 0 { return }
+    if Mac.bind(listener, addr.view_of(), 106) != 0 || Mac.listen(listener, 128) != 0 || !own.door.serve(listener, wire.DIRECT) { let _ = Mac.close(listener) }
+}
+
+priv fn is_snapshot(dir: str) -> bool needs { std.sys.Fs } {
+    let labels = std.json.decode<Map<str, str>>(std.sys.Fs.read_text("$dir/sandbox.json") ?? "{}") ?? Map.new()
+    labels.contains("dev.boxcrane.snapshot")
+}
+
+/// Sandboxes made from a snapshot read from its disk until its times change, see ../hv/source.blood.
+/// Before a workspace starts on that disk, this changes them without changing a byte.
+priv fn announce_writes(dir: str, disk: str) needs { std.sys.Fs } fails { Failure } {
+    if !is_snapshot(dir) { return }
+    let fd = std.sys.Fs.open(disk, .ReadWrite) catch { std.sys.IoError { .. } => fail Failure { message: "cannot open $disk" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    let first = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 1, mut first) catch { std.sys.IoError { .. } => fail Failure { message: "cannot read $disk" } }
+    let _ = std.sys.Fs.write_at(fd, 0, first.view_of()) catch { std.sys.IoError { .. } => fail Failure { message: "cannot write $disk" } }
+}

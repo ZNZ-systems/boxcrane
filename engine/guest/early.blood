@@ -1,0 +1,209 @@
+/// The DNS server of macOS begins one to three seconds after its network and drops every question
+/// until then. glibc asks again only after 5 s, and musl gives up soon. So questions wait in Linux,
+/// on their way to a neighbour that does not exist, while a process of ours asks for itself. As in
+/// ../ubuntu/start, but without programs that an image may lack.
+namespace guest
+
+const NEIGHBOURS: str = "/proc/sys/net/ipv4/neigh/eth0"
+/// The address of localhost, which macOS knows itself.
+const QUESTION: [u8; 27] = ['b', 'x', 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 9, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't', 0, 0, 1, 0, 1]
+
+/// Once the network is there. `keep_out` are descriptors that the process beside us must not hold.
+priv fn await_names(keep_out: [i32]) needs { Linux, Pty, std.sys.Fs, std.sys.Clock } {
+    let servers = container.servers_of(std.sys.Fs.read_text("/etc/resolv.conf") ?? "")
+    let server = container.mac_in(container.routes_of(std.sys.Fs.read_text("/proc/net/route") ?? ""))
+    if servers.len() != 1 || servers[0] != server || server == 0 { return }
+    let index = (std.num.parse_u64((std.sys.Fs.read_text("/sys/class/net/eth0/ifindex") ?? "").trim()) ?? 0).to_u32()
+    if index == 0 { return }
+    let pause = (std.sys.Fs.read_text("$NEIGHBOURS/retrans_time_ms") ?? "").trim().clone()
+    let tries = (std.sys.Fs.read_text("$NEIGHBOURS/mcast_solicit") ?? "").trim().clone()
+    if pause.is_empty() || tries.is_empty() { return }
+    // Linux goes on asking for that neighbour, and keeps the questions meanwhile.
+    tell("$NEIGHBOURS/retrans_time_ms", "50")
+    tell("$NEIGHBOURS/mcast_solicit", "100000")
+    let lent = (std.sys.Fs.read_text("$NEIGHBOURS/retrans_time_ms") ?? "").trim().clone()
+    let child = if hold_questions(index, server) { Linux.fork_child() } else { -1 }
+    if child == 0 {
+        for fd in keep_out { let _ = Pty.close(fd) }
+        take_name("boxcrane-dns")
+        let there = names_answer(server)
+        release_questions(index, server, if there { neighbour_in(std.sys.Fs.read_text("/proc/net/arp") ?? "", server) } else { [] })
+        give_setting("mcast_solicit", "100000", tries)
+        give_setting("retrans_time_ms", lent, pause)
+        Pty.exit(0)
+    }
+    if child < 0 {
+        release_questions(index, server, [])
+        give_setting("mcast_solicit", "100000", tries)
+        give_setting("retrans_time_ms", lent, pause)
+    }
+}
+
+/// Unless somebody has changed it since.
+priv fn give_setting(name: str, lent: str, before: str) needs { std.sys.Fs } {
+    if (std.sys.Fs.read_text("$NEIGHBOURS/$name") ?? "").trim() == lent { tell("$NEIGHBOURS/$name", before) }
+}
+
+/// macOS says nothing when its server begins, so only asking tells. After 5 s the others may try.
+priv fn names_answer(server: u32) -> bool needs { Linux, Pty, std.sys.Clock } {
+    let fd = Linux.socket(2, 2 | CLOEXEC, 0)
+    if fd < 0 { return false }
+    defer { let _ = Pty.close(fd) }
+    // SO_MARK
+    if Linux.option(fd, 1, 36, [EARLY_MARK.to_i32()], 4) != 0 || Linux.connect(fd, address_bytes(server, 53), 16) != 0 { return false }
+    let answer: [u8; 512] = [0; 512]
+    let end = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < end {
+        let next = std.sys.Clock.now() + 20_000_000
+        let _ = Linux.write(fd, QUESTION, 27)
+        while std.sys.Clock.now() < next && readable(fd, 20) {
+            let n = Linux.read(fd, mut answer, 512)
+            if n > 12 && answer[0] == 'b' && answer[1] == 'x' { return true }
+            // An error comes at once.
+            if n <= 0 { std.sys.Clock.sleep(std.time.millis(20)) }
+        }
+    }
+    false
+}
+
+const ACK: u16 = 4
+const REPLACE: u16 = 0x100
+const EXCLUSIVE: u16 = 0x200
+const CREATE: u16 = 0x400
+
+/// struct nlmsghdr, with NLM_F_REQUEST. Its length comes with nl_done().
+priv fn nl_begin(mut b: std.bytes.Bytes, kind: u16, flags: u16) -> u64 {
+    let at = b.len()
+    b.push_u32_le(0)
+    b.push_u16_le(kind)
+    b.push_u16_le(1 | flags)
+    b.push_u64_le(1)
+    at
+}
+
+priv fn nl_done(mut b: std.bytes.Bytes, at: u64) { let n = (b.len() - at).to_u32(); b.put_u32_le(at, n) }
+
+priv fn nl_attr(mut b: std.bytes.Bytes, kind: u16, data: [u8]) {
+    b.push_u16_le((data.len() + 4).to_u16())
+    b.push_u16_le(kind)
+    b.push_bytes(data)
+    while b.len() % 4 != 0 { b.push_byte(0) }
+}
+
+priv fn nl_attr_u32(mut b: std.bytes.Bytes, kind: u16, x: u32) { b.push_u16_le(8); b.push_u16_le(kind); b.push_u32_le(x) }
+priv fn nl_attr_net(mut b: std.bytes.Bytes, kind: u16, x: u32) { b.push_u16_le(8); b.push_u16_le(kind); b.push_u32_be(x) }
+
+/// The error that Linux answers with, or 0.
+priv fn ask_kernel(fd: i32, message: std.bytes.Bytes) -> i64 needs { Linux } {
+    if Linux.write(fd, message.view_of(), message.len()) != message.len().to_i64() { return -1 }
+    let answer: [u8; 512] = [0; 512]
+    // NLMSG_ERROR, with 0 for "done".
+    if Linux.read(fd, mut answer, 512) < 20 || answer[4] != 2 { return -1 }
+    std.bytes.load_i32_le(answer, 16).to_i64()
+}
+
+priv fn hex_digit(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else { 256 }
+}
+
+/// The mark (SO_MARK) of the one question that goes past those that wait.
+const EARLY_MARK: u32 = 0x6278
+/// 192.0.2.53, which is never in use.
+const NOWHERE: u32 = 0xC000_0235
+const EARLY_TABLE: u8 = 53
+
+priv fn early_route(add: bool, index: u32, server: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let m = nl_begin(mut b, if add { 24 } else { 25 }, if add { ACK | CREATE | REPLACE } else { ACK })
+    b.push_bytes([2, 32, 0, 0, EARLY_TABLE, 3, if add { 0 } else { 255 }, 1])
+    b.push_u32_le(if add { 4 } else { 0 }) // RTNH_F_ONLINK
+    nl_attr_net(mut b, 1, server)
+    nl_attr_u32(mut b, 4, index)
+    nl_attr_net(mut b, 5, NOWHERE)
+    nl_done(mut b, m)
+    b
+}
+
+/// struct fib_rule_hdr: IPv4, a table, FR_ACT_TO_TBL.
+priv fn rule_head(mut b: std.bytes.Bytes, add: bool, bits: u8, table: u8, rank: u32) -> u64 {
+    let m = nl_begin(mut b, if add { 32 } else { 33 }, if add { ACK | CREATE | EXCLUSIVE } else { ACK })
+    b.push_bytes([2, bits, 0, 0, table, 0, 0, 1])
+    b.push_u32_le(0)
+    nl_attr_u32(mut b, 6, rank)
+    m
+}
+
+priv fn past_rule(add: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let m = rule_head(mut b, add, 0, 254, 52)
+    nl_attr_u32(mut b, 10, EARLY_MARK)
+    nl_done(mut b, m)
+    b
+}
+
+/// Datagrams to port 53 of `server`.
+priv fn held_rule(add: bool, server: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let m = rule_head(mut b, add, 32, EARLY_TABLE, 53)
+    nl_attr_net(mut b, 1, server)
+    nl_attr(mut b, 22, [17])
+    nl_attr(mut b, 24, [53, 0, 53, 0])
+    nl_done(mut b, m)
+    b
+}
+
+priv fn known_neighbour(index: u32, mac: Vec<u8>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let m = nl_begin(mut b, 28, ACK | CREATE | REPLACE)
+    b.push_u32_le(2)
+    b.push_u32_le(index)
+    b.push_bytes([2, 0, 0, 0]) // NUD_REACHABLE
+    nl_attr_net(mut b, 1, NOWHERE)
+    nl_attr(mut b, 2, mac)
+    nl_done(mut b, m)
+    b
+}
+
+/// The hardware address of `ip` in /proc/net/arp, or none.
+priv fn neighbour_in(arp: str, ip: u32) -> Vec<u8> {
+    let want = container.ip_text(ip)
+    for line in arp.split("\n") {
+        let f = [w.clone() for w in line.split(" ") if !w.is_empty()]
+        if f.len() < 4 || f[0] != want || f[2] != "0x2" { continue }
+        let mac: Vec<u8> = []
+        for part in f[3].split(":") {
+            if part.len() != 2 { return [] }
+            let high = hex_digit(part.byte(0))
+            let low = hex_digit(part.byte(1))
+            if high > 15 || low > 15 { return [] }
+            mac.push((high * 16 + low).to_u8())
+        }
+        if mac.len() == 6 { return mac }
+    }
+    []
+}
+
+/// From now on questions to `server` wait in Linux. False if they cannot.
+priv fn hold_questions(index: u32, server: u32) -> bool needs { Linux, Pty } {
+    let fd = Linux.socket(16, 3 | CLOEXEC, 0)
+    if fd < 0 { return false }
+    defer { let _ = Pty.close(fd) }
+    if ask_kernel(fd, past_rule(true)) == 0 && ask_kernel(fd, early_route(true, index, server)) == 0 && ask_kernel(fd, held_rule(true, server)) == 0 { return true }
+    release_on(fd, index, server, [])
+    false
+}
+
+/// They leave for `mac`, if that is known.
+priv fn release_questions(index: u32, server: u32, mac: Vec<u8>) needs { Linux, Pty } {
+    let fd = Linux.socket(16, 3 | CLOEXEC, 0)
+    if fd < 0 { return }
+    release_on(fd, index, server, mac)
+    let _ = Pty.close(fd)
+}
+
+priv fn release_on(fd: i32, index: u32, server: u32, mac: Vec<u8>) needs { Linux, Pty } {
+    if !mac.is_empty() { let _ = ask_kernel(fd, known_neighbour(index, mac)) }
+    let _ = ask_kernel(fd, held_rule(false, server))
+    let _ = ask_kernel(fd, past_rule(false))
+    let _ = ask_kernel(fd, early_route(false, index, server))
+}

@@ -19,10 +19,10 @@ pub fn invalid(message: str, hint: str = "") -> Failure {
     Failure { code: "invalid", message: message.clone(), hint: hint.clone() }
 }
 
-/// The engine gives every workspace a network and ignores a wish for none, so whoever takes
-/// such a request has to refuse it before anything is started, stopped or deleted.
+/// The engine gives every whole workspace a network, so whoever asks for one as a sandbox
+/// has to ask for its network too, before anything is started, stopped or deleted.
 pub fn always_online() -> Failure {
-    invalid("boxcrane cannot start a workspace without a network yet", "For one command without a network use: boxcrane vm -- COMMAND")
+    invalid("a full sandbox always has a network", "Add --net, or leave out --full for a sandbox without a network")
 }
 
 pub fn failed(message: str) -> Failure { Failure { code: "failed", message: message.clone() } }
@@ -61,6 +61,17 @@ pub shareable service Halt default Halt.Never {
     /// Whether even clean-up has to end now, because whoever stops this process will
     /// not wait any longer.
     fn over() -> bool { false }
+    /// A descriptor that can be read once `asked` is true, or -1 if somebody has to look now and then.
+    fn bell() -> i32 { -1 }
+}
+
+/// Halted by a signal, which waits unread in `fd`. For one command on the thread that watches.
+pub layer Halt.Bell(fd: i32): Halt needs { std.os.Libc } {
+    fn asked() -> bool {
+        let one = std.os.poll_batch(fd, std.os.POLLIN)
+        (std.os.Libc.poll(mut one, std.ffi.CNfds.from_u64(1), 0) ?? 0) > 0
+    }
+    fn bell() -> i32 { fd }
 }
 
 pub layer Halt.Never: Halt { fn asked() -> bool { false } }
@@ -124,6 +135,8 @@ pub struct Call {
     pub timeout_ms: u64 = 0
     /// Clean-up. It runs on when nobody waits any more, until `Halt.over`.
     pub finish: bool = false
+    /// See Halt.bell().
+    pub bell: i32 = -1
 }
 
 /// What one `container` process produced. It ran out of time, was given up on, or
@@ -143,10 +156,14 @@ pub shareable service Cli {
     /// Runs it and hands over whole lines of both streams as they come. Answers the
     /// exit code, or -1 when it was given up on.
     fn stream(args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64 fails { Failure };
+    /// The sandbox of this name, if it can be looked up without listing all.
+    fn one(_name: str) -> Option<RawContainer> { .None }
 }
 
 /// Runs one command for as long as somebody waits for it.
 pub fn Cli.run(call: Call) -> Ran needs { Cli, Halt } fails { Failure } {
+    let bell = Halt.bell()
+    if bell >= 0 && !call.finish { return Cli.start(Call { bell, ..call.clone() }, { => Halt.asked() })? }
     Cli.start(call, { => if call.finish { Halt.over() } else { Halt.asked() } })?
 }
 
@@ -466,13 +483,14 @@ pub fn stream_program(program: str, args: Vec<str>, lines: (Vec<str>) -> (), hal
     exit_code(child.wait()?)
 }
 
-pub layer Cli.Live(home: str): Cli needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } {
+pub layer Cli.Live(home: str): Cli needs { std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc, Guard } {
     fn start(call: Call, halted: () -> bool) -> Ran fails { Failure } {
         native_cli_start(home, call, halted)?
     }
     fn stream(args: Vec<str>, lines: (Vec<str>) -> (), halted: () -> bool) -> i64 fails { Failure } {
         native_cli_stream(home, args, lines, halted)?
     }
+    fn one(name: str) -> Option<RawContainer> { one_sandbox(home, name) }
 }
 
 /// Turns an engine error into a failure with a stable code. It nests causes

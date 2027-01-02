@@ -1,0 +1,129 @@
+namespace engine
+
+test "a sandbox has no network, no SSH and no disk to keep unless asked" {
+    let args = "--serve start a --sandbox --ttl 60 --cpus 2 --memory 2048".split(" ")
+    assert is_sandbox_start(args) && !wants_network(args)
+    assert suits(args, "", 27, false)? == .Some(false)
+    let s = read_sandbox_start(args)?
+    assert s.ttl == 60 && s.cpus == 2 && s.memory == 2048 && s.egress == .Offline
+    let m = sandbox_machine("/rt", "/m/a/root.img", s)
+    assert m.sandbox && !m.network && !m.ssh && !m.save && m.memory == 2048 * 1048576
+}
+
+test "--net gives a sandbox a network card" {
+    let args = "--serve start a --sandbox --net --image python:3".split(" ")
+    assert wants_network(args) && suits(args, "", 27, true)? == .Some(true)
+    let s = read_sandbox_start(args)?
+    assert s.egress == .Nat && s.image == "python:3" && sandbox_machine("/rt", "/d", s).network
+    // Workspaces keep theirs.
+    assert wants_network("--serve start a".split(" ")) && !is_sandbox_start("--serve start a".split(" "))
+}
+
+test "a sandbox can start from a snapshot" {
+    let s = read_sandbox_start("--serve start a --sandbox --from saved --boxed".split(" "))?
+    assert s.from == "saved" && s.boxed && s.image.is_empty()
+}
+
+test "a sandbox refuses what it cannot be" {
+    for bad in ["--cpus 0", "--memory 100", "--docker", "--ttl", "--share /", "--from ../x"] {
+        assert (try read_sandbox_start("--serve start a --sandbox $bad".split(" "))).is_err()
+    }
+}
+
+test "each image has a folder of its own beside the workspaces" {
+    let store = images_root("/h/boxcrane/machines")
+    assert store == "/h/boxcrane/images" && wants_network(["--unpack", "alpine"])
+    let a = image_place(store, "alpine:3.21")
+    // ../../src/sandbox_light_tests.blood expects the same.
+    assert a == "$store/9c8f70b6057a1042578177ad48b38084"
+    assert a == image_place(store, "alpine:3.21") && a != image_place(store, "alpine:3.22") && a.len() == store.len() + 33
+    assert !image_place(store, "../../x").contains("..")
+}
+
+test "gathering the pieces of a disk keeps its bytes" {
+    provide { Mac, hv.Mac, std.sys.Host } {
+        let top = "/tmp/bx-gather-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(top)?
+        defer std.sys.Fs.remove_tree(top) ?? ()
+        let disk = "$top/ubuntu.img"
+        let fd = std.sys.Fs.open(disk, .ReadWriteCreateNew)?
+        let gap: u64 = 1 << 20
+        let _ = try std.sys.Fs.truncate(fd, gap * (MANY_PIECES + 10))
+        let page = Vec.filled<u8>(65536, 7)
+        for i in 0..MANY_PIECES + 5 { let _ = try std.sys.Fs.write_at(fd, i * gap + 4096, page) }
+        std.sys.Fs.close_quiet(move fd)
+        let before = std.sys.Fs.stat(disk)?
+        gather_pieces(disk, "$top/images")
+        let after = std.sys.Fs.stat(disk)?
+        assert after.len == before.len && !(std.sys.Fs.exists("$disk.gathered")?)
+        let again = std.sys.Fs.open(disk, .Read)?
+        defer std.sys.Fs.close_quiet(move again)
+        for i in [0u64, 17, MANY_PIECES + 4] {
+            assert std.sys.Fs.read_exact_at(again, i * gap + 4096, 65536)? == page
+            assert blank(std.sys.Fs.read_exact_at(again, i * gap, 4096)?) && blank(std.sys.Fs.read_exact_at(again, i * gap + 4096 + 65536, 4096)?)
+        }
+    }
+}
+
+test "a workspace on a snapshot tells the sandboxes that read from it" {
+    provide { Mac, hv.Mac, std.sys.Host } {
+        let top = "/tmp/bx-announce-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(top)?
+        defer std.sys.Fs.remove_tree(top) ?? ()
+        let disk = "$top/root.img"
+        std.sys.write_text(disk, "disk")?
+        let before = change_of(disk)
+        announce_writes(top, disk)?
+        assert before != 0 && change_of(disk) == before
+        std.sys.write_text("$top/sandbox.json", "{\"dev.boxcrane.snapshot\":\"true\"}")?
+        announce_writes(top, disk)?
+        assert change_of(disk) != before && std.sys.Fs.read_text(disk)? == "disk"
+    }
+}
+
+priv fn change_of(disk: str) -> u64 needs { Mac, hv.Mac } {
+    let .Some(s) = hv.Source.open(disk) else { return 0 }
+    let _ = Mac.close(s.fd)
+    s.changed
+}
+
+/// Two pieces, 0..10 and 20..30, unless the call number `bad` gives `answer` or fails with `-answer`.
+priv fn pieces_with(bad: u64, answer: i64) -> Option<Vec<(u64, u64)>> {
+    let calls: u64 = 0
+    pieces_of(100) { at, how =>
+        calls += 1
+        if calls == bad {
+            if answer < 0 { .Err(std.os.Errno { code: (-answer).to_i32() }) } else { .Ok(answer) }
+        } else if how == SEEK_HOLE { .Ok(at + 10) } else if at < 30 { .Ok(if at == 0 { 0 } else { 20 }) } else { .Err(std.os.Errno { code: NO_MORE_DATA }) }
+    }
+}
+
+test "only a whole list of the pieces of a disk counts" {
+    assert pieces_with(0, 0) is .Some(all) && all.len() == 2 && all[1].0 == 20 && all[1].1 == 30
+    assert pieces_with(3, -5).is_none() // EIO from SEEK_DATA
+    assert pieces_with(4, -5).is_none() && pieces_with(4, -6).is_none()
+    assert pieces_with(4, 20).is_none() && pieces_with(3, 5).is_none()
+}
+
+/// Whether `await_sandbox` heard of a network from a guest that says `words` and then nothing more.
+priv fn awaited(words: [u8], ttl: u64) -> bool needs { Mac, wire.Sockets, std.sys.Clock } fails { Failure } {
+    let guest: [i32; 2] = [-1, -1]
+    let story: [i32; 2] = [-1, -1]
+    let _ = Mac.socketpair(1, 1, 0, mut guest)
+    let _ = Mac.pipe(mut story)
+    defer { for fd in [guest[0], guest[1], story[0], story[1]] { let _ = Mac.close(fd) } }
+    send(guest[1], "N", "")?
+    let _ = Mac.write(guest[1], words, words.len())
+    let m = sandbox_machine("/rt", "/d", SandboxStart {})
+    let line = Line { vm: .Apple { vm: Obj { raw: 0 }, queue: Obj { raw: 0 } }, fd: guest[0], credit: -1, story: story[0] }
+    await_sandbox(line, story[0], m, ttl, std.sys.Clock.wall().ns - 900_000_000, false)?
+}
+
+test "a guest that stops in the middle of a frame does not outlive its time" {
+    provide { Mac, wire.Sockets, std.sys.Host } {
+        assert awaited(['E', 2], 1)?
+        assert awaited(['E', 9, 0, 0, 0, 'h', 'i'], 1)?
+        assert (try awaited(['E', 0, 0, 0, 1], 5)).is_err()
+        assert (try awaited(['Z', 1, 0, 0, 0, 'z'], 5)).is_err()
+    }
+}

@@ -1,0 +1,310 @@
+/// The usual sandbox: a VM in the sandbox mode of engine/host/sandbox.blood. It has no SSH and,
+/// unless asked for, no network. This program starts the process of that VM itself and talks to it
+/// over its socket, see direct.blood. Variables, folder and lifetime go along with the start.
+namespace boxcrane
+
+/// Among the labels of a light sandbox and of its snapshots. Its value is the way out: `offline` or `nat`.
+pub const LABEL_LIGHT: str = "dev.boxcrane.light"
+
+/// What engine/host/sandbox.blood leaves in the folder of a sandbox.
+const LIGHT_FILES: [str; 7] = ["exec.sock", "boot.log", "settings.json", "forward.sock", "sandbox.mode", "settings.json.new", "sandbox.mode.new"]
+
+/// Why this sandbox has to be a full one, or "".
+priv fn needs_full(r: RunRequest, from: Map<str, str>, settings: str) -> str {
+    let light = from.contains(LABEL_LIGHT)
+    // start_light() refuses that.
+    if r.full && !(light && from.contains(LABEL_IMAGE)) { return "--full asks for a full sandbox" }
+    if light { return "" }
+    if from.contains(LABEL_IMAGE) { return "${r.image} is a snapshot of a full sandbox" }
+    if asks_for_gpu([], settings) { return "${r.image} has a GPU and needs a full sandbox" }
+    ""
+}
+
+/// Where engine/host/images.blood keeps the disk of an image.
+priv fn image_disk(home: str, image: str) -> str {
+    let sum = std.hash.blake3(image)
+    let key = std.bytes.Bytes.new()
+    for i in 0..16 { key.push_hex(sum[i].to_u64(), 2, .Lower) }
+    "$home/Library/Application Support/boxcrane/images/${std.bytes.Bytes.into_str_lossy(move key)}/root.img"
+}
+
+@derive(std.Json)
+priv struct LightWishes { env: Vec<str> = [], cwd: str = "/", token: str = "" }
+
+/// The arguments that start the process of a light sandbox.
+priv fn light_args(r: RunRequest, saved: bool, boxed: bool) -> Vec<str> {
+    let args: Vec<str> = ["--serve", "start", r.name.clone(), "--sandbox"]
+    if r.network { args.push("--net") }
+    if r.ttl > 0 { args.append_move(["--ttl", "${r.ttl}"]) }
+    if r.cpus > 0 { args.append_move(["--cpus", "${r.cpus}"]) }
+    if r.memory > 0 { args.append_move(["--memory", "${r.memory}"]) }
+    if saved { args.append_move(["--from", r.image.clone()]) }
+    if boxed { if saved { args.push("--boxed") } else { args.append_move(["--image", r.image.clone()]) } }
+    args
+}
+
+priv fn start_light(vm_bin: str, home: str, r: RunRequest, saved: bool, from: Map<str, str>, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { Failure } {
+    let boxed = if saved { from.contains(LABEL_IMAGE) } else { !r.image.is_empty() && r.image != DEFAULT_IMAGE }
+    if boxed && r.full { return Ran { code: 1, err: "Error: ${r.image} is a snapshot of an image in a light sandbox and cannot be a full one" } }
+    if boxed && !saved && !(std.sys.Fs.exists(image_disk(home, r.image)) ?? false) {
+        // A VM of its own downloads it, so this sandbox needs no network for that.
+        let got = run_program(vm_bin, Call { args: ["--unpack", r.image.clone()], timeout_ms: call.timeout_ms }, halted) catch { std.sys.IoError { .. } => fail failed("cannot launch $vm_bin") }
+        if got.code != 0 { return told(move got) }
+    }
+    let labels = r.labels.clone()
+    labels.insert(LABEL_LIGHT.clone(), if r.network { "nat" } else { "offline" })
+    if boxed { labels.insert(LABEL_IMAGE.clone(), r.image.clone()) }
+    if claim_folder("${machines_root(home)}/${r.name}", r.name, labels, saved) is .Some(err) { return Ran { code: 1, err } }
+    let wishes = LightWishes { env: r.env.clone(), cwd: if r.workdir.is_empty() { "/" } else { r.workdir.clone() }, token: r.labels.lookup(LABEL_CREATE) ?? "" }
+    let started = launch_light(vm_bin, "${machines_root(home)}/${r.name}", light_args(r, saved, boxed), std.json.encode(wishes), call.timeout_ms, halted)?
+    if started.code != 0 { return started }
+    for volume in r.volumes {
+        let spec = volume.clone()
+        let read_only = spec.ends_with(":ro")
+        if read_only { spec = spec[0..spec.len() - 3].clone() }
+        let at = spec.find(":") ?? 0
+        let to = spec[std.num.min(at + 1, spec.len())..spec.len()].clone()
+        let put = put_folder(vm_bin, r.name, spec[0..at].clone(), to, call, halted, true)?
+        if put.code != 0 { return put }
+        if read_only {
+            let locked = told(engine_call(vm_bin, ["exec-root", r.name.clone(), "--", "sh", "-c", "mount --bind \"$$1\" \"$$1\" && mount -o remount,ro,bind \"$$1\"", "sh", to], call, halted)?)
+            if locked.code != 0 { return locked }
+        }
+    }
+    Ran { code: 0, out: "${r.name}\n" }
+}
+
+/// Starts the process of the VM and waits until commands can run.
+priv fn launch_light(vm_bin: str, dir: str, args: Vec<str>, wishes: str, timeout_ms: u64, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failure } {
+    let command = std.sys.command(vm_bin)
+    command.args = args.clone()
+    let log = "$dir/boot.log"
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .File { path: log.clone(), append: false },
+        own_group: false, reset_sigpipe: true, detached: true,
+    }) catch { std.sys.IoError { .. } => fail failed("cannot launch $vm_bin") }
+    // If it has ended already, its output says so. The input stays open: its end tells the
+    // process that nobody waits any more.
+    child.write_all("${wishes}\n") ?? ()
+    let end = deadline_from_ms(if timeout_ms == 0 { 120_000 } else { std.num.min(timeout_ms, 120_000) })
+    let said = std.bytes.Bytes.new()
+    loop {
+        let more: Option<u64> = try { .Some(child.read_stdout_within(mut said, SLICE_NS)?) } catch { std.sys.IoError { kind, .. } => if kind is .TimedOut { .None } else { .Some(0) } }
+        if std.text.from_utf8_lossy(said.view_of()) == "ready\n" {
+            match move child.detach() {
+                .Ok(_) => return Ran { code: 0 },
+                .Err(e) => {
+                    let std.sys.IoDetachError { child: held, .. } = move e
+                    held.abort()
+                    fail failed("cannot detach $vm_bin")
+                },
+            }
+        }
+        if more is .Some(n) && n == 0 {
+            // It may stay a moment for the sake of its network.
+            let _ = try child.wait_within(200_000_000)
+            match move child.detach() {
+                .Ok(_) => {},
+                .Err(e) => {
+                    let std.sys.IoDetachError { child: held, .. } = move e
+                    held.abort()
+                },
+            }
+            return Ran { code: 1, err: "Error: ${light_trouble(std.sys.Fs.read_text(log) ?? "")}" }
+        }
+        let gave_up = halted()
+        if gave_up || std.sys.Clock.now() >= end {
+            child.close_stdin()
+            let _ = try child.wait_within(2_000_000_000)
+            match move child.detach() {
+                .Ok(_) => {},
+                .Err(e) => {
+                    let std.sys.IoDetachError { child: held, .. } = move e
+                    held.abort()
+                },
+            }
+            return Ran { code: 124, halted: gave_up, timed_out: !gave_up }
+        }
+    }
+}
+
+/// Why a light sandbox did not start, from its log.
+priv fn light_trouble(log: str) -> str {
+    for line in log.lines() {
+        if line.contains("unknown option --sandbox") || line.contains("missing value for --sandbox") { return "boxcrane-vm is from an older version of Boxcrane. Run: bx init" }
+        if line.starts_with("engine: ") { return line[8..line.len()].clone() }
+    }
+    first_of(log.trim().replace("\n", " "), "the sandbox did not start")
+}
+
+/// The line for the shell in a light sandbox, which has its variables and folder already.
+priv fn light_line(workdir: str, envs: Vec<str>, command: Vec<str>) -> str {
+    let line = ""
+    for kv in envs {
+        if (try kv.find("=")) is .Ok(eq) && eq > 0 { line.push("export ${kv[0..eq]}=${native_sh_quote(kv[eq + 1..kv.len()])}; ") }
+    }
+    if !workdir.is_empty() { line.push("cd ${native_sh_quote(workdir)} || exit 1; ") }
+    if command.len() == 3 && command[0] == "/bin/sh" && command[1] == "-c" && !command[2].starts_with("-") { line.push(command[2]) } else { line.push(shell_line("exec", command)) }
+    line
+}
+
+priv fn exec_light(vm_bin: str, home: str, name: str, line: str, tty: bool, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc, Guard } fails { Failure } {
+    if !(tty && call.pass) {
+        if run_inside_now(home, name, line, call, halted) is .Some(ran) { return ran }
+    }
+    let args: Vec<str> = ["--machine", if tty && call.pass { "exec-tty" } else { "exec" }, name.clone(), "--", "/bin/sh", "-c", line.clone()]
+    run_program(vm_bin, Call { args, input: call.input.clone(), pass: call.pass, keep: call.keep, timeout_ms: call.timeout_ms, finish: call.finish }, halted) catch {
+        std.sys.IoError { .. } => fail failed("cannot run $vm_bin")
+    }
+}
+
+/// A light sandbox. Its snapshots carry the label too, but can become workspaces.
+priv fn is_light(dir: str) -> bool needs { std.sys.Fs } {
+    let labels = read_sandbox_labels(dir)
+    labels.contains(LABEL_SANDBOX) && labels.contains(LABEL_LIGHT)
+}
+
+/// Ends a light sandbox at once and removes its files. The folder stays, as after `bx rm`.
+priv fn drop_light(vm_bin: str, home: str, name: str, force: bool, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } fails { Failure } {
+    let dir = "${machines_root(home)}/$name"
+    if is_running(dir) {
+        if !force { return Ran { code: 1, err: "Error: $name is running" } }
+        if !end_light(dir) {
+            let _ = try run_program(vm_bin, Call { args: ["--machine", "stop", name.clone()], timeout_ms: 15_000 }, halted)
+        }
+    }
+    let .Some(lock) = lock_dir_exclusive(dir, 5_000) else {
+        // Says why, as for any workspace.
+        let r = run_program(vm_bin, Call { args: ["--machine", "rm", name.clone(), "--yes"], timeout_ms: 15_000 }, halted) catch { std.sys.IoError { .. } => fail failed("cannot remove $name") }
+        if r.code == 0 { std.sys.Fs.remove("$dir/sandbox.json") ?? () }
+        return r
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    // It may be another one's by now.
+    if !read_sandbox_labels(dir).contains(LABEL_LIGHT) { return Ran { code: 0 } }
+    if has_disk(dir) && (try std.sys.Fs.remove("$dir/root.img")).is_err() { return Ran { code: 1, err: "Error: cannot remove $dir/root.img" } }
+    for file in LIGHT_FILES { std.sys.Fs.remove("$dir/$file") ?? () }
+    for f in std.sys.Fs.list(dir) ?? [] { if f.name.starts_with("forward-") { std.sys.Fs.remove("$dir/${f.name}") ?? () } }
+    std.sys.Fs.remove("$dir/sandbox.json") ?? ()
+    Ran { code: 0 }
+}
+
+/// Asks the process of a light sandbox to end its VM. False if boxcrane-vm has to do that.
+priv fn end_light(dir: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc } {
+    let door = std.os.unix_connect("$dir/forward.sock") catch { std.os.Errno { .. } => return !is_running(dir) }
+    defer std.sys.Net.close_quiet(move door)
+    if (try std.sys.Net.send(door, [0, 0, 1, 0])).is_err() { return !is_running(dir) }
+    // The connection ends once the folder is free.
+    let end = deadline_from_ms(5_000)
+    let word = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < end {
+        let got = try std.sys.read_fd_within(door.borrow().raw_fd(), "the sandbox", mut word, end.saturating_sub(std.sys.Clock.now()) + 1, false)
+        if got is .Ok(n) && n > 0 { continue }
+        break
+    }
+    !is_running(dir)
+}
+
+/// Writes a file without waiting for the drive.
+priv fn jot(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Truncate) catch { std.sys.IoError { .. } => return false }
+    let wrote = (try std.sys.Fs.write_all(fd, text)).is_ok()
+    std.sys.Fs.close_quiet(move fd)
+    if !wrote { std.sys.Fs.remove(path) ?? () }
+    wrote
+}
+
+/// Name, labels and state of one sandbox, which is all that sandbox() is asked for.
+priv fn one_sandbox(home: str, name: str) -> Option<RawContainer> needs { std.sys.Fs, std.os.Libc } {
+    if !valid_vm_name(name) { return .None }
+    let dir = "${machines_root(home)}/$name"
+    let labels = read_sandbox_labels(dir)
+    if !labels.contains(LABEL_SANDBOX) || !has_disk(dir) { return .None }
+    let state = if is_running(dir) { "running" } else { "stopped" }
+    .Some(RawContainer {
+        id: name.clone(),
+        configuration: RawConfiguration { id: name.clone(), labels: move labels },
+        status: RawStatus { state },
+    })
+}
+
+/// Puts the labels into the empty folder of a new sandbox. The process of its VM then clones the
+/// disk there, so there is never a disk without labels.
+priv fn claim_folder(dir: str, name: str, labels: Map<str, str>, saved: bool) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return .Some("Error: cannot create $dir") }
+    let .Some(lock) = lock_dir_exclusive(dir) else { return .Some("Error: $name already exists") }
+    defer std.sys.Fs.close_quiet(move lock)
+    let free = if saved { (try std.sys.Fs.list(dir)) is .Ok(files) && files.is_empty() } else { !has_disk(dir) && !(std.sys.Fs.exists("$dir/settings.json") ?? true) }
+    if !free { return .Some("Error: $name already exists") }
+    // The barrier puts them on the drive before the disk.
+    if !write_sandbox_labels(dir, labels) || !in_order("$dir/sandbox.json") { return .Some("Error: cannot write sandbox labels for $name") }
+    .None
+}
+
+/// Copies the disk of a light sandbox while Linux holds it still. None if boxcrane-vm has to do it.
+priv fn snapshot_light(home: str, name: str, target: str, kept: Map<str, str>, call: Call, halted: () -> bool) -> Option<Ran> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } {
+    let root = machines_root(home)
+    let dir = "$root/$target"
+    if !valid_vm_name(target) || has_disk(dir) || !is_running("$root/$name") { return .None }
+    // The same place as in engine/host/disks.blood, which also clears away what was left there.
+    for d in std.sys.Fs.list(root) ?? [] { if d.name.starts_with(".copy-") { return .None } }
+    let fresh = "$root/.copy-$target"
+    if (try std.sys.Fs.create_dir_mode(fresh, 0o700)).is_err() { return .None }
+    let .Some(mine) = lock_dir_exclusive(fresh) else { std.sys.Fs.remove(fresh) ?? (); return .None }
+    defer {
+        std.sys.Fs.remove_tree(fresh) ?? ()
+        std.sys.Fs.close_quiet(move mine)
+    }
+    let .Some(door) = reach_sandbox(home, name) else { return .None }
+    let copy = "$fresh/root.img"
+    match copy_held(move door, "$root/$name/root.img", copy, call.timeout_ms, halted) {
+        .Copied => {},
+        .Elsewhere => return .None,
+        .Stopped(ran) => return .Some(ran),
+    }
+    let refused = Ran { code: 1, err: "Error: cannot make $dir. If it holds files but no disk, remove $target first" }
+    std.sys.Fs.create_dir_mode(dir, 0o700) ?? ()
+    let .Some(lock) = lock_dir_exclusive(dir) else { return .Some(refused) }
+    defer std.sys.Fs.close_quiet(move lock)
+    if !((try std.sys.Fs.list(dir)) is .Ok(files) && files.is_empty()) { return .Some(refused) }
+    // Labels first, as for a sandbox. The barrier orders them and the disk before its name.
+    if !jot("$dir/sandbox.json", std.json.encode(kept)) { return .Some(Ran { code: 1, err: "Error: cannot write $dir/sandbox.json" }) }
+    if !in_order(copy) || (try std.sys.Fs.rename(copy, "$dir/root.img")).is_err() {
+        std.sys.Fs.remove("$dir/sandbox.json") ?? ()
+        return .Some(Ran { code: 1, err: "Error: cannot save the snapshot $target" })
+    }
+    if !in_order("$dir/root.img") { return .Some(Ran { code: 1, err: "Error: $target is there, but may not survive a crash of the Mac" }) }
+    .Some(Ran { code: 0, out: "$target\n" })
+}
+
+/// What was written so far reaches the drive before what comes next.
+priv fn in_order(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    (try std.sys.Fs.sync(fd, .Ordered)).is_ok()
+}
+
+priv enum HeldCopy {
+    Copied
+    /// This way does not work here.
+    Elsewhere
+    Stopped(Ran)
+}
+
+/// Linux lets go of its disk when `door` closes.
+priv fn copy_held(move door: std.os.Fd, from: str, to: str, timeout_ms: u64, halted: () -> bool) -> HeldCopy needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } {
+    defer std.sys.Net.close_quiet(move door)
+    std.sys.Net.send(door, frame_of('F', "-").view_of()) ?? ()
+    let end = if timeout_ms == 0 { std.u64.MAX } else { deadline_from_ms(timeout_ms) }
+    let one = std.os.poll_batch(door.borrow().raw_fd(), std.os.POLLIN)
+    while (std.os.Libc.poll(mut one, std.ffi.CNfds.from_u64(1), (SLICE_NS / 1_000_000).to_i32()) ?? 1) == 0 {
+        if halted() { return .Stopped(Ran { code: 124, halted: true }) }
+        if std.sys.Clock.now() >= end { return .Stopped(Ran { code: 124, timed_out: true }) }
+    }
+    let heard = Heard {}
+    let .Some((kind, _)) = next_frame(door, mut heard, ANSWER_LIMIT) else { return .Elsewhere }
+    if kind != 'O' { return .Stopped(Ran { code: 1, err: "Error: Linux could not write everything to its disk and hold it still, so a copy could be inconsistent" }) }
+    let fd = std.sys.Fs.open(from, .Read) catch { std.sys.IoError { .. } => return .Elsewhere }
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.os.clone_file_fd_to_path(fd, to) ?? false { .Copied } else { .Elsewhere }
+}

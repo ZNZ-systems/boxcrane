@@ -2751,7 +2751,7 @@ volumes: {{data: {{}}}}
         self.assertEqual(box("exec", name, "--workdir", "/etc", "--", "pwd"), "/etc\n")
         # Whatever a command that ran out of time has started ends with it.
         box("exec", name, "--timeout", "1s", "--", "setsid sleep 777 & sleep 778", code=124)
-        self.assertEqual(box("exec", name, "--", "pgrep", "-x", "sleep", "-a").count("77"), 0)
+        self.assertEqual(box("exec", name, "--", "pgrep -x -a sleep || true").count("77"), 0)
 
         self.assertEqual(box("snapshot", name, "saved").strip(), "saved")
         box("snapshot", name, "saved", code=2)
@@ -2786,9 +2786,10 @@ volumes: {{data: {{}}}}
         self.assertNotIn("sleep 77", box("exec", name, "--", "ps"))
         # A server in there is where `bx forward` looks for it.
         box("exec", name, "--", "httpd -p 8000 -h /workspace")
-        self.assertEqual(self.guest("curl", "-s", "localhost:8000/file", name=name), b"one")
+        self.assertEqual(self.guest("wget", "-qO-", "http://127.0.0.1:8000/file", name=name), b"one")
         box("snapshot", name, "saved")
-        self.assertEqual(box("run", "--image", "saved", "--env", "WORD=c", "--", "sh", "-c", "cat /made/it; echo $WORD; ls /workspace"), "textc\n")
+        # A snapshot holds the whole disk, as that of a plain sandbox does.
+        self.assertEqual(box("run", "--image", "saved", "--env", "WORD=c", "--", "sh", "-c", "cat /made/it; echo $WORD; ls /workspace"), "textc\nfile\n")
         why = box("run", "--image", "nope/does-not-exist:1", "--", "true", code=1)
         self.assertIn("does not exist" if MOBY else "the registry says 401 for nope/does-not-exist:1: authentication required", why)
         self.assertNotIn(b"sbx-", self.machine("list").replace(name.encode(), b""))

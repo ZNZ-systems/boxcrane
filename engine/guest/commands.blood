@@ -86,10 +86,10 @@ priv fn publish_program() needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.set_file_mode(fd, 0o755)?
 }
 
-priv struct Login { shell: str, home: str, env: std.sys.EnvMap, seen: str }
+priv struct Login { shell: str, home: str, env: std.sys.EnvMap, seen: str, boxed: bool = false, who: Guest = Guest {} }
 
 /// The login process, with the socket as its standard input.
-pub fn serve_commands() needs { Session, Linux, Pty, wire.Sockets, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Clock } {
+pub fn serve_commands() needs { Account, Session, Linux, Pty, wire.Sockets, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Clock } {
     for fd in 3..256 { let _ = Pty.close(fd.to_i32()) }
     let me = login()
     let _ = std.sys.ProcSys.signal(std.os.SIGCHLD, std.os.SIG_IGN)
@@ -197,7 +197,7 @@ priv fn pour(mut h: Held, fd: i32) -> bool needs { Linux } {
 }
 
 /// One call, from its first word to its end.
-priv fn serve_command(line: i32, me: Login) needs { Session, Linux, Pty, wire.Sockets, std.sys.Fs, std.sys.ProcSys, std.sys.Clock } {
+priv fn serve_command(line: i32, me: Login, greet: bool = true) needs { Account, Session, Linux, Pty, wire.Sockets, std.sys.Fs, std.sys.ProcSys, std.sys.Clock } {
     let ends: [i32; 6] = [-1; 6]
     for i in 0..3 {
         let pair = std.sys.PipePair { read: -1, write: -1 }
@@ -206,17 +206,21 @@ priv fn serve_command(line: i32, me: Login) needs { Session, Linux, Pty, wire.So
         ends[2 * i + 1] = pair.write
     }
     // Before this word, the Mac can still use SSH.
-    if Linux.write(line, "H", 1) != 1 { return }
+    if greet && Linux.write(line, "H", 1) != 1 { return }
     let head = read_exactly(line, 5) catch { Broken { .. } => return }
     let size = head[1].to_u64() | (head[2].to_u64() << 8) | (head[3].to_u64() << 16) | (head[4].to_u64() << 24)
-    if head[0] != 'R' || size > wire.LINE_LIMIT { return }
+    let extra = me.boxed && (head[0] == 'A' || head[0] == 'T' || head[0] == 'F')
+    if head[0] != 'R' && !extra || size > wire.LINE_LIMIT { return }
     let text = std.sys.decode_utf8_lossy(read_exactly(line, size) catch { Broken { .. } => return })
+    if head[0] == 'F' { return hold_still(line) }
+    if head[0] == 'T' { return serve_terminal(line, me, text) }
     let child = Linux.fork_child()
     if child == 0 {
         let _ = Session.lead()
         let _ = Linux.dup2(ends[0], 0)
         let _ = Linux.dup2(ends[3], 1)
         let _ = Linux.dup2(ends[5], 2)
+        if head[0] == 'A' { start_shell(Login { who: Guest {}, ..me.clone() }, text) }
         start_shell(me, text)
     }
     if child < 0 {
@@ -249,7 +253,7 @@ priv fn serve_command(line: i32, me: Login) needs { Session, Linux, Pty, wire.So
             let status: [i32; 1] = [0]
             let _ = Pty.wait(child, mut status, 0)
             // A death by signal is 255 too, as with SSH.
-            frame(mut said, "Q", std.bytes.of_str(if (status[0] & 127) != 0 { "255" } else { "${(status[0] >> 8) & 255}" }).view_of())
+            frame(mut said, "Q", std.bytes.of_str(if me.boxed { "${exit_of(status[0])}" } else if (status[0] & 127) != 0 { "255" } else { "${(status[0] >> 8) & 255}" }).view_of())
             last = true
         }
         // A failure shows again below, as the end of the line.
@@ -325,8 +329,9 @@ priv fn pass_frame(mut said: Held, kind: str, mut from: i32, mut buffer: Vec<u8>
 }
 
 /// The child: becomes the user's shell, as sshd starts it.
-priv fn start_shell(me: Login, line: str) needs { Linux, Pty, std.sys.ProcSys } {
+priv fn start_shell(me: Login, line: str) needs { Account, Linux, Pty, std.sys.ProcSys } {
     for number in [std.os.SIGPIPE, std.os.SIGTERM] { let _ = std.sys.ProcSys.signal(number, std.os.SIG_DFL) }
+    become_guest(me.who)
     provide { std.mem.Arena } {
         if Linux.chdir(std.ffi.CStr.from_str(me.home) ?? c"/") != 0 {
             let _ = Linux.chdir(c"/")

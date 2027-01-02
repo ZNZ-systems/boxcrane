@@ -85,6 +85,7 @@ Your editor, your logins and your Git history stay on the Mac. Installs, builds,
 | Run the `compose.yaml` in this folder, with its ports on my Mac | `boxcrane up` ([more](docs/compose.md)) |
 | Use Docker Compose, in a workspace started with `--docker` | `bx run dev -- docker compose up -d` |
 | Run one command in a throwaway VM, without a network | `boxcrane vm -- uname -a` (add `--gpu` for Vulkan) |
+| Keep a throwaway sandbox for several commands | `boxcrane sandbox create` and `boxcrane sandbox exec NAME -- CMD` (add `--net` for a network) |
 | See everything live | `boxcrane`, then `y` for the Yard |
 | Use the Mac mini in the corner | `bx remote add mini user@mac-mini` and `bx --host mini start dev` |
 | Connect an agent over MCP | `claude mcp add boxcrane -- boxcrane mcp` |
@@ -159,10 +160,11 @@ Choose by what you need, not by speed. Both take longer than a new Mac, and the 
 - **Disk.** That of a Mac is built in. That of an EC2 server is on the network and has a limit. A faster one halved the time of our build.
 - **Distance.** Each command travels to AWS and back.
 
-What we measured: [Lambda](benchmarks/lambda-microvm/README.md), [EC2](benchmarks/remote-ec2/README.md).
+What we measured: [Lambda](benchmarks/lambda-microvm/README.md), [EC2](benchmarks/remote-ec2/README.md), [sandboxes](benchmarks/sandbox-kbx/README.md).
 
 ## Good to know
 
+- **Sandboxes are offline by default (breaking change).** Up to v0.10.0 every `boxcrane sandbox` had a network. Now it has none unless you add `--net` to `sandbox create` or `sandbox run`, or `"network": true` over MCP. A sandbox is a light VM without SSH. `--full --net` brings back the earlier kind, a whole workspace with SSH. See [the agent guide](docs/agent-guide.md).
 - **It copies, it does not mount.** That is why it is fast, and why an agent in a workspace cannot touch your checkout. `bx import` takes your last commit, so commit first. It also takes any secrets that are committed.
 - **arm64 only.** Boxcrane runs no x86 programs. For `linux/amd64` use [the Lambda example](examples/lambda-microvm/README.md).
 - **Existing Docker data is never dropped.** Workspaces created before v0.10.0 that already have images, containers, or volumes in `/var/lib/docker` stay on Docker's engine automatically and print how to migrate (`BOXCRANE_DOCKER=moby` also keeps Docker's engine for any workspace).
