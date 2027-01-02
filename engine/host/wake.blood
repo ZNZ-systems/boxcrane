@@ -1,0 +1,306 @@
+/// Docker on demand. launchd holds ~/.boxcrane/docker.sock, see src/on_demand.blood, and starts this process when the
+/// first client connects. This one starts the workspace, passes each connection on to its docker.sock, and stops the
+/// workspace and itself once nobody has asked for anything for a while and no container runs. Clients that come
+/// meanwhile wait at launchd's socket, which starts the next process.
+namespace engine
+
+/// Where the files of this are, below the home folder. Short, because a socket's path has to be.
+const WAKE_FOLDER: str = ".boxcrane"
+/// Holds the host key of the run that such a process has started. If that process was killed, the next one takes over.
+const WOKEN: str = "woken"
+const MOST_EXCHANGES: u64 = 400
+const AHEAD_OF: u64 = 262_144
+const SECOND: u64 = 1_000_000_000
+const NO_FD: u64 = 0xFFFF_FFFF
+
+/// `boxcrane-vm --machine wake NAME SECONDS`
+pub fn wake(args: Vec<str>, folder: str, home: str, env: Vec<str>, arrival: Arrival) -> u8
+    needs { std.Unsafe, Mac, hv.Own, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, wire.Sockets, objc.BlockRuntime } fails { Failure } {
+    let idle = if args.len() == 4 { std.num.parse_u64(args[3]) ?? 0 } else { 0 }
+    if idle == 0 || idle > 86_400 || !valid_name(args[2]) { fail Failure { message: "use --machine wake NAME SECONDS" } }
+    let _ = Mac.set_qos(0x21, 0)
+    let listener = launchd_socket()?
+    let _ = try Mac.fcntl(listener, std.os.F_SETFD, 1)
+    if !set_nonblock(listener) { fail Failure { message: "cannot use the socket of launchd" } }
+    let name = args[2].clone()
+    let root = "$home/Library/Application Support/boxcrane/machines"
+    let dir = "$root/$name"
+    let mark = "$home/$WAKE_FOLDER/$WOKEN"
+    let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int]) catch { std.sys.IoError { .. } => fail Failure { message: "cannot watch for signals" } }
+    defer std.sys.Signals.close(move signals) ?? ()
+    let .Some(stop) = std.sys.Signals.poll_fd(signals) else { fail Failure { message: "cannot wait for signals" } }
+    let limits: [u64; 2] = [0, 0]
+    if Mac.limits(RLIMIT_NOFILE, mut limits) == 0 && limits[0] < 2048 { limits[0] = std.num.min(2048, limits[1]); let _ = Mac.set_limits(RLIMIT_NOFILE, limits) }
+
+    // launchd also starts this process once to make the socket. Without a client there is nothing to do.
+    let first: [u64; 2] = [watch(listener), watch(stop.raw_fd())]
+    while Mac.poll(mut first, 2, 2000) < 0 {}
+    if first[0] >> 48 == 0 || first[1] >> 48 != 0 { return 0 }
+    let mine = rouse(root, name, folder, mark) catch {
+        Failure { message, .. } => {
+            std.sys.Stdio.eprintln("boxcrane: $message")
+            turn_away(listener, "Boxcrane could not start Docker: $message")
+            return 0
+        },
+    }
+    let run = std.sys.Fs.read_text("$dir/known_hosts") ?? ""
+    let homes: Vec<str> = [tidy_path(home)]
+    let real = tidy_path(std.sys.Fs.resolve(home) ?? home.clone())
+    if real != homes[0] { homes.push(real) }
+    attend_exchanges(listener, stop.raw_fd(), dir, name, homes, idle * SECOND)
+    // Whoever has stopped it and started it again by hand owns it now.
+    if mine && active(dir) && (std.sys.Fs.read_text("$dir/known_hosts") ?? "") == run {
+        let _ = machine(["--machine", "stop", name.clone()], folder, root, env, .None, arrival) catch {
+            Failure { message, .. } => { std.sys.Stdio.eprintln("boxcrane: $message"); 1u8 },
+        }
+    }
+    std.sys.Fs.remove(mark) ?? ()
+    0
+}
+
+priv fn launchd_socket() -> i32 needs { std.Unsafe, Mac } fails { Failure } {
+    let list: [u64; 1] = [0]
+    let count: [u64; 1] = [0]
+    let code = Mac.launchd_sockets(c"Listeners", mut list, mut count)
+    if code != 0 || count[0] == 0 || list[0] == 0 { fail Failure { message: "launchd gave no socket ($code). Run bx docker setup" } }
+    let fd = std.ffi.MutPtr.from_raw<i32>(list[0]).read()
+    Mac.forget(list[0])
+    fd
+}
+
+/// A connection to docker.sock of the workspace, or -1.
+priv fn call_docker(dir: str) -> i32 needs { Mac } {
+    let _ = door(dir)
+    let address = std.bytes.Bytes.new()
+    address.push_bytes([106, 1])
+    address.push_str(DOCKER_SOCKET)
+    while address.len() < 106 { address.push_bytes([0]) }
+    let fd = Mac.socket(1, 1, 0)
+    if fd < 0 { return -1 }
+    if Mac.connect_to(fd, address.view_of(), 106) != 0 { let _ = Mac.close(fd); return -1 }
+    let _ = try Mac.fcntl(fd, std.os.F_SETFD, 1)
+    let _ = Mac.option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
+    fd
+}
+
+/// Makes sure that the workspace runs. Answers whether this process has to stop it.
+priv fn rouse(root: str, name: str, folder: str, mark: str) -> bool needs { Mac, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Stdio } fails { Failure } {
+    let dir = "$root/$name"
+    std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => fail Failure { message: "cannot create $root" } }
+    std.sys.Fs.create_dir_mode(dir, 448) ?? ()
+    // A stop by hand may be under way.
+    for _ in 0..6000 {
+        if !active(dir) || (std.sys.Fs.read_text("$dir/stopped") ?? "") == RUNS { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let mine = false
+    if active(dir) {
+        let before = std.sys.Fs.read_text(mark) ?? ""
+        mine = !before.is_empty() && before == (std.sys.Fs.read_text("$dir/known_hosts") ?? "")
+        // A start by hand may be under way.
+        for _ in 0..6000 {
+            if !active(dir) || (std.sys.Fs.exists("$dir/boot.log") ?? false) { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    if !active(dir) {
+        launch_machine(dir, name, folder, ["--machine", "start", name.clone(), "--docker"])?
+        mine = true
+        note(mark, std.sys.Fs.read_text("$dir/known_hosts") ?? "") ?? ()
+    }
+    let fd = call_docker(dir)
+    if fd >= 0 { let _ = Mac.close(fd); return mine }
+    if mine {
+        std.sys.Fs.remove("$dir/stopped") ?? ()
+        if asks_to_stop(dir) { for _ in 0..6000 { if !active(dir) { break }; std.sys.Clock.sleep(std.time.millis(10)) } }
+        std.sys.Fs.remove(mark) ?? ()
+    }
+    if (std.sys.Fs.read_text("$dir/boot.log") ?? "").contains("stays on Docker's own engine") {
+        fail Failure { message: "the workspace $name has data of Docker's own engine (Moby), which has no socket on the Mac. Use `bx start $name` and `bx exec $name -- docker ...`, or remove it with `bx rm $name --yes`" }
+    }
+    fail Failure { message: "the workspace $name runs without Boxcrane's container engine. Stop it with `bx stop $name` and try again" }
+}
+
+/// Tells those who wait why there is no engine.
+priv fn turn_away(listener: i32, why: str) needs { Mac } {
+    let answer = refusal_for("503 Service Unavailable", why)
+    for _ in 0..MOST_EXCHANGES {
+        let client = Mac.accept(listener, .None, .None) catch { std.os.Errno { .. } => return }
+        let _ = try Mac.fcntl(client, std.os.F_SETFL, 0)
+        let _ = Mac.option(client, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
+        let waste: [u8; 4096] = [0; 4096]
+        // Docker's command first asks whether anybody is there, and shows no reason for a refusal of that.
+        let n = if readable(client, 500) { Mac.read(client, mut waste, 4096) } else { 0 }
+        let asked = std.text.from_utf8_lossy(waste[0..std.num.max(n, 0).to_u64()])
+        if asked.starts_with("HEAD /_ping") || asked.starts_with("GET /_ping") {
+            let pong = "HTTP/1.1 200 OK\r\nApi-Version: 1.47\r\nOstype: linux\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\n${if asked.starts_with("GET") { "OK" } else { "" }}"
+            let _ = write_all(client, pong)
+            if readable(client, 500) { let _ = Mac.read(client, mut waste, 4096) }
+        }
+        let _ = write_all(client, answer)
+        let _ = Mac.shutdown(client, 1)
+        if readable(client, 50) { let _ = Mac.read(client, mut waste, 4096) }
+        let _ = Mac.close(client)
+    }
+}
+
+/// Whether the engine has no running container. What cannot be read counts as one.
+priv fn no_containers(dir: str) -> bool needs { Mac } {
+    let fd = call_docker(dir)
+    if fd < 0 { return false }
+    defer { let _ = Mac.close(fd) }
+    if !write_all(fd, "GET /containers/json HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n") { return false }
+    let got = std.bytes.Bytes.new()
+    let piece: [u8; 16384] = [0; 16384]
+    loop {
+        if !readable(fd, 10_000) { return false }
+        let n = Mac.read(fd, mut piece, 16384)
+        if n <= 0 { break }
+        got.push_bytes(piece[0..n.to_u64()])
+        if got.len() > 1_048_576 { return false }
+    }
+    lists_nothing(std.text.from_utf8_lossy(got.view_of()))
+}
+
+priv fn lists_nothing(answer: str) -> bool {
+    if !answer.starts_with("HTTP/1.1 200 ") { return false }
+    let at = answer.find("\r\n\r\n") catch { NotFound => return false }
+    "${answer[at + 4..answer.len()]}".trim() == "[]"
+}
+
+/// Ends with 0 if no program of the user runs in the workspace beside this one: `bx exec`, `bx shell`, ssh.
+/// The connection that ssh keeps for later commands runs nothing.
+const NOBODY_INSIDE: str = "all=$$(/bin/ps -u \"$$(id -u)\" -o pid=,ppid=,args=) || exit 1; echo \"$$all\" | /usr/bin/awk -v me=$$$$ '$$1 != me && $$2 != me && $$0 !~ /boxcrane-exec -c serve/ && $$0 !~ /sshd(-session)?: [a-z]+@notty/ { found = 1 } END { exit found }'"
+
+priv fn is_unused(dir: str) -> bool needs { Mac, std.sys.Fs } {
+    for port in noted(dir) { if running(dir, port) is .Some(_) { return false } }
+    no_containers(dir) && run_quietly(dir, command_line(["--machine", "exec", "x", "--", "/bin/sh", "-c", NOBODY_INSIDE]) ?? "exit 1") == .Some(0)
+}
+
+/// Why the held mounts cannot be had, or "".
+priv fn missing_mount(dir: str, name: str, wanted: Vec<str>) -> str needs { Mac } {
+    for path in wanted {
+        let q = "'${path.replace("'", "'\\''")}'"
+        let line = "test -e $q || test -L $q || sudo -n test -e $q"
+        if line.len() > wire.LINE_LIMIT || run_quietly(dir, line) != .Some(0) { return no_such_mount(path, name) }
+    }
+    ""
+}
+
+priv fn let_client_in(listener: i32, dir: str) -> Option<Exchange> needs { Mac } {
+    let client = Mac.accept(listener, .None, .None) catch { std.os.Errno { .. } => return .None }
+    let user: [u32; 1] = [0]
+    let group: [u32; 1] = [0]
+    if Mac.peer_user(client, mut user, mut group) != 0 || user[0] != Mac.my_user() || !set_nonblock(client) { let _ = Mac.close(client); return .None }
+    let _ = try Mac.fcntl(client, std.os.F_SETFD, 1)
+    let _ = Mac.option(client, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
+    let engine = call_docker(dir)
+    if engine < 0 || !set_nonblock(engine) {
+        let _ = write_all(client, refusal_for("503 Service Unavailable", "the container engine of the workspace does not answer. Try again"))
+        let _ = Mac.close(client)
+        if engine >= 0 { let _ = Mac.close(engine) }
+        return .None
+    }
+    .Some(Exchange { client, engine })
+}
+
+/// Writes what can be written now. False if the other side is gone.
+priv fn drain(fd: i32, mut b: std.bytes.Bytes) -> bool needs { wire.Sockets } {
+    if b.is_empty() { return true }
+    let n = wire.Sockets.send(fd, b.view_of(), b.len(), 0) catch {
+        std.os.Errno { code } => return code == std.os.EAGAIN || code == std.os.EINTR,
+    }
+    b.consume(std.num.max(n, 0).to_u64())
+    true
+}
+
+/// Bytes read, 0 at the end, -1 if there is nothing now, -2 after an error.
+priv fn sip(fd: i32, mut piece: Vec<u8>) -> i64 needs { wire.Sockets } {
+    let size = piece.len()
+    wire.Sockets.read(fd, mut piece.items.slice_mut(0, size), size) catch {
+        std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1 } else { -2 },
+    }
+}
+
+priv fn hears_client(x: Exchange) -> bool { !x.mute && x.up.len() < AHEAD_OF && x.verdict.is_empty() }
+priv fn hears_engine(x: Exchange) -> bool { !x.over && x.down.len() < AHEAD_OF }
+
+/// Moves what is ready. False once the connection is over.
+priv fn step(mut x: Exchange, c: u64, e: u64, mut piece: Vec<u8>, dir: str, name: str, homes: Vec<str>) -> bool needs { Mac, wire.Sockets } {
+    // POLLIN, POLLERR, POLLHUP, POLLNVAL
+    if c & 0x3B != 0 && hears_client(x) {
+        let n = sip(x.client, mut piece)
+        if n == -2 { return false }
+        if n == 0 { x.mute = true }
+        if n > 0 {
+            x.hear(piece.view_of()[0..n.to_u64()], homes)
+            while !x.wanted.is_empty() { let why = missing_mount(dir, name, x.wanted); x.decide(why, homes) }
+        }
+    }
+    if e & 0x3B != 0 && hears_engine(x) {
+        let n = sip(x.engine, mut piece)
+        if n == 0 || n == -2 { x.over = true; x.settle_verdict() }
+        if n > 0 { x.answer(piece.view_of()[0..n.to_u64()]) }
+    }
+    if !x.over {
+        // The engine may answer and hang up before it has read all.
+        if !drain(x.engine, mut x.up) { x.up.clear() }
+        if x.mute && x.up.is_empty() && x.verdict.is_empty() { let _ = Mac.shutdown(x.engine, 1) }
+    }
+    if !drain(x.client, mut x.down) { return false }
+    !((x.over || x.judged) && x.down.is_empty())
+}
+
+priv fn let_go_of(x: Exchange) needs { Mac } { let _ = Mac.close(x.client); let _ = Mac.close(x.engine) }
+
+priv fn wants(fd: i32, read: bool, write: bool) -> u64 {
+    let mask: u64 = (if read { 1 } else { 0 }) | (if write { 4 } else { 0 })
+    if mask == 0 { NO_FD } else { watch(fd, mask) }
+}
+
+/// Serves clients until the workspace is idle or gone, or this process is told to end.
+priv fn attend_exchanges(listener: i32, stop: i32, dir: str, name: str, homes: Vec<str>, idle: u64) needs { Mac, wire.Sockets, std.sys.Fs, std.sys.Clock } {
+    let all: Vec<Exchange> = []
+    serve_exchanges(mut all, listener, stop, dir, name, homes, idle)
+    for x in all { let_go_of(x) }
+}
+
+priv fn serve_exchanges(mut all: Vec<Exchange>, listener: i32, stop: i32, dir: str, name: str, homes: Vec<str>, idle: u64) needs { Mac, wire.Sockets, std.sys.Fs, std.sys.Clock } {
+    let piece = Vec.filled<u8>(65536, 0)
+    let last = std.sys.Clock.now()
+    let look = last + SECOND
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= look {
+            if !active(dir) { return }
+            look = now + SECOND
+        }
+        if now - last >= idle {
+            if !all.any({ x => x.is_busy() }) && is_unused(dir) && !readable(listener, 0) && !all.any({ x => readable(x.client, 0) }) { return }
+            last = std.sys.Clock.now()
+        }
+        let due = std.num.min(look, last + idle)
+        let fds: Vec<u64> = [wants(listener, all.len() < MOST_EXCHANGES, false), watch(stop)]
+        for x in all {
+            fds.push(wants(x.client, hears_client(x), !x.down.is_empty()))
+            fds.push(wants(x.engine, hears_engine(x), !x.up.is_empty() && !x.over))
+        }
+        let at = std.sys.Clock.now()
+        let wait = ((due - std.num.min(due, at)) / 1_000_000).to_i32() + 1
+        let count = fds.len()
+        if Mac.poll(mut fds.items.slice_mut(0, count), count.to_u32(), wait) < 0 { continue }
+        if fds[1] >> 48 != 0 { return }
+        for k in 0..all.len() {
+            let (c, e) = (fds[2 + 2 * k] >> 48, fds[3 + 2 * k] >> 48)
+            if c == 0 && e == 0 { continue }
+            last = std.sys.Clock.now()
+            if !step(mut all[k], c, e, mut piece, dir, name, homes) { let_go_of(all[k]); all[k].client = -1 }
+        }
+        all.retain { x => x.client >= 0 }
+        if fds[0] >> 48 != 0 {
+            // Stopped by hand just now: the client waits for the next process.
+            if !active(dir) { return }
+            if let_client_in(listener, dir) is .Some(x) { all.push(x); last = std.sys.Clock.now() }
+        }
+    }
+}

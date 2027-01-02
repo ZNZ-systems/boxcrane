@@ -21,6 +21,8 @@ bx start dev --docker
 bx run dev -- docker compose up -d
 ```
 
+`docker compose up` on the Mac, through the `boxcrane` context, refuses to mount folders of your Mac that the workspace does not have. Use `boxcrane up` for such projects.
+
 ## One workspace for each project
 
 The project `shop` runs in the workspace `compose-shop`. All its services share that VM.

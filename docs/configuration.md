@@ -43,4 +43,5 @@ Each entry in `customCommands` runs through boxcrane's native VM engine with the
 | `NO_COLOR` | No colours. |
 | `BOXCRANE_OWNER` | The name put on sandboxes you create. Otherwise it is guessed from the agent that is calling. |
 | `BOXCRANE_VM` | `vz` runs every VM on Apple's Virtualization.framework, whose devices run in a sandbox. `hv` runs them on Boxcrane's own VM program, which is the usual one from macOS 27 on, and fails if that cannot do it, as with `--share`. |
+| `BOXCRANE_LAUNCHD_LABEL` | The launchd label for Docker on demand, `dev.boxcrane.docker` by default. Needed if `HOME` is not the home folder of your account. |
 | `BOXCRANE_NO_ACTIVITY` | Set to `1` to stop recording the commands run in sandboxes. The record is `activity.jsonl` next to the config file. It never leaves your Mac. |

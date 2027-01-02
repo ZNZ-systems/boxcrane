@@ -1,0 +1,337 @@
+/// What clients of Docker say on their way through wake.blood. Requests that create a container or a volume are
+/// read, so that a folder of the Mac which the workspace does not have is refused instead of being an empty one.
+/// Of all else only the framing is followed, to know whether an answer is still owed. The bytes stay as they are.
+namespace engine
+
+/// The same limits as in ../container/http.blood.
+const ASK_HEAD: u64 = 65536
+const ASK_BODY: u64 = 4_194_304
+
+/// Folders that only a Mac has. Linux has none of them, unless somebody put one there.
+const MAC_ONLY: [str; 8] = ["/Users", "/Volumes", "/private", "/Applications", "/Library", "/System", "/opt/homebrew", "/var/folders"]
+
+/// /a//b/./c/../d is /a/b/d.
+priv fn tidy_path(path: str) -> str {
+    let parts: Vec<str> = []
+    for p in path.split("/") {
+        if p == ".." { let _ = parts.pop() ?? "" } else if !p.is_empty() && p != "." { parts.push(p.clone()) }
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+priv fn is_below(path: str, folder: str) -> bool { path == folder || path.starts_with("$folder/") }
+
+/// Whether an absolute path means a place on the Mac. `homes`: the home folder, by each of its names.
+priv fn is_mac_path(path: str, homes: Vec<str>) -> bool {
+    if !path.starts_with("/") { return false }
+    let p = tidy_path(path)
+    MAC_ONLY.any({ f => is_below(p, f) }) || homes.any({ h => h.len() > 1 && is_below(p, h) })
+}
+
+priv fn field_text(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+/// The folders that a new container (`volume`: a new volume) wants to mount, as ../container/volumes.blood reads them.
+priv fn mounted_paths(body: [u8], volume: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = std.json.Value.parse_bytes(body) ?? std.json.Value.Null
+    if volume {
+        if all.get_view("DriverOpts") is .Some(o) { let d = field_text(o, "device"); if d.starts_with("/") { out.push(d) } }
+        return out
+    }
+    let .Some(host) = all.get_view("HostConfig") else { return out }
+    if host.get_view("Binds") is .Some(binds) {
+        for i in 0..binds.len() {
+            let .Some(b) = binds.at_view(i) else { continue }
+            let parts = (b.as_str() ?? "").split(":")
+            if parts.len() >= 2 && parts[0].starts_with("/") { out.push(parts[0].clone()) }
+        }
+    }
+    if host.get_view("Mounts") is .Some(mounts) {
+        for i in 0..mounts.len() {
+            let .Some(m) = mounts.at_view(i) else { continue }
+            let source = field_text(m, "Source")
+            if field_text(m, "Type") == "bind" && source.starts_with("/") { out.push(source) }
+        }
+    }
+    out
+}
+
+priv fn no_such_mount(path: str, name: str) -> str {
+    "$path is a path of your Mac, and the workspace $name has no such folder or file. Boxcrane does not share folders of the Mac with containers. Run `boxcrane up` in the folder of your compose.yaml to copy what the project needs, or copy the files into the workspace with `bx import $name DIR` and mount them from /home/agent/project."
+}
+
+@derive(std.Json)
+priv struct Complaint { message: str }
+
+/// An error as Docker's engine gives it. The connection ends with it.
+priv fn refusal_for(status: str, message: str) -> str {
+    let body = std.json.encode(Complaint { message: message.clone() })
+    "HTTP/1.1 $status\r\nApi-Version: 1.47\r\nOstype: linux\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+// ---- Framing
+
+const AT_HEAD: u8 = 0
+const IN_BODY: u8 = 1
+const AT_CHUNK: u8 = 2
+const IN_CHUNK: u8 = 3
+const AFTER_CHUNK: u8 = 4
+const AFTER_LAST: u8 = 5
+const UNFRAMED: u8 = 6
+
+/// Where one direction of a connection is in its messages.
+priv struct Framing { at: u8 = AT_HEAD, left: u64 = 0, head: std.bytes.Bytes = std.bytes.Bytes.new(), line: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+priv fn hex_digit(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b | 32 >= 'a' && b | 32 <= 'f' { (b | 32).to_u64() - 87 } else { 16 }
+}
+
+priv fn Framing.begin(mut f: Framing, length: u64, chunked: bool) {
+    f.left = length
+    f.at = if chunked { AT_CHUNK } else if length > 0 { IN_BODY } else { AT_HEAD }
+}
+
+/// Takes in bytes of a head. Answers how many it took. `whole` is true once the head is complete.
+priv fn Framing.take_head(mut f: Framing, data: [u8]) -> (u64, bool) {
+    for i in 0..data.len() {
+        f.head.push_byte(data[i])
+        let n = f.head.len()
+        if data[i] == '\n' && n >= 4 {
+            let h = f.head.view_range(n - 4, n)
+            if h[0] == '\r' && h[1] == '\n' && h[2] == '\r' { return (i + 1, true) }
+        }
+        if n > ASK_HEAD { f.at = UNFRAMED; return (i + 1, false) }
+    }
+    (data.len(), false)
+}
+
+/// Goes through bytes of a body. Answers how many belonged to it. `kept` gets what the body holds, if `keep`.
+priv fn Framing.take_body(mut f: Framing, data: [u8], keep: bool, mut kept: std.bytes.Bytes) -> u64 {
+    let i: u64 = 0
+    while i < data.len() && f.at != AT_HEAD && f.at != UNFRAMED {
+        if f.at != AT_CHUNK {
+            let n = std.num.min(f.left, data.len() - i)
+            if keep && (f.at == IN_BODY || f.at == IN_CHUNK) { kept.push_bytes(data[i..i + n]) }
+            i += n
+            f.left -= n
+            if f.left == 0 {
+                if f.at == IN_CHUNK { f.at = AFTER_CHUNK; f.left = 2 } else if f.at == AFTER_CHUNK { f.at = AT_CHUNK } else { f.at = AT_HEAD }
+            }
+            continue
+        }
+        let b = data[i]
+        i += 1
+        if b != '\n' {
+            f.line.push_byte(b)
+            if f.line.len() > 256 { f.at = UNFRAMED }
+            continue
+        }
+        let digits: u64 = 0
+        let n: u64 = 0
+        let line = f.line.view_of()
+        while digits < line.len() && digits < 12 && hex_digit(line[digits]) < 16 { n = n * 16 + hex_digit(line[digits]); digits += 1 }
+        f.line.clear()
+        if digits == 0 { f.at = UNFRAMED } else if n == 0 { f.at = AFTER_LAST; f.left = 2 } else { f.at = IN_CHUNK; f.left = n }
+    }
+    i
+}
+
+priv struct Head { first: str = "", length: u64 = 0, sized: bool = false, chunked: bool = false, hesitates: bool = false }
+
+priv fn read_framing(bytes: [u8]) -> Head {
+    let lines = std.text.from_utf8_lossy(bytes).split("\r\n")
+    let h = Head { first: lines[0].clone() }
+    for i in 1..lines.len() {
+        let at = lines[i].find(":") catch { NotFound => continue }
+        let name = std.text.lower(lines[i][0..at])
+        let value = std.text.lower("${lines[i][at + 1..lines[i].len()]}".trim())
+        match name {
+            "content-length" => { h.length = std.num.parse_u64(value) ?? std.u64.MAX; h.sized = true },
+            "transfer-encoding" => h.chunked = value.contains("chunked"),
+            "expect" => h.hesitates = value.contains("100-continue"),
+            _ => {},
+        }
+    }
+    h
+}
+
+priv fn unescaped(s: str) -> str {
+    if !s.contains("%") { return s.clone() }
+    let data: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let i: u64 = 0
+    while i < data.len() {
+        if data[i] == '%' && i + 2 < data.len() && hex_digit(data[i + 1]) < 16 && hex_digit(data[i + 2]) < 16 {
+            out.push_byte((hex_digit(data[i + 1]) * 16 + hex_digit(data[i + 2])).to_u8())
+            i += 3
+        } else { out.push_byte(data[i]); i += 1 }
+    }
+    out.into_str_lossy()
+}
+
+/// The parts of the path of a request, without the version of the API.
+priv fn route_of(target: str) -> Vec<str> {
+    let end = target.find("?") ?? target.len()
+    let parts: Vec<str> = [unescaped(p) for p in "${target[0..end]}".split("/") if !p.is_empty()]
+    if !parts.is_empty() && parts[0].len() >= 4 && parts[0].byte(0) == 'v' && parts[0].byte(1) >= '0' && parts[0].byte(1) <= '9' && parts[0].contains(".") { let _ = parts.remove(0) ?? "" }
+    parts
+}
+
+const PASS: u8 = 0
+const NEW_BOX: u8 = 1
+const NEW_VOLUME: u8 = 2
+const NEW_COMMAND: u8 = 3
+const STREAM: u8 = 4
+
+/// What becomes of a request here. Those that the engine gives away, see has_long_body() and is_for_builder() in
+/// ../container, and those that turn into a stream end the framing of their connection.
+priv fn kind_of(method: str, target: str) -> u8 {
+    let r = route_of(target)
+    let n = r.len()
+    if method == "PUT" && n == 3 && r[0] == "containers" && r[2] == "archive" { return STREAM }
+    if method != "POST" { return PASS }
+    if n == 1 && (r[0] == "build" || r[0] == "grpc" || r[0] == "session") { return STREAM }
+    if n == 2 && (r[0] == "build" && r[1] == "prune" || r[0] == "images" && (r[1] == "load" || r[1] == "create" && target.contains("fromSrc"))) { return STREAM }
+    if n == 3 && r[0] == "containers" && r[2] == "attach" { return STREAM }
+    if n == 2 && r[0] == "containers" && r[1] == "create" { return NEW_BOX }
+    if n == 2 && r[0] == "volumes" && r[1] == "create" { return NEW_VOLUME }
+    if n == 3 && r[0] == "exec" && r[2] == "start" { return NEW_COMMAND }
+    PASS
+}
+
+/// One connection between a client and the engine.
+pub struct Exchange {
+    client: i32 = -1
+    engine: i32 = -1
+    up: std.bytes.Bytes = std.bytes.Bytes.new()
+    down: std.bytes.Bytes = std.bytes.Bytes.new()
+    asks: Framing = Framing {}
+    answers: Framing = Framing {}
+    /// For each request without a whole answer: whether it was HEAD.
+    owed: Vec<bool> = []
+    kind: u8 = PASS
+    /// A request that is held back until its mounts are known, its body, and what the client sent after it.
+    held: std.bytes.Bytes = std.bytes.Bytes.new()
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    later: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The folders of the Mac that the held request wants. While there are any, somebody has to decide.
+    wanted: Vec<str> = []
+    /// Our own answer, which goes out after those that the engine still owes. Nothing follows it.
+    verdict: str = ""
+    judged: bool = false
+    mute: bool = false
+    over: bool = false
+}
+
+pub fn Exchange.is_busy(x: Exchange) -> bool {
+    !x.owed.is_empty() || !x.held.is_empty() || x.asks.at != AT_HEAD || !x.asks.head.is_empty() || !x.up.is_empty() || !x.down.is_empty() || !x.verdict.is_empty()
+}
+
+pub fn Exchange.give_up_framing(mut x: Exchange) {
+    x.asks.at = UNFRAMED
+    x.answers.at = UNFRAMED
+    x.owed.push(false)
+    x.up.push_bytes(x.held.view_of())
+    x.held.clear()
+    x.body.clear()
+    x.kind = PASS
+}
+
+/// Takes what the client has sent.
+pub fn Exchange.hear(mut x: Exchange, data: [u8], homes: Vec<str>) {
+    if !x.verdict.is_empty() { return }
+    if !x.wanted.is_empty() { x.later.push_bytes(data); return }
+    let i: u64 = 0
+    while i < data.len() {
+        if x.asks.at == UNFRAMED { x.up.push_bytes(data[i..data.len()]); return }
+        if x.asks.at == AT_HEAD {
+            let (n, whole) = x.asks.take_head(data[i..data.len()])
+            i += n
+            if x.asks.at == UNFRAMED { x.up.push_bytes(x.asks.head.view_of()); x.asks.head.clear(); x.give_up_framing(); continue }
+            if !whole { return }
+            let h = read_framing(x.asks.head.view_of())
+            let words = h.first.split(" ")
+            let kind = if words.len() == 3 && words[2].starts_with("HTTP/1.") && words[1].starts_with("/") { kind_of(words[0], words[1]) } else { STREAM }
+            if kind == STREAM || !h.chunked && h.length > ASK_BODY || x.owed.len() >= 1024 { x.up.push_bytes(x.asks.head.view_of()); x.asks.head.clear(); x.give_up_framing(); continue }
+            x.kind = kind
+            x.asks.begin(h.length, h.chunked)
+            if kind == PASS {
+                x.up.push_bytes(x.asks.head.view_of())
+                x.owed.push(words[0] == "HEAD")
+            } else {
+                x.held.push_bytes(x.asks.head.view_of())
+                // The engine cannot say so before it has the head, and the client waits for it.
+                if h.hesitates && x.asks.at != AT_HEAD && x.owed.is_empty() { x.down.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+            }
+            x.asks.head.clear()
+        } else {
+            let keep = x.kind != PASS
+            let n = x.asks.take_body(data[i..data.len()], keep, mut x.body)
+            if keep { x.held.push_bytes(data[i..i + n]) } else { x.up.push_bytes(data[i..i + n]) }
+            i += n
+            if x.asks.at == UNFRAMED || x.body.len() > ASK_BODY { x.give_up_framing(); continue }
+        }
+        if x.asks.at != AT_HEAD || x.kind == PASS { continue }
+        if x.kind == NEW_COMMAND {
+            let all = std.json.Value.parse_bytes(x.body.view_of()) ?? std.json.Value.Null
+            let detached = if all.get_view("Detach") is .Some(d) { d.as_bool() ?? false } else { false }
+            if !detached { x.give_up_framing(); continue }
+        } else {
+            for p in mounted_paths(x.body.view_of(), x.kind == NEW_VOLUME) { if is_mac_path(p, homes) && !x.wanted.contains(p) { x.wanted.push(p.clone()) } }
+        }
+        x.kind = PASS
+        x.body.clear()
+        if !x.wanted.is_empty() { x.later.push_bytes(data[i..data.len()]); return }
+        x.pass_held()
+    }
+}
+
+pub fn Exchange.pass_held(mut x: Exchange) {
+    x.up.push_bytes(x.held.view_of())
+    x.held.clear()
+    x.owed.push(false)
+}
+
+/// Lets the held request go on, or answers it with `why`.
+pub fn Exchange.decide(mut x: Exchange, why: str, homes: Vec<str>) {
+    x.wanted.clear()
+    let rest = std.mem.replace(mut x.later, std.bytes.Bytes.new())
+    if why.is_empty() { x.pass_held(); x.hear(rest.view_of(), homes); return }
+    x.held.clear()
+    x.verdict = refusal_for("400 Bad Request", why)
+    x.settle_verdict()
+}
+
+pub fn Exchange.settle_verdict(mut x: Exchange) {
+    if x.verdict.is_empty() || x.judged || !x.owed.is_empty() && !x.over { return }
+    x.down.push_str(x.verdict)
+    x.judged = true
+}
+
+/// Takes what the engine has answered.
+pub fn Exchange.answer(mut x: Exchange, data: [u8]) {
+    if x.judged { return }
+    x.down.push_bytes(data)
+    let i: u64 = 0
+    while i < data.len() && x.answers.at != UNFRAMED {
+        if x.answers.at == AT_HEAD {
+            let (n, whole) = x.answers.take_head(data[i..data.len()])
+            i += n
+            if !whole { break }
+            let h = read_framing(x.answers.head.view_of())
+            x.answers.head.clear()
+            let words = h.first.split(" ")
+            let code = if words.len() >= 2 && words[0].starts_with("HTTP/1.") { std.num.parse_u64(words[1]) ?? 0 } else { 0 }
+            if code == 100 { continue }
+            if code < 200 || x.owed.is_empty() { x.answers.at = UNFRAMED; break }
+            let empty = x.owed[0] || code == 204 || code == 304
+            if !empty && !h.sized && !h.chunked { x.answers.at = UNFRAMED; break }
+            if !empty { x.answers.begin(h.length, h.chunked) }
+        } else {
+            let none = std.bytes.Bytes.new()
+            i += x.answers.take_body(data[i..data.len()], false, mut none)
+        }
+        if x.answers.at == AT_HEAD { let _ = x.owed.remove(0) ?? false }
+    }
+    x.settle_verdict()
+}

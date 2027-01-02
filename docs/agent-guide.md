@@ -70,6 +70,15 @@ unless you share them. From macOS 27 on, its devices run in Boxcrane's own proce
 with the rights of your user. BOXCRANE_VM=vz gives a VM Apple's devices instead,
 which run in a sandbox. Take that for code that you do not trust.
 
+## Docker on the Mac
+
+    bx docker setup --use           make the boxcrane Docker context the current one
+    docker run --rm alpine true     starts the workspace docker on demand
+    bx docker status                bx docker remove undoes the setup
+
+bx init sets this up. The VM stops after 5 idle minutes without running containers.
+Bind mounts of Mac folders are refused; use boxcrane up for Compose projects.
+
 ## Docker Compose
 
     boxcrane up                     run the compose.yaml here in a workspace of its own

@@ -14,6 +14,33 @@ bx start dev --docker
 
 To build the kernel, Ubuntu disk, and signed Blood binaries from source instead, see [engine/workspaces.md](https://github.com/ZNZ-systems/boxcrane/blob/main/engine/workspaces.md).
 
+## Docker on your Mac
+
+`bx init` also registers a Docker context named `boxcrane`. With the `docker` command installed on your Mac, this is all it takes:
+
+```sh
+docker run --rm alpine echo hello
+```
+
+The context leads to `~/.boxcrane/docker.sock`, which launchd holds. The first command starts the workspace `docker`. After five minutes in which no command runs, no container runs and nobody works inside that workspace, it stops. Then no Boxcrane process is left. Images, volumes and stopped containers stay on its disk.
+
+```sh
+bx docker status               # whether it is set up and running
+bx docker setup --use          # make boxcrane the current Docker context
+bx docker setup --idle 30m     # wait longer before stopping (1s to 24h)
+bx docker remove               # remove the context and the socket
+```
+
+- **Your other Docker keeps its place.** `boxcrane` becomes the current context only if you have chosen no context, have no other contexts, have neither `DOCKER_HOST` nor `DOCKER_CONTEXT` set, and there is no `/var/run/docker.sock`. Otherwise use `docker --context boxcrane ...` or switch with `bx docker setup --use`. A later `bx init` never changes the context you chose.
+- `bx init --no-docker` skips this setup. A later `bx init` without that option sets it up again, also after `bx docker remove`.
+- `bx docker remove` stops the workspace and gives back the context that was current before. The disk stays until `bx rm docker --yes`. Changing `--idle` stops the workspace too.
+- To change CPUs or memory, run `bx stop docker` and `bx start docker --cpus 8 --memory 16384 --docker` once. A workspace that you started with `bx start` is used, but not stopped when idle. `BOXCRANE_VM` counts as it is set during setup.
+- An existing workspace named `docker` is taken over.
+- Containers with `--restart always` start again with the next `docker` command, not when you log in.
+- It needs Boxcrane's own container engine. Docker's own engine (Moby) has no socket on the Mac.
+
+**Folders of the Mac are not shared.** A bind mount of a path in your home folder, `/Users`, `/Volumes`, `/private`, `/var/folders`, `/Applications`, `/Library`, `/System` or `/opt/homebrew` is refused, unless that path exists in the workspace. For a Compose project, run [`boxcrane up`](compose.md) in its folder. It copies the files the project needs. Other paths, such as `/var/run/docker.sock`, `/etc/localtime` or `/tmp/data`, are those of Linux in the workspace.
+
 ## Daily Git + agent workflow
 
 ```sh
