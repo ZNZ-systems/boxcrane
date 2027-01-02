@@ -222,6 +222,22 @@ class OnDemand(unittest.TestCase):
         finally:
             self.bx("docker", "setup", "--idle", f"{IDLE}s")
 
+    def test_87_a_stop_that_fails(self):
+        self.asleep()
+        self.docker("ps")
+        before = self.processes()
+        def pid_file(text):
+            return self.bx("exec", "docker", "--", "sudo", "-n", "sh", "-c", f"cd /run/boxcrane; cat init.pid; echo {text} > init.pid").strip()
+        # No process has this number, so the workspace cannot be told to stop.
+        script = pid_file(99999999)
+        self.stays_awake()
+        self.docker("ps")
+        self.assertEqual(self.processes(), before)
+        self.assertEqual(self.bx("exec", "docker", "--", "sh", "-c", "test ! -e /run/boxcrane/stop && echo fine"), "fine\n")
+        pid_file(script)
+        self.asleep()
+        self.docker("ps")
+
     def test_90_stopped_by_hand_and_killed(self):
         self.docker("ps")
         self.bx("stop", "docker")
@@ -242,10 +258,20 @@ class OnDemand(unittest.TestCase):
         self.bx("start", "docker", "--no-docker")
         self.assertIn(b"bx stop docker", self.run_docker("ps").stderr)
         self.bx("stop", "docker")
-        (self.machine_dir / "sandbox.json").write_text("{}")
-        self.assertIn(b"belongs to a sandbox", self.run_docker("ps").stderr)
-        (self.machine_dir / "sandbox.json").unlink()
         self.asleep()
+        # Neither a running nor a stopped sandbox of this name is taken, and what `bx rm` leaves of one does not count.
+        self.bx("rm", "docker", "--yes")
+        p = subprocess.run([self.runtime / "boxcrane", "sandbox", "create", "--name", "docker", "--image", ALPINE], env=self.env, stdin=subprocess.DEVNULL, capture_output=True, timeout=180)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(self.processes())
+        self.assertIn(b"belongs to a sandbox", self.run_docker("volume", "create", "keep").stderr)
+        self.bx("stop", "docker")
+        self.asleep()
+        self.assertIn(b"belongs to a sandbox", self.run_docker("ps").stderr)
+        self.bx("rm", "docker", "--yes")
+        self.assertTrue((self.machine_dir / "sandbox.json").exists())
+        self.docker("volume", "create", "keep")
+        self.assertFalse((self.machine_dir / "sandbox.json").exists())
 
     def test_99_remove(self):
         self.docker("run", "-d", ALPINE, "sleep", "600")

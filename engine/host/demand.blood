@@ -72,6 +72,15 @@ pub fn claims_workspace(w: Wake, dir: str) -> bool needs { Mac, hv.Own, objc.Blo
     }
 }
 
+/// A sandbox is deleted when its time is over, and a Compose project owns its workspace. See forget_labels() in
+/// src/native_cli.blood. Labels without a disk are what `bx rm` has left.
+const LABELS: [str; 2] = ["sandbox.json", "compose.json"]
+
+priv fn refuse_borrowed(dir: str, name: str) needs { std.sys.Fs } fails { Failure } {
+    if !LABELS.any({ l => std.sys.Fs.exists("$dir/$l") ?? true }) || !saved_disk("$dir/root.img")? { return }
+    fail Failure { message: "the workspace $name belongs to a sandbox or a Compose project. Remove it first" }
+}
+
 /// Hands the listener to the process that runs the workspace and waits until that ends. False if nobody took it.
 priv fn lend(listener: i32, dir: str) -> bool needs { Mac, hv.Own, std.sys.Fs } fails { Failure } {
     let call = Mac.socket(1, 1, 0)
@@ -79,12 +88,15 @@ priv fn lend(listener: i32, dir: str) -> bool needs { Mac, hv.Own, std.sys.Fs } 
     defer { let _ = Mac.close(call) }
     let _ = Mac.option(call, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
     let addr = door(dir)
-    if Mac.connect_to(call, addr.view_of(), 106) != 0 || Mac.write(call, LEND, 4) != 4 { return false }
+    if Mac.connect_to(call, addr.view_of(), 106) != 0 { return false }
+    let name = std.path.file_name(dir) ?? ""
+    // After the call, because whoever runs this workspace writes its labels before the start.
+    refuse_borrowed(dir, name)?
+    if Mac.write(call, LEND, 4) != 4 { return false }
     let desk = hv.gpu.make_desk()
     let sent = (try hv.gpu.Line { fd: call, desk }.send_with([0], [listener])) is .Ok(_)
     hv.gpu.clear_desk(desk)
     let word: [u8; 1] = [USE_SSH]
-    let name = std.path.file_name(dir) ?? ""
     // One that is stopping hangs up. One of an older version does so too.
     if !sent || Mac.read(call, mut word, 1) != 1 {
         if !active(dir) || (std.sys.Fs.read_text("$dir/stopped") ?? "") != RUNS { return false }
@@ -123,11 +135,9 @@ pub fn host_woken(root: str, name: str, folder: str, env: Vec<str>, own: Option<
     std.sys.Fs.create_dir_mode(dir, 448) ?? ()
     let disk = saved_disk("$dir/root.img")?
     if !disk && saved_disk("$dir/settings.json")? { fail Failure { message: "the disk of $name is missing: $dir/root.img. Put it back, or run `bx rm $name --yes` to begin with a new one" } }
-    // A sandbox is deleted when its time is over, see forget_labels() in src/native_cli.blood.
-    for labels in ["sandbox.json", "compose.json"] {
-        if !(std.sys.Fs.exists("$dir/$labels") ?? true) { continue }
-        if disk { fail Failure { message: "the workspace $name belongs to a sandbox or a Compose project. Remove it first" } }
-        std.sys.Fs.remove("$dir/$labels") catch { std.sys.IoError { .. } => fail Failure { message: "cannot remove $dir/$labels" } }
+    refuse_borrowed(dir, name)?
+    for labels in LABELS {
+        if std.sys.Fs.exists("$dir/$labels") ?? true { std.sys.Fs.remove("$dir/$labels") catch { std.sys.IoError { .. } => fail Failure { message: "cannot remove $dir/$labels" } } }
     }
     forget_forwards(dir)
     for file in ["ssh-failed", "ssh_shared", "no-network", DOCKER_SOCKET] { std.sys.Fs.remove("$dir/$file") ?? () }
@@ -246,7 +256,7 @@ priv fn introduce(mut h: House) needs { Mac, hv.vsock.Unix, std.sys.Fs, std.sys.
     if !h.waking.served && h.line.fd >= 0 { h.waking.served = h.waking.front.serve(h.vm, h.waking.listener) }
 }
 
-priv fn hear_waking(mut h: House, word: str) needs { Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Fs, std.sys.Clock, wire.Sockets } {
+priv fn hear_waking(mut h: House, word: str) needs { Mac, hv.vsock.Unix, std.sys.Fs, std.sys.Clock } {
     if h.waking.idle == 0 { return }
     match word {
         "idle" => {
@@ -256,12 +266,8 @@ priv fn hear_waking(mut h: House, word: str) needs { Mac, objc.BlockRuntime, hv.
             if h.line.fd < 0 { let_in_again(mut h) }
         },
         "awake" => let_in_again(mut h),
-        "sleep" => if h.waking.held {
-            std.sys.Fs.remove("stopped") ?? ()
-            let peer = open_peer(h.vm)
-            if greet(peer, wire.STOP) == wire.STOP { let _ = Mac.write(h.shared.ask, [0], 1) }
-            if peer >= 0 { let _ = Mac.close(peer) }
-        },
+        // The engine has told the workspace to stop.
+        "sleep" => if h.waking.held { let _ = Mac.write(h.shared.ask, [0], 1) },
         _ => {},
     }
 }
