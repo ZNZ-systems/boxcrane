@@ -1,4 +1,5 @@
 """Light sandboxes on real VMs. Run after agents.sh on Apple silicon. No access to the user's VM store."""
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -193,6 +194,36 @@ class Sandbox(smoke.Case):
         p.send_signal(signal.SIGINT)
         self.assertNotEqual(p.wait(20), 0)
         self.assertIn(b"cancelled", p.stderr.read())
+
+    def test_shared_output_keeps_each_limit(self):
+        self.create("--name", "shared")
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        os.set_blocking(writer, False)
+        for size in (4096, 1):
+            try:
+                while True:
+                    os.write(writer, bytes(size))
+            except BlockingIOError:
+                pass
+        os.set_blocking(writer, True)
+        both = []
+        for limit in ("1s", "2s"):
+            p = subprocess.Popen([BOX, "sandbox", "exec", "shared", "--timeout", limit, "--", "head -c 100000 /dev/zero"],
+                                 env=self.env, stdin=subprocess.DEVNULL, stdout=writer, stderr=subprocess.DEVNULL)
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+            both.append(p)
+            time.sleep(.3)
+        self.assertEqual([p.wait(15) for p in both], [124, 124])
+        self.assertFalse(fcntl.fcntl(writer, fcntl.F_GETFL) & os.O_NONBLOCK)
+        # The same without a descriptor for signals, as `sandbox run` waits.
+        p = subprocess.Popen([BOX, "sandbox", "run", "--timeout", "1s", "--", "head -c 100000 /dev/zero"],
+                             env=self.env, stdin=subprocess.DEVNULL, stdout=writer, stderr=subprocess.DEVNULL)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.assertEqual(p.wait(20), 124)
 
     def test_few_open_files(self):
         p = subprocess.run(["/bin/bash", "-c", 'ulimit -n 2048; exec "$0" sandbox create --name few', BOX], env=self.env, capture_output=True, timeout=60)

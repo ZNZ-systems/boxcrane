@@ -91,7 +91,7 @@ test "a light sandbox downloads its image once and starts from snapshots" {
         defer { std.sys.Fs.remove_tree(home) ?? () }
         light_stub(home)?
         let root = machines_root(home)
-        provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+        provide { Halt.Never, Account.Fake, Guard, Cli.Live(home.clone()), std.tasks.PoolTasks } {
             let made = create_sandbox(SandboxRequest { name: "a", image: "python:3", env: ["KEY=secret"], ttl_ms: 60_000 }, "me")?
             assert made.offline && find("a")?.configuration.image.reference == "python:3"
             create_sandbox(SandboxRequest { name: "b", image: "python:3" }, "me")?
@@ -130,7 +130,7 @@ test "a light sandbox downloads its image once and starts from snapshots" {
 }
 
 test "giving up on the start of a light sandbox ends it and leaves nothing" {
-    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, Guard } {
         let home = "/tmp/bxg-${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000}"
         defer { std.sys.Fs.remove_tree(home) ?? () }
         light_stub(home)?
@@ -145,7 +145,7 @@ test "giving up on the start of a light sandbox ends it and leaves nothing" {
 
 /// Serves one call on a socket of its own and answers what `run_inside_now` made of it.
 priv fn ran_now(reply: [u8], call: Call, hold: bool = false, give_up: bool = false) -> (Option<Ran>, str)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc, Guard, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
     let home = "/tmp/bxn-${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000_000}"
     let folder = "${machines_root(home)}/dev"
     std.sys.Fs.make_dir_all(folder)?
@@ -176,7 +176,7 @@ priv fn ran_now(reply: [u8], call: Call, hold: bool = false, give_up: bool = fal
 }
 
 test "a direct command keeps output, exit code and limits" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, Guard } {
         let call = Call { args: [], timeout_ms: 5000 }
         let (done, asked) = ran_now(reply_of([("O", "out"), ("E", "err"), ("Q", "7")]).view_of(), call)?
         assert done is .Some(r) && r.code == 7 && r.out == "out" && r.err == "err"
@@ -227,7 +227,7 @@ test "one sandbox is found without listing all" {
         assert one_sandbox(home, "a") is .Some(c) && c.is_sandbox() && !c.running()
         let .Some(lock) = lock_dir_exclusive(dir) else { assert false; return }
         defer std.sys.Fs.close_quiet(move lock)
-        provide { Halt.Never, Cli.Live(home.clone()) } { running_sandbox("a")? }
+        provide { Halt.Never, Guard, Cli.Live(home.clone()) } { running_sandbox("a")? }
     }
 }
 
@@ -279,5 +279,34 @@ test "a snapshot is copied while Linux holds its disk" {
         let (stopped, _) = snapped(home, "two", [], true)?
         assert stopped is .Some(r) && r.halted
         assert !std.sys.Fs.exists("$root/two")? && !std.sys.Fs.exists("$root/.copy-two")?
+    }
+}
+
+test "a full pipe holds up output only until the limit" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, Guard } {
+        let pipe = std.sys.PipePair { read: -1, write: -1 }
+        let _ = std.sys.ProcSys.pipe(mut pipe)?
+        defer std.os.close_quiet(std.os.from_raw(pipe.read))
+        defer std.os.close_quiet(std.os.from_raw(pipe.write))
+        let much = Vec.filled<u8>(1 << 20, 7)
+        let guard = Guard.begin(5000, -1, 0)
+        assert guard != 0
+        defer unguard(guard)
+        assert put_within(guard, pipe.write, b"fits", deadline_from_ms(5000), -1, { => false }) == 0
+        // Ended by the limit of the guard, and by its regular looks.
+        for tick in [0i32, 20] {
+            let limit = deadline_from_ms(60)
+            let brief = Guard.begin(if tick == 0 { 60 } else { 0 }, -1, tick)
+            assert brief != 0
+            defer unguard(brief)
+            assert put_within(brief, pipe.write, much, limit, -1, { => false }) == -1
+            assert std.sys.Clock.now() >= limit
+        }
+        // And by a bell that rings: the pipe itself can be read.
+        let rung = Guard.begin(0, pipe.read, 0)
+        assert rung != 0
+        defer unguard(rung)
+        assert Guard.write(rung, pipe.write, much) == 0 - std.os.EINTR.to_i64()
+        assert std.os.Libc.fcntl(pipe.write, std.os.F_GETFL, 0)? & std.os.O_NONBLOCK == 0
     }
 }
