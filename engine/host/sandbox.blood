@@ -193,6 +193,10 @@ priv fn await_sandbox(line: Line, end: i32, m: Machine, ttl: u64, born_at: i64, 
     let watched = held
     let said = ""
     let until = born_at + ttl.to_i64() * 1_000_000_000
+    // The frame that is arriving: its head of five bytes, then `len` more. Each turn reads only
+    // what is there, so that a guest that stops in the middle holds up neither the end nor the time.
+    let frame = Vec.filled<u8>(5, 0)
+    let have: u64 = 0
     loop {
         let fds: [u64; 4] = [watch(line.fd), watch(end), watch(line.story), if watched { watch(0) } else { 0xFFFF_FFFF }]
         let wait: i32 = -1
@@ -208,11 +212,22 @@ priv fn await_sandbox(line: Line, end: i32, m: Machine, ttl: u64, born_at: i64, 
         if Mac.poll(mut fds, 4, wait) <= 0 { continue }
         if fds[1] >> 48 != 0 || watched && fds[3] >> 48 != 0 { return connected }
         if fds[0] >> 48 == 0 && fds[2] >> 48 == 0 { continue }
-        let head = read_exactly(line.fd, 5) catch { Failure { message, .. } => fail sandbox_lost(line, m, message) }
-        let len = head[1].to_u64() | (head[2].to_u64() << 8) | (head[3].to_u64() << 16) | (head[4].to_u64() << 24)
-        if len > 1_048_576 { fail Failure { message: "oversized guest frame" } }
-        let data = std.sys.decode_utf8_lossy(read_exactly(line.fd, len) catch { Failure { message, .. } => fail sandbox_lost(line, m, message) })
-        match head[0] {
+        if fds[2] >> 48 != 0 { fail sandbox_lost(line, m, HUNG_UP) }
+        let want = frame.len() - have
+        let got = Mac.read(line.fd, mut frame.items.slice_mut(have, have + want), want)
+        if got <= 0 { fail sandbox_lost(line, m, HUNG_UP) }
+        have += got.to_u64()
+        if have < frame.len() { continue }
+        if have == 5 {
+            let len = frame[1].to_u64() | (frame[2].to_u64() << 8) | (frame[3].to_u64() << 16) | (frame[4].to_u64() << 24)
+            if len > 1_048_576 { fail Failure { message: "oversized guest frame" } }
+            if len > 0 { frame.append_move(Vec.filled<u8>(len, 0)); continue }
+        }
+        let data = std.sys.decode_utf8_lossy(frame.slice(5, frame.len()))
+        let kind = frame[0]
+        frame = Vec.filled<u8>(5, 0)
+        have = 0
+        match kind {
             'N' => { connected = true; m.arrival.there() },
             'E' => { said.push(data); let _ = put(2, data) },
             'F' => fail Failure { message: if said.is_empty() { "guest setup failed" } else { said.trim().clone() } },

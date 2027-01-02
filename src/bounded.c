@@ -26,6 +26,7 @@ struct guard {
     pthread_t watcher, writer;
     int writing;
     int stop[2];
+    struct sigaction before;
     int bell;
     int tick_ms;
     uint64_t deadline; // 0 for none
@@ -66,23 +67,31 @@ static void *watch(void *arg) {
 
 // Writes through this guard give up after `limit_ms` (0: never), once `bell` can be read
 // (-1: none), and every `tick_ms` (0: never). Answers 0 if there is no thread for that.
+// One guard at a time in a process.
 uint64_t boxcrane_guard_begin(uint64_t limit_ms, int bell, int tick_ms) {
-    struct sigaction act;
-    memset(&act, 0, sizeof act);
-    act.sa_handler = nudged; // without SA_RESTART
-    sigemptyset(&act.sa_mask);
-    if (sigaction(NUDGE, &act, NULL) != 0) return 0;
     struct guard *g = calloc(1, sizeof *g);
     if (!g) return 0;
+    if (pthread_mutex_init(&g->lock, NULL) != 0) {
+        free(g);
+        return 0;
+    }
+    // A closed pipe is an error for the caller and not the end of this process.
+    signal(SIGPIPE, SIG_IGN);
     g->bell = bell;
     g->tick_ms = tick_ms;
     // A little later, so that whoever asked finds the time over too.
     if (limit_ms && limit_ms < UINT64_MAX / 2) g->deadline = now_ms() + limit_ms + 2;
-    pthread_mutex_init(&g->lock, NULL);
+    struct sigaction act;
+    memset(&act, 0, sizeof act);
+    act.sa_handler = nudged; // without SA_RESTART
+    sigemptyset(&act.sa_mask);
     if (pipe(g->stop) == 0) {
         fcntl(g->stop[0], F_SETFD, FD_CLOEXEC);
         fcntl(g->stop[1], F_SETFD, FD_CLOEXEC);
-        if (pthread_create(&g->watcher, NULL, watch, g) == 0) return (uint64_t)(uintptr_t)g;
+        if (sigaction(NUDGE, &act, &g->before) == 0) {
+            if (pthread_create(&g->watcher, NULL, watch, g) == 0) return (uint64_t)(uintptr_t)g;
+            sigaction(NUDGE, &g->before, NULL);
+        }
         close(g->stop[0]);
         close(g->stop[1]);
     }
@@ -114,9 +123,12 @@ int64_t boxcrane_guard_write(uint64_t guard, int fd, const void *buf, size_t len
 
 void boxcrane_guard_end(uint64_t guard) {
     struct guard *g = (struct guard *)(uintptr_t)guard;
-    close(g->stop[1]);
+    // A byte, so that this also works should a child have inherited the pipe.
+    while (write(g->stop[1], "", 1) < 0 && errno == EINTR) {}
     pthread_join(g->watcher, NULL);
+    sigaction(NUDGE, &g->before, NULL);
     close(g->stop[0]);
+    close(g->stop[1]);
     pthread_mutex_destroy(&g->lock);
     free(g);
 }

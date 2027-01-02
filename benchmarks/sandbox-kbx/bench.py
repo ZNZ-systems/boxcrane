@@ -80,9 +80,9 @@ class Boxcrane(Tool):
         """No fork command: a snapshot, and a sandbox from it."""
         return self.time('sandbox', 'snapshot', src, f'{dst}s') + self.time(*self.create(dst, f'{dst}s', size))
 
-    def drop_fork(self, dst):
-        self.out(*self.rm(dst))
-        self.out('machine', 'rm', f'{dst}s', '--yes')
+    def drop_fork(self, dst, check=True):
+        self.out(*self.rm(dst), check=check)
+        self.out('machine', 'rm', f'{dst}s', '--yes', check=check)
 
     def close(self):
         self.out('sandbox', 'rm', '--all', check=False)
@@ -113,8 +113,8 @@ class Kbx(Tool):
     def fork(self, src, dst, size):
         return self.time('box', 'fork', src, dst)
 
-    def drop_fork(self, dst):
-        self.out(*self.rm(dst))
+    def drop_fork(self, dst, check=True):
+        self.out(*self.rm(dst), check=check)
 
     def close(self):
         left = self.out('box', 'ls', '-q', check=False).split()
@@ -167,10 +167,14 @@ def fork(t, mib, size, n):
         runs, total = [], []
         for i in range(1 + n):
             dst = t.name()
-            f = t.fork(src, dst, size)
-            e = t.time(*t.exec(dst, 'true'))
-            if t.out(*t.exec(dst, 'sh', '-c', 'tail -c 1048576 /data/f | md5sum')) != want:
-                raise RuntimeError('the fork lacks data')
+            try:
+                f = t.fork(src, dst, size)
+                e = t.time(*t.exec(dst, 'true'))
+                if t.out(*t.exec(dst, 'sh', '-c', 'tail -c 1048576 /data/f | md5sum')) != want:
+                    raise RuntimeError('the fork lacks data')
+            except BaseException:
+                t.drop_fork(dst, check=False)
+                raise
             t.drop_fork(dst)
             if i:
                 runs.append(f), total.append(f + e)
