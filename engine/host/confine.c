@@ -1,4 +1,5 @@
 // Enters a sandbox of macOS, and watches for the end of another process.
+#include <errno.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -83,5 +84,17 @@ int boxcrane_apple_listen(uint64_t device, uint32_t port, int calls, int seats) 
     if (!delegate || !listener) return -1;
     ((void (*)(id, SEL, id))objc_msgSend)(listener, sel_registerName("setDelegate:"), delegate);
     ((void (*)(id, SEL, id, uint32_t))objc_msgSend)((id)(uintptr_t)device, sel_registerName("setSocketListener:forPort:"), listener, port);
+    return 0;
+}
+
+// Gives the file `from` the name `to`, unless something has that name already. 0, 1 if `to` is
+// taken, -1 otherwise.
+int boxcrane_publish(const char *from, const char *to) {
+    if (renamex_np(from, to, RENAME_EXCL) == 0) return 0;
+    if (errno == EEXIST) return 1;
+    if (errno != ENOTSUP) return -1;
+    // Some file systems know only hard links for this.
+    if (link(from, to) != 0) return errno == EEXIST ? 1 : -1;
+    unlink(from);
     return 0;
 }

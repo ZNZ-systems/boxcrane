@@ -188,7 +188,7 @@ priv fn host_run(argv: Vec<str>, env: Vec<str>) -> std.sys.Output needs { std.sy
 priv fn ok(o: std.sys.Output) -> bool { o.status is .Code { code: 0 } }
 
 pub fn run_agent(folder: str, root: str, args: Vec<str>) -> u8
-    needs { Mac, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Random } fails { Failure } {
+    needs { Mac, Walls, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Random } fails { Failure } {
     let .Some(c) = coder(if args.is_empty() { "" } else { args[0].clone() }) else { fail Failure { message: "use claude or codex" } }
     let a = read_agent_ask(args.slice(1, args.len()))?
     let key = ""
@@ -337,11 +337,13 @@ stage=$$(mktemp -d)
 trap 'rm -rf -- "$$stage"' EXIT
 export GIT_INDEX_FILE="$$stage/index" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 g() { git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.quotePath=true -c core.autocrlf=false "$$@"; }
+# What the agent's commits track stays tracked, also where .gitignore would leave it out.
+now=$$(g rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null) || now=$$1
 index=.git/index
 [ ! -f .git/boxcrane-index ] || index=.git/boxcrane-index
-if [ -f "$$index" ] && cp -p "$$index" "$$GIT_INDEX_FILE" && g read-tree --reset "$$1" 2>/dev/null; then :; else
+if [ -f "$$index" ] && cp -p "$$index" "$$GIT_INDEX_FILE" && g read-tree --reset "$$now" 2>/dev/null; then :; else
   rm -f "$$GIT_INDEX_FILE"
-  g read-tree "$$1"
+  g read-tree "$$now"
 fi
 g add --all
 g diff --cached --binary --no-color --no-ext-diff --no-textconv --no-relative --src-prefix=a/ --dst-prefix=b/ "$$1" --
@@ -354,7 +356,7 @@ priv fn is_object(s: str) -> bool {
 }
 
 priv fn agent_session(dir: str, id: str, c: Coder, a: AgentAsk, repo: Repo, shown: str, patch: str, env: Vec<str>, bell: i32, mut unsaved: bool) -> u8
-    needs { Mac, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Clock } fails { Failure } {
+    needs { Mac, Walls, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Clock } fails { Failure } {
     let began = std.sys.Clock.now()
     let git: Vec<str> = ["/usr/bin/git", "-C", repo.top.clone()]
     let feed = if repo.packed {
@@ -381,7 +383,7 @@ priv fn agent_session(dir: str, id: str, c: Coder, a: AgentAsk, repo: Repo, show
     // What the agent left running must not change files while they are read.
     let _ = try inside(dir, 'A', "pkill -KILL -u agent; for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -u agent >/dev/null || exit 0; pkill -KILL -u agent; sleep 0.01; done; exit 0", .Nothing, KEEP, -1, true)
 
-    let fresh = "$patch.part"
+    let fresh = "$patch.$id.part"
     let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fresh), .ReadWriteCreateNew, 0o600) catch { _ => fail unwritable(fresh) }
     defer std.sys.Fs.remove(fresh) ?? ()
     let got = try inside(dir, 'R', line_of(["/bin/bash", "-c", GIVE_OUT, "give", base]), .Nothing, file.borrow().raw_fd(), -1, true)
@@ -397,13 +399,24 @@ priv fn agent_session(dir: str, id: str, c: Coder, a: AgentAsk, repo: Repo, show
         tell("${c.title} changed nothing")
         return ran.code
     }
-    std.sys.Fs.rename(fresh, patch) catch { _ => fail unwritable(patch) }
+    place_patch(fresh, patch)?
     unsaved = false
     let stat = host_run(["/usr/bin/git", "-C", repo.top.clone(), "apply", "--stat", "--", patch.clone()], env)?
     let _ = put(2, harmless(if ok(stat) { stat.stdout.clone() } else { stat.stderr.clone() }))
     tell("the patch is in $patch")
     tell("review it with `less ${quoted(patch)}` and apply it with `git apply ${quoted(patch)}`")
     ran.code
+}
+
+/// Puts the finished patch in its place. Somebody may have taken that place meanwhile.
+priv fn place_patch(fresh: str, patch: str) needs { Mac, Walls } fails { Failure } {
+    provide { std.mem.Arena } {
+        match Walls.publish(std.ffi.CStr.from_str(fresh) ?? c"", std.ffi.CStr.from_str(patch) ?? c"") {
+            0 => (),
+            1 => fail Failure { message: "$patch was created while the agent worked, so the patch is not written there" },
+            _ => fail unwritable(patch),
+        }
+    }
 }
 
 /// Text from the guest without characters that control a terminal.

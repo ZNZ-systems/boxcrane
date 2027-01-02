@@ -449,6 +449,40 @@ class Agents(Base):
         self.assertIn("+" + self.git("rev-parse", "HEAD^{tree}").strip(), patch.read_text())
         self.assertEqual(patch.read_text().count("diff --git"), 2)
 
+    def test_committed_ignored_files_are_kept(self):
+        (self.repo / ".gitignore").write_text("*.log\n")
+        self.mock.command = "echo fixture > kept.log; git add -f kept.log; git commit -qm fixture; echo noise > noise.log"
+        for files in (0, 1600):
+            for i in range(files):
+                (self.repo / "sub" / f"f{i}").write_text(f"{i}\n")
+            self.commit()
+            patch = self.home / f"p{files}"
+            self.agent("codex", "--keep", "--prompt", "x", "--patch", str(patch))
+            (name,) = self.left()
+            state = "cd project && md5sum .git/index"
+            before = self.inside(name, state)
+            for text in (patch.read_text(), self.call("machine", "diff", name)):
+                self.assertIn("+fixture", text)
+                self.assertNotIn("noise", text)
+            self.assertEqual(self.inside(name, state), before)
+            self.call("sandbox", "rm", name)
+
+    def test_patch_never_replaces_a_late_file(self):
+        patch = self.home / "late.patch"
+        self.mock.command = "echo mine > mine.txt"
+        handle = self.mock.server.RequestHandlerClass
+        reply = handle.reply
+
+        def late(h, *a):
+            patch.write_text("someone else's")
+            reply(h, *a)
+        handle.reply = late
+        out = self.agent("codex", "--prompt", "x", "--patch", str(patch), code=125)
+        self.assertIn("kept in the workspace", out)
+        self.assertEqual(patch.read_text(), "someone else's")
+        self.assertEqual(len(self.left()), 1)
+        self.assertEqual(list(self.home.glob("*.part")), [])
+
     def test_kept_sandbox_and_snapshot(self):
         out = self.agent("codex", "--keep", "--prompt", "x")
         (name,) = self.left()

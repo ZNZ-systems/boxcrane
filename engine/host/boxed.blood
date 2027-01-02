@@ -110,11 +110,21 @@ rm -rf /root/.npm /root/.cache
 
 priv fn base_name(folder: str, root: str, c: Coder) -> str needs { std.sys.Fs } {
     let store = images_root(root)
-    // Another Ubuntu needs another disk.
-    let stamp = if (try std.sys.Fs.stat("$folder/ubuntu.img")) is .Ok(info) { "${info.inode}-${info.modified.ns}" } else { "" }
+    // Another Ubuntu needs another disk. The superblock of ext4 tells which one it is, by its UUID
+    // and the times of its writes. gather_pieces() replaces the file and keeps these bytes.
+    let stamp = ""
+    if (try std.sys.Fs.open("$folder/ubuntu.img", .Read)) is .Ok(fd) {
+        stamp = std.text.to_hex(std.sys.Fs.read_exact_at(fd, 1024, 1024) ?? [])
+        std.sys.Fs.close_quiet(move fd)
+    }
     let sum = std.path.file_name(image_place(store, "${c.package}@${c.version} $stamp $INSTALL")) ?? ""
     "agent-${c.name}-${sum[0..16]}"
 }
+
+/// One installation of an agent at a time. drop_abandoned() pairs these two names, so it leaves
+/// the stage alone while the lock is held.
+priv fn agent_turn(c: Coder) -> str { "agent-${c.name}" }
+priv fn agent_stage(store: str, c: Coder) -> str { "$store/.new-${agent_turn(c)}" }
 
 /// Whether prepare_base() has nothing to install.
 priv fn base_is_there(folder: str, root: str, c: Coder) -> bool needs { Mac, std.sys.Fs } {
@@ -130,7 +140,7 @@ priv fn prepare_base(folder: str, root: str, c: Coder, id: str, env: Vec<str>, b
     let place = "$store/$name"
     if saved_disk("$place/root.img")? { return name }
     std.sys.Fs.make_dir_all(store) catch { _ => fail unwritable(store) }
-    let turn = std.sys.Fs.open("$store/agent-${c.name}.lock", .ReadWriteCreate) catch { _ => fail unwritable(store) }
+    let turn = std.sys.Fs.open("$store/${agent_turn(c)}.lock", .ReadWriteCreate) catch { _ => fail unwritable(store) }
     defer std.sys.Fs.close_quiet(move turn)
     while Mac.lock(turn.borrow().raw_fd(), OWN) != 0 {
         let fds: [u64; 1] = [if bell >= 0 { watch(bell) } else { 0xFFFF_FFFF }]
@@ -142,7 +152,7 @@ priv fn prepare_base(folder: str, root: str, c: Coder, id: str, env: Vec<str>, b
     let dir = "$root/$box"
     let wishes = EgressWishes { bound: true, egress: egress.Config { allow: ["registry.npmjs.org"] } }
     let child = launch_boxed(dir, box, ["--cpus", "4", "--memory", "4096"], wishes, "installing ${c.title}", env, bell)?
-    let stage = "$store/.new-$name"
+    let stage = agent_stage(store, c)
     std.sys.Fs.remove_tree(stage) ?? ()
     defer std.sys.Fs.remove_tree(stage) ?? ()
     let made = try {
