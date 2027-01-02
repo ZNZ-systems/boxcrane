@@ -48,7 +48,12 @@ class OnDemand(unittest.TestCase):
         cls.addClassCleanup(cls.clean)
         cls.said = cls.bx("init", "--no-ssh", "--no-skills")
         cls.bx("docker", "setup", "--use", "--idle", f"{IDLE}s")
+        # What `bx rm` leaves of a sandbox with this name.
+        cls.machine_dir = cls.home / "Library/Application Support/boxcrane/machines/docker"
+        cls.machine_dir.mkdir(parents=True, exist_ok=True)
+        (cls.machine_dir / "sandbox.json").write_text("{}")
         cls.docker("pull", "-q", ALPINE, timeout=180)
+        assert not (cls.machine_dir / "sandbox.json").exists()
 
     @classmethod
     def clean(cls):
@@ -122,8 +127,10 @@ class OnDemand(unittest.TestCase):
         self.assertEqual(self.docker("exec", c, "echo", "in"), "in\n")
         self.docker("exec", "-d", c, "true")
         self.docker("rm", "-f", c)
-        inside = subprocess.Popen([self.runtime / "boxcrane", "machine", "exec", "docker", "--", "sleep", str(3 * IDLE)], env=self.env, stdin=subprocess.DEVNULL)
-        self.assertEqual(inside.wait(60), 0)
+        for who in ([], ["sudo", "-n"]):
+            self.docker("ps")
+            inside = subprocess.Popen([self.runtime / "boxcrane", "machine", "exec", "docker", "--", *who, "sleep", str(2 * IDLE)], env=self.env, stdin=subprocess.DEVNULL)
+            self.assertEqual(inside.wait(60), 0)
         self.asleep()
 
     def test_5_open_connections(self):
@@ -133,11 +140,34 @@ class OnDemand(unittest.TestCase):
         waiting.getresponse()
         self.stays_awake()
         waiting.close()
+        # A client that only stops sending gets its answer. One that leaves is forgotten.
+        c = self.docker("create", ALPINE, "true").strip()
+        wait = f"POST /containers/{c}/wait?condition=removed HTTP/1.1\r\nHost: d\r\nContent-Length: 0\r\n\r\n".encode()
+        def waiter():
+            w = self.connect().sock
+            w.sendall(wait)
+            self.assertIn(b"200 OK", w.recv(4096))
+            w.shutdown(socket.SHUT_WR)
+            return w
+        half = waiter()
+        time.sleep(2.5)
+        self.docker("rm", c)
+        rest = b""
+        while b"0\r\n\r\n" not in rest:
+            got = half.recv(4096)
+            self.assertTrue(got, rest)
+            rest += got
+        self.assertIn(b"StatusCode", rest)
+        half.close()
+        c = self.docker("create", ALPINE, "true").strip()
+        wait = f"POST /containers/{c}/wait?condition=removed HTTP/1.1\r\nHost: d\r\nContent-Length: 0\r\n\r\n".encode()
+        waiter().close()
         idle = self.connect()
         idle.request("GET", "/version")
         idle.getresponse().read()
         self.asleep()
         idle.close()
+        self.docker("rm", c)
 
     def test_6_streams(self):
         data = os.urandom(8 << 20)
@@ -201,6 +231,10 @@ class OnDemand(unittest.TestCase):
         self.bx("start", "docker", "--no-docker")
         self.assertIn(b"bx stop docker", self.run_docker("ps").stderr)
         self.bx("stop", "docker")
+        (self.machine_dir / "sandbox.json").write_text("{}")
+        self.assertIn(b"belongs to a sandbox", self.run_docker("ps").stderr)
+        (self.machine_dir / "sandbox.json").unlink()
+        self.asleep()
 
     def test_99_remove(self):
         self.docker("run", "-d", ALPINE, "sleep", "600")

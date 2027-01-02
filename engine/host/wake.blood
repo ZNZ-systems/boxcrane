@@ -103,6 +103,14 @@ priv fn rouse(root: str, name: str, folder: str, mark: str) -> bool needs { Mac,
             std.sys.Clock.sleep(std.time.millis(10))
         }
     }
+    // A sandbox is deleted when its time is over, see forget_labels() in src/native_cli.blood.
+    let disk = saved_disk("$dir/root.img")?
+    for labels in ["sandbox.json", "compose.json"] {
+        if !(std.sys.Fs.exists("$dir/$labels") ?? true) { continue }
+        if disk { fail Failure { message: "the workspace $name belongs to a sandbox or a Compose project. Remove it first" } }
+        // What `bx rm` has left of one.
+        if !saved_disk("$dir/settings.json")? { std.sys.Fs.remove("$dir/$labels") catch { std.sys.IoError { .. } => fail Failure { message: "cannot remove $dir/$labels" } } }
+    }
     if !active(dir) {
         launch_machine(dir, name, folder, ["--machine", "start", name.clone(), "--docker"])?
         mine = true
@@ -168,9 +176,10 @@ priv fn lists_nothing(answer: str) -> bool {
     "${answer[at + 4..answer.len()]}".trim() == "[]"
 }
 
-/// Ends with 0 if no program of the user runs in the workspace beside this one: `bx exec`, `bx shell`, ssh.
-/// The connection that ssh keeps for later commands runs nothing.
-const NOBODY_INSIDE: str = "all=$$(/bin/ps -u \"$$(id -u)\" -o pid=,ppid=,args=) || exit 1; echo \"$$all\" | /usr/bin/awk -v me=$$$$ '$$1 != me && $$2 != me && $$0 !~ /boxcrane-exec -c serve/ && $$0 !~ /sshd(-session)?: [a-z]+@notty/ { found = 1 } END { exit found }'"
+/// Ends with 0 if nobody works in the workspace beside this command. Each call has a process of its own below the
+/// command server, whatever user its command runs as. Of ssh, the children of a session count, because ssh keeps an
+/// idle session for later commands. So does every other program that the user has started.
+const NOBODY_INSIDE: str = "all=$$(/bin/ps -e -o pid=,ppid=,ruid=,args=) || exit 1; echo \"$$all\" | /usr/bin/awk -v me=$$$$ -v up=$$PPID -v uid=$$(id -u) '{ p[NR] = $$1; q[NR] = $$2; u[NR] = $$3; if ($$0 ~ /boxcrane-exec -c serve/) s[$$1] = 1; if ($$0 ~ /sshd(-session)?: [a-z]+@/) h[$$1] = 1 } END { for (i = 1; i <= NR; i++) { if (p[i] == me || q[i] == me || p[i] == up || p[i] in h) continue; if (q[i] in s || q[i] in h || u[i] == uid && !(p[i] in s)) exit 1 } exit 0 }'"
 
 priv fn is_unused(dir: str) -> bool needs { Mac, std.sys.Fs } {
     for port in noted(dir) { if running(dir, port) is .Some(_) { return false } }
@@ -251,6 +260,16 @@ priv fn step(mut x: Exchange, c: u64, e: u64, mut piece: Vec<u8>, dir: str, name
     !((x.over || x.judged) && x.down.is_empty())
 }
 
+/// Whoever only sends no more looks like whoever has closed the socket, but to the latter nothing can be sent.
+priv fn has_left(x: Exchange) -> bool needs { wire.Sockets } {
+    x.mute && x.up.is_empty() && (try wire.Sockets.send(x.client, [], 0, std.os.MSG_NOSIGNAL)) is .Err(e) && (e.code == std.os.EPIPE || e.code == std.os.ENOTCONN)
+}
+
+priv fn drop_departed(mut all: Vec<Exchange>) needs { Mac, wire.Sockets } {
+    for k in 0..all.len() { if has_left(all[k]) { let_go_of(all[k]); all[k].client = -1 } }
+    all.retain { x => x.client >= 0 }
+}
+
 priv fn let_go_of(x: Exchange) needs { Mac } { let _ = Mac.close(x.client); let _ = Mac.close(x.engine) }
 
 priv fn wants(fd: i32, read: bool, write: bool) -> u64 {
@@ -274,9 +293,11 @@ priv fn serve_exchanges(mut all: Vec<Exchange>, listener: i32, stop: i32, dir: s
         if now >= look {
             if !active(dir) { return }
             look = now + SECOND
+            drop_departed(mut all)
         }
         if now - last >= idle {
-            if !all.any({ x => x.is_busy() }) && is_unused(dir) && !readable(listener, 0) && !all.any({ x => readable(x.client, 0) }) { return }
+            drop_departed(mut all)
+            if !all.any({ x => x.is_busy() }) && is_unused(dir) && !readable(listener, 0) && !all.any({ x => hears_client(x) && readable(x.client, 0) }) { return }
             last = std.sys.Clock.now()
         }
         let due = std.num.min(look, last + idle)

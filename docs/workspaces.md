@@ -35,7 +35,7 @@ bx docker remove               # remove the context and the socket
 - `bx init --no-docker` skips this setup. A later `bx init` without that option sets it up again, also after `bx docker remove`.
 - `bx docker remove` stops the workspace and gives back the context that was current before. The disk stays until `bx rm docker --yes`. Changing `--idle` stops the workspace too.
 - To change CPUs or memory, run `bx stop docker` and `bx start docker --cpus 8 --memory 16384 --docker` once. A workspace that you started with `bx start` is used, but not stopped when idle. `BOXCRANE_VM` counts as it is set during setup.
-- An existing workspace named `docker` is taken over.
+- An existing workspace named `docker` is taken over, unless it is a sandbox or belongs to a Compose project.
 - Containers with `--restart always` start again with the next `docker` command, not when you log in.
 - It needs Boxcrane's own container engine. Docker's own engine (Moby) has no socket on the Mac.
 

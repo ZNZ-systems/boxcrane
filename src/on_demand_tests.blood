@@ -3,7 +3,7 @@ namespace boxcrane
 /// A home folder with a launchctl that only notes whether the job is loaded.
 priv fn fake_surroundings(root: str) -> Surroundings needs { std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
     std.sys.Fs.make_dir_all("$root/h")?
-    let script = "#!/bin/sh\necho \"$$*\" >> $root/calls\ncase \"$$1\" in\nprint) case \"$$2\" in */*/*) test -e $root/loaded;; *) exit 0;; esac;;\nbootstrap) test ! -e $root/broken && touch $root/loaded $root/h/.boxcrane/docker.sock;;\nbootout) rm -f $root/loaded;;\nesac\n"
+    let script = "#!/bin/sh\necho \"$$*\" >> $root/calls\ncase \"$$1\" in\nprint) case \"$$2\" in */*/*) test -e $root/loaded;; *) exit 0;; esac;;\nbootstrap) test ! -e $root/broken && touch $root/loaded && { test -e $root/mute || touch $root/h/.boxcrane/docker.sock; };;\nbootout) rm -f $root/loaded;;\nesac\n"
     std.sys.write_text("$root/launchctl", script)?
     let _ = run_cmd("/bin/chmod", ["755", "$root/launchctl"])?
     Surroundings { home: "$root/h", config: "$root/h/.docker", engine: "/opt/a&b/boxcrane-vm", launchctl: "$root/launchctl", system_socket: "$root/system.sock" }
@@ -108,4 +108,36 @@ test "bx docker checks its arguments" {
     assert setup_options(["setup"])? == (false, .None)
     for bad in ["setup --idle", "setup --idle soon", "setup --idle 25h", "setup --what"] { assert (try setup_options(bad.split(" "))) is .Err(_) }
     assert valid_label("dev.boxcrane.test-1") && !valid_label("../x") && !valid_label("")
+}
+
+test "a later setup keeps a context that the user has pointed elsewhere" {
+    provide { std.sys.Host } {
+        let root = "/tmp/bxod-${std.sys.Process.pid()}-d"
+        defer std.sys.Fs.remove_tree(root) ?? ()
+        let s = fake_surroundings(root)?
+        let _ = set_up_on_demand(s, false, .None)?
+        let theirs = "{\"Name\":\"boxcrane\",\"Endpoints\":{\"docker\":{\"Host\":\"tcp://elsewhere:2375\"}}}"
+        std.sys.write_text("${context_dir(s.config)}/meta.json", theirs)?
+        for take in [false, true] { assert (try set_up_on_demand(s, take, .None)) is .Err(f) && f.message.contains("tcp://elsewhere:2375") }
+        let _ = remove_on_demand(s)?
+        assert std.sys.Fs.read_text("${context_dir(s.config)}/meta.json")? == theirs && current_context(s)? == "boxcrane"
+    }
+}
+
+test "setup makes a lost socket again, and reports none that is missing" {
+    provide { std.sys.Host } {
+        let root = "/tmp/bxod-${std.sys.Process.pid()}-e"
+        defer std.sys.Fs.remove_tree(root) ?? ()
+        let s = fake_surroundings(root)?
+        let socket = on_demand_socket(s.home)
+        std.sys.write_text("$root/mute", "")?
+        assert (try set_up_on_demand(s, true, .None)) is .Err(f) && f.message.contains("no socket")
+        assert !(std.sys.Fs.exists(s.config)?) && !(std.sys.Fs.exists("$root/loaded")?)
+        std.sys.Fs.remove("$root/mute")?
+        let _ = set_up_on_demand(s, false, .None)?
+        std.sys.Fs.remove(socket)?
+        assert on_demand_status(s).contains("not held by launchd")
+        let _ = set_up_on_demand(s, false, .None)?
+        assert std.sys.Fs.exists(socket)? && on_demand_status(s).contains("(held by launchd)")
+    }
 }

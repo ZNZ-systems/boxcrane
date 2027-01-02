@@ -141,11 +141,23 @@ priv fn unload(s: Surroundings, label: str) needs { std.sys.Process, std.sys.Fs,
     fail failed("launchd did not end $label")
 }
 
-priv fn load(s: Surroundings, file: str) needs { std.sys.Process } fails { Failure } {
+/// Whether launchd has the job and its socket is there.
+priv fn is_held(s: Surroundings, label: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    (std.sys.Fs.exists(on_demand_socket(s.home)) ?? false) && !loaded_in(s, label).is_empty()
+}
+
+priv fn load(s: Surroundings, file: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure } {
     let uid = std.os.current_euid() ?? 0
     // Without a login at the screen, as over SSH, there is only the second.
     let domain = if launchctl(s, ["print", "gui/$uid"]) { "gui/$uid" } else { "user/$uid" }
     let _ = run_cmd(s.launchctl, ["bootstrap", domain, file.clone()]) catch { Failure { message, .. } => fail failed("launchd did not take $file: $message") }
+    // launchd makes the socket a moment after it has taken the job.
+    let socket = on_demand_socket(s.home)
+    for _ in 0..500 {
+        if std.sys.Fs.exists(socket) ?? false { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail failed("launchd made no socket at $socket")
 }
 
 // ---- Setup and removal
@@ -160,7 +172,7 @@ priv fn set_up_on_demand(s: Surroundings, take: bool, idle: Option<u64>) -> str 
         fail Failure { code: "failed", message: "Docker on demand is already set up for ${state.config}", hint: "Run: bx docker remove" }
     }
     let there = std.sys.Fs.exists(context_dir(s.config)) ?? false
-    if there && before is .None && context_host(s.config) != host {
+    if there && context_host(s.config) != host {
         fail Failure { code: "failed", message: "a Docker context named $CONTEXT exists already and leads to ${context_host(s.config)}", hint: "Remove it with: docker context rm $CONTEXT" }
     }
     let (file, config, existed) = read_docker_config(s.config)?
@@ -179,7 +191,7 @@ priv fn set_up_on_demand(s: Surroundings, take: bool, idle: Option<u64>) -> str 
     write_private_file("$dir/setup.json", std.json.encode(state))?
     let agent = agent_file(s.home, s.label)
     let plist = agent_plist(s, state.idle, state.vm)
-    if (std.sys.Fs.read_text(agent) ?? "") != plist || loaded_in(s, s.label).is_empty() {
+    if (std.sys.Fs.read_text(agent) ?? "") != plist || !is_held(s, s.label) {
         unload(s, s.label)?
         std.sys.Fs.remove(socket) ?? ()
         write_private_file(agent, plist)?
@@ -189,11 +201,6 @@ priv fn set_up_on_demand(s: Surroundings, take: bool, idle: Option<u64>) -> str 
                 fail failed(message)
             },
         }
-    }
-    // launchd makes the socket a moment after it has taken the job.
-    for _ in 0..500 {
-        if std.sys.Fs.exists(socket) ?? false { break }
-        std.sys.Clock.sleep(std.time.millis(10))
     }
     write_private_file("${context_dir(s.config)}/meta.json", "{\"Name\":\"$CONTEXT\",\"Metadata\":{\"Description\":\"Boxcrane, started on demand\"},\"Endpoints\":{\"docker\":{\"Host\":${std.json.encode(host)},\"SkipTLSVerify\":false}}}")?
     let ready = "Docker ready: context $CONTEXT, workspace $DOCKER_MACHINE starts on demand and stops after ${state.idle}s idle.\n"
@@ -237,7 +244,7 @@ priv fn remove_on_demand(s: Surroundings) -> str needs { std.sys.Fs, std.sys.Pro
 priv fn on_demand_status(s: Surroundings) -> str needs { std.sys.Fs, std.sys.Process } {
     let .Some(state) = read_on_demand(s.home) else { return "Docker on demand is not set up. Run: bx docker setup\n" }
     let config = std.json.Value.parse(std.sys.Fs.read_text("${state.config}/config.json") ?? "") ?? std.json.Value.Null
-    let socket = if loaded_in(s, state.label).is_empty() { "not held by launchd, run: bx docker setup" } else { "held by launchd" }
+    let socket = if !is_held(s, state.label) { "not held by launchd, run: bx docker setup" } else { "held by launchd" }
     let machine = if (run_cmd(s.engine, ["--machine", "list"]) ?? "").lines().any({ l => l.starts_with("$DOCKER_MACHINE  running") }) { "running" } else { "stopped" }
     "context    $CONTEXT (${if json_text(config, "currentContext") == CONTEXT { "current" } else { "not current" }})\nsocket     ${on_demand_socket(s.home)} ($socket)\nworkspace  $DOCKER_MACHINE ($machine)\nidle       ${state.idle}s\n"
 }
