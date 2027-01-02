@@ -285,23 +285,88 @@ priv fn frame_of(kind: u8, data: [u8]) -> std.bytes.Bytes {
 const INPUT_WINDOW: u64 = 4194304
 const INPUT_BATCH: u64 = 65536
 
+/// Milliseconds to wait before looking at `halted` again.
+priv fn patience(limit: u64, now: u64, bell: i32) -> i32 {
+    std.num.min(limit.saturating_sub(now) / 1_000_000 + 1, if bell >= 0 { 2_000_000_000 } else { SLICE_NS / 1_000_000 }).to_i32()
+}
+
+/// As `put`, but answers -1 once `halted` says so or `limit` has passed: a reader that takes nothing
+/// must not hold up the end of the command.
+priv fn put_within(fd: i32, data: [u8], limit: u64, bell: i32, halted: () -> bool) -> i32 needs { std.os.Libc, std.sys.Clock } {
+    let flags = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0) catch { std.os.Errno { code } => return code }
+    let changed = flags & std.os.O_NONBLOCK == 0 && (try std.os.Libc.fcntl(fd, std.os.F_SETFL, flags | std.os.O_NONBLOCK)).is_ok()
+    defer { if changed { let _ = try std.os.Libc.fcntl(fd, std.os.F_SETFL, flags) } }
+    let at: u64 = 0
+    while at < data.len() {
+        let n = std.os.Libc.write(fd, data[at..data.len()]) catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN && code != std.os.EINTR { return code }
+                0
+            }
+        }
+        if n > 0 { at += n.to_u64(); continue }
+        let now = std.sys.Clock.now()
+        if halted() || now >= limit { return -1 }
+        let both = std.os.poll_batch(fd, std.os.POLLOUT)
+        both.items[1] = std.os.PollFd { fd: bell, events: std.os.POLLIN, revents: 0 }
+        let ready = std.os.Libc.poll(mut both, std.ffi.CNfds.from_u64(2), patience(limit, now, bell)) catch { std.os.Errno { .. } => 0 }
+        if ready != 0 && both.items[0].revents & 32 != 0 { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    0
+}
+
+/// What standard input is to a command.
+priv enum Stdin {
+    Empty
+    Open
+    /// A named FIFO. On macOS poll does not say that its last writer is gone. boxcrane-vm waits
+    /// with select, which does.
+    Named
+    Unreadable(i32)
+}
+
+priv fn stdin_kind() -> Stdin needs { std.os.Libc, std.sys.Fs } {
+    if no_input() { return .Empty }
+    let file = std.os.from_raw(0)
+    let found = try std.sys.Fs.stat_fd(file)
+    // SO_TYPE. A read of no bytes would take a datagram.
+    let kind = std.os.get_option(file, std.os.SOL_SOCKET, if std.os.target() is .MacOs { 0x1008 } else { 3 }) ?? 0
+    let _ = std.os.into_raw(move file)
+    let .Ok(info) = found else { return .Empty }
+    // S_IFIFO. Pipes without a name lie on no device.
+    if info.mode & 0o170000 == 0o010000 && info.dev != 0 { return .Named }
+    if kind == std.os.SOCK_DGRAM { return .Open }
+    // Nobody can read a directory, or a socket without a connection. This says so before anything runs.
+    let none: [u8; 1] = [0]
+    let _ = std.os.Libc.read(0, mut none[0..0]) catch {
+        std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { 0i64 } else { return .Unreadable(code) },
+    }
+    .Open
+}
+
+priv fn unread(code: i32) -> str { "cannot read the input: ${std.os.Errno.message(std.os.Errno { code })}" }
+
 /// Runs `line` as `run_program` would run `boxcrane-vm --machine exec`, with the same limits. None
 /// if nothing has run: then that program has to do it.
 pub fn run_inside_now(home: str, name: str, line: str, call: Call, halted: () -> bool) -> Option<Ran> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let bell = call.bell
     if line.len() > LINE_LIMIT { return .None }
-    let typing = call.input is .Ours && !no_input()
+    let input = if call.input is .Ours { stdin_kind() } else { Stdin.Empty }
+    if input is .Named { return .None }
+    if input is .Unreadable(code) {
+        if !call.pass { return .Some(Ran { code: 125, err: "boxcrane: ${unread(code)}\n" }) }
+        let _ = put_within(2, "boxcrane: ${unread(code)}\n", deadline_from_ms(1000), bell, halted)
+        return .Some(Ran { code: 125 })
+    }
+    let typing = input is .Open
     let .Some(door) = reach_sandbox(home, name) else { return .None }
     defer std.sys.Net.close_quiet(move door)
     let given: [u8] = match call.input { .Text { text } => text, _ => b"" }
-    let at: u64 = 0
-    let credit = INPUT_WINDOW
+    let at = std.num.min(given.len(), FRAME_LIMIT)
+    let credit = INPUT_WINDOW - at
     let first = frame_of('R', line)
-    if !typing {
-        at = std.num.min(given.len(), FRAME_LIMIT)
-        if at > 0 { first.push_bytes(frame_of('I', given[0..at]).view_of()); credit -= at }
-        if at == given.len() { first.push_bytes(['I', 0, 0, 0, 0]) }
-    }
+    if at > 0 { first.push_bytes(frame_of('I', given[0..at]).view_of()) }
+    if at == given.len() && !typing { first.push_bytes(['I', 0, 0, 0, 0]) }
     std.sys.Net.send(door, first.view_of()) ?? ()
 
     let fd = door.borrow().raw_fd()
@@ -315,32 +380,33 @@ pub fn run_inside_now(home: str, name: str, line: str, call: Call, halted: () ->
     let ran = Ran { code: 255 }
     let ended = false
     while !ended {
-        match take_frame(mut heard) {
-            .Ready(kind, data) => {
-                match kind {
-                    'O' => if !call.pass { out.add(data) } else if out_lost == 0 {
-                        out_lost = put(1, data)
-                        if out_lost == std.os.EPIPE { std.sys.Net.send(door, ['X', 0, 0, 0, 0]) ?? () } else if out_lost != 0 { complain(unwritten(out_lost)) }
-                    },
-                    'E' => if !call.pass { err.add(data) } else if err_lost == 0 {
-                        err_lost = put(2, data)
-                        if err_lost != 0 && err_lost != std.os.EPIPE { complain(unwritten(err_lost)) }
-                    },
-                    'C' => credit += data.len() * INPUT_BATCH,
-                    'Q' => {
-                        ran.code = if out_lost != 0 && out_lost != std.os.EPIPE || err_lost != 0 && err_lost != std.os.EPIPE { 125 } else { code_of(data).to_i64() }
-                        ended = true
-                    },
-                    _ => { ran.err = lost_words(home, name); ended = true },
-                }
-                continue
-            },
-            .Bad => { ran.err = lost_words(home, name); break },
-            .NeedMore => {},
+        if out_lost >= 0 && err_lost >= 0 && std.sys.Clock.now() < limit && !halted() {
+            match take_frame(mut heard) {
+                .Ready(kind, data) => {
+                    match kind {
+                        'O' => if !call.pass { out.add(data) } else if out_lost == 0 {
+                            out_lost = put_within(1, data, limit, bell, halted)
+                            if out_lost == std.os.EPIPE { std.sys.Net.send(door, ['X', 0, 0, 0, 0]) ?? () } else if out_lost > 0 && err_lost == 0 { err_lost = put_within(2, "boxcrane: ${unwritten(out_lost)}\n", limit, bell, halted) }
+                        },
+                        'E' => if !call.pass { err.add(data) } else if err_lost == 0 {
+                            err_lost = put_within(2, data, limit, bell, halted)
+                        },
+                        'C' => credit += data.len() * INPUT_BATCH,
+                        'Q' => {
+                            ran.code = if out_lost != 0 && out_lost != std.os.EPIPE || err_lost != 0 && err_lost != std.os.EPIPE { 125 } else { code_of(data).to_i64() }
+                            ended = true
+                        },
+                        _ => { ran.err = lost_words(home, name); ended = true },
+                    }
+                    continue
+                },
+                .Bad => { ran.err = lost_words(home, name); break },
+                .NeedMore => {},
+            }
         }
         if halted() { ran.code = 124; ran.halted = true; break }
         let now = std.sys.Clock.now()
-        if now >= limit { ran.code = 124; ran.timed_out = true; break }
+        if now >= limit || out_lost < 0 || err_lost < 0 { ran.code = 124; ran.timed_out = true; break }
         while at < given.len() && credit > 0 {
             let n = std.num.min(std.num.min(given.len() - at, FRAME_LIMIT), credit)
             std.sys.Net.send(door, frame_of('I', given[at..at + n]).view_of()) ?? ()
@@ -348,22 +414,21 @@ pub fn run_inside_now(home: str, name: str, line: str, call: Call, halted: () ->
             credit -= n
             if at == given.len() { std.sys.Net.send(door, ['I', 0, 0, 0, 0]) ?? () }
         }
-        let left = (limit - now) / 1_000_000 + 1
-        let wait = std.num.min(left, if bell >= 0 { 2_000_000_000 } else { SLICE_NS / 1_000_000 }).to_i32()
         let both = std.os.poll_batch(fd, std.os.POLLIN)
-        let reads = typing && credit > 0
-        both.items[1] = std.os.PollFd { fd: if reads { 0 } else { -1 }, events: std.os.POLLIN, revents: 0 }
-        both.items[2] = std.os.PollFd { fd: bell, events: std.os.POLLIN, revents: 0 }
-        let ready = std.os.Libc.poll(mut both, std.ffi.CNfds.from_u64(3), wait) catch {
+        both.items[1] = std.os.PollFd { fd: bell, events: std.os.POLLIN, revents: 0 }
+        both.items[2] = std.os.PollFd { fd: if typing && credit > 0 { 0 } else { -1 }, events: std.os.POLLIN, revents: 0 }
+        let ready = std.os.Libc.poll(mut both, std.ffi.CNfds.from_u64(3), patience(limit, now, bell)) catch {
             std.os.Errno { code } => if code == std.os.EINTR { 0 } else { -1 },
         }
         if ready == 0 { continue }
         if ready < 0 { ran.err = lost_words(home, name); break }
-        if reads && both.items[1].revents != 0 {
-            let most = std.num.min(credit, FRAME_LIMIT)
-            let n = std.os.Libc.read(0, mut buffer.items.slice_mut(0, most)) catch {
-                std.os.Errno { code } => if code == std.os.EINTR || code == std.os.EAGAIN { -1 } else { 0 },
+        if both.items[2].revents != 0 {
+            let wrong: i32 = 0
+            let n = std.os.Libc.read(0, mut buffer.items.slice_mut(0, std.num.min(credit, FRAME_LIMIT))) catch {
+                std.os.Errno { code } => { if code != std.os.EINTR && code != std.os.EAGAIN { wrong = code }; -1 },
             }
+            // The command must not take the part it has for all of it. Hanging up ends it.
+            if wrong != 0 { ran.code = 125; ran.err = unread(wrong); break }
             if n >= 0 {
                 std.sys.Net.send(door, frame_of('I', buffer.view_of()[0..n.to_u64()]).view_of()) ?? ()
                 credit -= n.to_u64()
@@ -380,7 +445,7 @@ pub fn run_inside_now(home: str, name: str, line: str, call: Call, halted: () ->
     ran.out = out.take_text()
     ran.err = err.take_text()
     if !lost.is_empty() {
-        if call.pass { complain(lost) } else { ran.err.push("boxcrane: $lost\n") }
+        if call.pass { let _ = put_within(2, "boxcrane: $lost\n", deadline_from_ms(1000), bell, halted) } else { ran.err.push("boxcrane: $lost\n") }
     }
     .Some(ran)
 }

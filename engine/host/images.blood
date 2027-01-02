@@ -124,20 +124,26 @@ const MANY_PIECES: u64 = 400
 /// A copy keeps gaps shorter than this, filled with zeros.
 const GRAIN: u64 = 262144
 
-/// Where the data of a file is, at most `most` pieces.
-priv fn pieces_of(fd: i32, most: u64) -> Vec<(u64, u64)> needs { hv.Mac } {
+const SEEK_HOLE: i32 = 3
+const SEEK_DATA: i32 = 4
+const NO_MORE_DATA: i32 = 6 // ENXIO
+
+/// Where the data of a file is, at most `most` pieces. `seek` is lseek() on it. None if that fails
+/// on the way: what was found until then is not all of the data.
+priv fn pieces_of(most: u64, seek: (i64, i32) -> Result<i64, std.os.Errno>) -> Option<Vec<(u64, u64)>> {
     let out: Vec<(u64, u64)> = []
     let at: i64 = 0
     while out.len() < most {
-        // SEEK_DATA and SEEK_HOLE.
-        let from = hv.Mac.seek(fd, at, 4)
-        if from < 0 { break }
-        let to = hv.Mac.seek(fd, from, 3)
-        if to <= from { break }
+        let from = match seek(at, SEEK_DATA) {
+            .Ok(n) => n,
+            .Err(e) => if e.code == NO_MORE_DATA { break } else { return .None },
+        }
+        let .Ok(to) = seek(from, SEEK_HOLE) else { return .None }
+        if from < at || to <= from { return .None }
         out.push((from.to_u64(), to.to_u64()))
         at = to
     }
-    out
+    .Some(out)
 }
 
 /// `zstd --sparse` leaves the Ubuntu disk in a thousand pieces. The first write to each clone of it
@@ -150,7 +156,7 @@ priv fn gather_pieces(disk: str, store: str) needs { Mac, hv.Mac, std.sys.Fs, st
     provide { std.mem.Arena } { from = Mac.open(std.ffi.CStr.from_str(disk) ?? c"", CLOSE_ON_EXEC) }
     if from < 0 { return }
     defer { let _ = Mac.close(from) }
-    if pieces_of(from, MANY_PIECES).len() < MANY_PIECES { return }
+    if !((pieces_of(MANY_PIECES) { at, how => try Mac.seek(from, at, how) }) is .Some(some) && some.len() == MANY_PIECES) { return }
     if room(disk) < 4 * LOW { return }
     std.sys.Fs.make_dir_all(store) ?? ()
     let .Ok(turn) = try lock_folder(store) else {
@@ -174,7 +180,8 @@ priv fn gather_pieces(disk: str, store: str) needs { Mac, hv.Mac, std.sys.Fs, st
     let step = GRAIN
     let buffer = Vec.filled<u8>(step, 0)
     let done: u64 = 0
-    for (a, b) in pieces_of(from, std.u64.MAX) {
+    let .Some(pieces) = (pieces_of(std.u64.MAX) { at, how => try Mac.seek(from, at, how) }) else { return }
+    for (a, b) in pieces {
         let at = std.num.max(done, a / GRAIN * GRAIN)
         let end = std.num.min(before.len, (b + GRAIN - 1) / GRAIN * GRAIN)
         while at < end {

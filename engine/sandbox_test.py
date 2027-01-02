@@ -6,6 +6,7 @@ import pty
 import select
 import signal
 import socket
+import struct
 import subprocess
 import tempfile
 import time
@@ -131,6 +132,77 @@ class Sandbox(smoke.Case):
             self.assertIn(b"cancelled", p.communicate(timeout=15)[1])
             self.assertEqual(self.inside(name, "pgrep -x sleep || echo none"), "none\n")
             self.box("rm", name)
+
+    def start(self, *args, **kw):
+        kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, **kw}
+        p = subprocess.Popen([BOX, "sandbox", *args], env=self.env, **kw)
+        for clean in (p.stdout.close, p.stderr.close, p.wait, p.kill):
+            self.addCleanup(clean)
+        return p
+
+    def test_input_that_breaks_off(self):
+        self.create("--name", "in")
+        folder = os.open("/", os.O_RDONLY)
+        self.addCleanup(os.close, folder)
+        with socket.socket() as lonely:
+            for bad in (folder, lonely):
+                p = self.start("exec", "in", "--", "touch", "/ran", stdin=bad)
+                self.assertIn(b"cannot read the input", p.communicate(timeout=20)[1])
+                self.assertEqual(p.returncode, 125)
+        self.inside("in", "test ! -e /ran")
+        with socket.create_server(("127.0.0.1", 0)) as server, socket.create_connection(server.getsockname()) as far:
+            near, _ = server.accept()
+            with near:
+                p = self.start("exec", "in", "--", "cat >/part && mv /part /all", stdin=near)
+            far.sendall(b"half")
+            self.inside("in", "for i in $(seq 400); do test -s /part && exit; sleep .01; done; exit 1")
+            far.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        self.assertIn(b"cannot read the input", p.communicate(timeout=20)[1])
+        self.assertEqual(p.returncode, 125)
+        self.inside("in", "sleep .2; test ! -e /all")
+        near, far = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        with near, far:
+            for text in (b"one ", b"two", b""):
+                far.send(text)
+            self.assertEqual(self.start("exec", "in", "--", "cat", stdin=near).communicate(timeout=20)[0], b"one two")
+        self.box("write", "in", "/whole", data=b"whole")
+        self.assertEqual(self.inside("in", "cat /whole"), "whole")
+
+    def test_named_pipe_as_input(self):
+        self.create("--name", "fifo")
+        fifo = self.home / "fifo"
+        os.mkfifo(fifo)
+        reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        p = self.start("write", "fifo", "/got", stdin=reader)
+        os.close(reader)
+        time.sleep(.3)
+        with open(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK), "wb", buffering=0) as writer:
+            writer.write(b"late")
+            self.inside("fifo", "for i in $(seq 400); do test -s /got && exit; sleep .01; done; exit 1")
+        p.communicate(timeout=20)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(self.inside("fifo", "cat /got"), "late")
+
+    def test_unread_output_keeps_limits(self):
+        self.create("--name", "full")
+        p = self.start("exec", "full", "--timeout", "1s", "--", "head -c 2000000 /dev/zero")
+        self.assertEqual(p.wait(20), 124)
+        p = self.start("exec", "full", "--", "cat /dev/zero")
+        self.assertTrue(p.stdout.read(1))
+        time.sleep(.3)
+        p.send_signal(signal.SIGINT)
+        self.assertNotEqual(p.wait(20), 0)
+        self.assertIn(b"cancelled", p.stderr.read())
+
+    def test_few_open_files(self):
+        p = subprocess.run(["/bin/bash", "-c", 'ulimit -n 2048; exec "$0" sandbox create --name few', BOX], env=self.env, capture_output=True, timeout=60)
+        if p.returncode == 0:
+            self.inside("few", "true")
+            self.box("rm", "few")
+        else:
+            self.assertIn(b"open files", p.stderr)
+            self.assertEqual(list((self.store / "machines/few").iterdir()), [])
+        self.assertEqual(self.running(), [])
 
     def test_shell(self):
         self.create("--name", "term")

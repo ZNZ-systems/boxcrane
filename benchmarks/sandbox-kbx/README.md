@@ -98,7 +98,7 @@ The same slowdown hits programs that have nothing to do with boxcrane. After 1 s
 
 ## Many sandboxes at once
 
-Time until the last of N simultaneous commands ended, before → after. alpine, 2 vCPUs, 2 GiB each. rm comes 5 s after create.
+Time until the last of N simultaneous commands ended, before → after. alpine, 2 vCPUs, 2 GiB each. rm comes 5 s after create in the first round. Up to 16 sandboxes the table shows the median of several rounds, and the later rounds remove at once. At 32 and 64 there is one round.
 
 | Sandboxes at once | create, all done (ms) | exec, all done (ms) | rm, all done (ms) | Memory (MB) | kbx create / exec / rm (ms) |
 |---|---|---|---|---|---|
