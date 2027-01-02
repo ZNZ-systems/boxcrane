@@ -78,6 +78,7 @@ class Mock:
 
         class H(BaseHTTPRequestHandler):
             protocol_version = 'HTTP/1.1'
+            timeout = 60  # Ends handlers of idle connections.
 
             def log_message(self, *a):
                 pass

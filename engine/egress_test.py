@@ -155,11 +155,11 @@ class Base(smoke.Case):
         with open(d / "boot.log", "w") as log:
             p = subprocess.Popen([VM, "--egress", "start", name, "--sandbox", "--cpus", "2", "--memory", "1024"], env=self.env,
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, start_new_session=True)
+        self.addCleanup(lambda: (p.poll() is None and os.killpg(p.pid, signal.SIGKILL), p.wait()))
         p.stdin.write(json.dumps({"user": user, "cwd": "/home/agent" if user else "/", "egress": config}).encode() + b"\n")
         p.stdin.close()
-        said = p.stdout.read(6)
+        said = p.stdout.read(6) if select.select([p.stdout], [], [], 60)[0] else b""
         p.stdout.close()
-        self.addCleanup(lambda: (p.poll() is None and p.kill(), p.wait()))
         self.assertEqual(said, b"ready\n", (d / "boot.log").read_text())
         return p
 

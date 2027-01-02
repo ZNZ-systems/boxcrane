@@ -12,7 +12,9 @@ import argparse
 import json
 import os
 import re
+import select
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -144,8 +146,10 @@ def download(t, n):
 def direct_download(n):
     v = []
     for _ in range(n):
-        took = float(K.sh('/usr/bin/curl', '-s', '-o', '/dev/null', '-r', f'0-{BYTES - 1}', '-w', '%{time_total}', FILE))
-        v.append(BYTES / took / 1e6)
+        took, got = K.sh('/usr/bin/curl', '-fsS', '--noproxy', '*', '-o', '/dev/null', '-r', f'0-{BYTES - 1}', '-w', '%{time_total} %{size_download}', FILE).split()
+        if int(got) != BYTES:
+            raise RuntimeError(f'got {got} bytes')
+        v.append(BYTES / float(took) / 1e6)
     return stats(v)
 
 
@@ -198,16 +202,21 @@ def local(o, home):
     began = time.perf_counter()
     p = subprocess.Popen([vm, '--egress', 'start', 'probe', '--sandbox', '--cpus', '2', '--memory', '2048'], env=env,
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
-    p.stdin.write(json.dumps({'egress': cfg}).encode() + b'\n')
-    p.stdin.close()
-    assert p.stdout.readline() == b'ready\n'
-    up = (time.perf_counter() - began) * 1000
     args = [SHOWN, '300', str(1 << 30)]
     try:
+        p.stdin.write(json.dumps({'egress': cfg}).encode() + b'\n')
+        p.stdin.close()
+        if not select.select([p.stdout], [], [], 60)[0] or p.stdout.readline() != b'ready\n':
+            raise RuntimeError('the sandbox did not start')
+        up = (time.perf_counter() - began) * 1000
         inside = summary(json.loads(K.sh(vm, '--machine', 'exec', 'probe', '--', 'python3', '-c', PROBE, '3129', *args, env=env)))
     finally:
         K.sh(vm, '--machine', 'stop', 'probe', env=env, check=False)
-        p.wait(10)
+        try:
+            p.wait(10)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
     direct = summary(json.loads(K.sh(sys.executable, '-c', PROBE, str(port), *args)))
     print('local', {k: v['p50'] for k, v in inside.items()}, 'direct', {k: v['p50'] for k, v in direct.items()}, flush=True)
     return {'start_ms': round(up, 1), 'sandbox': inside, 'direct': direct}
@@ -229,7 +238,10 @@ def repo(path, files, size):
 def agent(o, home, where, mock, *more):
     env = {'HOME': str(home), 'PATH': '/usr/bin:/bin', 'OPENAI_API_KEY': KEY, 'BOXCRANE_OPENAI_URL': mock.url, 'BOXCRANE_AGENT_TIMES': '1'}
     began = time.perf_counter()
-    p = subprocess.run([o.boxcrane, 'machine', 'codex', '--prompt', 'go', *more], cwd=where, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
+    try:
+        p = subprocess.run([o.boxcrane, 'machine', 'codex', '--prompt', 'go', *more], cwd=where, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        raise RuntimeError(str(e)) from e
     took = (time.perf_counter() - began) * 1000
     m = re.search(r'copy_us=(\d+) agent_us=(\d+) patch_us=(\d+)', p.stderr)
     if p.returncode or not m:
