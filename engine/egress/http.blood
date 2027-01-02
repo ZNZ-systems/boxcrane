@@ -1,0 +1,329 @@
+/// HTTP/1.1 as strictly as a proxy has to read it. Whatever two servers could read differently is
+/// refused, and what goes on is written anew, so that the server behind sees the same request.
+namespace egress
+
+pub const HEAD_LIMIT: u64 = 65536
+const MOST_FIELDS: u64 = 128
+
+pub struct Head {
+    /// Method, target and version, or version, status and reason.
+    pub first: str = ""
+    pub second: str = ""
+    pub third: str = ""
+    /// Names in lower case.
+    pub fields: Vec<(str, str)> = []
+    pub body: Body = .Length(0)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Body {
+    Length { n: u64 }
+    Chunked
+    /// Until the connection ends. Only in answers.
+    Open
+}
+
+priv fn bad(why: str) -> Refusal { Refusal { code: 400, why: why.clone() } }
+
+/// The length of the head at the beginning of `b`, with its empty line. 0 if it is not all there.
+pub fn head_len(b: [u8], from: u64 = 0) -> u64 fails { Refusal } {
+    let i = from.saturating_sub(3)
+    while i + 3 < b.len() {
+        i = std.bytes.find_byte(b, i, b.len(), '\r')
+        if i + 3 >= b.len() { break }
+        if b[i + 1] == '\n' && b[i + 2] == '\r' && b[i + 3] == '\n' {
+            if i + 4 > HEAD_LIMIT { break }
+            return i + 4
+        }
+        i += 1
+    }
+    if b.len() >= HEAD_LIMIT { fail Refusal { code: 431, why: "the head of the request is too long" } }
+    // Nobody who speaks HTTP sends this. Say so at once.
+    if !b.is_empty() && (b[0] < 'A' || b[0] > 'Z') { fail bad("this is no HTTP") }
+    0
+}
+
+priv fn is_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_alnum(c) || "!#$%&'*+-.^_`|~".contains(s[i..i + 1])) { return false }
+    }
+    true
+}
+
+priv fn is_visible(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() { if s.byte(i) <= ' ' || s.byte(i) >= 127 { return false } }
+    true
+}
+
+priv fn trim_ows(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && (s.byte(a) == 32 || s.byte(a) == 9) { a += 1 }
+    while b > a && (s.byte(b - 1) == 32 || s.byte(b - 1) == 9) { b -= 1 }
+    "${s[a..b]}"
+}
+
+/// The lines of a head of `n` bytes.
+priv fn lines_of(b: [u8], answer: bool) -> Head fails { Refusal } {
+    if b.len() < 4 { fail bad("this is no HTTP") }
+    let end = b.len() - 2
+    let h = Head {}
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < end {
+        let stop = std.bytes.find_byte(b, at, end, '\r')
+        if stop + 1 >= end || b[stop + 1] != '\n' { fail bad("a line of the head does not end with CRLF") }
+        for i in at..stop {
+            let c = b[i]
+            if c < ' ' && c != '\t' || c == 127 { fail bad("a control character in the head") }
+        }
+        let line = if answer { std.text.from_utf8_lossy(b[at..stop]) } else { std.text.from_utf8_slice(b[at..stop]) catch { _ => fail bad("the head is no text") } }
+        at = stop + 2
+        count += 1
+        if count == 1 {
+            let parts = std.text.splitn(line, " ", 3)
+            if parts.len() < (if answer { 2u64 } else { 3 }) { fail bad("this is no HTTP") }
+            h.first = parts[0].clone()
+            h.second = parts[1].clone()
+            if parts.len() > 2 { h.third = parts[2].clone() }
+            continue
+        }
+        if count > MOST_FIELDS + 1 { fail Refusal { code: 431, why: "too many fields in the head" } }
+        let colon = line.find(":") catch { NotFound => fail bad("a field without a colon") }
+        let name = line[0..colon].clone()
+        if !is_token(name) { fail bad("a field with a wrong name") }
+        h.fields.push((std.text.lower(name), trim_ows(line[colon + 1..line.len()])))
+    }
+    h
+}
+
+pub fn Head.get(h: Head, name: str) -> str {
+    for (k, v) in h.fields { if k == name { return v.clone() } }
+    ""
+}
+
+pub fn Head.count(h: Head, name: str) -> u64 {
+    let n: u64 = 0
+    for (k, _) in h.fields { if k == name { n += 1 } }
+    n
+}
+
+/// Whether a list such as `Connection: close, x` has this word.
+pub fn Head.says(h: Head, name: str, word: str) -> bool {
+    for (k, v) in h.fields {
+        if k != name { continue }
+        for part in v.split(",") { if std.text.eq_ignore_ascii_case(trim_ows(part), word) { return true } }
+    }
+    false
+}
+
+priv fn length_of(s: str) -> u64 fails { Refusal } {
+    if !all_digits(s) || s.len() > 15 { fail bad("a wrong Content-Length") }
+    std.num.parse_u64(s) ?? 0
+}
+
+priv fn framing(h: Head, otherwise: Body) -> Body fails { Refusal } {
+    let lengths = h.count("content-length")
+    let codings = h.count("transfer-encoding")
+    if lengths > 1 || codings > 1 || lengths + codings > 1 { fail bad("the length of the body is given more than once") }
+    if lengths == 1 { return .Length(length_of(h.get("content-length"))?) }
+    if codings == 1 {
+        if !std.text.eq_ignore_ascii_case(h.get("transfer-encoding"), "chunked") { fail Refusal { code: 501, why: "only chunked Transfer-Encoding is known" } }
+        return .Chunked
+    }
+    otherwise
+}
+
+/// The head of a request, `b` being exactly that.
+pub fn read_request(b: [u8]) -> Head fails { Refusal } {
+    let h = lines_of(b, false)?
+    if h.third != "HTTP/1.1" && h.third != "HTTP/1.0" { fail bad("only HTTP/1.1 is known here") }
+    if !is_token(h.first) || !is_visible(h.second) { fail bad("this is no HTTP request") }
+    if h.count("host") > 1 { fail bad("more than one Host") }
+    h.body = framing(h, .Length(0))?
+    if h.third == "HTTP/1.0" && h.body == .Chunked { fail bad("HTTP/1.0 has no chunks") }
+    h
+}
+
+pub fn Head.status(h: Head) -> u64 { std.num.parse_u64(h.second) ?? 0 }
+
+/// The head of an answer to a request with `method`.
+pub fn read_answer(b: [u8], method: str) -> Head fails { Refusal } {
+    let h = lines_of(b, true)?
+    if h.first != "HTTP/1.1" && h.first != "HTTP/1.0" || h.second.len() != 3 || !all_digits(h.second) { fail bad("this is no HTTP answer") }
+    let code = h.status()
+    if code < 100 || code > 599 { fail bad("this is no HTTP answer") }
+    h.body = if code < 200 || code == 204 || code == 304 || method == "HEAD" { Body.Length(0) } else { framing(h, .Open)? }
+    h
+}
+
+/// Whether the connection may carry another request after this one.
+pub fn Head.keeps(h: Head, version: str) -> bool {
+    if h.says("connection", "close") { return false }
+    version == "HTTP/1.1" || h.says("connection", "keep-alive")
+}
+
+/// Fields that only concern one hop.
+pub fn Head.is_hop(h: Head, name: str) -> bool {
+    match name {
+        "connection" | "keep-alive" | "proxy-connection" | "proxy-authorization" | "proxy-authenticate" | "te" | "trailer" | "transfer-encoding" | "upgrade" | "content-length" | "expect" => true,
+        _ => h.says("connection", name),
+    }
+}
+
+pub fn field(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(name)
+    out.push_str(": ")
+    out.push_str(value)
+    out.push_str("\r\n")
+}
+
+/// `http://host[:port]/path` as a client sends it to a proxy. The target and the path.
+pub fn split_url(url: str) -> (Target, str) fails { Refusal } {
+    if url.len() < 8 || !is_visible(url) || !std.text.eq_ignore_ascii_case(url[0..7], "http://") { fail bad("expected a request for http://HOST/PATH") }
+    let rest = url[7..url.len()].clone()
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' { end += 1 }
+    let .Some(t) = Target.parse(rest[0..end], 80) else { fail bad("this is no host that can be reached") }
+    let path = rest[end..rest.len()].clone()
+    if path.contains("#") { fail bad("a fragment in the address") }
+    if !path.starts_with("/") { path = "/$path" }
+    (t, path)
+}
+
+pub fn authority(t: Target, usual: u16) -> str { if t.port == usual { t.host.clone() } else { "${t.host}:${t.port}" } }
+
+/// A request for a plain HTTP server, written anew. One for each connection.
+pub fn forward_head(h: Head, t: Target, path: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("${h.first} $path HTTP/1.1\r\n")
+    field(mut out, "host", authority(t, 80))
+    for (k, v) in h.fields { if k != "host" && !h.is_hop(k) { field(mut out, k, v) } }
+    frame_field(mut out, h.body)
+    out.push_str("connection: close\r\n\r\n")
+    out
+}
+
+pub fn frame_field(mut out: std.bytes.Bytes, body: Body) {
+    match body {
+        .Length(n) => if n > 0 { field(mut out, "content-length", "$n") },
+        .Chunked => field(mut out, "transfer-encoding", "chunked"),
+        .Open => (),
+    }
+}
+
+/// An answer of the proxy itself.
+pub fn refusal(r: Refusal) -> str {
+    let reason = match r.code {
+        400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 408 => "Request Timeout", 413 => "Content Too Large",
+        431 => "Request Header Fields Too Large", 501 => "Not Implemented", 503 => "Service Unavailable", 504 => "Gateway Timeout", _ => "Bad Gateway",
+    }
+    let body = "boxcrane: ${r.why}\n"
+    "HTTP/1.1 ${r.code} $reason\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n$body"
+}
+
+// ---- Bodies ----
+
+@derive(Copy, Eq)
+priv enum Stage { Size, Extension, SizeEnd, Data, DataCr, DataLf, Trailer, TrailerText, TrailerEnd, Done }
+
+/// Follows one body through the pieces in which it arrives.
+pub struct Reader {
+    stage: Stage = .Done
+    left: u64 = 0
+    open: bool = false
+    digits: u64 = 0
+    line: u64 = 0
+    trailers: u64 = 0
+}
+
+pub fn Reader.of(body: Body) -> Reader {
+    match body {
+        .Length(n) => Reader { stage: if n == 0 { Stage.Done } else { .Data }, left: n, digits: 99 },
+        .Chunked => Reader { stage: .Size },
+        .Open => Reader { stage: .Data, open: true },
+    }
+}
+
+pub fn Reader.done(r: Reader) -> bool { r.stage == .Done }
+
+/// The connection has ended. True if the body was whole.
+pub fn Reader.ended(mut r: Reader) -> bool {
+    if r.open { r.stage = .Done }
+    r.stage == .Done
+}
+
+priv fn hex(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { 16 }
+}
+
+/// Takes the content of the body in `b` into `out`, without its framing and trailers. Answers how
+/// many bytes of `b` belonged to the body.
+pub fn Reader.take(mut r: Reader, b: [u8], mut out: std.bytes.Bytes) -> u64 fails { Refusal } {
+    let i: u64 = 0
+    while i < b.len() && r.stage != .Done {
+        let c = b[i]
+        match r.stage {
+            .Data => {
+                let n = if r.open { b.len() - i } else { std.num.min(r.left, b.len() - i) }
+                out.push_bytes(b[i..i + n])
+                i += n
+                if !r.open {
+                    r.left -= n
+                    if r.left == 0 { r.stage = if r.digits == 99 { .Done } else { .DataCr } }
+                }
+                continue
+            },
+            .Size => {
+                let v = hex(c)
+                if v < 16 {
+                    r.digits += 1
+                    if r.digits > 12 { fail bad("a chunk that is too long") }
+                    r.left = r.left * 16 + v
+                } else if r.digits == 0 { fail bad("a chunk without a length") }
+                else if c == ';' { r.stage = .Extension }
+                else if c == '\r' { r.stage = .SizeEnd }
+                else { fail bad("a wrong length of a chunk") }
+            },
+            .Extension => {
+                r.line += 1
+                if c == '\r' { r.stage = .SizeEnd } else if c < ' ' && c != '\t' || r.line > 1024 { fail bad("a wrong chunk") }
+            },
+            .SizeEnd => {
+                if c != '\n' { fail bad("a wrong chunk") }
+                r.stage = if r.left == 0 { .Trailer } else { .Data }
+                r.digits = 0
+                r.line = 0
+            },
+            .DataCr => { if c != '\r' { fail bad("a chunk longer than it says") }; r.stage = .DataLf },
+            .DataLf => { if c != '\n' { fail bad("a chunk longer than it says") }; r.stage = .Size },
+            .Trailer => {
+                if c == '\r' { r.stage = .TrailerEnd } else if c < ' ' { fail bad("a wrong trailer") } else { r.stage = .TrailerText }
+            },
+            .TrailerText => {
+                r.trailers += 1
+                if r.trailers > HEAD_LIMIT || c < ' ' && c != '\r' && c != '\t' { fail bad("a wrong trailer") }
+                if c == '\r' { r.stage = .TrailerEnd; r.line = 1 }
+            },
+            .TrailerEnd => {
+                if c != '\n' { fail bad("a wrong trailer") }
+                r.stage = if r.line == 1 { .Trailer } else { .Done }
+                r.line = 0
+            },
+            .Done => (),
+        }
+        i += 1
+    }
+    i
+}
+
+/// Appends `data` as one chunk.
+pub fn chunk(mut out: std.bytes.Bytes, data: [u8]) {
+    if data.is_empty() { return }
+    out.push_str("${std.text.fmt_hex_u64(data.len(), 1)}\r\n")
+    out.push_bytes(data)
+    out.push_str("\r\n")
+}

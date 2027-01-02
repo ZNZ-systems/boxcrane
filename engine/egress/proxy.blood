@@ -1,0 +1,477 @@
+/// The proxy itself. Each connection from the guest begins with one byte that says through which
+/// door of the guest it came: PROXY or MODEL. The guest chooses that byte, so it grants nothing.
+namespace egress
+
+pub const PROXY: u8 = 'P'
+pub const MODEL: u8 = 'M'
+
+/// Connections at once. More wait in the guest.
+pub const MOST: u64 = 128
+/// Milliseconds for the head of a request, between two requests on one connection, without any
+/// traffic in a tunnel, and for the next bytes of a model.
+const HEAD_MS: i32 = 15_000
+const KEEP_MS: i32 = 60_000
+const IDLE_MS: i32 = 600_000
+const MODEL_MS: i32 = 900_000
+/// The largest body that goes to a model API.
+const BODY_LIMIT: u64 = 64 << 20
+/// Connections to the model API that wait for the next request.
+const SPARE: u64 = 4
+
+/// What whoever starts a sandbox asks for.
+@derive(std.Json)
+pub struct Config {
+    pub allow: Vec<str> = []
+    /// The name of an Api, or "".
+    pub api: str = ""
+    pub key: str = ""
+    pub shown: str = ""
+    /// Another server for the API, see upstream_of().
+    pub url: str = ""
+    /// For tests: a DNS server at this port of 127.0.0.1.
+    pub dns: u16 = 0
+    /// For tests: the only authority (DER, in hex) for the TLS of `url`.
+    pub anchor: str = ""
+}
+
+priv struct Setup {
+    policy: Policy
+    gate: Option<Gate> = .None
+    anchor: Vec<u8> = []
+    dns: u16 = 0
+    /// Only tests in this package connect elsewhere than to the checked address.
+    aside: u16 = 0
+}
+
+priv fn setup_of(c: Config) -> Setup fails { Refusal } {
+    let s = Setup { policy: Policy.parse(c.allow)?, dns: c.dns }
+    if c.api.is_empty() { return s }
+    let .Some(api) = Api.named(c.api) else { fail bad("no model API named ${c.api}") }
+    if !usable_key(c.key) { fail bad("the key for the ${c.api} API is empty or has characters that no key has") }
+    if !usable_key(c.shown) || c.shown == c.key { fail bad("no placeholder for the key") }
+    s.gate = .Some(Gate { api, upstream: upstream_of(api, c.url)?, key: c.key.clone(), shown: c.shown.clone() })
+    if !c.anchor.is_empty() {
+        if c.url.is_empty() { fail bad("another authority needs another address for the API") }
+        s.anchor = std.text.from_hex(c.anchor) catch { _ => fail bad("the authority is no hex") }
+    }
+    s
+}
+
+/// Says what is wrong with `c`, before anything starts.
+pub fn check(c: Config) fails { Refusal } { let _ = setup_of(c)? }
+
+priv struct Proxy {
+    setup: Setup
+    spare: Mutex<Vec<Link>>
+    around: Mutex<Around>
+    work: std.sync.Channel<i32>
+    busy: Atomic<u64>
+    /// Refusals that were written down.
+    told: Atomic<u64>
+    log: i32
+}
+
+priv fn Proxy.note(p: Proxy, what: str) needs { Os } {
+    if p.log < 0 || p.told.fetch_add(1, .Relaxed) >= 200 { return }
+    let line = "egress: $what\n"
+    let _ = Os.write(p.log, line, line.len())
+}
+
+/// The networks of this Mac. Asking macOS takes 30 µs, so the answer is kept until macOS reports
+/// a change, and for a second at most.
+priv struct Around { changes: i32, near: Vec<Near> = [], until: u64 = 0 }
+
+priv fn Proxy.around(p: Proxy) -> Vec<Near> needs { Os } fails { Refusal } {
+    let known = p.around.with { mut a =>
+        let now = now_ms()
+        if a.changes < 0 || Os.changed(a.changes) != 0 || now >= a.until {
+            a.until = 0
+            let .Some(near) = near_now() else { return Option<Vec<Near>>.None }
+            a.near = near
+            a.until = now + 1000
+        }
+        .Some(a.near.clone())
+    }
+    let .Some(near) = known else { fail Refusal { code: 503, why: "cannot tell which networks this Mac is in" } }
+    near
+}
+
+priv fn Proxy.route(p: Proxy, t: Target) -> Vec<std.sys.IpAddr> needs { Os, std.sys.Dns } fails { Refusal } {
+    p.setup.policy.admit(t)?
+    p.setup.policy.route_with(t, p.around()?) { name => lookup(p.setup.dns, name) }?
+}
+
+priv fn Proxy.reach(p: Proxy, t: Target) -> i32 needs { Os, std.sys.Dns } fails { Refusal } {
+    let ips = p.route(t)?
+    let fd = if p.setup.aside != 0 { dial([ip_of([127, 0, 0, 1])], p.setup.aside) } else { dial(ips, t.port) }
+    if fd < 0 { fail Refusal { code: 502, why: "cannot connect to ${t.host}:${t.port}" } }
+    patience(fd, 120)
+    fd
+}
+
+/// Serves the connections that arrive at `listener`, a Unix socket. When `leash` ends, so does
+/// this process.
+pub fn serve(c: Config, listener: i32, leash: i32, log: i32 = -1) needs { Os, std.sys.Dns, std.sys.Threads } fails { Refusal } {
+    run(setup_of(c)?, listener, leash, log, true)
+}
+
+priv struct Job { proxy: Shared<Proxy>, warm: bool = false }
+
+priv fn run(move s: Setup, listener: i32, leash: i32, log: i32, warm: bool) needs { Os, std.sys.Dns, std.sys.Threads } {
+    let p = Shared.new(Proxy { setup: move s, spare: Mutex.new([]), around: Mutex.new(Around { changes: Os.changes() }), work: std.sync.Channel.unbounded(), busy: Atomic.new(0), told: Atomic.new(0), log })
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    if warm { hire(mut threads, Job { proxy: p.share(), warm: true }) }
+    let hired: u64 = 0
+    loop {
+        let fds: [u64; 2] = [watch(listener, IN), watch(leash, IN)]
+        match try Os.poll(mut fds, 2, -1) {
+            .Ok(_) => (),
+            .Err(e) => if e.code == std.os.EINTR { continue } else { break },
+        }
+        if fds[1] >> 48 != 0 { break }
+        let fd = Os.accept(listener, 0, 0) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR || code == std.os.EAGAIN || code == std.os.ECONNABORTED { continue }
+                break
+            },
+        }
+        own(fd)
+        blocking(fd, true)
+        let uid: [u32; 1] = [0]
+        let gid: [u32; 1] = [0]
+        if Os.peer_user(fd, mut uid, mut gid) != 0 || uid[0] != Os.my_user() { let _ = Os.close(fd); continue }
+        let busy = Shared.with(p) { x => x.busy.fetch_add(1, .AcqRel) }
+        if busy >= MOST {
+            Shared.with(p) { x => let _ = x.busy.fetch_sub(1, .AcqRel) }
+            let _ = Os.close(fd)
+            continue
+        }
+        if busy >= hired {
+            if !hire(mut threads, Job { proxy: p.share() }) {
+                Shared.with(p) { x => let _ = x.busy.fetch_sub(1, .AcqRel) }
+                let _ = Os.close(fd)
+                continue
+            }
+            hired += 1
+        }
+        Shared.with(p) { x => let _ = x.work.send(fd) }
+    }
+    Shared.with(p) { x => std.sync.Channel.close(x.work) }
+    // Open connections end with the process. Tests, which warm nothing up, wait for them.
+    if warm { Os.exit(0) }
+    Vec.drain_with(move threads) { move t => std.sys.Thread.join(move t) }
+    release(move p)
+}
+
+priv fn hire(mut threads: Vec<std.sys.Thread<()>>, move job: Job) -> bool needs { Os, std.sys.Dns, std.sys.Threads } {
+    match move std.sys.Thread.spawn(move job, { move j => work(move j) }) {
+        .Ok(t) => { threads.push_linear(move t); true },
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move e
+            let Job { proxy, .. } = move arg
+            release(move proxy)
+            false
+        },
+    }
+}
+
+priv fn release(move p: Shared<Proxy>) needs { Os } {
+    Shared.release_with(move p) { move x =>
+        let Proxy { setup, spare, around, work, busy, told, log } = move x
+        let a: Around = Mutex.into_inner(move around)
+        if a.changes >= 0 { let _ = Os.close(a.changes) }
+        let left: Vec<Link> = Mutex.into_inner(move spare)
+        for l in left { link_close(l) }
+        std.sync.Channel.release(move work)
+    }
+}
+
+priv fn work(move j: Job) needs { Os, std.sys.Dns } {
+    let Job { proxy, warm } = move j
+    Shared.with(proxy) { p =>
+        if warm { p.warm_up(); return }
+        while (try p.work.recv()) is .Ok(fd) {
+            p.handle(fd)
+            let _ = Os.close(fd)
+            let _ = p.busy.fetch_sub(1, .AcqRel)
+        }
+    }
+    release(move proxy)
+}
+
+/// While the VM starts: the connection to the model API, and the names on the list, which the
+/// resolver of macOS then knows.
+priv fn Proxy.warm_up(p: Proxy) needs { Os, std.sys.Dns } {
+    if p.setup.gate is .Some(g) {
+        if (try p.open_model(g)) is .Ok(l) { p.keep(l) }
+    }
+    if p.setup.dns != 0 { return }
+    let names = p.setup.policy.names()
+    for i in 0..std.num.min(names.len(), 16) { let _ = try std.sys.Dns.resolve(names[i]) }
+}
+
+priv fn Proxy.refuse(p: Proxy, fd: i32, r: Refusal) needs { Os } {
+    p.note(r.why)
+    let _ = put(fd, refusal(r))
+    // Closing with unread input could cost the guest this answer.
+    let _ = Os.shutdown(fd, 1)
+    let b: [u8; 4096] = [0; 4096]
+    let end = now_ms() + 200
+    while now_ms() < end && get(fd, mut b, 100) > 0 {}
+}
+
+/// What has come from the guest and is not used yet.
+priv struct Inbox { fd: i32, bytes: std.bytes.Bytes = std.bytes.Bytes.new(), buf: Vec<u8> = Vec.filled<u8>(65536, 0) }
+
+priv fn Inbox.more(mut i: Inbox, ms: i32) -> i64 needs { Os } {
+    let n = get(i.fd, mut i.buf.items.slice_mut(0, 65536), ms)
+    if n > 0 { i.bytes.push_bytes(i.buf.view_of()[0..n.to_u64()]) }
+    n
+}
+
+/// The next head. None if the guest has left or said nothing for `wait` ms.
+priv fn Inbox.head(mut i: Inbox, wait: i32) -> Option<Head> needs { Os } fails { Refusal } {
+    if i.bytes.is_empty() && i.more(wait) <= 0 { return .None }
+    let end = now_ms() + HEAD_MS.to_u64()
+    let seen: u64 = 0
+    loop {
+        let n = head_len(i.bytes.view_of(), seen)?
+        seen = i.bytes.len()
+        if n > 0 {
+            let h = read_request(i.bytes.view_range(0, n))?
+            i.bytes.consume(n)
+            return .Some(h)
+        }
+        let now = now_ms()
+        if now >= end { fail Refusal { code: 408, why: "the request took too long" } }
+        let got = i.more((end - now).to_i32())
+        if got == LATE { fail Refusal { code: 408, why: "the request took too long" } }
+        if got <= 0 { return .None }
+    }
+}
+
+priv fn Proxy.handle(p: Proxy, fd: i32) needs { Os, std.sys.Dns } {
+    patience(fd, 120)
+    let _ = Os.option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [524288], 4)
+    let _ = Os.option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, [262144], 4)
+    let door: [u8; 1] = [0]
+    if get(fd, mut door, HEAD_MS) != 1 { return }
+    let inbox = Inbox { fd }
+    try {
+        if door[0] == PROXY { p.forward(mut inbox)? }
+        else if door[0] == MODEL {
+            let .Some(g) = p.setup.gate else { fail Refusal { why: "this sandbox has no model API" } }
+            p.model(g, mut inbox)?
+        }
+    } catch { Refusal { code, why } => p.refuse(fd, Refusal { code, why }) }
+}
+
+priv fn Proxy.forward(p: Proxy, mut inbox: Inbox) needs { Os, std.sys.Dns } fails { Refusal } {
+    let .Some(h) = inbox.head(HEAD_MS)? else { return }
+    let fd = inbox.fd
+    if h.first == "CONNECT" {
+        let .Some(t) = Target.parse(h.second) else { fail bad("CONNECT needs HOST:PORT") }
+        let up = p.reach(t)?
+        defer { let _ = Os.close(up) }
+        if !put(fd, "HTTP/1.1 200 Connection established\r\n\r\n") || !put(up, inbox.bytes.view_of()) { return }
+        splice(fd, up, IDLE_MS)
+        return
+    }
+    let (t, path) = split_url(h.second)?
+    let up = p.reach(t)?
+    defer { let _ = Os.close(up) }
+    let out = forward_head(h, t, path)
+    if !send_body(mut inbox, h, Link { fd: up }, move out, std.u64.MAX)? { return }
+    // Only the answer follows. A second request on this connection goes nowhere.
+    let b = Vec.filled<u8>(PIECE, 0)
+    let other = if inbox.bytes.is_empty() { fd } else { -1 }
+    loop {
+        let n = get(up, mut b.items.slice_mut(0, PIECE), IDLE_MS, other)
+        if n == OTHER {
+            // The guest may end its side after the request. If it is gone, so is this.
+            if inbox.more(0) <= 0 && !listens(fd) { return }
+            other = -1
+            continue
+        }
+        if n <= 0 || !put(fd, b.view_of()[0..n.to_u64()]) { return }
+    }
+}
+
+/// False if the other end reads no more.
+priv fn listens(fd: i32) -> bool needs { Os } { (try Os.send(fd, [], 0, MSG_DONTWAIT)).is_ok() }
+
+/// Sends `out` and then the body of the request, framed anew. False if a side is gone.
+priv fn send_body(mut inbox: Inbox, h: Head, up: Link, move out: std.bytes.Bytes, most: u64) -> bool needs { Os } fails { Refusal } {
+    if h.body is .Length(n) && n > most { fail Refusal { code: 413, why: "the request is too large" } }
+    let r = Reader.of(h.body)
+    let chunked = h.body == .Chunked
+    if !r.done() && inbox.bytes.is_empty() && h.says("expect", "100-continue") {
+        if !put(inbox.fd, "HTTP/1.1 100 Continue\r\n\r\n") { return false }
+    }
+    let plain = std.bytes.Bytes.new()
+    let total: u64 = 0
+    loop {
+        plain.clear()
+        let used = r.take(inbox.bytes.view_of(), mut plain)?
+        inbox.bytes.consume(used)
+        total += plain.len()
+        if total > most { return false }
+        if chunked {
+            chunk(mut out, plain.view_of())
+            if r.done() { out.push_str("0\r\n\r\n") }
+        } else { out.push_bytes(plain.view_of()) }
+        if !link_put(up, out.view_of()) { return false }
+        out.clear()
+        if r.done() { return true }
+        if inbox.more(HEAD_MS * 4) <= 0 { return false }
+    }
+}
+
+
+priv fn Proxy.open_model(p: Proxy, g: Gate) -> Link needs { Os, std.sys.Dns } fails { Refusal } {
+    let u = g.upstream.clone()
+    let ips: Vec<std.sys.IpAddr> = []
+    if u.local { ips.push(ip_of([127, 0, 0, 1])) } else {
+        ips = resolve_with(u.host, p.around()?) { name => lookup(p.setup.dns, name) }?
+    }
+    let l = if u.tls { open_tls(ips, u.port, u.host, p.setup.anchor) } else { Link { fd: dial(ips, u.port) } }
+    if !link_is_open(l) { fail Refusal { code: 502, why: "cannot connect to ${u.host}" } }
+    if l.fd >= 0 { patience(l.fd, 120) }
+    l
+}
+
+priv fn Proxy.keep(p: Proxy, l: Link) needs { Os } {
+    let kept = p.spare.with { mut all =>
+        if all.len() >= SPARE { false } else { all.push(l); true }
+    }
+    if !kept { link_close(l) }
+}
+
+/// A connection and whether it was used before.
+priv fn Proxy.model_link(p: Proxy, g: Gate) -> (Link, bool) needs { Os, std.sys.Dns } fails { Refusal } {
+    while (p.spare.with { mut all => (try all.pop()).ok() }) is .Some(l) {
+        if link_idle(l) { return (l, true) }
+        link_close(l)
+    }
+    (p.open_model(g)?, false)
+}
+
+/// Buffers that serve all requests of one connection.
+priv struct Buffers { buf: Vec<u8>, answer: std.bytes.Bytes = std.bytes.Bytes.new(), plain: std.bytes.Bytes = std.bytes.Bytes.new(), out: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+const BODY_PIECE: u64 = 262144
+
+priv fn Proxy.model(p: Proxy, g: Gate, mut inbox: Inbox) needs { Os, std.sys.Dns } fails { Refusal } {
+    let wait = HEAD_MS
+    let b = Buffers { buf: Vec.filled<u8>(BODY_PIECE, 0) }
+    while inbox.head(wait)? is .Some(h) {
+        wait = KEEP_MS
+        let out = g.head(h)?
+        if h.body is .Length(n) && n > BODY_LIMIT { fail Refusal { code: 413, why: "the request is too large" } }
+        let (l, old) = p.model_link(g)?
+        let again = if old && h.first == "GET" && h.body == .Length(0) { out.clone() } else { std.bytes.Bytes.new() }
+        b.answer.clear()
+        let sent = send_body(mut inbox, h, l, move out, BODY_LIMIT) catch { Refusal { code, why } => { link_close(l); fail Refusal { code, why } } }
+        let got = if sent { answer_head(l, mut b, inbox.fd, h.first) } else { Answer.Lost }
+        // A server may close a kept connection just now. Only what changes nothing is sent twice.
+        if got is .Lost && !again.is_empty() {
+            link_close(l)
+            l = p.open_model(g)?
+            b.answer.clear()
+            sent = send_body(mut inbox, h, l, move again, BODY_LIMIT) ?? false
+            got = if sent { answer_head(l, mut b, inbox.fd, h.first) } else { Answer.Lost }
+        }
+        match got {
+            .Head(a) => {
+                let keep = h.keeps(h.third)
+                let (fine, reusable) = pass_answer(g, h, a, l, mut b, inbox.fd, keep) catch {
+                    Refusal { code, why } => { link_close(l); fail Refusal { code, why } },
+                }
+                if reusable { p.keep(l) } else { link_close(l) }
+                if !fine || !keep { return }
+            },
+            .Gone => { link_close(l); return },
+            .Late => { link_close(l); fail Refusal { code: 504, why: "the model API did not answer in time" } },
+            .Lost => { link_close(l); fail Refusal { code: 502, why: "the model API closed the connection" } },
+        }
+    }
+}
+
+priv enum Answer { Head { head: Head }, Gone, Late, Lost }
+
+/// The next bytes of the API. A guest that only ends its side still gets the answer.
+priv fn next_of(l: Link, mut buf: Vec<u8>, mut guest: i32) -> i64 needs { Os } {
+    loop {
+        let n = link_get(l, mut buf.items.slice_mut(0, BODY_PIECE), MODEL_MS, guest)
+        if n != OTHER { return n }
+        let one: [u8; 1] = [0]
+        let peeked = Os.recv(guest, mut one, 1, 2 | MSG_DONTWAIT) ?? -1
+        if peeked < 0 || peeked == 0 && !listens(guest) { return GONE }
+        guest = -1
+    }
+}
+
+const GONE: i64 = -9
+
+/// Reads up to the final head. What follows it stays in `answer`.
+priv fn answer_head(l: Link, mut b: Buffers, fd: i32, method: str) -> Answer needs { Os } {
+    let guest = fd
+    loop {
+        let n = head_len(b.answer.view_of()) ?? 0xFFFF_FFFF
+        if n == 0xFFFF_FFFF { return .Lost }
+        if n > 0 {
+            let h = read_answer(b.answer.view_range(0, n), method) catch { Refusal { .. } => return .Lost }
+            b.answer.consume(n)
+            let code = h.status()
+            if code == 101 { return .Lost }
+            if code < 200 { continue }
+            return .Head(h)
+        }
+        let got = next_of(l, mut b.buf, mut guest)
+        if got == GONE { return .Gone }
+        if got == LATE { return .Late }
+        if got <= 0 { return .Lost }
+        b.answer.push_bytes(b.buf.view_of()[0..got.to_u64()])
+    }
+}
+
+/// Whether all of the answer reached the guest, and whether the connection to the API can go on.
+priv fn pass_answer(g: Gate, h: Head, a: Head, l: Link, mut b: Buffers, fd: i32, keep: bool) -> (bool, bool) needs { Os } fails { Refusal } {
+    let bodiless = h.first == "HEAD" || a.status() == 204 || a.status() == 304
+    let chunked = !bodiless && !(a.body is .Length(_))
+    let raw = chunked && h.third == "HTTP/1.0"
+    let framed = chunked && !raw
+    b.out.clear()
+    b.out.push_bytes(g.answer(a, framed, keep && !raw)?.view_of())
+    let r = Reader.of(a.body)
+    let scrub = Scrubber.new(g.key)
+    let guest = fd
+    let have = b.answer.len()
+    for i in 0..have { b.buf[i] = b.answer.byte(i) }
+    loop {
+        let from = b.out.len()
+        if framed {
+            b.plain.clear()
+            let used = r.take(b.buf.view_of()[0..have], mut b.plain) catch { Refusal { .. } => return (false, false) }
+            have -= used
+            b.answer.clear()
+            scrub.take(b.plain.view_of(), mut b.answer)
+            if r.done() { scrub.finish(mut b.answer) }
+            chunk(mut b.out, b.answer.view_of())
+            if r.done() { b.out.push_str("0\r\n\r\n") }
+        } else {
+            // Straight into what goes out. The key is overwritten in place.
+            let used = r.take(b.buf.view_of()[0..have], mut b.out) catch { Refusal { .. } => return (false, false) }
+            have -= used
+            scrub.pass(mut b.out, from, r.done())
+        }
+        if !put(fd, b.out.view_of()) { return (false, false) }
+        b.out.clear()
+        if r.done() { return (!raw, have == 0 && a.body != .Open && a.keeps(a.first)) }
+        let got = next_of(l, mut b.buf, mut guest)
+        if got == 0 && r.ended() { have = 0; continue }
+        // Without the end of the body the guest sees that something is missing.
+        if got <= 0 { return (false, false) }
+        have = got.to_u64()
+    }
+}

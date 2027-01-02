@@ -43,4 +43,7 @@ Each entry in `customCommands` runs through boxcrane's native VM engine with the
 | `NO_COLOR` | No colours. |
 | `BOXCRANE_OWNER` | The name put on sandboxes you create. Otherwise it is guessed from the agent that is calling. |
 | `BOXCRANE_VM` | `vz` runs every VM on Apple's Virtualization.framework, whose devices run in a sandbox. `hv` runs them on Boxcrane's own VM program, which is the usual one from macOS 27 on, and fails if that cannot do it, as with `--share`. |
+| `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` | The key for `bx claude`. It stays on the Mac. |
+| `OPENAI_API_KEY`, `CODEX_API_KEY` | The key for `bx codex`. It stays on the Mac. |
+| `BOXCRANE_ANTHROPIC_URL`, `BOXCRANE_OPENAI_URL` | Another server for that API: `https://HOST[:PORT][/PATH]`, or `http://127.0.0.1:PORT` for tests. |
 | `BOXCRANE_NO_ACTIVITY` | Set to `1` to stop recording the commands run in sandboxes. The record is `activity.jsonl` next to the config file. It never leaves your Mac. |

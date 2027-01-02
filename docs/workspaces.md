@@ -1,6 +1,12 @@
 # Ubuntu workspaces on Apple silicon (`bx`)
 
-Keep your editor and model credentials on macOS while running package installs, compilers, Docker Engine, and coding agents on a persistent Linux ext4 disk powered by Boxcrane's 16 KB-page Linux 6.18.71 kernel.
+Run package installs, compilers, Docker Engine and coding agents on a Linux ext4 disk powered by Boxcrane's 16 KB-page Linux 6.18.71 kernel.
+
+Where model credentials live depends on how you work:
+
+- Your editor or agent runs on macOS and sends commands with `bx run` or `bx exec`. Credentials stay on macOS.
+- `bx claude` or `bx codex` runs the agent in a throwaway sandbox. The API key stays on macOS, and the sandbox only sees a placeholder.
+- `bx agent` runs Codex in a persistent workspace. You sign in inside Linux, so its tokens are stored on that disk and `bx fork` copies them.
 
 ## Three-command setup
 
@@ -20,12 +26,31 @@ To build the kernel, Ubuntu disk, and signed Blood binaries from source instead,
 bx import dev .              # Copy committed HEAD into ~/project (no history or remotes)
 bx run dev -- npm test       # Run commands inside Ubuntu (2.86 ms direct guest channel)
 bx shell dev                 # Attach or reattach a persistent tmux shell
-bx agent dev                 # Start or reattach Codex in tmux
+bx agent dev                 # Start or reattach Codex in tmux (signs in inside Linux)
 bx diff dev | git apply --stat
 bx forward dev 8080:3000     # Tunnel localhost:8080 -> guest :3000
 ```
 
 Your Mac checkout stays untouched until you inspect and apply the patch from `bx diff`.
+
+## One command: `bx claude` and `bx codex`
+
+```sh
+export ANTHROPIC_API_KEY=...                      # or CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token`
+bx claude                                         # interactive Claude Code on a copy of this repo
+OPENAI_API_KEY=... bx codex --prompt 'fix the failing test' --patch fix.patch
+git apply fix.patch                               # after you have reviewed it
+```
+
+The command copies the committed HEAD of the current repository into a new sandbox, starts the agent there and, when the agent exits, writes its changes to a patch and removes the sandbox. Without `--patch` the patch goes to `~/Library/Application Support/boxcrane/patches`. Ctrl-C or SIGTERM ends the agent and still saves the patch. If the patch cannot be made, the files are kept in a workspace of the same name.
+
+- **Key.** The key is read from the environment on the Mac and held by a proxy process there. The agent talks to `http://127.0.0.1:3129` with a placeholder. The proxy swaps in the key and forwards the request over TLS to `api.anthropic.com` or `api.openai.com`. Only the endpoints for inference and model listing are open. Snapshots and forks of the sandbox contain no key. ChatGPT sign-in for Codex is not supported.
+- **User.** The agent runs as the unprivileged user `agent`, without `sudo`. It skips its own permission prompts because the VM is the boundary. `--ask` turns them back on.
+- **Network.** The VM has no network card. Besides its model API it reaches GitHub and the registries of npm, PyPI, crates.io and Go through an HTTP proxy on the Mac. `--allow-host HOST` adds a host (`*.example.com` and `example.com:8443` work too), and `--only-model` removes the defaults. Private, loopback, link-local and cloud metadata addresses are always refused, also when an allowed name resolves to one.
+- **Other options.** `--keep` leaves the sandbox running for up to 24 hours (`bx exec`, `bx diff`, `boxcrane sandbox rm`). `--cpus` (4) and `--memory` (4096 MiB) size it. Remaining arguments go to the agent.
+- The first `bx claude` downloads Claude Code once and keeps it for later runs. Codex is part of the Ubuntu image.
+
+Code in the sandbox can still use the key through the proxy while it runs, and can send repository contents to any allowed host. Use `--only-model` for code you do not trust.
 
 ## Shared-VM multi-agent workspaces (`bx ws`)
 

@@ -17,7 +17,8 @@ pub extern service Account {
 const KEPT: str = "/run/boxcrane"
 
 /// Who runs the commands of a sandbox, if not root.
-pub struct Guest { user: u32 = 0, group: u32 = 0, groups: Vec<u32> = [] }
+/// `bound`: no program that it runs gives it more rights.
+pub struct Guest { user: u32 = 0, group: u32 = 0, groups: Vec<u32> = [], bound: bool = false }
 
 /// Never returns unless something fails.
 pub fn serve_sandbox(fd: i32, clients: i32, request: wire.Request, box: wire.Sandbox, waker: i32) needs { Account, Daemon, Session, container.Kernel, std.Unsafe, wire.Sockets, std.sys.Fs, Linux, std.sys.ProcSys, Pty, std.sys.Process, std.sys.Clock } fails { Broken } {
@@ -34,7 +35,7 @@ pub fn serve_sandbox(fd: i32, clients: i32, request: wire.Request, box: wire.San
     // Free pages that each CPU keeps for itself, see ../ubuntu/start.
     if was_told("boxcrane.own") { tell("/proc/sys/vm/percpu_pagelist_high_fraction", "128") }
     await_cpus(waker)
-    open_way_out(fd, clients, egress, box.image)?
+    open_way_out(fd, clients, egress, box)?
 
     let who = Guest {}
     let home = "/root"
@@ -48,12 +49,24 @@ pub fn serve_sandbox(fd: i32, clients: i32, request: wire.Request, box: wire.San
         who = Guest { user: found.id, group: found.group, groups: found.others.clone() }
         home = found.home.clone()
     }
+    if !box.user.is_empty() {
+        let found = match container.user_of(box.user, [], std.sys.Fs.read_text("/etc/passwd") ?? "", "") {
+            .Ok(u) => u.clone(),
+            .Err(why) => fail Broken { what: "finding the user ${box.user} ($why)" },
+        }
+        if found.id == 0 || found.group == 0 { fail Broken { what: "running commands as ${box.user}, who is root," } }
+        // Without its other groups, such as docker.
+        who = Guest { user: found.id, group: found.group, bound: true }
+        home = found.home.clone()
+    }
     let usual: Vec<str> = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=$home", "TERM=xterm-256color", "HOSTNAME=${box.name}"]
     if !box.image {
-        usual.append_move(["USER=root", "LOGNAME=root", "SHELL=/bin/bash"])
+        let user = if box.user.is_empty() { "root" } else { box.user.clone() }
+        usual.append_move(["USER=$user", "LOGNAME=$user", "SHELL=/bin/bash"])
         for file in ["/etc/environment", "/etc/default/locale"] { usual.append_move(settings_in(std.sys.Fs.read_text(file) ?? "")) }
     }
     usual.append_cloned(known.env)
+    if egress == .Proxy { usual.append_move(proxy_settings()) }
     usual.append_cloned(request.env)
     if request.cwd != "/" { std.sys.Fs.make_dir_all(request.cwd) catch { std.sys.IoError { .. } => fail Broken { what: "making ${request.cwd}" } } }
     let me = Login { shell: "/bin/sh", home: request.cwd.clone(), env: env_of(usual), seen: "", boxed: true, who }
@@ -103,11 +116,12 @@ priv fn put_text(path: str, text: str) needs { std.sys.Fs } {
 }
 
 /// The one place in the guest that knows what each way out takes.
-priv fn open_way_out(fd: i32, clients: i32, egress: wire.Egress, image: bool) needs { Linux, Pty, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Broken } {
+priv fn open_way_out(fd: i32, clients: i32, egress: wire.Egress, box: wire.Sandbox) needs { Account, std.Unsafe, wire.Sockets, std.sys.ProcSys, Linux, Pty, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Broken } {
     match egress {
         .Offline => {},
+        .Proxy => open_egress(fd, clients, box.model ?? false)?,
         .Nat => {
-            let tools = if image { wire.IMAGE_TOOLS.clone() } else { "/opt/boxcrane" }
+            let tools = if box.image { wire.IMAGE_TOOLS.clone() } else { "/opt/boxcrane" }
             put_text("$KEPT/lease", "#!/bin/sh\n[ \"$$1\" = bound ] || [ \"$$1\" = renew ] || exit 0\nb=$tools/busybox\n\"$$b\" ifconfig \"$$interface\" \"$$ip\" netmask \"$$subnet\" up\n\"$$b\" ip route replace default via \"$${router%% *}\" dev \"$$interface\"\nfor server in $$dns; do echo \"nameserver $$server\"; done >$KEPT/resolv.conf\n")
             if (try std.sys.Fs.open("$KEPT/lease", .Read)) is .Ok(script) {
                 std.sys.set_file_mode(script, 0o700) ?? ()
@@ -177,7 +191,8 @@ priv fn become_guest(who: Guest) needs { Account, Linux, Pty } {
     if who.user == 0 && who.group == 0 { return }
     let groups = who.groups.clone()
     groups.push(who.group)
-    if Account.set_groups(groups.len(), groups) != 0 || Account.set_group(who.group) != 0 || Account.set_user(who.user) != 0 {
+    // PR_SET_NO_NEW_PRIVS
+    if who.bound && Linux.own_setting(38, 1, 0, 0, 0) != 0 || Account.set_groups(groups.len(), groups) != 0 || Account.set_group(who.group) != 0 || Account.set_user(who.user) != 0 {
         complain("boxcrane: cannot become user ${who.user}")
         Pty.exit(126)
     }

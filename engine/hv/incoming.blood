@@ -1,0 +1,100 @@
+/// Calls of the guest to the Mac, see vsock.blood.
+///
+/// The Mac listens only at ports that somebody names, and takes only so many calls at once, so
+/// that the guest cannot use up the slots for calls of the Mac. All connections at one such port
+/// share the Mac's port and differ in the guest's. So the guest chooses the key by which they
+/// are found. The index is a table of fixed size whose places depend on a secret of this VM.
+namespace hv.vsock
+
+/// Ports of the Mac below this are for calls of the guest. Those that call() gives out are above.
+const LOWEST: u32 = 0x1_0000
+/// Ports at which the Mac listens at most.
+const PORTS: u64 = 8
+/// Places of the index. At most a quarter of them are taken.
+const PLACES: u64 = 4096
+pub const MOST_CALLS: u64 = 1024
+
+priv struct Incoming {
+    ports: Vec<u32> = []
+    most: u64 = 0
+    count: u64 = 0
+    secret: u64 = 0
+    /// A slot plus one, or 0.
+    index: Vec<u32> = []
+}
+
+/// From now on the guest may call at `port`, which has to be between 1 and 65535. `most` calls of
+/// the guest live at once, at all ports together. `secret` is a random number. Answers which port
+/// this is for News.Called, or None if it cannot be.
+pub fn Table.listen(mut t: Table, port: u32, most: u64, secret: u64) -> Option<u32> {
+    if port == 0 || port >= LOWEST || t.incoming.ports.len() >= PORTS || t.incoming.ports.contains(port) { return .None }
+    if t.incoming.index.is_empty() {
+        t.incoming.index = Vec.filled<u32>(PLACES, 0)
+        t.incoming.secret = secret
+    }
+    t.incoming.most = std.num.min(most, MOST_CALLS)
+    t.incoming.ports.push(port)
+    .Some((t.incoming.ports.len() - 1).to_u32())
+}
+
+priv fn home_of(secret: u64, from: u32, to: u32) -> u64 {
+    let x = (from.to_u64() << 32 | to.to_u64()) ^ secret
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB)
+    (x ^ (x >> 31)) & (PLACES - 1)
+}
+
+/// The place of this pair in the index, or the free one where it would go.
+priv fn place_of(t: Table, from: u32, to: u32) -> u64 {
+    let at = home_of(t.incoming.secret, from, to)
+    loop {
+        let held = t.incoming.index[at].to_u64()
+        if held == 0 || t.all[held - 1].port == from && t.all[held - 1].called == to { return at }
+        at = (at + 1) & (PLACES - 1)
+    }
+}
+
+/// The slot of the connection to which a packet belongs, or one beyond the table.
+priv fn caller(t: Table, h: Header) -> u32 {
+    let held = t.incoming.index[place_of(t, h.from, h.to)]
+    if held == 0 { 0xFFFF_FFFF } else { held - 1 }
+}
+
+priv fn take_call(mut t: Table, h: Header) -> Heard {
+    let which: u64 = 0
+    while which < t.incoming.ports.len() && t.incoming.ports[which] != h.to { which += 1 }
+    if which == t.incoming.ports.len() || h.len != 0 { refuse(mut t, h); return Heard {} }
+    let at = place_of(t, h.from, h.to)
+    if t.incoming.index[at] != 0 {
+        let old = t.incoming.index[at] - 1
+        // As for any other connection that lives. One that is over keeps the pair until it is gone.
+        if lives(t.all[old.to_u64()]) { return end(mut t, old, OWES_RESET) }
+        if t.all[old.to_u64()].owes == 0 { refuse(mut t, h) }
+        return Heard {}
+    }
+    if t.incoming.count >= t.incoming.most { refuse(mut t, h); return Heard {} }
+    // The first credit of the guest has to be 0: nothing was sent yet.
+    let c = Conn { phase: .Open, number: 0, port: h.from, called: h.to, owes: OWES_RESPONSE, room: h.room }
+    let .Some(slot) = take_slot(mut t, c) else { refuse(mut t, h); return Heard {} }
+    t.incoming.index[at] = slot + 1
+    t.incoming.count += 1
+    enlist(mut t, slot)
+    Heard { slot, news: .Called(which.to_u32()) }
+}
+
+priv fn forget_caller(mut t: Table, i: u64) {
+    let hole = place_of(t, t.all[i].port, t.all[i].called)
+    t.incoming.count -= 1
+    // Whoever lies behind the hole and belongs before it moves up.
+    let at = (hole + 1) & (PLACES - 1)
+    while t.incoming.index[at] != 0 {
+        let held = t.incoming.index[at]
+        let home = home_of(t.incoming.secret, t.all[held.to_u64() - 1].port, t.all[held.to_u64() - 1].called)
+        if (at.wrapping_sub(home) & (PLACES - 1)) >= (at.wrapping_sub(hole) & (PLACES - 1)) {
+            t.incoming.index[hole] = held
+            hole = at
+        }
+        at = (at + 1) & (PLACES - 1)
+    }
+    t.incoming.index[hole] = 0
+}

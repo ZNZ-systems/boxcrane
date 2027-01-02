@@ -63,7 +63,7 @@ bx agent dev
 
 Import copies a Git archive of **HEAD** into `~/project` and initializes an independent Git repo. Commit work you need first. The archive excludes history, remotes, unstaged edits, untracked files, submodule contents and paths marked export-ignore. **Tracked secrets are included.** Import refuses to overwrite an existing project. For history, submodules or Git LFS, clone directly inside Linux instead. The patch command below requires the baseline made by import.
 
-`bx agent` opens Codex in tmux. Sign in inside Linux if you use this mode. Device code sign-in works without a browser in the VM. Press **Ctrl-B**, then **D** to detach. Run the same command to return. `bx shell dev` gives you a separate persistent tmux shell. `bx ssh dev` opens an ordinary SSH session.
+`bx agent` opens Codex in tmux. Sign in inside Linux if you use this mode. To keep the key on the Mac, use `bx codex` or `bx claude` instead. Device code sign-in works without a browser in the VM. Press **Ctrl-B**, then **D** to detach. Run the same command to return. `bx shell dev` gives you a separate persistent tmux shell. `bx ssh dev` opens an ordinary SSH session.
 
 Already using an agent on the Mac? Give it the following instructions after import. This workflow keeps model authentication on the host.
 

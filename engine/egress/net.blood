@@ -1,0 +1,318 @@
+/// Sockets of macOS for the proxy.
+namespace egress
+
+pub shareable extern service Os {
+    fn read(fd: i32, @ptr mut into: [u8], n: u64) -> i64 fails { std.os.Errno } = "read";
+    fn send(fd: i32, @ptr from: [u8], n: u64, flags: i32) -> i64 fails { std.os.Errno } = "send";
+    fn recv(fd: i32, @ptr mut into: [u8], n: u64, flags: i32) -> i64 fails { std.os.Errno } = "recv";
+    fn write(fd: i32, @ptr from: [u8], n: u64) -> i64 = "write";
+    fn exit(code: i32) = "_exit";
+    fn recvfrom(fd: i32, @ptr mut into: [u8], n: u64, flags: i32, @ptr mut address: [u8], @ptr mut size: [u32]) -> i64 = "recvfrom";
+    fn sendto(fd: i32, @ptr from: [u8], n: u64, flags: i32, @ptr address: [u8], len: u32) -> i64 = "sendto";
+    fn close(fd: i32) -> i32 = "close";
+    fn shutdown(fd: i32, how: i32) -> i32 = "shutdown";
+    fn poll(@ptr mut fds: [u64], count: u32, ms: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket";
+    fn connect(fd: i32, @ptr address: [u8], len: u32) -> i32 fails { std.os.Errno } = "connect";
+    fn bind(fd: i32, @ptr address: [u8], len: u32) -> i32 = "bind";
+    fn listen(fd: i32, waiting: i32) -> i32 = "listen";
+    fn accept(fd: i32, address: u64, len: u64) -> i32 fails { std.os.Errno } = "accept";
+    fn bound(fd: i32, @ptr mut address: [u8], @ptr mut len: [u32]) -> i32 = "getsockname";
+    fn option(fd: i32, layer: i32, name: i32, @ptr value: [i32], n: u32) -> i32 = "setsockopt";
+    fn option_of(fd: i32, layer: i32, name: i32, @ptr mut value: [i32], @ptr mut n: [u32]) -> i32 = "getsockopt";
+    fn control(fd: i32, command: i32, ...arg: i32) -> i32 = "fcntl";
+    fn pipe(@ptr mut ends: [i32]) -> i32 = "pipe";
+    fn peer_user(fd: i32, @ptr mut uid: [u32], @ptr mut gid: [u32]) -> i32 = "getpeereid";
+    fn my_user() -> u32 = "geteuid";
+    fn random(@ptr mut into: [u8], n: u64) = "arc4random_buf";
+    fn tls_open(ip: [u8], port: u16, name: std.ffi.CStr, anchor: [u8], ms: i32) -> u64 = "egress_tls_open";
+    fn tls_read(tls: u64, mut into: [u8], ms: i32, other: i32) -> i64 = "egress_tls_read";
+    fn tls_write(tls: u64, from: [u8]) -> i64 = "egress_tls_write";
+    fn tls_idle(tls: u64) -> i32 = "egress_tls_idle";
+    fn tls_close(tls: u64) = "egress_tls_close";
+    fn near(mut into: [u8]) -> i64 = "egress_near";
+    fn changes() -> i32 = "egress_changes";
+    fn changed(fd: i32) -> i32 = "egress_changed";
+}
+
+const IN: u64 = 1
+const OUT: u64 = 4
+const MSG_DONTWAIT: i32 = 0x80
+const NOBODY: u64 = 0xFFFF_FFFF
+
+priv fn watch(fd: i32, mask: u64) -> u64 { if fd < 0 || mask == 0 { NOBODY } else { fd.to_u64() | (mask << 32) } }
+
+/// What `fd` is ready for within `ms`. 0 if for nothing.
+priv fn ready(fd: i32, mask: u64, ms: i32) -> u64 needs { Os } {
+    let fds: [u64; 1] = [watch(fd, mask)]
+    loop {
+        match try Os.poll(mut fds, 1, ms) {
+            .Ok(n) => return if n > 0 { fds[0] >> 48 } else { 0 },
+            .Err(e) => if e.code != std.os.EINTR { return 0x20 },
+        }
+    }
+}
+
+priv fn own(fd: i32) needs { Os } {
+    let _ = Os.control(fd, std.os.F_SETFD, 1)
+    let _ = Os.option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
+}
+
+priv fn blocking(fd: i32, on: bool) needs { Os } { let _ = Os.control(fd, std.os.F_SETFL, if on { 0 } else { std.os.O_NONBLOCK }) }
+
+/// A write that waits longer than this fails. SO_SNDTIMEO.
+priv fn patience(fd: i32, seconds: i32) needs { Os } { let _ = Os.option(fd, std.os.SOL_SOCKET, 0x1005, [seconds, 0, 0, 0], 16) }
+
+/// All of `data` to a blocking socket.
+priv fn put(fd: i32, data: [u8]) -> bool needs { Os } {
+    let at: u64 = 0
+    while at < data.len() {
+        match try Os.send(fd, data[at..data.len()], data.len() - at, 0) {
+            .Ok(n) => { if n <= 0 { return false }; at += n.to_u64() },
+            .Err(e) => if e.code != std.os.EINTR { return false },
+        }
+    }
+    true
+}
+
+/// Answers of get(): nothing in time, and the other descriptor was first.
+const LATE: i64 = -2
+const OTHER: i64 = -3
+
+/// Bytes read, 0 at the end, -1 on failure.
+priv fn get(fd: i32, mut into: [u8], ms: i32, other: i32 = -1) -> i64 needs { Os } {
+    loop {
+        let fds: [u64; 2] = [watch(fd, IN), watch(other, IN)]
+        match try Os.poll(mut fds, 2, ms) {
+            .Ok(n) => if n == 0 { return LATE },
+            .Err(e) => if e.code == std.os.EINTR { continue } else { return -1 },
+        }
+        if fds[0] >> 48 == 0 { return OTHER }
+        match try Os.read(fd, mut into, into.len()) {
+            .Ok(n) => return n,
+            .Err(e) => if e.code != std.os.EINTR && e.code != std.os.EAGAIN { return -1 },
+        }
+    }
+}
+
+priv fn sockaddr(ip: std.sys.IpAddr, port: u16) -> Vec<u8> {
+    let a = octets(ip)
+    let out: Vec<u8> = if a.len() == 4 { Vec.filled<u8>(16, 0) } else { Vec.filled<u8>(28, 0) }
+    out[0] = out.len().to_u8()
+    out[1] = if a.len() == 4 { 2 } else { 30 }
+    out[2] = (port >> 8).to_u8()
+    out[3] = (port & 255).to_u8()
+    let at: u64 = if a.len() == 4 { 4 } else { 8 }
+    for i in 0..a.len() { out[at + i] = a[i] }
+    out
+}
+
+priv fn ip_of(b: [u8]) -> std.sys.IpAddr {
+    if b.len() == 4 { return .V4(std.sys.Ipv4Addr.from_octets([b[0], b[1], b[2], b[3]])) }
+    let o: [u8; 16] = [0; 16]
+    for i in 0..16 { o[i] = b[i] }
+    .V6(std.sys.Ipv6Addr.from_octets(o))
+}
+
+/// Begins a connection. -1 if that fails at once.
+priv fn begin(ip: std.sys.IpAddr, port: u16, kind: i32 = 1) -> i32 needs { Os } {
+    let a = sockaddr(ip, port)
+    let fd = Os.socket(a[1].to_i32(), kind, 0)
+    if fd < 0 { return -1 }
+    own(fd)
+    if kind == 1 { let _ = Os.option(fd, std.os.IPPROTO_TCP, std.os.TCP_NODELAY, [1], 4) }
+    blocking(fd, false)
+    match try Os.connect(fd, a, a.len().to_u32()) {
+        .Ok(_) => fd,
+        .Err(e) => {
+            if e.code == std.os.EINPROGRESS { return fd }
+            let _ = Os.close(fd)
+            -1
+        },
+    }
+}
+
+priv fn connected(fd: i32) -> bool needs { Os } {
+    let e: [i32; 1] = [0]
+    let n: [u32; 1] = [4]
+    Os.option_of(fd, std.os.SOL_SOCKET, 0x1007, mut e, mut n) == 0 && e[0] == 0
+}
+
+/// Milliseconds before the next address is tried beside the others, and for all of them.
+const STAGGER: u64 = 250
+const CONNECT_LIMIT: u64 = 10_000
+const TRIES: u64 = 6
+
+/// IPv4 and IPv6 in turns, beginning with what the resolver put first.
+priv fn in_turns(ips: Vec<std.sys.IpAddr>) -> Vec<std.sys.IpAddr> {
+    if ips.is_empty() { return [] }
+    let first = ips.filter { ip => (ip is .V4(_)) == (ips[0] is .V4(_)) }
+    let second = ips.filter { ip => (ip is .V4(_)) != (ips[0] is .V4(_)) }
+    let out: Vec<std.sys.IpAddr> = []
+    for i in 0..ips.len() {
+        if i < first.len() { out.push(first[i]) }
+        if i < second.len() { out.push(second[i]) }
+    }
+    out.truncate(std.num.min(out.len(), TRIES))
+    out
+}
+
+priv fn now_ms() -> u64 { std.perf.now_ns() / 1_000_000 }
+
+/// A blocking connection to one of these addresses, or -1. The next one starts beside those that
+/// take long (RFC 8305).
+priv fn dial(ips: Vec<std.sys.IpAddr>, port: u16) -> i32 needs { Os } {
+    let trying: Vec<i32> = []
+    let fd = race(in_turns(ips), port, mut trying)
+    for other in trying { let _ = Os.close(other) }
+    fd
+}
+
+priv fn race(order: Vec<std.sys.IpAddr>, port: u16, mut trying: Vec<i32>) -> i32 needs { Os } {
+    let end = now_ms() + CONNECT_LIMIT
+    let next: u64 = 0
+    let due: u64 = 0
+    loop {
+        let now = now_ms()
+        if now >= end { return -1 }
+        if next < order.len() && (trying.is_empty() || now >= due) {
+            let fd = begin(order[next], port)
+            next += 1
+            due = now + STAGGER
+            if fd < 0 { due = 0; continue }
+            trying.push(fd)
+        }
+        if trying.is_empty() { return -1 }
+        let until = if next < order.len() { std.num.min(due, end) } else { end }
+        let fds = [watch(fd, OUT) for fd in trying]
+        let n = fds.len()
+        let _ = Os.poll(mut fds.items.slice_mut(0, n), n.to_u32(), (until.saturating_sub(now) + 1).to_i32()) ?? 0
+        let i: u64 = 0
+        let k: u64 = 0
+        while i < n {
+            if fds[i] >> 48 != 0 {
+                let fd = trying.remove(k) ?? -1
+                if connected(fd) { blocking(fd, true); return fd }
+                let _ = Os.close(fd)
+                due = 0
+            } else { k += 1 }
+            i += 1
+        }
+    }
+}
+
+/// The networks of this Mac. None if macOS does not say.
+priv fn near_now() -> Option<Vec<Near>> needs { Os } {
+    let b = Vec.filled<u8>(18 * 512, 0)
+    let n = Os.near(mut b.items.slice_mut(0, 18 * 512))
+    if n < 0 { return .None }
+    let out: Vec<Near> = []
+    for i in 0..n.to_u64() {
+        let at = 18 * i
+        let len: u64 = if b[at] == 4 { 4 } else { 16 }
+        out.push(Near { ip: ip_of(b.view_of()[at + 2..at + 2 + len]), bits: b[at + 1].to_u64() })
+    }
+    .Some(out)
+}
+
+/// A connection to a server, with or without TLS.
+@derive(Copy)
+priv struct Link { fd: i32 = -1, tls: u64 = 0 }
+
+priv fn link_is_open(l: Link) -> bool { l.fd >= 0 || l.tls != 0 }
+priv fn link_get(l: Link, mut into: [u8], ms: i32, other: i32 = -1) -> i64 needs { Os } {
+    if l.tls != 0 { Os.tls_read(l.tls, mut into, ms, other) } else { get(l.fd, mut into, ms, other) }
+}
+priv fn link_put(l: Link, data: [u8]) -> bool needs { Os } {
+    if data.is_empty() { return true }
+    if l.tls != 0 { Os.tls_write(l.tls, data) == data.len().to_i64() } else { put(l.fd, data) }
+}
+/// Still there, and nothing unexpected has come.
+priv fn link_idle(l: Link) -> bool needs { Os } {
+    if l.tls != 0 { Os.tls_idle(l.tls) == 1 } else { l.fd >= 0 && ready(l.fd, IN, 0) == 0 }
+}
+priv fn link_close(l: Link) needs { Os } {
+    if l.tls != 0 { Os.tls_close(l.tls) }
+    if l.fd >= 0 { let _ = Os.close(l.fd) }
+}
+
+priv fn open_tls(ips: Vec<std.sys.IpAddr>, port: u16, name: str, anchor: [u8]) -> Link needs { Os } {
+    let order = in_turns(ips)
+    provide { std.mem.Arena } {
+        let host = std.ffi.CStr.from_str(name) ?? c""
+        for i in 0..std.num.min(order.len(), 3) {
+            let tls = Os.tls_open(octets(order[i]), port, host, anchor, if i + 1 < order.len() { 4000 } else { 10000 })
+            if tls != 0 { return Link { tls } }
+        }
+        Link {}
+    }
+}
+
+// ---- Both ways ----
+
+const PIECE: u64 = 262144
+
+priv struct Half { from: i32, to: i32, buf: Vec<u8>, at: u64 = 0, len: u64 = 0, over: bool = false, deaf: bool = false }
+
+priv fn Half.holds(h: Half) -> bool { h.at < h.len }
+
+/// Moves what can move now. False if the stream is broken.
+priv fn Half.step(mut h: Half) -> bool needs { Os } {
+    for _ in 0..8 {
+        if !h.holds() {
+            if h.over { return true }
+            match try Os.read(h.from, mut h.buf.items.slice_mut(0, PIECE), PIECE) {
+                .Ok(n) => {
+                    if n == 0 {
+                        h.over = true
+                        let _ = Os.shutdown(h.to, 1)
+                        return true
+                    }
+                    h.at = 0
+                    h.len = n.to_u64()
+                },
+                .Err(e) => {
+                    if e.code == std.os.EINTR { continue }
+                    return e.code == std.os.EAGAIN
+                },
+            }
+        }
+        if h.deaf { h.at = h.len; continue }
+        match try Os.send(h.to, h.buf.view_of()[h.at..h.len], h.len - h.at, 0) {
+            .Ok(n) => h.at += n.to_u64(),
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                if e.code == std.os.EAGAIN { return true }
+                // The other side reads no more. What it has said before still has to arrive.
+                h.deaf = true
+                h.at = h.len
+            },
+        }
+    }
+    true
+}
+
+/// Passes bytes both ways until both sides have ended, or nothing moves for `idle` ms.
+priv fn splice(a: i32, b: i32, idle: i32) needs { Os } {
+    blocking(a, false)
+    blocking(b, false)
+    let up = Half { from: a, to: b, buf: Vec.filled<u8>(PIECE, 0) }
+    let down = Half { from: b, to: a, buf: Vec.filled<u8>(PIECE, 0) }
+    while !(up.over && down.over) {
+        let ma: u64 = (if !up.over && !up.holds() { IN } else { 0 }) | (if down.holds() { OUT } else { 0 })
+        let mb: u64 = (if !down.over && !down.holds() { IN } else { 0 }) | (if up.holds() { OUT } else { 0 })
+        let fds: [u64; 2] = [watch(a, ma), watch(b, mb)]
+        let wait = if up.over || down.over { std.num.min(idle, 30_000) } else { idle }
+        match try Os.poll(mut fds, 2, wait) {
+            .Ok(n) => if n == 0 { return },
+            .Err(e) => if e.code == std.os.EINTR { continue } else { return },
+        }
+        let (x, y) = (fds[0] >> 48, fds[1] >> 48)
+        if (x | y) & 0x20 != 0 { return }
+        if (if up.holds() { y } else { x }) != 0 && !up.step() { return }
+        if (if down.holds() { x } else { y }) != 0 && !down.step() { return }
+        // Whoever is gone for good gets nothing more.
+        if down.deaf && up.deaf { return }
+        if down.deaf && !up.over { return }
+    }
+}

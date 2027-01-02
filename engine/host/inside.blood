@@ -1,0 +1,196 @@
+/// Commands that `bx claude` and `bx codex` run in their sandbox, one after the other in the same
+/// process. commands.blood serves one command and then ends.
+namespace engine
+
+/// Where the input of a command comes from.
+priv enum Feed {
+    Nothing
+    /// Standard input of this process.
+    Ours
+    /// What a program on the Mac prints, and then `tail` if that program ended well.
+    From { argv: Vec<str>, env: std.sys.EnvMap, tail: str }
+}
+
+priv struct Inside {
+    code: u8 = 255
+    /// Standard output, if it was kept.
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    err: str = ""
+    /// A signal ended it.
+    stopped: bool = false
+}
+
+/// Where standard output goes: kept (-1), or to this descriptor.
+const KEEP: i32 = -1
+const KEPT_MOST: u64 = 1 << 20
+
+priv fn quoted(word: str) -> str { "'${word.replace("'", "'\\''")}'" }
+
+priv fn line_of(words: Vec<str>) -> str {
+    let line = "exec"
+    for w in words { line.push(" ${quoted(w)}") }
+    line
+}
+
+priv fn frame_into(mut b: std.bytes.Bytes, kind: u8, data: [u8]) {
+    b.push_byte(kind)
+    b.push_u32_le(data.len().to_u32())
+    b.push_bytes(data)
+}
+
+/// A connection to the server of commands. -1 if there is none.
+priv fn reach_inside(dir: str) -> i32 needs { Mac } {
+    let _ = door(dir)
+    let call = Mac.socket(1, 1, 0)
+    if call < 0 { return -1 }
+    let _ = try Mac.fcntl(call, std.os.F_SETFD, 1)
+    let _ = Mac.option(call, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
+    let _ = Mac.option(call, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [524288], 4)
+    let _ = Mac.option(call, std.os.SOL_SOCKET, std.os.SO_RCVBUF, [524288], 4)
+    if Mac.connect_to(call, way_address(DIRECT_SOCKET).view_of(), 106) == 0 { return call }
+    let _ = Mac.close(call)
+    let other = Mac.socket(1, 1, 0)
+    if other >= 0 && hears(other, dir, [0, 0, 0, 0]) == wire.HERE { return other }
+    let _ = Mac.close(other)
+    -1
+}
+
+/// Runs `line` in the sandbox. `bell` can be read once somebody wants to stop. With `quiet`,
+/// errors are kept and not shown.
+priv fn inside(dir: str, letter: u8, line: str, feed: Feed, out: i32, bell: i32 = -1, quiet: bool = false) -> Inside needs { Mac, std.sys.Process } fails { Failure } {
+    if line.len() > wire.LINE_LIMIT { fail Failure { message: "the command is too long for a sandbox" } }
+    let call = reach_inside(dir)
+    if call < 0 { fail Failure { message: "the sandbox takes no commands. See $dir/boot.log" } }
+    defer { let _ = Mac.close(call) }
+    let first = std.bytes.Bytes.new()
+    frame_into(mut first, letter, line)
+    if feed is .Nothing { frame_into(mut first, 'I', []) }
+    if !write_all(call, first.view_of()) { fail Failure { message: HUNG_UP } }
+    match feed {
+        .From { argv, env, tail } => {
+            let cmd = std.sys.RawCommand { argv: [std.bytes.Bytes.from_vec(std.bytes.of_str(a)) for a in argv], cwd: "/", env: .Some(env.clone()) }
+            let child = std.sys.spawn_stdout_raw(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }) catch {
+                std.sys.IoError { .. } => fail Failure { message: "cannot start ${argv[0]}" }
+            }
+            let s = Talk { buf: Vec.filled<u8>(wire.FRAME + 5, 0), call, out, bell, quiet }
+            let piece = std.bytes.Bytes.with_capacity(2 * wire.FRAME)
+            let frame = std.bytes.Bytes.with_capacity(wire.FRAME + 5)
+            let fine = true
+            let more = true
+            while fine && more {
+                piece.clear()
+                // Git writes 4 KiB at a time. Whole frames travel faster.
+                while piece.len() < wire.FRAME {
+                    if (child.read_some(mut piece) ?? 0) == 0 { more = false; break }
+                }
+                let at: u64 = 0
+                while fine && at < piece.len() {
+                    while fine && s.credit == 0 { fine = s.hear(-1) }
+                    let k = std.num.min(std.num.min(piece.len() - at, wire.FRAME), s.credit)
+                    if !fine { break }
+                    frame.clear()
+                    frame_into(mut frame, 'I', piece.view_range(at, at + k))
+                    fine = write_all(call, frame.view_of())
+                    s.credit -= k
+                    at += k
+                }
+                if fine { fine = s.hear(0) }
+            }
+            if !fine {
+                child.abort()
+                if !s.over { let _ = s.hear(-1) }
+                return s.done
+            }
+            let end = child.close() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+            if !(end is .Code { code: 0 }) { fail Failure { message: "${argv[0]} failed while copying the repository" } }
+            frame.clear()
+            if !tail.is_empty() { frame_into(mut frame, 'I', tail) }
+            frame_into(mut frame, 'I', [])
+            let _ = write_all(call, frame.view_of())
+            while s.hear(-1) {}
+            s.done
+        },
+        _ => {
+            let s = Talk { buf: Vec.filled<u8>(wire.FRAME + 5, 0), call, out, bell, quiet, typing: feed is .Ours }
+            while s.hear(-1) {}
+            s.done
+        },
+    }
+}
+
+priv struct Talk {
+    call: i32
+    out: i32
+    bell: i32
+    quiet: bool
+    typing: bool = false
+    credit: u64 = wire.INPUT_WINDOW
+    heard: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf: Vec<u8>
+    done: Inside = Inside {}
+    over: bool = false
+    lost: bool = false
+}
+
+/// Waits up to `ms` and handles what comes. False once the command is over.
+priv fn Talk.hear(mut s: Talk, ms: i32) -> bool needs { Mac } {
+    if s.over { return false }
+    let fds: [u64; 3] = [watch(s.call), if s.typing && s.credit > 0 { watch(0) } else { 0xFFFF_FFFF }, if s.bell >= 0 { watch(s.bell) } else { 0xFFFF_FFFF }]
+    if Mac.poll(mut fds, 3, ms) <= 0 { return true }
+    if fds[2] >> 48 != 0 {
+        s.done.stopped = true
+        s.done.code = 130
+        s.over = true
+        return false
+    }
+    if fds[1] >> 48 != 0 {
+        let most = std.num.min(s.credit, wire.FRAME)
+        let n = Mac.read(0, mut s.buf.items.slice_mut(0, most), most)
+        let k = std.num.max(n, 0).to_u64()
+        let frame = std.bytes.Bytes.with_capacity(k + 5)
+        frame_into(mut frame, 'I', s.buf.view_of()[0..k])
+        let _ = write_all(s.call, frame.view_of())
+        s.credit -= k
+        if k == 0 { s.typing = false }
+    }
+    if fds[0] >> 48 == 0 { return true }
+    let n = Mac.read(s.call, mut s.buf.items.slice_mut(0, wire.FRAME + 5), wire.FRAME + 5)
+    if n <= 0 {
+        s.over = true
+        s.done.code = 255
+        s.done.err.push("lost the connection to the sandbox\n")
+        return false
+    }
+    s.heard.push_bytes(s.buf.view_of()[0..n.to_u64()])
+    let at: u64 = 0
+    while s.heard.len() - at >= 5 {
+        let kind = s.heard.byte(at)
+        let len = std.bytes.load_u32_le(s.heard.view_of(), at + 1).to_u64()
+        if len > wire.FRAME { s.over = true; return false }
+        if s.heard.len() - at < 5 + len { break }
+        let data = s.heard.view_range(at + 5, at + 5 + len).to_vec()
+        at += 5 + len
+        match kind {
+            'O' => if s.out == KEEP {
+                if s.done.out.len() + len > KEPT_MOST { s.over = true; return false }
+                s.done.out.push_bytes(data)
+            } else if !s.lost && put(s.out, data) != 0 {
+                s.lost = true
+                let _ = try send(s.call, "X", "")
+            },
+            'E' => {
+                if s.done.err.len() < 16384 { s.done.err.push(std.text.from_utf8_lossy(data)) }
+                if !s.quiet { let _ = put(2, data) }
+            },
+            'C' => s.credit += len * wire.INPUT_BATCH,
+            'Q' => {
+                s.done.code = if s.lost { 125 } else { std.num.min(std.num.parse_u64(std.text.from_utf8_lossy(data)) ?? 255, 255).to_u8() }
+                s.over = true
+                return false
+            },
+            _ => { s.over = true; return false },
+        }
+    }
+    s.heard.consume(at)
+    true
+}

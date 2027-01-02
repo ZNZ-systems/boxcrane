@@ -1,0 +1,63 @@
+namespace engine
+
+priv fn claude() -> Coder { coder("claude") ?? Coder { name: "", title: "", api: .Anthropic, keys: [], missing: "", free: "" } }
+priv fn codex() -> Coder { coder("codex") ?? claude() }
+
+test "options of bx come first, the rest is the agent's" {
+    let a = read_agent_ask(["--allow-host", "example.com", "--only-model", "--cpus", "2", "--memory", "2048", "--patch", "x.patch", "--model", "m", "--keep"])?
+    assert a.allow == ["example.com"] && a.only_model && a.cpus == 2 && a.memory == 2048 && a.patch == "x.patch" && !a.keep
+    assert a.rest == ["--model", "m", "--keep"]
+    assert read_agent_ask(["--", "--keep"])?.rest == ["--keep"]
+    for bad in ["--prompt", "--cpus 0", "--memory 10", "--allow-host"] { assert (try read_agent_ask(bad.split(" "))).is_err() }
+    assert coder("other").is_none()
+}
+
+test "agents reach GitHub and registries unless told otherwise" {
+    let all = allowed_hosts(AgentAsk { allow: ["example.com"] })
+    assert all.contains("registry.npmjs.org") && all.contains("github.com") && all.contains("example.com")
+    assert !all.contains("api.anthropic.com") && !all.contains("api.openai.com")
+    assert (try egress.Policy.parse(all)).is_ok()
+    assert allowed_hosts(AgentAsk { only_model: true }).is_empty()
+}
+
+test "the command line of each agent" {
+    assert agent_words(claude(), AgentAsk {}) == ["claude", "--dangerously-skip-permissions"]
+    assert agent_words(claude(), AgentAsk { ask: true, prompt: "-x", rest: ["--model", "m"] }) == ["claude", "--print", "--model", "m", "--", "-x"]
+    assert agent_words(codex(), AgentAsk { prompt: "fix" }) == ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--", "fix"]
+    assert agent_words(codex(), AgentAsk { rest: ["exec", "fix"] }) == ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "fix"]
+}
+
+test "the guest gets the placeholder and the address of the proxy" {
+    let shown = egress.placeholder(.Anthropic, false, "0123456789abcdef0123456789abcdef")
+    let env = agent_env(claude(), shown, false, "xterm")
+    assert env.contains("ANTHROPIC_API_KEY=$shown") && env.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:3129") && env.contains("TERM=xterm")
+    assert agent_env(claude(), shown, true, "").contains("CLAUDE_CODE_OAUTH_TOKEN=$shown")
+    assert agent_setup(claude(), shown, false).contains("hasCompletedOnboarding")
+    assert agent_setup(codex(), shown, false).contains("http://127.0.0.1:3129/v1")
+}
+
+test "the process of the VM inherits no keys" {
+    assert bare_env(["HOME=/h", "OPENAI_API_KEY=sk", "PATH=/evil", "BOXCRANE_VM=hv", "AWS_SECRET_ACCESS_KEY=x"]) == ["PATH=/usr/bin:/bin:/usr/sbin:/sbin", "HOME=/h", "BOXCRANE_VM=hv"]
+}
+
+test "a sandbox behind a proxy has no network card" {
+    let args = "--serve start a --sandbox --egress egress-12.sock --base agent-claude-1".split(" ")
+    assert !wants_network(args) && suits(args, "", 27, false)? == .Some(false)
+    assert suits("--egress start a --sandbox".split(" "), "", 27, true)?.is_none()
+    let s = read_sandbox_start(args)?
+    let m = sandbox_machine("/rt", "/d", s)
+    assert s.egress == .Proxy && !m.network && m.way == "egress-12.sock" && s.base == "agent-claude-1"
+    for bad in ["--egress ../x.sock", "--egress forward.sock", "--egress egress-1.sock --net", "--net --egress egress-1.sock", "--base ../x"] {
+        assert (try read_sandbox_start("--serve start a --sandbox $bad".split(" "))).is_err()
+    }
+}
+
+test "the walls deny by default" {
+    assert WALLS.contains("(deny default)") && !WALLS.contains("(allow default)") && !WALLS.contains("process-exec") && !WALLS.contains("remote ip")
+}
+
+test "text from the guest cannot control the terminal" {
+    assert harmless("a\u{1b}[2Jb\u{9b}c\nd é") == "a[2Jbc\nd é"
+    assert is_object("0123456789abcdef0123456789abcdef01234567") && !is_object("--output=x")
+    assert line_of(["echo", "it's"]) == "exec 'echo' 'it'\\''s'"
+}
