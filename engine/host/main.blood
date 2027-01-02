@@ -94,6 +94,8 @@ priv fn follow(line: Line, input: bool, m: Machine, stop: i32 = -1) -> Outcome n
     let out: i32 = 0
     let err: i32 = 0
     let connected = false
+    let settles = m.arrival.wake.is_on()
+    let opened = false
     if input {
         let task = Mac.once() { feed(guest) }
         Mac.submit(Mac.queue(c"boxcrane.stdin", .None), task)
@@ -119,7 +121,14 @@ priv fn follow(line: Line, input: bool, m: Machine, stop: i32 = -1) -> Outcome n
                 }
                 if m.ssh {
                     out = 0
-                    if "\n${std.sys.decode_utf8_lossy(data)}".contains("\nNETWORK\n") {
+                    let said = "\n${std.sys.decode_utf8_lossy(data)}"
+                    if settles && said.contains("\nready\n") {
+                        // A ramdisk of an older GPU pack does not know this.
+                        if !opened { fail Failure { message: "${m.ramdisk} is too old for Docker on demand. Run: bx gpu install --force" } }
+                        settles = false
+                        settle_woken(home_of(m))
+                    }
+                    if said.contains("\nNETWORK\n") {
                         connected = true
                         std.sys.Fs.remove("${home_of(m)}/no-network") ?? ()
                     }
@@ -140,6 +149,7 @@ priv fn follow(line: Line, input: bool, m: Machine, stop: i32 = -1) -> Outcome n
                 break Outcome { code: code.to_u8(), lost: if out != 0 { out } else { err }, connected }
             },
             'N' => { m.arrival.there(); continue },
+            'W' => { opened = true; m.arrival.wake.opened(); continue },
             _ => fail Failure { message: "the VM said something unknown" },
         }
         owed += 5 + len
@@ -152,6 +162,7 @@ priv fn follow(line: Line, input: bool, m: Machine, stop: i32 = -1) -> Outcome n
 
 priv fn payload_of(m: Machine, request: wire.Request, window: u64 = wire.OUTPUT_WINDOW) -> str needs { Mac } fails { Failure } {
     let sent = request.clone()
+    sent.early = m.arrival.wake.is_on()
     if m.save { sent.stored = stored(m.disk) }
     sent.window = window
     let payload = std.json.encode(sent)
@@ -240,7 +251,7 @@ priv fn run(args: Vec<str>, own: Option<Own>, arrival: Arrival) -> u8 needs { st
     let base = "$folder/alpine.img"
     let home = std.sys.Env.var("HOME") ?? ""
     if !home.starts_with("/") { fail Failure { message: "HOME must be an absolute path" } }
-    if args.len() > 1 && args[0] == "--machine" && args[1] == "wake" { return wake(args, folder, home, env, arrival)? }
+    if arrival.wake.is_on() { return host_woken("$home/Library/Application Support/boxcrane/machines", args[2], folder, env, own, arrival)? }
     if !args.is_empty() && (args[0] == "--machine" || args[0] == "--serve") {
         return machine(args, folder, "$home/Library/Application Support/boxcrane/machines", env, own, arrival)?
     }
@@ -380,7 +391,19 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let own: Option<Own> = .None
         let still = false
+        let wake = Wake {}
+        if !args.is_empty() && args[0] == "--wake" {
+            let mine = try {
+                if woken(args)? is .Some(w) {
+                    wake = w
+                    claims_workspace(w, "${std.sys.Env.var("HOME") ?? ""}/Library/Application Support/boxcrane/machines/${args[1]}")?
+                } else { false }
+            } catch { Failure { message, .. } => { std.sys.Stdio.eprintln("engine: $message"); turn_away(wake, message); return 125 } }
+            if !mine { return 0 }
+            args = ["--serve", "start", args[1].clone()]
+        }
         let arrival = open_arrival(wants_network(args))
+        arrival.wake = wake
         let code: u8 = try {
             // The VM starts while we look at what it is for.
             own = choose(args, arrival)?
@@ -391,6 +414,7 @@ pub fn main() -> u8 {
                 // Most likely that is why.
                 if own is .Some(o) && o.lacks_network() { std.sys.Stdio.eprintln("boxcrane: macOS has made no network interface for this VM. BOXCRANE_VM=vz starts it on Apple's framework.") }
                 std.sys.Stdio.eprintln("engine: ${spoken(message)}")
+                if wake.is_on() { turn_away(wake, message) }
                 if early { let _ = std.sys.ProcSys.signal(std.os.SIGTERM, std.os.SIG_IGN) }
                 still = early
                 125

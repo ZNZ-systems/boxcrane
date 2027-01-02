@@ -92,6 +92,8 @@ pub struct Conn {
     after: u64 = 0
     mark: u64 = 0
     about: About = .Nothing
+    /// The client is on the Mac.
+    mac: bool = false
     pruned: Vec<Pruned> = []
 }
 
@@ -344,6 +346,7 @@ pub struct Engine {
     mac_door_at: u64 = 0
     /// Connections with more questions for names than one may ask at once, with their turn.
     next_talks: Vec<(u64, u64)> = []
+    rest: Lull = Lull {}
     /// Some container may wait for its ports.
     opens: bool = false
 }
@@ -401,7 +404,9 @@ priv fn sweep(mut e: Engine, now: u64) needs { Kernel, std.Unsafe } {
     }
 }
 
-priv fn take_calls(mut e: Engine, listener: i32, mac: bool) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+/// `door`: its place in open_doors(). True if more may wait.
+priv fn take_calls(mut e: Engine, listener: i32, door: u64) -> bool needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let mac = door == 0
     for _ in 0..64 {
         let before = e.area.used
         // struct sockaddr_vm, with the caller's CID at 8
@@ -409,22 +414,25 @@ priv fn take_calls(mut e: Engine, listener: i32, mac: bool) needs { Kernel, std.
         let size = words(mut e.area, [16])
         let fd = ask(ACCEPT, arg(listener), if mac { from } else { 0 }, if mac { size } else { 0 }, CLOEXEC | NONBLOCK).to_i32()
         e.area.used = before
-        if fd < 0 { return }
+        if fd < 0 { return false }
+        stir(mut e)
         // Only the Mac, which has the number 2, may call from outside.
         if mac && word(from + 8) & 0xFFFF_FFFF != 2 { let _ = Kernel.close(fd); continue }
         let .Some(i) = free_place(mut e) else { let _ = Kernel.close(fd); continue }
         let turn = e.conns[i].turn + 1
-        e.conns[i] = Conn { fd, turn }
+        e.conns[i] = Conn { fd, turn, mac: door != 1 }
         watch(mut e.area, e.epoll, fd, READABLE | WRITABLE | HALF_CLOSED | ONCE, tag(CONN, turn, i))
         // Its first request is often there already.
         hear(mut e, i)
     }
+    true
 }
 
 priv fn drop_conn(mut e: Engine, i: u64) needs { Kernel, std.Unsafe } {
     if e.conns[i].fd < 0 { return }
     let t = e.conns[i].task
     let me = ticket(e, i)
+    if me != e.mac_line { stir(mut e) }
     let (c, turn) = (e.conns[i].waits, e.conns[i].waits_turn)
     if c != NONE && e.boxes[c].turn == turn { e.boxes[c].waiters.retain { w => w.conn != me } }
     // Both ways, because a process that was made a moment ago may still have a copy.
@@ -444,6 +452,7 @@ priv fn drop_conn(mut e: Engine, i: u64) needs { Kernel, std.Unsafe } {
 /// Sends what the client takes now.
 priv fn flush(mut e: Engine, i: u64) needs { Kernel, std.Unsafe } {
     if e.conns[i].after > e.papers.done { return }
+    if e.rest.idle > 0 && !e.conns[i].to.is_empty() && ticket(e, i) != e.mac_line { stir(mut e) }
     while e.conns[i].fd >= 0 && e.conns[i].sent < e.conns[i].to.len() {
         let n = Kernel.write(e.conns[i].fd, e.conns[i].to.view_range(e.conns[i].sent, e.conns[i].to.len()), e.conns[i].to.len() - e.conns[i].sent) catch {
             std.os.Errno { code } => { if code == 11 { return }; if code == 4 { continue }; drop_conn(mut e, i); return }
@@ -506,6 +515,7 @@ priv fn hear(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.
             std.os.Errno { code } => { if code == 11 { break }; if code == 4 { continue }; drop_conn(mut e, i); return }
         }
         if n == 0 { e.conns[i].mute = true; break }
+        if e.rest.idle > 0 && ticket(e, i) != e.mac_line { stir(mut e) }
         if e.conns[i].waste && e.conns[i].ending { continue }
         if t == NONE { e.conns[i].from.push_bytes(piece[0..n.to_u64()]) } else if e.tasks[t].typist == ticket(e, i) {
             e.tasks[t].typed.push_bytes(piece[0..n.to_u64()])
@@ -564,6 +574,7 @@ priv fn go_back(mut e: Engine) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.C
 /// Answers the next request, if all of it is there. Whoever does not take the answers gets no more of them.
 priv fn obey(mut e: Engine, i: u64) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if e.mac_line != NONE && e.mac_line == ticket(e, i) { hear_mac(mut e, i); return }
+    if e.rest.asleep { return }
     if e.conns[i].fd >= 0 && !e.conns[i].busy && !e.conns[i].ending && e.conns[i].task == NONE && has_next(e.conns[i]) && !is_behind(e.conns[i]) {
         let part = std.mem.replace(mut e.conns[i].part, Part {})
         match parse_more(e.conns[i].from.view_of(), mut part) {
@@ -1557,6 +1568,7 @@ priv fn look_at_clock(mut e: Engine) -> i64 needs { Kernel, std.Unsafe, std.sys.
         if e.save_at > 0 { next = std.num.min(next, e.save_at) }
     }
     next = std.num.min(next, std.num.min(look_at_names(mut e, now), look_at_ports(mut e, now)))
+    if !e.rest.open || e.rest.idle > 0 { next = std.num.min(next, look_at_rest(mut e, now)) }
     if e.rest_until > now { next = std.num.min(next, e.rest_until) }
     for x in e.later { if x.at > 0 { next = std.num.min(next, x.at) } }
     if e.spares.len() > 1 { next = std.num.min(next, std.num.max(e.used_at + RARE, now + 1_000_000)) }
@@ -1584,7 +1596,7 @@ priv fn attach_rules(mut a: Area, group: str, rules: Vec<u64>, flags: u64) -> i6
 /// ends otherwise, the keeper starts the next one. `doors` is where the Mac calls and where programs in the
 /// workspace do, `me` this program as a file, `alive` the end of a pipe that tells the keeper of our end, and `all`
 /// what the last engine left.
-priv fn run_engine(doors: [i32; 2], me: i32, store: i32, alive: i32, turn: u32, all: Vec<Held>) -> str needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn run_engine(doors: [i32; 3], line: i32, me: i32, store: i32, alive: i32, turn: u32, all: Vec<Held>) -> str needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let a = new_area()
     let signals = words(mut a, [1 << 14 | 1 << 1])
     let told = ask(SIGNALFD, std.u64.MAX, signals, 8, CLOEXEC | NONBLOCK).to_i32()
@@ -1627,9 +1639,11 @@ priv fn run_engine(doors: [i32; 2], me: i32, store: i32, alive: i32, turn: u32, 
     go_on_with_networks(mut e)
     plan_first_starts(mut e, fresh)
     e.area.used = 0
-    let (mac, here) = (doors[0], doors[1])
+    let (mac, here, relayed) = (doors[0], doors[1], doors[2])
     watch(mut e.area, epoll, told, READABLE, tag(SIGNAL, 0, 0))
-    if mac >= 0 { watch(mut e.area, epoll, mac, READABLE, tag(CALL_MAC, 0, 0)) }
+    begin_rest(mut e, doors, line >= 0)
+    if line >= 0 { e.mac_door = line; watch(mut e.area, epoll, line, READABLE, tag(CALL_LINE, 0, 0)) }
+    if e.rest.open { open_to_mac(mut e) }
     if here >= 0 { watch(mut e.area, epoll, here, READABLE, tag(CALL_HERE, 0, 0)) }
     watch(mut e.area, epoll, e.maker, READABLE | ONCE, tag(NETWORK, 0, 0))
     watch(mut e.area, epoll, e.digger, READABLE | ONCE, tag(BURIED, 0, 0))
@@ -1675,8 +1689,11 @@ priv fn run_engine(doors: [i32; 2], me: i32, store: i32, alive: i32, turn: u32, 
             let turn = what >> 32 & 0xFF_FFFF
             let i = what & 0xFFFF_FFFF
             match what >> 56 {
-                CALL_MAC => take_calls(mut e, mac, true),
-                CALL_HERE => take_calls(mut e, here, false),
+                CALL_MAC => { let _ = take_calls(mut e, mac, 0) },
+                CALL_HERE => { let _ = take_calls(mut e, here, 1) },
+                CALL_RELAYED => { let _ = take_calls(mut e, relayed, 2) },
+                ONLINE_NOW => if e.rest.sign >= 0 { hear_sign(mut e) },
+                WORKER_GONE => worker_gone(mut e),
                 CALL_LINE => { let door = e.mac_door; take_mac_line(mut e, door) },
                 CONN => if i < e.conns.len() && e.conns[i].turn & 0xFF_FFFF == turn && e.conns[i].fd >= 0 {
                     if how & WRITABLE != 0 { flush(mut e, i) }

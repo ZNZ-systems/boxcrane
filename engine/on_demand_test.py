@@ -90,7 +90,7 @@ class OnDemand(unittest.TestCase):
 
     def stays_awake(self):
         time.sleep(2 * IDLE + 1)
-        self.assertTrue(any("--serve" in c for c in self.processes().values()), "the workspace stopped")
+        self.assertTrue(any("--wake" in c for c in self.processes().values()), "the workspace stopped")
 
     def connect(self):
         c = http.client.HTTPConnection("docker", timeout=30)
@@ -109,7 +109,7 @@ class OnDemand(unittest.TestCase):
     def test_2_wakes_and_sleeps(self):
         self.asleep()
         self.assertEqual(self.docker("run", "--rm", ALPINE, "echo", "hi"), "hi\n")
-        self.assertEqual(len(self.processes()), 2)
+        self.assertEqual(len(self.processes()), 1)
         self.assertIn("running", self.bx("docker", "status"))
         self.asleep()
         self.assertEqual((self.home / "Library/Application Support/boxcrane/machines/docker/stopped").read_text(), "clean")
@@ -119,7 +119,7 @@ class OnDemand(unittest.TestCase):
         with concurrent.futures.ThreadPoolExecutor(AT_ONCE) as pool:
             out = list(pool.map(lambda i: self.docker("run", "--rm", ALPINE, "echo", str(i)), range(AT_ONCE)))
         self.assertEqual(out, [f"{i}\n" for i in range(AT_ONCE)])
-        self.assertEqual(len(self.processes()), 2)
+        self.assertEqual(len(self.processes()), 1)
 
     def test_4_containers_and_commands_keep_it_awake(self):
         c = self.docker("run", "-d", ALPINE, "sleep", "600").strip()
@@ -209,25 +209,36 @@ class OnDemand(unittest.TestCase):
         (d / "compose.yaml").write_text("services:\n  a:\n    image: built\n    volumes: ['./:/src']\n")
         self.assertIn(b"boxcrane up", self.run_docker("compose", "up", "-d", cwd=d).stderr)
         self.docker("compose", "down", cwd=d)
+        # The builder would stay for a minute.
+        self.asleep()
+
+    def test_85_calls_while_it_goes_to_sleep(self):
+        self.bx("docker", "setup", "--idle", "1s")
+        try:
+            for extra in (0.9, 0.98, 1.0, 1.01, 1.02, 1.03, 1.05, 1.1, 1.2):
+                self.docker("ps")
+                time.sleep(extra)
+                self.assertEqual(self.docker("run", "--rm", ALPINE, "echo", "ok"), "ok\n")
+        finally:
+            self.bx("docker", "setup", "--idle", f"{IDLE}s")
 
     def test_90_stopped_by_hand_and_killed(self):
         self.docker("ps")
         self.bx("stop", "docker")
         self.docker("ps")
-        for pid, cmd in self.processes().items():
-            if "wake" in cmd:
-                os.kill(pid, signal.SIGKILL)
+        for pid in self.processes():
+            os.kill(pid, signal.SIGKILL)
+        self.asleep()
         self.docker("ps")
         self.asleep()
         # What was started by hand stays.
         self.bx("start", "docker")
         self.docker("ps")
-        end = time.time() + IDLE + 20
-        while any("wake" in c for c in self.processes().values()):
-            self.assertLess(time.time(), end)
-            time.sleep(0.1)
+        self.assertIn(b"boxcrane up", self.run_docker("run", "--rm", "-v", "/Users/nobody/app:/app", ALPINE, "true").stderr)
+        time.sleep(2 * IDLE)
         self.assertIn("running", self.bx("list"))
         self.bx("stop", "docker")
+        self.asleep()
         self.bx("start", "docker", "--no-docker")
         self.assertIn(b"bx stop docker", self.run_docker("ps").stderr)
         self.bx("stop", "docker")

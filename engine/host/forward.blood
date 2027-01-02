@@ -38,7 +38,7 @@ const DESCRIPTORS: u64 = 4096
 /// those. `left` has a byte for each command whose client has left while it still holds its
 /// place, and `asked` has one once the workspace shall stop. All forwards and commands share them.
 @derive(Copy)
-priv struct Shared { free: i32, back: i32, calls: i32, done: i32, news: i32, idle_r: i32, idle_w: i32, cap_r: i32, cap_w: i32, left: i32, leaving: i32, asked: i32, ask: i32, slots: Slots }
+priv struct Shared { free: i32, back: i32, calls: i32, done: i32, news: i32, idle_r: i32, idle_w: i32, cap_r: i32, cap_w: i32, left: i32, leaving: i32, asked: i32, ask: i32, slots: Slots, lends: i32 = -1 }
 
 /// The ports of 127.0.0.1 that containers of any workspace have. macOS lets a server for 127.0.0.1 take the place of one for
 /// all addresses, without a word to either. So whoever has a port for containers locks the byte with its number in this
@@ -79,7 +79,7 @@ priv fn door(dir: str) -> std.bytes.Bytes needs { Mac } {
 }
 
 /// Best effort: without it `bx forward` uses SSH.
-pub fn serve_forwards(vm: Vm, dir: str, slots: Slots, containers: bool = false) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Sockets, std.sys.Threads } {
+pub fn serve_forwards(vm: Vm, dir: str, slots: Slots, containers: bool = false, front: Front = Front {}, wake: Wake = Wake {}) needs { std.Unsafe, Mac, hv.Memory, hv.Mac, hv.gpu.Posix, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Sockets, std.sys.Threads } {
     let limits: [u64; 2] = [0, 0]
     if Mac.limits(RLIMIT_NOFILE, mut limits) != 0 { return }
     if limits[0] < DESCRIPTORS {
@@ -105,7 +105,9 @@ pub fn serve_forwards(vm: Vm, dir: str, slots: Slots, containers: bool = false) 
         // O_APPEND makes it if need be. All others only open it.
         if (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/$CLAIMS_NEAR"), .Append, 0o600)) is .Ok(fd) { std.sys.Fs.close_quiet(move fd) }
         // The note of `boxcrane up`, see ../../src/docker.blood. It is there before the workspace starts.
-        serve_containers(vm, shared, open_claims("$dir/$CLAIMS_NEAR"), std.sys.Fs.exists("$dir/compose.json") ?? false)
+        let ends = if wake.is_on() { [wake.heard, wake.orders] } else { order_pipe() }
+        shared.lends = ends[1]
+        serve_containers(vm, shared, open_claims("$dir/$CLAIMS_NEAR"), std.sys.Fs.exists("$dir/compose.json") ?? false, wake, front, ends[0])
     }
     let addr = door(dir)
     let _ = Mac.unlink(c"forward.sock")
@@ -160,7 +162,7 @@ priv fn log_in(heard: i32, own: u64) needs { Mac, std.sys.Fs, std.sys.Process, s
     }
 }
 
-priv fn answer_door(vm: Vm, listener: i32, qos: Obj, free: i32, back: i32, shared: Shared) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
+priv fn answer_door(vm: Vm, listener: i32, qos: Obj, free: i32, back: i32, shared: Shared) needs { std.Unsafe, Mac, hv.Memory, hv.Mac, hv.gpu.Posix, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
     loop {
         match try Mac.accept(listener, .None, .None) {
             .Ok(caller) => {
@@ -175,7 +177,7 @@ priv fn answer_door(vm: Vm, listener: i32, qos: Obj, free: i32, back: i32, share
     }
 }
 
-priv fn admit(vm: Vm, caller: i32, qos: Obj, free: i32, back: i32, shared: Shared) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
+priv fn admit(vm: Vm, caller: i32, qos: Obj, free: i32, back: i32, shared: Shared) needs { std.Unsafe, Mac, hv.Memory, hv.Mac, hv.gpu.Posix, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
     defer { let _ = Mac.close(caller) }
     let user: [u32; 1] = [0]
     let group: [u32; 1] = [0]
@@ -199,6 +201,7 @@ priv fn admit(vm: Vm, caller: i32, qos: Obj, free: i32, back: i32, shared: Share
         if peer >= 0 { let _ = Mac.close(peer) }
         return
     }
+    if ports == LEND { borrow(caller, shared.lends); return }
     if (ports[0] | ports[1]) == 0 || (ports[2] | ports[3]) == 0 { return }
     let seat: [u8; 1] = [0]
     if Mac.read(free, mut seat, 1) != 1 { let _ = Mac.write(caller, [USE_SSH], 1); return }

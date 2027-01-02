@@ -78,6 +78,7 @@ const READABLE: i16 = -1
 const WRITABLE: i16 = -2
 const BELL: i16 = -10
 const ADD: u16 = 1
+const DELETE: u16 = 2
 /// Report a change once, not a state as long as it lasts.
 const ONCE: u16 = 0x20
 const ENDED: u16 = 0x8000
@@ -86,6 +87,10 @@ const SHUT_RD: i32 = 0
 
 /// In the word for a port: the descriptor is a listener, and everybody who calls there wants this port.
 const LISTENER: u32 = 0x8000_0000
+/// In that word: hold all listeners, see Door.hold(), or let them go on. The descriptor is for the answer.
+const HOLD: u32 = 0x4000_0000
+const GO_ON: u32 = 0x2000_0000
+const DROP: u32 = 0x1000_0000
 /// Events of listeners have numbers from here on, above all slots.
 const LISTENERS: u64 = 1 << 32
 
@@ -235,6 +240,7 @@ pub struct Device {
     priv door: Door
     /// Listening sockets of the Mac, each with the port of the guest that it stands for.
     priv listeners: Vec<(i32, u32)> = []
+    priv held: bool = false
     /// Connections with something for their descriptor.
     priv due: Vec<u32> = []
     priv buffers: std.VecDeque<Buffer> = std.VecDeque.new()
@@ -382,6 +388,45 @@ pub fn Door.serve(d: Door, listener: i32, port: u32) -> bool needs { Unix } {
     (Unix.write(d.calls, call.view_of(), 8) ?? 0) == 8
 }
 
+/// Lets no more clients in at any listener. Answers a descriptor that gets one byte: 1 if all clients that were let in
+/// have reached the guest, 0 if one is still on its way. Until Door.go_on(), new ones wait at their listener.
+pub fn Door.hold(d: Door) -> i32 needs { Unix } {
+    let ends: [i32; 2] = [-1, -1]
+    if Unix.pipe(mut ends) != 0 { return -1 }
+    for fd in ends { stay_ours(fd) }
+    if d.order(HOLD, ends[1]) { return ends[0] }
+    for fd in ends { let _ = Unix.close(fd) }
+    -1
+}
+
+pub fn Door.go_on(d: Door) needs { Unix } { let _ = d.order(GO_ON, 0) }
+
+/// Gives a listener up. Clients that wait there stay in its queue, if somebody else has it open too.
+pub fn Door.drop(d: Door, listener: i32) needs { Unix } { let _ = d.order(DROP, listener) }
+
+priv fn Door.order(d: Door, what: u32, fd: i32) -> bool needs { Unix } {
+    let call = std.bytes.Bytes.new()
+    call.push_u32_le(what)
+    call.push_u32_le(fd.to_u32())
+    (Unix.write(d.calls, call.view_of(), 8) ?? 0) == 8
+}
+
+/// A descriptor that can be read once something in the folder `fd` was made, removed or renamed.
+pub fn watch_entries(fd: i32) -> i32 needs { Unix } {
+    let bell = Unix.kqueue()
+    let none: [Notice; 1] = [Notice {}]
+    // EVFILT_VNODE, NOTE_WRITE
+    let _ = Unix.kevent(bell, [Notice { ident: fd.to_u64(), filter: -4, flags: ADD | ONCE, detail: 2 }], 1, mut none, 0, 0, .None)
+    bell
+}
+
+pub fn seen_entries(bell: i32) needs { Unix } {
+    let none: [Notice; 0] = []
+    let got: [Notice; 1] = [Notice {}]
+    let now: [u64; 2] = [0, 0]
+    let _ = Unix.kevent(bell, none, 0, mut got, 1, 0, .Some(now[0..2]))
+}
+
 /// Ends the thread of the device, and with it all connections.
 pub fn Door.close(d: Door) needs { Unix } { let _ = try Unix.write(d.calls, [255, 255, 255, 255, 255, 255, 255, 255], 8) }
 
@@ -402,7 +447,7 @@ pub fn Device.serve(mut d: Device, v: hv.Virtio) needs { Unix, hv.Memory, hv.Lin
         let open = d.table.all[i].phase is .Open
         if d.wires[i].fd >= 0 && (d.door.cuts || !open || d.wires[i].direct) { let _ = Unix.close(d.wires[i].fd) }
     }
-    for (fd, _) in d.listeners { let _ = Unix.close(fd) }
+    for (fd, _) in d.listeners { if fd >= 0 { let _ = Unix.close(fd) } }
     let _ = Unix.close(d.door.heard)
 }
 
@@ -508,15 +553,35 @@ priv fn Device.take_calls(mut d: Device) needs { Unix } {
             let fd = number(words, 8 * i + 4, 4).to_u32().to_i32()
             if fd < 0 { d.shut = true; continue }
             if (port & LISTENER) != 0 {
-                let none: [Notice; 1] = [Notice {}]
-                // As long as somebody waits, not just once: accept() can fail for want of descriptors.
-                let _ = Unix.kevent(d.door.bell, [Notice { ident: fd.to_u64(), filter: READABLE, flags: ADD, slot: LISTENERS + d.listeners.len() }], 1, mut none, 0, 0, .None)
+                if !d.held { d.heed(fd, ADD, d.listeners.len()) }
                 d.listeners.push((fd, port & ~LISTENER))
                 continue
             }
+            if port == HOLD || port == GO_ON || port == DROP { d.obey(port, fd); continue }
             d.connect(fd, port, false)
         }
     }
+}
+
+priv fn Device.heed(d: Device, fd: i32, how: u16, which: u64) needs { Unix } {
+    if fd < 0 { return }
+    let none: [Notice; 1] = [Notice {}]
+    // As long as somebody waits, not just once: accept() can fail for want of descriptors.
+    let _ = Unix.kevent(d.door.bell, [Notice { ident: fd.to_u64(), filter: READABLE, flags: how, slot: LISTENERS + which }], 1, mut none, 0, 0, .None)
+}
+
+priv fn Device.obey(mut d: Device, what: u32, fd: i32) needs { Unix } {
+    if what == DROP {
+        for k in 0..d.listeners.len() { if d.listeners[k].0 == fd { let _ = Unix.close(fd); d.listeners[k] = (-1, 0) } }
+        return
+    }
+    d.held = what == HOLD
+    for k in 0..d.listeners.len() { d.heed(d.listeners[k].0, if d.held { DELETE } else { ADD }, k) }
+    if !d.held { return }
+    let settled = true
+    for i in 0..d.wires.len() { if d.wires[i].fd >= 0 && d.wires[i].direct && d.table.all[i].phase is .Calling { settled = false } }
+    let _ = try Unix.write(fd, [if settled { 1 } else { 0 }], 1)
+    let _ = Unix.close(fd)
 }
 
 priv fn Device.connect(mut d: Device, fd: i32, port: u32, direct: bool) needs { Unix } {
@@ -529,8 +594,9 @@ priv fn Device.connect(mut d: Device, fd: i32, port: u32, direct: bool) needs { 
 const CLIENTS: u64 = 16
 
 priv fn Device.take_clients(mut d: Device, which: u64) needs { Unix } {
-    if which >= d.listeners.len() { return }
+    if which >= d.listeners.len() || d.held { return }
     let (listener, port) = d.listeners[which]
+    if listener < 0 { return }
     for _ in 0..CLIENTS {
         let fd = Unix.accept(listener, .None, .None)
         if fd < 0 { return }
