@@ -478,6 +478,16 @@ class Agents(Base):
         self.assertIn("+early", (self.home / "p").read_text())
         self.assertEqual(self.left(), [])
 
+    def test_work_without_a_patch_stays_on_disk(self):
+        self.mock.command = "echo kept > kept.txt; mv .git/objects /home/agent/gone"
+        self.assertIn("kept in the workspace", self.agent("codex", "--prompt", "x", code=125))
+        (name,) = self.left()
+        disk = self.store / "machines" / name
+        self.assertFalse((disk / "sandbox.json").exists())
+        with open(disk / "root.img", "rb") as f:
+            f.seek(1024 + 0x60)
+            self.assertFalse(f.read(1)[0] & 4, "the journal needs recovery")
+
     def test_killed_command_leaves_no_vm(self):
         self.mock.command = "sleep 300"
         p = subprocess.Popen([BOX, "machine", "codex", "--prompt", "x"], cwd=self.repo, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
