@@ -1,0 +1,61 @@
+namespace engine
+
+test "a sandbox has no network, no SSH and no disk to keep unless asked" {
+    let args = "--serve start a --sandbox --ttl 60 --cpus 2 --memory 2048".split(" ")
+    assert is_sandbox_start(args) && !wants_network(args)
+    assert suits(args, "", 27, false)? == .Some(false)
+    let s = read_sandbox_start(args)?
+    assert s.ttl == 60 && s.cpus == 2 && s.memory == 2048 && s.egress == .Offline
+    let m = sandbox_machine("/rt", "/m/a/root.img", s)
+    assert m.sandbox && !m.network && !m.ssh && !m.save && m.memory == 2048 * 1048576
+}
+
+test "--net gives a sandbox a network card" {
+    let args = "--serve start a --sandbox --net --image python:3".split(" ")
+    assert wants_network(args) && suits(args, "", 27, true)? == .Some(true)
+    let s = read_sandbox_start(args)?
+    assert s.egress == .Nat && s.image == "python:3" && sandbox_machine("/rt", "/d", s).network
+    // Workspaces keep theirs.
+    assert wants_network("--serve start a".split(" ")) && !is_sandbox_start("--serve start a".split(" "))
+}
+
+test "a sandbox refuses what it cannot be" {
+    for bad in ["--cpus 0", "--memory 100", "--docker", "--ttl", "--share /"] {
+        assert (try read_sandbox_start("--serve start a --sandbox $bad".split(" "))).is_err()
+    }
+}
+
+test "each image has a folder of its own beside the workspaces" {
+    let store = images_root("/h/boxcrane/machines")
+    assert store == "/h/boxcrane/images" && wants_network(["--unpack", "alpine"])
+    let a = image_place(store, "alpine:3.21")
+    // ../../src/sandbox_light_tests.blood expects the same.
+    assert a == "$store/9c8f70b6057a1042578177ad48b38084"
+    assert a == image_place(store, "alpine:3.21") && a != image_place(store, "alpine:3.22") && a.len() == store.len() + 33
+    assert !image_place(store, "../../x").contains("..")
+}
+
+test "gathering the pieces of a disk keeps its bytes" {
+    provide { Mac, hv.Mac, std.sys.Host } {
+        let top = "/tmp/bx-gather-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(top)?
+        defer std.sys.Fs.remove_tree(top) ?? ()
+        let disk = "$top/ubuntu.img"
+        let fd = std.sys.Fs.open(disk, .ReadWriteCreateNew)?
+        let gap: u64 = 1 << 20
+        let _ = try std.sys.Fs.truncate(fd, gap * (MANY_PIECES + 10))
+        let page = Vec.filled<u8>(65536, 7)
+        for i in 0..MANY_PIECES + 5 { let _ = try std.sys.Fs.write_at(fd, i * gap + 4096, page) }
+        std.sys.Fs.close_quiet(move fd)
+        let before = std.sys.Fs.stat(disk)?
+        gather_pieces(disk, "$top/images")
+        let after = std.sys.Fs.stat(disk)?
+        assert after.len == before.len && !(std.sys.Fs.exists("$disk.gathered")?)
+        let again = std.sys.Fs.open(disk, .Read)?
+        defer std.sys.Fs.close_quiet(move again)
+        for i in [0u64, 17, MANY_PIECES + 4] {
+            assert std.sys.Fs.read_exact_at(again, i * gap + 4096, 65536)? == page
+            assert blank(std.sys.Fs.read_exact_at(again, i * gap, 4096)?) && blank(std.sys.Fs.read_exact_at(again, i * gap + 4096 + 65536, 4096)?)
+        }
+    }
+}

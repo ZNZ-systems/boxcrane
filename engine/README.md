@@ -54,6 +54,16 @@ Open <http://127.0.0.1:8080> on the Mac. The guest sees the folder read-only at 
 
 macOS has 253 addresses for the VMs of all apps and lends each for an hour. So `--net` runs one after another share one MAC address and with that one IP address, and parallel runs use the lowest free `.net-N` slot in `~/Library/Application Support/boxcrane/vms`.
 
+## Sandboxes
+
+`boxcrane sandbox` runs its VM in a mode of its own (`host/sandbox.blood`, `guest/sandbox.blood`). The CLI starts `boxcrane-vm --serve start NAME --sandbox` itself and passes variables and folder over a pipe. That VM has no SSH server and no keys, and its disk is an APFS clone whose flushes are not forced onto the drive. Unwritten blocks are read from the base disk (`hv/source.blood`). PID 1 serves commands over the VM socket. `boxcrane-vm` ends the VM at once on removal and when its lifetime is over.
+
+How a sandbox reaches the outside is one value, `wire.Egress`: `offline`, the default, or `nat` with `--net`. `needs_card()` on the Mac and `open_way_out()` in the guest are the two places that act on it. Another way out, such as a proxy behind a VM socket, belongs there.
+
+`boxcrane-vm --unpack IMAGE` downloads an image once in a temporary VM and unpacks it onto an ext4 disk in `~/Library/Application Support/boxcrane/images` (`host/images.blood`). The first sandbox also rewrites a fragmented `ubuntu.img` once, with the same bytes in fewer pieces, because each clone of a fragmented file is slow to write and to remove.
+
+`--full --net` starts a sandbox as an ordinary workspace. `TEST_NET=1 python3 engine/sandbox_test.py` tests both.
+
 ## Check the engine
 
 ```sh

@@ -44,7 +44,7 @@ One command, in a VM that is deleted afterwards:
 
 Several commands in the same VM:
 
-    boxcrane sandbox create --json --purpose "fix flaky test"
+    boxcrane sandbox create --json --net --purpose "fix flaky test"
     boxcrane sandbox exec NAME --json -- 'apt-get update && apt-get install -y jq'
     boxcrane sandbox rm NAME
 
@@ -53,13 +53,21 @@ With an image, a folder and variables, and from a saved state:
     boxcrane sandbox run --image node:22 --mount . --env CI=1 -- npm test
     boxcrane sandbox snapshot NAME ready     save its disk, then start others with --image ready
 
+- A sandbox has no network. Add --net to create or run (network: true over MCP) when it needs
+  one, for example to install packages. Up to v0.10.0 every sandbox had a network, so older
+  scripts that download something need --net now. --offline still works and changes nothing.
 - Without --image it is Ubuntu 24.04 with git, python3, node and build tools, and starts at
-  once. An image is downloaded for each sandbox. To skip that, start from a snapshot.
+  once. An image is downloaded the first time and kept as a disk in
+  ~/Library/Application Support/boxcrane/images. Delete that folder to download images again.
+  The image needs /bin/sh.
 - --mount HOST[:PATH][:ro] copies a folder in, the first one to /workspace. Changes stay in
   the sandbox. Get single files back with sandbox read.
-- Commands run as root.
+- Commands run as root, or as the user that the image names.
+- --full --net makes a sandbox the old way: a whole workspace with SSH, where an image runs
+  in a container. Snapshots of such image sandboxes and snapshots with a GPU need --net.
 - Sandboxes stop after --ttl (default 1h), and boxcrane deletes them the next time it looks.
-  A snapshot stays until bx rm NAME --yes.
+  The Mac keeps that time, so nothing inside can extend it.
+  A snapshot holds the whole disk, copied folders included, and stays until bx rm NAME --yes.
 - sandbox write NAME PATH and sandbox read NAME PATH move single files.
 - Sandbox commands refuse to touch any workspace that is not a sandbox.
 

@@ -263,3 +263,128 @@ pub fn without_input() -> bool needs { std.os.Libc, std.sys.Fs } {
     }
     first is .Some(info) && info.dev == null.dev && info.inode == null.inode
 }
+
+/// Whether there is nothing to read on standard input, because it is /dev/null.
+pub fn no_input() -> bool needs { std.os.Libc, std.sys.Fs } {
+    let .Ok(null) = try std.sys.Fs.stat("/dev/null") else { return false }
+    let file = std.os.from_raw(0)
+    let found = try std.sys.Fs.stat_fd(file)
+    let _ = std.os.into_raw(move file)
+    found is .Ok(info) && info.dev == null.dev && info.inode == null.inode
+}
+
+priv fn frame_of(kind: u8, data: [u8]) -> std.bytes.Bytes {
+    let said = std.bytes.Bytes.with_capacity(data.len() + 5)
+    said.push_byte(kind)
+    said.push_u32_le(data.len().to_u32())
+    said.push_bytes(data)
+    said
+}
+
+/// How much input may be on its way, and how much one byte of credit gives back. See wire.INPUT_WINDOW.
+const INPUT_WINDOW: u64 = 4194304
+const INPUT_BATCH: u64 = 65536
+
+/// Runs `line` as `run_program` would run `boxcrane-vm --machine exec`, with the same limits. None
+/// if nothing has run: then that program has to do it.
+pub fn run_inside_now(home: str, name: str, line: str, call: Call, halted: () -> bool) -> Option<Ran> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if line.len() > LINE_LIMIT { return .None }
+    let typing = call.input is .Ours && !no_input()
+    let .Some(door) = knock(home, name) else { return .None }
+    defer std.sys.Net.close_quiet(move door)
+    if !(answer(door, ANSWER_LIMIT) is .Some(there) && there) { return .None }
+    let given: [u8] = match call.input { .Text { text } => text, _ => b"" }
+    let at: u64 = 0
+    let credit = INPUT_WINDOW
+    let first = frame_of('R', line)
+    if !typing {
+        at = std.num.min(given.len(), FRAME_LIMIT)
+        if at > 0 { first.push_bytes(frame_of('I', given[0..at]).view_of()); credit -= at }
+        if at == given.len() { first.push_bytes(['I', 0, 0, 0, 0]) }
+    }
+    std.sys.Net.send(door, first.view_of()) ?? ()
+
+    let fd = door.borrow().raw_fd()
+    let limit = if call.timeout_ms == 0 { std.u64.MAX } else { deadline_from_ms(call.timeout_ms) }
+    let heard = Heard {}
+    let out = Clip { limit: call.keep }
+    let err = Clip { limit: call.keep }
+    let out_lost: i32 = 0
+    let err_lost: i32 = 0
+    let buffer = Vec.filled<u8>(if typing { FRAME_LIMIT } else { 0 }, 0)
+    let ran = Ran { code: 255 }
+    let ended = false
+    while !ended {
+        match take_frame(mut heard) {
+            .Ready(kind, data) => {
+                match kind {
+                    'O' => if !call.pass { out.add(data) } else if out_lost == 0 {
+                        out_lost = put(1, data)
+                        if out_lost == std.os.EPIPE { std.sys.Net.send(door, ['X', 0, 0, 0, 0]) ?? () } else if out_lost != 0 { complain(unwritten(out_lost)) }
+                    },
+                    'E' => if !call.pass { err.add(data) } else if err_lost == 0 {
+                        err_lost = put(2, data)
+                        if err_lost != 0 && err_lost != std.os.EPIPE { complain(unwritten(err_lost)) }
+                    },
+                    'C' => credit += data.len() * INPUT_BATCH,
+                    'Q' => {
+                        ran.code = if out_lost != 0 && out_lost != std.os.EPIPE || err_lost != 0 && err_lost != std.os.EPIPE { 125 } else { code_of(data).to_i64() }
+                        ended = true
+                    },
+                    _ => { ran.err = lost_words(home, name); ended = true },
+                }
+                continue
+            },
+            .Bad => { ran.err = lost_words(home, name); break },
+            .NeedMore => {},
+        }
+        if halted() { ran.code = 124; ran.halted = true; break }
+        let now = std.sys.Clock.now()
+        if now >= limit { ran.code = 124; ran.timed_out = true; break }
+        while at < given.len() && credit > 0 {
+            let n = std.num.min(std.num.min(given.len() - at, FRAME_LIMIT), credit)
+            std.sys.Net.send(door, frame_of('I', given[at..at + n]).view_of()) ?? ()
+            at += n
+            credit -= n
+            if at == given.len() { std.sys.Net.send(door, ['I', 0, 0, 0, 0]) ?? () }
+        }
+        let wait = std.num.max(std.num.min((limit - now) / 1_000_000 + 1, SLICE_NS / 1_000_000), 1).to_i32()
+        let both = std.os.poll_batch(fd, std.os.POLLIN)
+        let reads = typing && credit > 0
+        if reads { both.items[1] = std.os.PollFd { fd: 0, events: std.os.POLLIN, revents: 0 } }
+        let ready = std.os.Libc.poll(mut both, std.ffi.CNfds.from_u64(if reads { 2 } else { 1 }), wait) catch {
+            std.os.Errno { code } => if code == std.os.EINTR { 0 } else { -1 },
+        }
+        if ready == 0 { continue }
+        if ready < 0 { ran.err = lost_words(home, name); break }
+        if reads && both.items[1].revents != 0 {
+            let most = std.num.min(credit, FRAME_LIMIT)
+            let n = std.os.Libc.read(0, mut buffer.items.slice_mut(0, most)) catch {
+                std.os.Errno { code } => if code == std.os.EINTR || code == std.os.EAGAIN { -1 } else { 0 },
+            }
+            if n >= 0 {
+                std.sys.Net.send(door, frame_of('I', buffer.view_of()[0..n.to_u64()]).view_of()) ?? ()
+                credit -= n.to_u64()
+                if n == 0 { typing = false }
+            }
+        }
+        if both.items[0].revents != 0 {
+            let got = std.sys.Net.recv_upto(door, mut heard.bytes, FRAME_LIMIT + 5) catch { std.sys.IoError { .. } => 0 }
+            if got == 0 { ran.err = lost_words(home, name); break }
+        }
+    }
+    let lost = ran.err.clone()
+    ran.cut = out.cut() || err.cut()
+    ran.out = out.take_text()
+    ran.err = err.take_text()
+    if !lost.is_empty() {
+        if call.pass { complain(lost) } else { ran.err.push("boxcrane: $lost\n") }
+    }
+    .Some(ran)
+}
+
+priv fn lost_words(home: str, name: str) -> str needs { std.sys.Fs, std.os.Libc } {
+    let folder = "${machines_root(home)}/$name"
+    let what = if is_running(folder) { "lost the connection to $name" } else { "$name has stopped" }
+    "$what. ${crash_of(std.sys.Fs.read_text("$folder/boot.log") ?? "")}".trim().clone()
+}

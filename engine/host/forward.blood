@@ -38,7 +38,7 @@ const DESCRIPTORS: u64 = 4096
 /// those. `left` has a byte for each command whose client has left while it still holds its
 /// place, and `asked` has one once the workspace shall stop. All forwards and commands share them.
 @derive(Copy)
-priv struct Shared { free: i32, back: i32, calls: i32, done: i32, news: i32, idle_r: i32, idle_w: i32, cap_r: i32, cap_w: i32, left: i32, leaving: i32, asked: i32, ask: i32, slots: Slots }
+priv struct Shared { free: i32, back: i32, calls: i32, done: i32, news: i32, idle_r: i32, idle_w: i32, cap_r: i32, cap_w: i32, left: i32, leaving: i32, asked: i32, ask: i32, slots: Slots, end: i32 = -1 }
 
 /// The ports of 127.0.0.1 that containers of any workspace have. macOS lets a server for 127.0.0.1 take the place of one for
 /// all addresses, without a word to either. So whoever has a port for containers locks the byte with its number in this
@@ -78,8 +78,8 @@ priv fn door(dir: str) -> std.bytes.Bytes needs { Mac } {
     addr
 }
 
-/// Best effort: without it `bx forward` uses SSH.
-pub fn serve_forwards(vm: Vm, dir: str, slots: Slots, containers: bool = false) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Sockets, std.sys.Threads } {
+/// Best effort: without it `bx forward` uses SSH. `end` is the pipe that ends a sandbox.
+pub fn serve_forwards(vm: Vm, dir: str, slots: Slots, containers: bool = false, end: i32 = -1) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, wire.Sockets, std.sys.Threads } {
     let limits: [u64; 2] = [0, 0]
     if Mac.limits(RLIMIT_NOFILE, mut limits) != 0 { return }
     if limits[0] < DESCRIPTORS {
@@ -100,7 +100,7 @@ pub fn serve_forwards(vm: Vm, dir: str, slots: Slots, containers: bool = false) 
     for _ in 0..LINES { let _ = Mac.write(lines[1], [0], 1) }
     for _ in 0..CALLS { let _ = Mac.write(calls[1], [0], 1) }
     for _ in 0..POOL_LIMIT { let _ = Mac.write(cap[1], [0], 1) }
-    let shared = Shared { free: lines[0], back: lines[1], calls: calls[0], done: calls[1], news: news[1], idle_r: idle[0], idle_w: idle[1], cap_r: cap[0], cap_w: cap[1], left: leaving[0], leaving: leaving[1], asked: asked[0], ask: asked[1], slots }
+    let shared = Shared { free: lines[0], back: lines[1], calls: calls[0], done: calls[1], news: news[1], idle_r: idle[0], idle_w: idle[1], cap_r: cap[0], cap_w: cap[1], left: leaving[0], leaving: leaving[1], asked: asked[0], ask: asked[1], slots, end }
     if containers {
         // O_APPEND makes it if need be. All others only open it.
         if (try std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/$CLAIMS_NEAR"), .Append, 0o600)) is .Ok(fd) { std.sys.Fs.close_quiet(move fd) }
@@ -118,6 +118,7 @@ pub fn serve_forwards(vm: Vm, dir: str, slots: Slots, containers: bool = false) 
     let work = Mac.once() { answer_door(vm, listener, qos, free, back, shared) }
     Mac.submit(Mac.queue(c"boxcrane.door", .Some(qos)), work)
     objc.once_block_release(move work)
+    if end >= 0 { return }
     let heard = news[0]
     let own = door_number()
     let later = Mac.once() { log_in(heard, own) }
@@ -192,6 +193,16 @@ priv fn admit(vm: Vm, caller: i32, qos: Obj, free: i32, back: i32, shared: Share
         return
     }
     if (ports[0] | ports[1] | ports[3]) == 0 && ports[2] == 1 {
+        // A sandbox ends at once, whatever runs in it.
+        if shared.end >= 0 {
+            let _ = Mac.write(shared.ask, [0], 1)
+            let _ = Mac.write(caller, [wire.STOP], 1)
+            let _ = Mac.write(shared.end, [0], 1)
+            // let_go() ends this connection once the folder is free.
+            let fds: [u64; 1] = [watch(caller)]
+            let _ = Mac.poll(mut fds, 1, 10_000)
+            return
+        }
         let peer = open_peer(vm)
         let said = greet(peer, wire.STOP)
         if said == wire.STOP { let _ = Mac.write(shared.ask, [0], 1) }

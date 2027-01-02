@@ -1,0 +1,277 @@
+/// A sandbox: a VM that only runs the commands that the Mac sends, see ../host/sandbox.blood.
+///
+/// There is no start script, no SSH server and no login. The first process sets up what programs
+/// expect, starts the server of commands.blood as root and the forwarder of ports.blood, and then
+/// only buries the processes whose parents have ended. The Mac ends the VM.
+namespace guest
+
+pub extern service Account {
+    fn set_user(id: u32) -> i32 = "setuid";
+    fn set_group(id: u32) -> i32 = "setgid";
+    fn set_groups(n: u64, @ptr ids: [u32]) -> i32 = "setgroups";
+    fn limit(what: i32, @ptr soft_hard: [u64]) -> i32 = "setrlimit";
+}
+
+const KEPT: str = "/run/boxcrane"
+
+/// Who runs the commands of a sandbox, if not root.
+pub struct Guest { user: u32 = 0, group: u32 = 0, groups: Vec<u32> = [] }
+
+/// Never returns unless something fails.
+pub fn serve_sandbox(fd: i32, clients: i32, request: wire.Request, box: wire.Sandbox, waker: i32) needs { Account, Daemon, Session, container.Kernel, std.Unsafe, wire.Sockets, std.sys.Fs, Linux, std.sys.ProcSys, Pty, std.sys.Process, std.sys.Clock } fails { Broken } {
+    let .Some(egress) = wire.Egress.named(box.egress) else { fail Broken { what: "reading the way out ${box.egress}" } }
+    let _ = Daemon.umask(0o022)
+    // RLIMIT_NOFILE. Some servers refuse to start with the kernel's 4096.
+    let _ = Account.limit(7, [65536, 524288])
+    std.sys.Fs.create_dir_mode(KEPT, 0o755) ?? ()
+    tell("/proc/sys/kernel/hostname", box.name)
+    lend("hosts", "/etc/hosts", "127.0.0.1 localhost\n::1 localhost ip6-localhost ip6-loopback\n127.0.1.1 ${box.name}\n")
+    if (try std.sys.Fs.stat("/etc/machine-id")) is .Ok(id) && id.len == 0 {
+        lend("machine-id", "/etc/machine-id", "${(std.sys.Fs.read_text("/proc/sys/kernel/random/uuid") ?? "").trim().replace("-", "")}\n")
+    }
+    // Free pages that each CPU keeps for itself, see ../ubuntu/start.
+    if was_told("boxcrane.own") { tell("/proc/sys/vm/percpu_pagelist_high_fraction", "128") }
+    await_cpus(waker)
+    open_way_out(fd, egress, box.image)?
+
+    let who = Guest {}
+    let home = "/root"
+    let known = wire.ImageNote {}
+    if box.image {
+        known = std.json.decode<wire.ImageNote>(std.sys.Fs.read_text(wire.IMAGE_NOTE) ?? "{}") ?? wire.ImageNote {}
+        let found = match container.user_of(known.user, [], std.sys.Fs.read_text("/etc/passwd") ?? "", std.sys.Fs.read_text("/etc/group") ?? "") {
+            .Ok(u) => u.clone(),
+            .Err(why) => fail Broken { what: "finding the user of the image ($why)" },
+        }
+        who = Guest { user: found.id, group: found.group, groups: found.others.clone() }
+        home = found.home.clone()
+    }
+    let usual: Vec<str> = ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=$home", "TERM=xterm-256color", "HOSTNAME=${box.name}"]
+    if !box.image {
+        usual.append_move(["USER=root", "LOGNAME=root", "SHELL=/bin/bash"])
+        for file in ["/etc/environment", "/etc/default/locale"] { usual.append_move(settings_in(std.sys.Fs.read_text(file) ?? "")) }
+    }
+    usual.append_cloned(known.env)
+    usual.append_cloned(request.env)
+    if request.cwd != "/" { std.sys.Fs.make_dir_all(request.cwd) catch { std.sys.IoError { .. } => fail Broken { what: "making ${request.cwd}" } } }
+    let me = Login { shell: "/bin/sh", home: request.cwd.clone(), env: env_of(usual), seen: "", boxed: true, who }
+
+    let listener = bind_unix(STREAM, COMMANDS)?
+    must(Linux.listen(listener, 128), "listening")?
+    let server = Linux.fork_child()
+    must(server, "starting the server of commands")?
+    if server == 0 {
+        let _ = Pty.close(fd)
+        let _ = Pty.close(clients)
+        serve_boxed(listener, me)
+        Pty.exit(1)
+    }
+    let _ = Pty.close(listener)
+    publish(clients, 0, fd, -1, "")?
+    send(fd, "O", wire.READY)?
+    let ended: i32 = 0
+    while ended != server {
+        let status: [i32; 1] = [0]
+        ended = Pty.wait(-1, mut status, 0)
+        if ended < 0 { std.sys.Clock.sleep(std.time.millis(100)) }
+    }
+    fail Broken { what: "serving commands" }
+}
+
+/// Puts a file in memory over one of the disk, so that a start writes nothing to the disk.
+priv fn lend(name: str, over: str, text: str) needs { Linux, std.sys.Fs } {
+    let kept = "$KEPT/$name"
+    put_text(kept, text)
+    if !((try std.sys.Fs.stat(over)) is .Ok(info) && info.kind == .File) {
+        std.sys.Fs.remove(over) ?? ()
+        put_text(over, "")
+    }
+    provide { std.mem.Arena } {
+        // MS_BIND
+        let _ = Linux.mount(std.ffi.CStr.from_str(kept) ?? c"", std.ffi.CStr.from_str(over) ?? c"", c"", 0x1000, .None)
+    }
+}
+
+priv fn put_text(path: str, text: str) needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(path, .Truncate) else { return }
+    std.sys.Fs.write_all(fd, text) ?? ()
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// The one place in the guest that knows what each way out takes.
+priv fn open_way_out(fd: i32, egress: wire.Egress, image: bool) needs { Linux, std.sys.Fs, std.sys.Process } fails { Broken } {
+    match egress {
+        .Offline => {},
+        .Nat => {
+            let tools = if image { wire.IMAGE_TOOLS.clone() } else { "/opt/boxcrane" }
+            put_text("$KEPT/lease", "#!/bin/sh\n[ \"$$1\" = bound ] || [ \"$$1\" = renew ] || exit 0\nb=$tools/busybox\n\"$$b\" ifconfig \"$$interface\" \"$$ip\" netmask \"$$subnet\" up\n\"$$b\" ip route replace default via \"$${router%% *}\" dev \"$$interface\"\nfor server in $$dns; do echo \"nameserver $$server\"; done >$KEPT/resolv.conf\n")
+            if (try std.sys.Fs.open("$KEPT/lease", .Read)) is .Ok(script) {
+                std.sys.set_file_mode(script, 0o700) ?? ()
+                std.sys.Fs.close_quiet(move script)
+            }
+            lend("resolv.conf", "/etc/resolv.conf", "")
+            setup("$tools/busybox", ["ip", "link", "set", "eth0", "up"])?
+            setup("$tools/busybox", ["udhcpc", "-i", "eth0", "-s", "$KEPT/lease", "-n", "-q", "-t", "8", "-T", "2"])?
+            send(fd, "N", [])?
+        },
+    }
+}
+
+/// KEY=VALUE lines of a file such as /etc/environment.
+priv fn settings_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("#") { continue }
+        let .Ok(at) = try line.find("=") else { continue }
+        if at == 0 { continue }
+        let value = line[at + 1..line.len()].clone()
+        if value.len() >= 2 && (value.starts_with("\"") && value.ends_with("\"") || value.starts_with("'") && value.ends_with("'")) { value = value[1..value.len() - 1].clone() }
+        out.push("${line[0..at]}=$value")
+    }
+    out
+}
+
+/// Later entries win.
+priv fn env_of(entries: Vec<str>) -> std.sys.EnvMap {
+    let env = std.sys.EnvMap.empty()
+    for entry in entries {
+        if (try entry.find("=")) is .Ok(at) && at > 0 {
+            let key = entry[0..at].clone()
+            let value = entry[at + 1..entry.len()].clone()
+            if key.contains("\0") || value.contains("\0") { continue }
+            env = std.sys.EnvMap.set(move env, key, value) ?? std.sys.EnvMap.empty()
+        }
+    }
+    env
+}
+
+priv fn serve_boxed(listener: i32, me: Login) needs { Account, Session, Linux, Pty, wire.Sockets, std.sys.Fs, std.sys.ProcSys, std.sys.Clock } {
+    take_name("boxcrane-exec")
+    let _ = std.sys.ProcSys.signal(std.os.SIGCHLD, std.os.SIG_IGN)
+    let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
+    while readable(listener, -1) {
+        let caller = Linux.accept(listener, .None, .None, CLOEXEC)
+        if caller < 0 { let none: [u64; 1] = [0]; let _ = Pty.poll(mut none, 0, 10); continue }
+        if from_root(caller) && Linux.fork_child() == 0 {
+            let _ = Pty.close(listener)
+            let _ = std.sys.ProcSys.signal(std.os.SIGCHLD, std.os.SIG_DFL)
+            let _ = std.sys.ProcSys.signal(std.os.SIGTERM, std.os.SIG_IGN)
+            serve_command(caller, me)
+            Pty.exit(0)
+        }
+        let _ = Pty.close(caller)
+    }
+}
+
+/// In the child, before the shell.
+priv fn become_guest(who: Guest) needs { Account, Linux, Pty } {
+    if who.user == 0 && who.group == 0 { return }
+    let groups = who.groups.clone()
+    groups.push(who.group)
+    if Account.set_groups(groups.len(), groups) != 0 || Account.set_group(who.group) != 0 || Account.set_user(who.user) != 0 {
+        complain("boxcrane: cannot become user ${who.user}")
+        Pty.exit(126)
+    }
+}
+
+/// "ROWS COLS\nLINE" of a T frame.
+priv fn terminal_order(text: str) -> Option<(u16, u16, str)> {
+    let .Ok(end) = try text.find("\n") else { return .None }
+    let size = text[0..end].clone().split(" ")
+    if size.len() != 2 { return .None }
+    let rows = std.num.parse_u64(size[0]) ?? 0
+    let cols = std.num.parse_u64(size[1]) ?? 0
+    if rows == 0 || cols == 0 || rows > 65535 || cols > 65535 { return .None }
+    .Some((rows.to_u16(), cols.to_u16(), text[end + 1..text.len()].clone()))
+}
+
+/// One call with a terminal.
+priv fn serve_terminal(line: i32, me: Login, text: str) needs { Account, Linux, Pty, wire.Sockets, std.sys.ProcSys } {
+    let .Some((rows, cols, order)) = terminal_order(text) else { return }
+    let master: [i32; 1] = [0]
+    let size: [u16; 4] = [rows, cols, 0, 0]
+    let pid = Pty.start(mut master, .None, .None, size)
+    if pid < 0 { return }
+    if pid == 0 {
+        let _ = Pty.close(line)
+        start_shell(me, order)
+    }
+    let tty = master[0]
+    let _ = try wire.Sockets.fcntl(tty, std.os.F_SETFL, std.os.O_NONBLOCK | 2)
+    let typed = Held {}
+    let buffer = Vec.filled<u8>(wire.FRAME, 0)
+    let taken: u64 = 0
+    let rest: u64 = 0
+    let kind: u8 = 0
+    let start = std.bytes.Bytes.new()
+    let open = true
+    while open {
+        let fds: [u64; 2] = [watch(line, 1), watch(tty, if left(typed) > 0 { 5 } else { 1 })]
+        if Pty.poll(mut fds, 2, -1) < 0 { continue }
+        if fds[0] >> 48 != 0 {
+            let n = Linux.read(line, mut buffer.items.slice_mut(0, wire.FRAME), wire.FRAME)
+            if n <= 0 { break }
+            let at: u64 = 0
+            while at < n.to_u64() {
+                if rest == 0 {
+                    start.push_byte(buffer[at])
+                    at += 1
+                    if start.len() < 5 { continue }
+                    kind = start.byte(0)
+                    rest = start.byte(1).to_u64() | (start.byte(2).to_u64() << 8) | (start.byte(3).to_u64() << 16) | (start.byte(4).to_u64() << 24)
+                    start.clear()
+                    if rest > wire.FRAME { open = false; break }
+                    continue
+                }
+                let more = std.num.min(rest, n.to_u64() - at)
+                if kind == 'I' { hold(mut typed, buffer.view_of()[at..at + more]) }
+                at += more
+                rest -= more
+            }
+        }
+        if left(typed) > 0 {
+            let before = left(typed)
+            let _ = pour(mut typed, tty)
+            taken += before - left(typed)
+            if taken >= wire.INPUT_BATCH {
+                send(line, "C", Vec.filled<u8>(taken / wire.INPUT_BATCH, 0)) ?? ()
+                taken %= wire.INPUT_BATCH
+            }
+        }
+        if fds[1] >> 48 & 25 != 0 {
+            let n = Linux.read_try(tty, mut buffer.items.slice_mut(0, wire.FRAME), wire.FRAME) catch {
+                std.os.Errno { code } => if code == std.os.EAGAIN || code == std.os.EINTR { -1 } else { 0 }
+            }
+            if n == 0 { break }
+            if n > 0 && (try send(line, "O", buffer.view_of()[0..n.to_u64()])) is .Err(_) { break }
+        }
+    }
+    // Hangs up on whatever still runs in it.
+    let _ = Pty.close(tty)
+    let _ = std.sys.ProcSys.kill(-pid, std.os.SIGHUP)
+    let status: [i32; 1] = [0]
+    let _ = Pty.wait(pid, mut status, 0)
+    send(line, "Q", "${exit_of(status[0])}") ?? ()
+    let _ = wire.Sockets.shutdown(line, 1)
+    while readable(line, 1000) && Linux.read(line, mut buffer.items.slice_mut(0, wire.FRAME), wire.FRAME) > 0 {}
+}
+
+/// As a shell says it.
+priv fn exit_of(status: i32) -> i64 {
+    let signal = status & 127
+    if signal != 0 { 128 + signal.to_i64() } else { ((status >> 8) & 255).to_i64() }
+}
+
+/// Before the Mac copies the disk. See keep() for why this asks in this way.
+priv fn write_out(line: i32) needs { Linux, Pty, wire.Sockets } {
+    Linux.sync()
+    let root = Linux.open(c"/", CLOEXEC)
+    let _ = Linux.own(root, -1, -1)
+    let good = root >= 0 && Linux.sync_disk(root) == 0 && journal_ended().is_none()
+    let _ = Pty.close(root)
+    send(line, "Q", if good { "0" } else { "1" }) ?? ()
+    let _ = wire.Sockets.shutdown(line, 1)
+    let rest: [u8; 64] = [0; 64]
+    while readable(line, 1000) && Linux.read(line, mut rest, 64) > 0 {}
+}

@@ -570,6 +570,14 @@ priv fn settle(dir: str, name: str) needs { Mac, std.sys.Fs, std.sys.Process, st
     let end = std.sys.Clock.now() + 15_000_000_000
     loop {
         if (try reserve(dir, false, READ)) is .Ok(_) { return }
+        if is_sandbox(dir) {
+            let answer = run_quietly(dir, "true", "S")
+            if answer is .Some(0) { return }
+            if answer is .Some(1) { fail Failure { message: "$UNSAVED, so a copy would lack what was written last${if_full(dir)}" } }
+            if std.sys.Clock.now() > end { fail Failure { message: "sandbox $name does not write out its disk" } }
+            std.sys.Clock.sleep(std.time.millis(20))
+            continue
+        }
         let answer = try { if run_quietly(dir, WRITE_OUT) is .Some(code) { code } else { over_ssh(dir, name, WRITE_OUT)? } }
         if answer is .Ok(0) { return }
         if answer is .Ok(1) { fail Failure { message: "$UNSAVED, so a copy would lack what was written last${if_full(dir)}. Stop and start $name first" } }
@@ -615,6 +623,7 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>, own: Optio
     let dir = "$root/$name"
     if args[0] == "--serve" {
         reserve(dir, true)?
+        if is_sandbox_start(args) { return run_sandbox(dir, folder, args, own, arrival) catch { Failure { message, early, .. } => fail Failure { message, early: early || own is .None && wants_network(args) } } }
         // Nobody waits for this process, so after any failure it can stay a moment.
         return run_machine(dir, folder, args, env, own, arrival) catch { Failure { message, early, .. } => fail Failure { message, early: early || own is .None } }
     }
@@ -622,11 +631,15 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>, own: Optio
     if args[1] == "start" { std.sys.Fs.create_dir_mode(dir, 448) ?? () }
     let .Ok(info) = try std.sys.Fs.stat(dir) else { fail Failure { message: "no machine named $name" } }
     if info.kind != .Dir { fail Failure { message: "not a machine directory" } }
-    if args[1] == "start" { launch_machine(dir, name, folder, args)?; return 0 }
+    if args[1] == "start" {
+        if is_sandbox(dir) { fail Failure { message: "$name is a sandbox and has ended. Create a new one" } }
+        launch_machine(dir, name, folder, args)?
+        return 0
+    }
     if args[1] == "rm" {
         if args.len() != 4 || args[3] != "--yes" { fail Failure { message: "use boxcrane machine rm $name --yes to delete $name and its disk" } }
         let code = manage(root, args.slice(1, args.len()))?
-        for file in ["identity", "identity.pub", "identity.new", "identity.new.pub", "known_hosts", "ssh_config", "ssh_shared", "boot.log", "settings.json", "pending", "stopped", "host", "host.pub", "forward.sock", "docker.sock", "ssh-failed", "no-network"] {
+        for file in ["identity", "identity.pub", "identity.new", "identity.new.pub", "known_hosts", "ssh_config", "ssh_shared", "boot.log", "settings.json", "pending", "stopped", "host", "host.pub", "forward.sock", "docker.sock", "ssh-failed", "no-network", SANDBOX_MARK] {
             std.sys.Fs.remove("$dir/$file") ?? ()
         }
         for f in std.sys.Fs.list(dir) ?? [] { if f.name.starts_with("start-") { std.sys.Fs.remove("$dir/${f.name}") ?? () } }
@@ -636,6 +649,7 @@ pub fn machine(args: Vec<str>, folder: str, root: str, env: Vec<str>, own: Optio
     if !saved_disk("$dir/root.img")? { fail Failure { message: "no machine named $name" } }
     if args[1] == "forward" && args.len() == 4 && args[3] == "--list" { list_forwards(dir)?; return 0 }
     if args[1] == "forward" && args.len() == 5 && args[3] == "--stop" { stop_forward(dir, args[4])?; return 0 }
+    if is_sandbox(dir) { if tend_sandbox(dir, name, args)? is .Some(code) { return code } }
     let live = active(dir)
     let config = "$dir/ssh_config"
     if args[1] == "fork" {

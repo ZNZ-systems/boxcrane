@@ -1,0 +1,195 @@
+namespace boxcrane
+
+test "sandboxes are offline unless a network is asked for" {
+    let w = world(World {})
+    defer Shared.release_mutex(move w)
+    provide { Quiet, Halt.Never, Cli.Fake(w.share()), std.sys.Stdio.Capture } {
+        assert create_sandbox(SandboxRequest { name: "a" }, "")?.offline
+        assert create_sandbox(SandboxRequest { name: "b", offline: true }, "")?.offline
+        w.with_mutex { mut x => assert x.called("run") == 2 && !x.calls.any({ c => c.contains("--net") }) }
+        assert !create_sandbox(SandboxRequest { name: "c", network: true }, "")?.offline
+        w.with_mutex { mut x => assert x.calls.any({ c => c.contains("--net") && !c.contains("--full") }) }
+        assert !create_sandbox(SandboxRequest { name: "d", network: true, full: true }, "")?.offline
+        w.with_mutex { mut x => assert x.calls.any({ c => c.contains("--net --full") }) }
+
+        assert run(["sandbox", "create", "--name", "e", "--json"], Person {})? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"offline\": true")
+        assert run(["sandbox", "create", "--name", "f", "--net", "--json"], Person {})? == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"offline\": false")
+        assert (try run(["sandbox", "create", "--net", "--offline"], Person {})) is .Err(f) && f.code == "invalid"
+        assert (try run(["sandbox", "create", "--full"], Person {})) is .Err(f) && f.hint.contains("--net")
+        assert call_tool("sandbox_create", "{\"name\":\"g\"}", "")?.contains("\"offline\":true")
+        assert call_tool("sandbox_create", "{\"name\":\"h\",\"network\":true}", "")?.contains("\"offline\":false")
+    }
+}
+
+test "only what needs a full sandbox gets one" {
+    let none: Map<str, str> = Map.new()
+    let old: Map<str, str> = Map.new()
+    old.insert(LABEL_IMAGE.clone(), "python:3")
+    let light = old.clone()
+    light.insert(LABEL_LIGHT.clone(), "true")
+    let r = RunRequest { image: "saved" }
+    assert needs_full(r, none, "").is_empty() && needs_full(r, light, "").is_empty()
+    assert needs_full(r, old, "").contains("snapshot of a full sandbox")
+    assert needs_full(r, none, "{\"cpus\":4,\"memory\":8192,\"gpu\":0}").contains("GPU")
+    assert needs_full(RunRequest { full: true }, none, "").contains("--full")
+}
+
+test "a light sandbox starts with its lifetime and without a network" {
+    let (r, wrong) = read_run(["run", "--name", "a", "--ttl", "60", "--cpus", "2", "--memory", "2G", "python:3"])
+    assert wrong.is_empty() && !r.network && !r.full
+    assert std.text.join(light_args(r, false, true), " ") == "--serve start a --sandbox --ttl 60 --cpus 2 --memory 2048 --image python:3"
+    let (online, _) = read_run(["run", "--name", "a", "--net", "saved"])
+    assert std.text.join(light_args(online, true, true), " ") == "--serve start a --sandbox --net --boxed"
+    assert std.text.join(light_args(online, false, false), " ") == "--serve start a --sandbox --net"
+}
+
+test "the disk of an image is where the engine keeps it" {
+    // engine/host/sandbox_tests.blood expects the same.
+    assert image_disk("/h", "alpine:3.21").ends_with("/images/9c8f70b6057a1042578177ad48b38084/root.img")
+    assert image_disk("/h", "alpine:3.21") != image_disk("/h", "alpine")
+}
+
+test "commands in a light sandbox need no sudo" {
+    assert light_line("", [], ["echo", "a b"]) == "exec 'echo' 'a b'"
+    assert light_line("/w", ["A=1"], ["/bin/sh", "-c", "ls | wc"]) == "export A='1'; cd '/w' || exit 1; ls | wc"
+    assert light_trouble("x\nengine: no disk\n") == "no disk"
+    assert light_trouble("engine: missing value for --sandbox\n").contains("bx init")
+    assert light_trouble("") == "the sandbox did not start"
+}
+
+/// An engine for light sandboxes that writes down what it is asked.
+priv fn light_stub(home: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let engine = "$home/.local/share/boxcrane/agents/boxcrane-vm"
+    std.sys.Fs.make_dir_all(std.path.parent(engine) ?? "")?
+    let script = """
+#!/bin/bash
+m='${machines_root(home)}'
+echo "$$*" >>'$home/orders'
+case "$$1 $$2" in
+  "--unpack "*) [ "$$2" = missing ] && { echo 'no such image here' >&2; exit 1; }; d='${image_disk(home, "python:3")}'; mkdir -p "$${d%/*}"; echo i >"$$d" ;;
+  "--serve start")
+    read -r wishes; echo "$$wishes" >>'$home/wishes'
+    echo d >"$$m/$$3/root.img"; echo '{}' >"$$m/$$3/settings.json"; echo offline >"$$m/$$3/sandbox.mode"
+    [ -f '$home/fail' ] && { echo 'engine: it broke' >&2; exit 125; }
+    [ -f '$home/slow' ] && { cat >/dev/null; echo gone >>'$home/wishes'; exit 0; }
+    echo ready ;;
+  "--machine fork") mkdir -p "$$m/$$4"; echo d >"$$m/$$4/root.img" ;;
+  "--machine exec") echo carried ;;
+esac
+"""
+    std.sys.write_text(engine, script)?
+    let chmod = std.sys.command("/bin/chmod")
+    chmod.args = ["+x", engine.clone()]
+    let _ = std.sys.Process.run(chmod)?
+}
+
+test "a light sandbox downloads its image once and starts from snapshots" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = "/tmp/bxl-${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        light_stub(home)?
+        let root = machines_root(home)
+        provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
+let made = create_sandbox(SandboxRequest { name: "a", image: "python:3", env: ["KEY=secret"], ttl_ms: 60_000 }, "me")?
+            assert made.offline && find("a")?.configuration.image.reference == "python:3"
+            create_sandbox(SandboxRequest { name: "b", image: "python:3" }, "me")?
+            let orders = std.sys.Fs.read_text("$home/orders")?
+            assert orders.split("--unpack").len() == 2 && orders.contains("--serve start a --sandbox --ttl 60 --image python:3\n")
+            assert !orders.contains("--machine start") && !orders.contains("exec") && !orders.contains("secret")
+            assert std.sys.Fs.read_text("$home/wishes")?.contains("KEY=secret")
+            assert read_sandbox_labels("$root/a").lookup(LABEL_OWNER) == .Some("me")
+
+            // Without a socket, boxcrane-vm carries the command.
+            assert ask(Call { args: ["exec", "a", "true"] })?.out == "carried\n"
+            assert save_snapshot("$home/.local/share/boxcrane/agents/boxcrane-vm", home, "a", "saved", Call { args: [] }, { => false })?.code == 0
+            assert !std.sys.Fs.read_text("$home/orders")?.contains("docker")
+            create_sandbox(SandboxRequest { name: "c", image: "saved", network: true }, "me")?
+            assert std.sys.Fs.read_text("$home/orders")?.contains("--serve start c --sandbox --net --ttl 3600 --boxed\n")
+            assert (try create_sandbox(SandboxRequest { name: "d", image: "saved", network: true, full: true }, "me")).is_err()
+
+            delete_sandbox("a")?
+            assert std.sys.Fs.list("$root/a")?.is_empty() && !std.sys.Fs.read_text("$home/orders")?.contains("--machine rm")
+
+            assert (try create_sandbox(SandboxRequest { name: "e", image: "missing" }, "me")) is .Err(f) && f.message.contains("no such image")
+            std.sys.write_text("$home/fail", "")?
+            assert (try create_sandbox(SandboxRequest { name: "f" }, "me")) is .Err(f) && f.message == "it broke"
+            assert std.sys.Fs.list("$root/f")?.is_empty()
+            std.sys.Fs.remove("$home/fail")?
+
+            // A snapshot of an older, full sandbox needs its network.
+            std.sys.Fs.make_dir_all("$root/old")?
+            std.sys.write_text("$root/old/root.img", "d")?
+            std.sys.write_text("$root/old/sandbox.json", "{\"$LABEL_SNAPSHOT\":\"true\",\"$LABEL_IMAGE\":\"x\"}")?
+            assert (try create_sandbox(SandboxRequest { image: "old" }, "me")) is .Err(f) && f.message.contains("Add --net")
+        }
+    }
+}
+
+test "giving up on the start of a light sandbox ends it and leaves nothing" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc } {
+        let home = "/tmp/bxg-${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        light_stub(home)?
+        std.sys.write_text("$home/slow", "")?
+        let wishes = "$home/wishes"
+        let args: Vec<str> = ["run", "--detach", "--name", "a", "--label", "$LABEL_SANDBOX=true", "--label", "$LABEL_CREATE=t1", DEFAULT_IMAGE.clone()]
+        let ran = native_cli_start(home, Call { args }, { => std.sys.Fs.exists(wishes) ?? false })?
+        assert ran.halted && std.sys.Fs.read_text(wishes)?.contains("gone")
+        assert std.sys.Fs.list("${machines_root(home)}/a")?.is_empty()
+    }
+}
+
+/// Serves one call on a socket of its own and answers what `run_inside_now` made of it.
+priv fn ran_now(reply: [u8], call: Call, hold: bool = false, give_up: bool = false) -> (Option<Ran>, str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+    let home = "/tmp/bxn-${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000_000}"
+    let folder = "${machines_root(home)}/dev"
+    std.sys.Fs.make_dir_all(folder)?
+    defer { std.sys.Fs.remove_tree(home) ?? () }
+    let door = std.os.unix_listen("$folder/forward.sock", 4)?
+    defer std.sys.Net.close_quiet(move door)
+    let words = reply.to_vec()
+    let got: Option<Ran> = .None
+    let asked = ""
+    scope {
+        let server = fork {
+            let line = std.os.unix_accept(door) catch { std.os.Errno { code } => fail std.sys.io_of(code, "accept") }
+            defer std.sys.Net.close_quiet(move line)
+            let heard = std.bytes.Bytes.new()
+            while heard.len() < 4 { if std.sys.Net.recv(line, mut heard)? == 0 { break } }
+            std.sys.Net.send(line, [words[0]])?
+            if words[0] == HERE {
+                while heard.len() < 15 { if std.sys.Net.recv(line, mut heard)? == 0 { break } }
+                std.sys.Net.send(line, words[1..words.len()])?
+                while hold && (std.sys.Net.recv(line, mut heard) ?? 0) > 0 {}
+            }
+            std.sys.decode_utf8_lossy(heard.view_of().to_vec())
+        }
+        got = run_inside_now(home, "dev", "x", call, { => give_up })
+        asked = std.tasks.Task.join(move server)?
+    }
+    (got, asked)
+}
+
+test "a direct command keeps output, exit code and limits" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let call = Call { args: [], timeout_ms: 5000 }
+        let (done, asked) = ran_now(reply_of([("O", "out"), ("E", "err"), ("Q", "7")]).view_of(), call)?
+        assert done is .Some(r) && r.code == 7 && r.out == "out" && r.err == "err"
+        assert asked == "\0\0\0\0R\u{1}\0\0\0xI\0\0\0\0"
+        let (_, typed) = ran_now(reply_of([("Q", "0")]).view_of(), Call { args: [], input: .Text("hi") })?
+        assert typed.contains("I\u{2}\0\0\0hi")
+        let (cut, _) = ran_now(reply_of([("O", "0123456789")]).view_of(), call)?
+        assert cut is .Some(r) && r.code == 255 && r.err.contains("dev has stopped")
+        let (refused, _) = ran_now([2], call)?
+        assert refused.is_none()
+        let (late, _) = ran_now(reply_of([("O", "so far")]).view_of(), Call { args: [], timeout_ms: 100 }, true)?
+        assert late is .Some(r) && r.code == 124 && r.timed_out && r.out == "so far"
+        let (stopped, _) = ran_now([HERE], call, true, true)?
+        assert stopped is .Some(r) && r.halted
+        let (clipped, _) = ran_now(reply_of([("O", "0123456789"), ("Q", "0")]).view_of(), Call { args: [], keep: 4 })?
+        assert clipped is .Some(r) && r.cut
+    }
+}

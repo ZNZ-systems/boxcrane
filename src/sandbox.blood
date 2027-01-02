@@ -1,6 +1,7 @@
-/// Throwaway Linux VMs for running code you do not want on your Mac. A sandbox is
-/// an ordinary workspace with labels, so every other tool sees it too. When its time is
-/// up, a timer in it stops it, and boxcrane deletes it the next time it looks.
+/// Throwaway Linux VMs for running code you do not want on your Mac. A sandbox lives among
+/// the workspaces and has labels, so every other tool sees it too. It has no network unless
+/// asked for one. When its time is up, the process that runs its VM ends it, and boxcrane
+/// deletes it the next time it looks.
 namespace boxcrane
 
 /// The plain Ubuntu of a workspace. Every other image is one of Docker, or a snapshot.
@@ -17,7 +18,12 @@ pub struct SandboxRequest {
     pub cpus: u64 = 0
     pub memory: str = ""
     pub ttl_ms: u64 = 0
+    /// The default. Only to refuse it together with `network`.
     pub offline: bool = false
+    /// Lets programs in it reach the network.
+    pub network: bool = false
+    /// A whole workspace with SSH, as sandboxes were before. It always has a network.
+    pub full: bool = false
     pub purpose: str = ""
 }
 
@@ -225,8 +231,8 @@ pub fn resolve_mounts(requested: Vec<str>) -> Mounts needs { std.sys.Fs, Account
     out
 }
 
-/// Whether a sandbox should be gone by now. The timer inside normally ends it, but
-/// code in there can stop the timer, so sandboxes past their time are also removed
+/// Whether a sandbox should be gone by now. A timer normally ends it. In a full one that
+/// timer runs inside, where code can stop it, so sandboxes past their time are also removed
 /// from the outside whenever boxcrane looks at the containers.
 pub fn overdue(c: RawContainer, now: std.time.Timestamp) -> bool {
     let .Some(label) = c.sandbox() else { return false }
@@ -339,7 +345,8 @@ pub fn create_sandbox(request: SandboxRequest, owner: str) -> Sandbox needs { Cl
 priv fn boot(request: SandboxRequest, owner: str) -> Sandbox needs { Cli, Halt, std.sys.Clock, std.sys.Random, std.sys.Fs, Account, std.tasks.Tasks } fails { Failure } {
     let ttl_ms = if request.ttl_ms == 0 { 3_600_000 } else { request.ttl_ms }
     if ttl_ms < 1000 || ttl_ms > DAY_MS { fail invalid("the lifetime must be between 1s and 24h0m0s") }
-    if request.offline { fail always_online() }
+    if request.offline && request.network { fail invalid("a sandbox cannot be offline and have a network") }
+    if request.full && !request.network { fail always_online() }
     let mounts = resolve_mounts(request.mounts)?
     check_env(request.env)?
     if !request.memory.is_empty() && parse_memory_mib(request.memory) < 512 { fail invalid("the memory must be at least 512M, such as 2G, not \"${request.memory}\"") }
@@ -379,6 +386,8 @@ priv fn start_vm(request: SandboxRequest, mounts: Mounts, ttl_ms: u64, owner: st
         "--label", "$LABEL_EXPIRES=$expires",
     ]
     if !owner.is_empty() { options.append_move(["--label", "$LABEL_OWNER=$owner"]) }
+    if request.network { options.push("--net") }
+    if request.full { options.push("--full") }
     if !request.purpose.is_empty() { options.append_move(["--label", "$LABEL_PURPOSE=${one_line(request.purpose, 120)}"]) }
     for mount in mounts.list { options.append_move(["--volume", mount.clone()]) }
     for entry in request.env { options.append_move(["--env", entry.clone()]) }
@@ -400,7 +409,7 @@ priv fn start_vm(request: SandboxRequest, mounts: Mounts, ttl_ms: u64, owner: st
             fail f.clone()
         }
         return Sandbox {
-            name, image, workdir: mounts.workdir.clone(), mounts: mounts.list.clone(), offline: request.offline,
+            name, image, workdir: mounts.workdir.clone(), mounts: mounts.list.clone(), offline: !request.network,
             expires_at: expires, started_ms: (std.sys.Clock.now() - started) / 1_000_000,
         }
     }

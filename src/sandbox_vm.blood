@@ -1,6 +1,7 @@
-/// How the native backend starts a sandbox: a workspace of its own that stops when its time is
-/// up. Without an image, commands run in its Ubuntu as root. With one, they run in a container of
-/// that image, the only one in the VM. The VM is what keeps the code apart from the Mac.
+/// How the native backend starts a sandbox. Usually that is the light one of sandbox_light.blood.
+/// This file has what both kinds share, and the full one: a workspace of its own that stops when
+/// its time is up. Without an image, commands run in its Ubuntu as root. With one, they run in a
+/// container of that image, the only one in the VM. The VM is what keeps the code apart from the Mac.
 namespace boxcrane
 
 /// The Docker image that a sandbox runs, among its labels. A plain one has none.
@@ -28,6 +29,8 @@ pub struct RunRequest {
     pub ttl: u64 = 0
     pub detach: bool = false
     pub remove: bool = false
+    pub network: bool = false
+    pub full: bool = false
 }
 
 /// Reads the arguments after `run`. The second answer says what is wrong with them: an option
@@ -46,6 +49,8 @@ pub fn read_run(args: Vec<str>) -> (RunRequest, str) {
         match a {
             "-d" | "--detach" => { r.detach = true; continue },
             "--rm" => { r.remove = true; continue },
+            "--net" => { r.network = true; continue },
+            "--full" => { r.full = true; continue },
             "-i" | "-t" | "-it" | "-ti" | "--interactive" | "--tty" | "--" => continue,
             _ => {},
         }
@@ -103,42 +108,19 @@ pub fn start_sandbox_vm(vm_bin: str, home: str, r: RunRequest, call: Call, halte
     let dir = "$root/${r.name}"
     let labels = r.labels.clone()
     let saved = has_disk("$root/${r.image}") && read_sandbox_labels("$root/${r.image}").contains(LABEL_SNAPSHOT)
+    let from = if saved { read_sandbox_labels("$root/${r.image}") } else { Map.new() }
+    let why_full = needs_full(r, from, if saved { saved_settings(home, r.image) } else { "" })
+    if why_full.is_empty() { return start_light(vm_bin, home, r, saved, from, call, halted)? }
+    if !r.network { return Ran { code: 1, err: "Error: $why_full, which always has a network. Add --net" } }
     // The image to run in there, and the one to show.
     let image = r.image.clone()
     if saved {
-        let from = read_sandbox_labels("$root/${r.image}")
         image = if from.contains(LABEL_IMAGE) { SAVED_BOX.clone() } else { "" }
     } else if image == DEFAULT_IMAGE { image = "" }
     if !image.is_empty() { labels.insert(LABEL_IMAGE.clone(), r.image.clone()) }
 
-    if saved {
-        let stage = match r.labels.lookup(LABEL_CREATE) {
-            .Some(tok) => {
-                let s = fork_stage_name(tok)
-                if s.is_empty() { return Ran { code: 1, err: "Error: invalid creation token" } }
-                s
-            },
-            .None => "sbx-${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000_000}",
-        }
-        let sdir = "$root/$stage"
-        if stage == r.name || has_disk(sdir) || misses_disk(home, stage) || (std.sys.Fs.exists(sdir) ?? true) {
-            return Ran { code: 1, err: "Error: cannot stage snapshot for ${r.name}" }
-        }
-        let copied = try engine_call(vm_bin, ["fork", r.image.clone(), stage.clone()], call, halted)
-        let fork_ok = match copied { .Ok(ran) => ran.code == 0, .Err(_) => false }
-        if !fork_ok {
-            cleanup_stage(home, stage)
-            return copied?
-        }
-        if publish_staged_snapshot(home, stage, r.name, labels) is .Some(err) {
-            return Ran { code: 1, err }
-        }
-    } else {
-        // Before it runs, or a boxcrane that dies now would leave one behind that nobody deletes.
-        if !write_sandbox_labels(dir, labels) {
-            return Ran { code: 1, err: "Error: cannot write sandbox labels for ${r.name}" }
-        }
-    }
+    let claimed = claim_disk(vm_bin, home, r, saved, labels, call, halted)?
+    if claimed.code != 0 { return claimed }
     let start: Vec<str> = ["start", r.name.clone()]
     if r.cpus > 0 { start.append_move(["--cpus", "${r.cpus}"]) }
     if r.memory > 0 { start.append_move(["--memory", "${r.memory}"]) }
@@ -193,8 +175,43 @@ pub fn start_sandbox_vm(vm_bin: str, home: str, r: RunRequest, call: Call, halte
     Ran { code: 0, out: "${r.name}\n" }
 }
 
+/// Gives a new sandbox its labels, and a copy of the disk of a snapshot.
+priv fn claim_disk(vm_bin: str, home: str, r: RunRequest, saved: bool, labels: Map<str, str>, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { Failure } {
+    let root = machines_root(home)
+    let dir = "$root/${r.name}"
+    if saved {
+        let stage = match r.labels.lookup(LABEL_CREATE) {
+            .Some(tok) => {
+                let s = fork_stage_name(tok)
+                if s.is_empty() { return Ran { code: 1, err: "Error: invalid creation token" } }
+                s
+            },
+            .None => "sbx-${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000_000}",
+        }
+        let sdir = "$root/$stage"
+        if stage == r.name || has_disk(sdir) || misses_disk(home, stage) || (std.sys.Fs.exists(sdir) ?? true) {
+            return Ran { code: 1, err: "Error: cannot stage snapshot for ${r.name}" }
+        }
+        let copied = try engine_call(vm_bin, ["fork", r.image.clone(), stage.clone()], call, halted)
+        let fork_ok = match copied { .Ok(ran) => ran.code == 0, .Err(_) => false }
+        if !fork_ok {
+            cleanup_stage(home, stage)
+            return copied?
+        }
+        if publish_staged_snapshot(home, stage, r.name, labels) is .Some(err) {
+            return Ran { code: 1, err }
+        }
+    } else {
+        // Before it runs, or a boxcrane that dies now would leave one behind that nobody deletes.
+        if !write_sandbox_labels(dir, labels) {
+            return Ran { code: 1, err: "Error: cannot write sandbox labels for ${r.name}" }
+        }
+    }
+    Ran { code: 0 }
+}
+
 /// Copies a folder or a file of the Mac into a VM.
-priv fn put_folder(vm_bin: str, name: str, from: str, to: str, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failure } {
+priv fn put_folder(vm_bin: str, name: str, from: str, to: str, call: Call, halted: () -> bool, light: bool = false) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failure } {
     let info = std.sys.Fs.stat(from) catch { std.sys.IoError { .. } => return Ran { code: 1, err: "Error: cannot read $from" } }
     let folder = info.kind == .Dir
     let base = if folder { from.clone() } else { std.path.parent(from) ?? "/" }
@@ -205,8 +222,37 @@ priv fn put_folder(vm_bin: str, name: str, from: str, to: str, call: Call, halte
         paths.push("$path\0")
     }
     let mode = if folder { "" } else { octal(info.mode & 0o777u16) }
-    let words: Vec<str> = ["sudo", "-n", "sh", "-c", PLACE.clone(), "sh", to.clone(), mode]
-    told(pack_into(vm_bin, name, base, words, false, Call { args: [], input: .Text { text: paths }, timeout_ms: call.timeout_ms }, halted)?)
+    let words: Vec<str> = ["sh", "-c", PLACE.clone(), "sh", to.clone(), mode]
+    let input = Call { args: [], input: .Text { text: paths }, timeout_ms: call.timeout_ms }
+    if light { return told(pack_into(vm_bin, name, base, words, false, input, halted, "exec-root")?) }
+    told(pack_into(vm_bin, name, base, both(["sudo", "-n"], move words), false, input, halted)?)
+}
+
+/// Without what only macOS understands. Linux would get it as files with odd names.
+const PACK: str = """
+export COPYFILE_DISABLE=1 LC_ALL=en_US.UTF-8
+set -o pipefail
+from="$$1"
+shift
+/usr/bin/tar -cf - --no-recursion --no-xattrs --no-acls --no-fflags --no-mac-metadata -C "$$from" --null -T - | "$$@"
+"""
+
+const PACK_FOLLOW: str = """
+export COPYFILE_DISABLE=1 LC_ALL=en_US.UTF-8
+set -o pipefail
+from="$$1"
+shift
+/usr/bin/tar -chf - --no-recursion --no-xattrs --no-acls --no-fflags --no-mac-metadata -C "$$from" --null -T - | "$$@"
+"""
+
+/// Sends the files below `from` that the input names to a command in a workspace, as a tar archive.
+priv fn pack_into(vm_bin: str, name: str, from: str, words: Vec<str>, follow: bool, call: Call, halted: () -> bool, how: str = "exec") -> Ran needs { std.sys.Process, std.sys.Clock } fails { Failure } {
+    let script = if follow { PACK_FOLLOW.clone() } else { PACK.clone() }
+    let args: Vec<str> = ["-c", script, "boxcrane", from.clone(), vm_bin.clone(), "--machine", how.clone(), name.clone(), "--"]
+    args.append_cloned(words)
+    run_program("/bin/bash", Call { args, input: call.input.clone(), timeout_ms: call.timeout_ms }, halted) catch {
+        std.sys.IoError { .. } => fail failed("cannot launch /bin/bash")
+    }
 }
 
 priv fn octal(mode: u16) -> str { "${mode / 64}${mode / 8 % 8}${mode % 8}" }
@@ -237,7 +283,8 @@ priv fn told(move ran: Ran) -> Ran {
 pub fn save_snapshot(vm_bin: str, home: str, name: str, target: str, call: Call, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failure } {
     let root = machines_root(home)
     let labels = read_sandbox_labels("$root/$name")
-    if labels.contains(LABEL_IMAGE) {
+    let light = labels.contains(LABEL_LIGHT)
+    if labels.contains(LABEL_IMAGE) && !light {
         let saved = as_root(vm_bin, name, ["docker", "commit", BOX.clone(), SAVED_BOX.clone()], .Nothing, call, halted)?
         if saved.code != 0 { return saved }
     }
@@ -247,6 +294,7 @@ pub fn save_snapshot(vm_bin: str, home: str, name: str, target: str, call: Call,
     let kept: Map<str, str> = Map.new()
     kept.insert(LABEL_SNAPSHOT.clone(), "true")
     if labels.lookup(LABEL_IMAGE) is .Some(image) { kept.insert(LABEL_IMAGE.clone(), image) }
+    if light { kept.insert(LABEL_LIGHT.clone(), "true") }
     let _ = write_sandbox_labels("$root/$target", kept)
     Ran { code: 0, out: "$target\n" }
 }
@@ -285,9 +333,11 @@ priv fn release_sandbox_claim(home: str, name: str, move fd: std.os.Fd) needs { 
 
 /// Removes a sandbox workspace and its `sandbox.json` only when its `sandbox.json` carries
 /// `key == val`. Callers must hold the same-name claim lock.
-priv fn remove_if_labeled(vm_bin: str, home: str, name: str, key: str, val: str, force: bool, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { Failure } {
+priv fn remove_if_labeled(vm_bin: str, home: str, name: str, key: str, val: str, force: bool, halted: () -> bool) -> Ran needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } fails { Failure } {
     let dir = "${machines_root(home)}/$name"
-    if read_sandbox_labels(dir).lookup(key) != .Some(val.clone()) { return Ran { code: 0 } }
+    let labels = read_sandbox_labels(dir)
+    if labels.lookup(key) != .Some(val.clone()) { return Ran { code: 0 } }
+    if labels.contains(LABEL_LIGHT) { return drop_light(vm_bin, home, name, force, halted)? }
     if has_disk(dir) {
         if force {
             let _ = try run_program(vm_bin, Call { args: ["--machine", "stop", name.clone()], timeout_ms: 15_000 }, halted)
