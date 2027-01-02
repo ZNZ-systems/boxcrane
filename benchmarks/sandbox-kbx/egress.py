@@ -192,6 +192,14 @@ def summary(raw):
     return {k: {f: x for f, x in stats(v).items() if f != 'runs'} for k, v in raw.items() if v}
 
 
+def end(p):
+    try:
+        p.wait(10)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.wait()
+
+
 def local(o, home):
     port = server()
     vm = Path(o.boxcrane).with_name('boxcrane-vm')
@@ -211,12 +219,10 @@ def local(o, home):
         up = (time.perf_counter() - began) * 1000
         inside = summary(json.loads(K.sh(vm, '--machine', 'exec', 'probe', '--', 'python3', '-c', PROBE, '3129', *args, env=env)))
     finally:
-        K.sh(vm, '--machine', 'stop', 'probe', env=env, check=False)
         try:
-            p.wait(10)
-        except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGKILL)
-            p.wait()
+            K.sh(vm, '--machine', 'stop', 'probe', env=env, check=False)
+        finally:
+            end(p)
     direct = summary(json.loads(K.sh(sys.executable, '-c', PROBE, str(port), *args)))
     print('local', {k: v['p50'] for k, v in inside.items()}, 'direct', {k: v['p50'] for k, v in direct.items()}, flush=True)
     return {'start_ms': round(up, 1), 'sandbox': inside, 'direct': direct}
