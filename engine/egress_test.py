@@ -598,6 +598,10 @@ class Agents(Base):
         self.assertIn("work of an agent", p.stdout + p.stderr)
         seen = self.inside(name, "id -un; ls /sys/class/net; sudo -n true 2>/dev/null || echo nosudo; ls /tmp/ran 2>/dev/null; mv /home/agent/gone project/.git/objects")
         self.assertEqual(seen.split(), ["agent", "lo", "nosudo"])
+        # Of two commands at once, the one that loses leaves the other's sandbox alone.
+        both = [subprocess.Popen([BOX, "machine", "exec", name, "--", "sh", "-c", "sleep 1; echo done"], env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(2)]
+        ends = [(q.communicate(timeout=60), q.returncode) for q in both]
+        self.assertIn(((b"done\n", b""), 0), ends)
         self.assertIn("+kept", self.call("machine", "diff", name))
         self.call("machine", "rm", name, "--yes")
 
