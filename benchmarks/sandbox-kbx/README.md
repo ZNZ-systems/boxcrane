@@ -152,6 +152,23 @@ For connections and throughput "before" is the first working version of the prox
 
 Each with 2 vCPUs and 2 GiB, 100 files and a mock model API. Median of five rounds. No run failed.
 
+### Cost of the stricter checks
+
+Checking request bodies and TLS greetings, the fixed holdback of the key masker and the fresh Git directory for patches, measured in turns against the version without them. Throughput is the median of seven rounds, which ranged from 7.6 to 10.3 GB/s.
+
+| Path | Without | With |
+|---|---|---|
+| New connection with a model request | 121 µs | 120 µs |
+| Refused connection | 88 µs | 85 µs |
+| Time to first byte | 77 µs | 78 µs |
+| Model request with a 50 KB body of Claude Code | 231 µs | 265 µs |
+| Throughput | 9.4 GB/s | 9.0 GB/s |
+| `npm ci` | 1357 ms | 1419 ms |
+| Patch out, 400 files | 13 ms | 14 ms |
+| Patch out, 10,000 files | 26 ms | 28 ms |
+| One `bx codex --prompt` | 140 ms | 143 ms |
+| 8 at once | 329 ms | 327 ms |
+
 ## Repeat
 
 ```sh

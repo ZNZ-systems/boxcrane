@@ -15,19 +15,12 @@ static int beside(char *out, const char *dir, const char *name) {
     return snprintf(out, PATH_MAX, "%s/%s", dir, name) < PATH_MAX;
 }
 
-// `dir` is the folder of the VM, `way` the socket in it that leads to the proxy.
+// `dir` is the folder of the VM, `way` the socket in it that leads to the proxy, or "".
 // 0, or -1 with the reason on standard error.
 int boxcrane_confine(const char *profile, const char *dir, const char *way) {
-    char real[PATH_MAX], disk[PATH_MAX], out[PATH_MAX], claims[PATH_MAX + 16], above[PATH_MAX];
-    if (!realpath(dir, real) || !beside(disk, real, "root.img") || !beside(out, real, way)) return -1;
-    strcpy(above, real);
-    for (int i = 0; i < 2; i++) {
-        char *slash = strrchr(above, '/');
-        if (!slash) return -1;
-        *slash = 0;
-    }
-    snprintf(claims, sizeof claims, "%s/published", above);
-    const char *const parameters[] = {"DIR", real, "DISK", disk, "WAY", out, "CLAIMS", claims, NULL};
+    char real[PATH_MAX], disk[PATH_MAX], out[PATH_MAX];
+    if (!realpath(dir, real) || !beside(disk, real, "root.img") || !beside(out, real, *way ? way : "no-way")) return -1;
+    const char *const parameters[] = {"DIR", real, "DISK", disk, "WAY", out, NULL};
     char *error = NULL;
     if (sandbox_init_with_parameters(profile, 0, parameters, &error) != 0) {
         fprintf(stderr, "engine: cannot confine the VM process: %s\n", error ? error : "unknown");
@@ -97,4 +90,60 @@ int boxcrane_publish(const char *from, const char *to) {
     if (link(from, to) != 0) return errno == EEXIST ? 1 : -1;
     unlink(from);
     return 0;
+}
+
+// ---- The mark of a disk on which an agent ran. It is an attribute of the file, so every clone
+// and every new name of the disk has it too. ----
+#include <sys/xattr.h>
+
+static const char *MARK = "dev.boxcrane.untrusted";
+
+int boxcrane_distrust(const char *disk, const char *mark) {
+    return setxattr(disk, MARK, mark, strlen(mark), 0, 0);
+}
+
+// The length of the mark, 0 if there is none, -1 if that cannot be told.
+int64_t boxcrane_distrusted(const char *disk, uint8_t *out, size_t len) {
+    ssize_t n = getxattr(disk, MARK, out, len, 0, 0);
+    if (n >= 0) return n ? n : -1;
+    return errno == ENOATTR || errno == ENOENT || errno == ENOTSUP ? 0 : -1;
+}
+
+// ---- A listening socket that one process opens and hands to another ----
+#include <sys/socket.h>
+#include <sys/uio.h>
+
+// Sends four bytes and with them the descriptor `fd`.
+int boxcrane_hand(int line, const uint8_t *four, size_t n, int fd) {
+    struct iovec io = {(void *)four, n};
+    union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int))]; } u;
+    memset(&u, 0, sizeof u);
+    struct msghdr m = {0};
+    m.msg_iov = &io; m.msg_iovlen = 1;
+    m.msg_control = u.b; m.msg_controllen = sizeof u.b;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &fd, sizeof fd);
+    return sendmsg(line, &m, 0) == (ssize_t)n ? 0 : -1;
+}
+
+// Reads four bytes. Answers the descriptor that came with them, -1 if none did, -2 if the bytes
+// are missing.
+int boxcrane_take(int line, uint8_t *four, size_t n) {
+    struct iovec io = {four, n};
+    union { struct cmsghdr h; char b[CMSG_SPACE(sizeof(int))]; } u;
+    memset(&u, 0, sizeof u);
+    struct msghdr m = {0};
+    m.msg_iov = &io; m.msg_iovlen = 1;
+    m.msg_control = u.b; m.msg_controllen = sizeof u.b;
+    ssize_t got;
+    do got = recvmsg(line, &m, MSG_WAITALL); while (got < 0 && errno == EINTR);
+    int fd = -1;
+    struct cmsghdr *c = got > 0 ? CMSG_FIRSTHDR(&m) : NULL;
+    if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS && c->cmsg_len >= CMSG_LEN(sizeof(int))) {
+        memcpy(&fd, CMSG_DATA(c), sizeof fd);
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+    }
+    if (got != (ssize_t)n) { if (fd >= 0) close(fd); return -2; }
+    return fd;
 }

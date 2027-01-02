@@ -18,11 +18,14 @@ test "agents reach GitHub and registries unless told otherwise" {
     assert !all.contains("api.anthropic.com") && !all.contains("api.openai.com")
     assert (try egress.Policy.parse(all)).is_ok()
     assert allowed_hosts(AgentAsk { only_model: true }).is_empty()
+    for h in DEV_HOSTS { assert !h.contains("*") && h != "api.github.com" && h != "camo.githubusercontent.com" && h != "proxy.golang.org" }
+    assert reach_note(AgentAsk {}).contains("could send your files") && reach_note(AgentAsk { only_model: true, allow: ["a.io"] }).contains("a.io")
+    assert !reach_note(AgentAsk { only_model: true }).contains("could send")
 }
 
 test "the command line of each agent" {
-    assert agent_words(claude(), AgentAsk {}) == ["claude", "--dangerously-skip-permissions"]
-    assert agent_words(claude(), AgentAsk { ask: true, prompt: "-x", rest: ["--model", "m"] }) == ["claude", "--print", "--model", "m", "--", "-x"]
+    assert agent_words(claude(), AgentAsk {}) == ["claude", "--dangerously-skip-permissions", "--disallowedTools=WebSearch"]
+    assert agent_words(claude(), AgentAsk { ask: true, prompt: "-x", rest: ["--model", "m"] }) == ["claude", "--disallowedTools=WebSearch", "--print", "--model", "m", "--", "-x"]
     assert agent_words(codex(), AgentAsk { prompt: "fix" }) == ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "--", "fix"]
     assert agent_words(codex(), AgentAsk { rest: ["exec", "fix"] }) == ["codex", "exec", "--dangerously-bypass-approvals-and-sandbox", "fix"]
 }
@@ -54,6 +57,8 @@ test "a sandbox behind a proxy has no network card" {
 
 test "the walls deny by default" {
     assert WALLS.contains("(deny default)") && !WALLS.contains("(allow default)") && !WALLS.contains("process-exec") && !WALLS.contains("remote ip")
+    assert !WALLS.contains("(allow sysctl-read)") && !WALLS.contains("\"kern.proc") && !WALLS.contains("\"kern.\"")
+    assert !WALLS.contains("localhost") && !WALLS.contains("network-bind") && !WALLS.contains("AF_INET")
 }
 
 test "text from the guest cannot control the terminal" {
@@ -106,5 +111,65 @@ test "an installed agent outlives the gathering of Ubuntu's pieces, and its stag
         assert locked && kept
         drop_abandoned(store)
         assert !std.sys.Fs.exists(agent_stage(store, claude()))?
+    }
+}
+
+test "the disk of an agent keeps its mark and boots only confined" {
+    provide { Mac, std.sys.Host } {
+        let top = "/tmp/bx-mark-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all("$top/a")?
+        defer std.sys.Fs.remove_tree(top) ?? ()
+        let disk = "$top/a/root.img"
+        note(disk, "disk")?
+        assert untrusted(disk)?.is_none() && (try guard_untrusted("$top/a", "a", "start")).is_ok()
+        let base = "0123456789abcdef0123456789abcdef01234567"
+        distrust(disk, Untrusted { user: "agent", base: base.clone() })?
+        copy_as(disk, top, "b")?
+        assert untrusted("$top/b/root.img")? is .Some(u) && u.user == "agent" && u.base == base
+        for no in ["start", "fork", "exec-root", "forward", "shell", "import", "config"] { assert (try guard_untrusted("$top/b", "b", no)).is_err() }
+        for yes in ["exec", "diff", "stop", "rm"] { assert (try guard_untrusted("$top/b", "b", yes)).is_ok() }
+        assert (try may_boot(Machine { kernel: "", ramdisk: "", disk: disk.clone() })).is_err()
+        let m = sandbox_machine("/rt", disk, SandboxStart {})
+        assert (try may_boot(m)).is_err()
+        m.walled = true
+        assert (try may_boot(m)).is_ok()
+        m.network = true
+        assert (try may_boot(m)).is_err()
+    }
+}
+
+priv fn warnings(patch: str) -> Vec<str> {
+    let w = Watch {}
+    let b: [u8] = patch
+    watch_patch(mut w, b[0..7])
+    watch_patch(mut w, b[7..b.len()])
+    w.found
+}
+
+test "a patch that adds links out of the repository or files that run by themselves gets a warning" {
+    let link = "diff --git a/d/l b/d/l\nnew file mode 120000\nindex 0000000..1111111\n--- /dev/null\n+++ b/d/l\n@@ -0,0 +1 @@\n"
+    assert warnings("$link+../x\n").is_empty()
+    assert warnings("$link+../../x\n").len() == 1 && warnings("$link+/etc/passwd\n")[0].contains("/etc/passwd")
+    let file = "new file mode 100644\n--- /dev/null\n+++ b/x\n@@ -0,0 +1 @@\n+x\n"
+    assert warnings("diff --git a/.envrc b/.envrc\n$file").len() == 1
+    assert warnings("diff --git a/s/.vscode/tasks.json b/s/.vscode/tasks.json\n$file").len() == 1
+    assert warnings("diff --git a/src/main.c b/src/main.c\n$file").is_empty()
+    assert warnings("diff --git a/.envrc b/.envrc\ndeleted file mode 100644\n@@ -1 +0,0 @@\n-x\n").is_empty()
+}
+
+test "an older prepared disk stays while a start uses it" {
+    provide { Mac, std.sys.Host } {
+        let top = "/tmp/bx-pin-${std.sys.Process.pid()}"
+        let store = "$top/images"
+        std.sys.Fs.make_dir_all("$store/agent-claude-old")?
+        defer std.sys.Fs.remove_tree(top) ?? ()
+        note("$store/agent-claude-old/root.img", "disk")?
+        let held = hold_base("$top/machines", "agent-claude-old")?
+        drop_old_bases(store, claude(), "agent-claude-new")
+        let _ = Mac.close(held)
+        assert std.sys.Fs.exists("$store/agent-claude-old/root.img")?
+        drop_old_bases(store, claude(), "agent-claude-new")
+        assert !std.sys.Fs.exists("$store/agent-claude-old")?
+        assert (try hold_base("$top/machines", "agent-claude-old")).is_err()
     }
 }

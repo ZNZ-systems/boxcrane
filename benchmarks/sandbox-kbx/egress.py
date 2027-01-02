@@ -196,7 +196,10 @@ def end(p):
     try:
         p.wait(10)
     except subprocess.TimeoutExpired:
-        os.killpg(p.pid, signal.SIGKILL)
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
         p.wait()
 
 

@@ -1,0 +1,84 @@
+/// Disks on which an agent ran. Whatever is on them may have been planted to run later with more
+/// rights. So such a disk carries a mark on the Mac from before its first start. The mark is an
+/// attribute of the file itself: APFS copies it with every clone, and it stays when the file moves.
+///
+/// A marked disk boots only as a light sandbox whose process is confined and whose commands run as
+/// the restricted user. Copies of it boot only offline. power_on() enforces the first for every way
+/// to start a VM.
+namespace engine
+
+priv struct Untrusted {
+    user: str
+    /// The commit against which `bx diff` compares, or "".
+    base: str = ""
+}
+
+/// None for an ordinary disk.
+priv fn untrusted(disk: str) -> Option<Untrusted> needs { Mac } fails { Failure } {
+    let b = Vec.filled<u8>(256, 0)
+    let n: i64 = 0
+    provide { std.mem.Arena } { n = Mac.distrusted(std.ffi.CStr.from_str(disk) ?? c"", mut b.items.slice_mut(0, 256)) }
+    if n == 0 { return .None }
+    if n < 0 { fail Failure { message: "cannot tell whether an agent ran on $disk" } }
+    let w = std.text.from_utf8_lossy(b.view_of()[0..n.to_u64()]).split(" ")
+    if !valid_name(w[0]) || w[0] == "root" { fail Failure { message: "the mark on $disk is damaged" } }
+    .Some(Untrusted { user: w[0].clone(), base: if w.len() > 1 && is_object(w[1]) { w[1].clone() } else { "" } })
+}
+
+priv fn distrust(disk: str, u: Untrusted) needs { Mac } fails { Failure } {
+    provide { std.mem.Arena } {
+        if Mac.distrust(std.ffi.CStr.from_str(disk) ?? c"", std.ffi.CStr.from_str("${u.user} ${u.base}") ?? c"") != 0 { fail Failure { message: "cannot mark $disk as the disk of an agent" } }
+    }
+}
+
+priv fn is_untrusted(dir: str) -> bool needs { Mac } { !((try untrusted("$dir/root.img")) is .Ok(.None)) }
+
+/// Whether the process of this sandbox is confined.
+priv fn is_walled(dir: str) -> bool needs { Mac, std.sys.Fs } {
+    is_untrusted(dir) || (std.sys.Fs.read_text("$dir/$SANDBOX_MARK") ?? "") == wire.Egress.Proxy.name()
+}
+
+priv fn may_boot(m: Machine) needs { Mac } fails { Failure } {
+    for disk in [m.disk.clone(), m.extra.clone()] {
+        if disk.is_empty() || untrusted(disk)?.is_none() { continue }
+        if !m.sandbox || !m.walled || m.network || m.ssh { fail Failure { message: "$disk holds the work of an agent and starts only as an offline sandbox" } }
+    }
+}
+
+priv fn agents_disk(name: str) -> Failure {
+    Failure { message: "$name holds the work of an agent, so it cannot become a workspace. Use `bx diff $name` or `bx exec $name -- COMMAND`, which open it offline and confined, or `bx rm $name --yes`" }
+}
+
+/// Before any command for the disk in `dir`.
+priv fn guard_untrusted(dir: str, name: str, action: str) needs { Mac } fails { Failure } {
+    if action == "rm" || untrusted("$dir/root.img")?.is_none() { return }
+    match action {
+        "exec" | "run" | "exec-tty" | "diff" | "stop" => (),
+        _ => fail agents_disk(name),
+    }
+}
+
+/// `bx diff` and `bx exec` for a marked disk whose sandbox has ended: a sandbox of its own for
+/// this one command.
+priv fn recover(dir: str, name: str, args: Vec<str>) -> u8
+    needs { Mac, objc.BlockRuntime, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty, wire.Sockets } fails { Failure } {
+    if args[1] == "stop" { return 0 }
+    let cmd = std.sys.command(std.sys.Process.self_path() ?? "")
+    cmd.args = ["--serve", "start", name.clone(), "--sandbox", "--reopen", "--cpus", "2", "--memory", "2048"]
+    cmd.cwd = "/"
+    cmd.env = .Some(bare_env(all_env()))
+    let log = "$dir/boot.log"
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .File { path: log.clone(), append: false }, own_group: true, reset_sigpipe: true, detached: false }) catch {
+        std.sys.IoError { .. } => fail Failure { message: "cannot launch the VM host" }
+    }
+    child.write_all("${std.json.encode(SandboxWishes { bound: true })}\n") ?? ()
+    let done = try {
+        await_boxed(mut child, dir, -1)?
+        tend_sandbox(dir, name, args)? ?? 125
+    }
+    // What was repaired stays.
+    let held = hold_disk(dir) ?? -1
+    end_boxed(move child, dir, name)
+    if held >= 0 { let _ = Mac.close(held) }
+    done?
+}

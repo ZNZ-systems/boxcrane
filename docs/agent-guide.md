@@ -56,11 +56,15 @@ With an image, a folder and variables, and from a saved state:
 - A sandbox has no network. Add --net to create or run (network: true over MCP) when it needs
   one, for example to install packages. Up to v0.10.0 every sandbox had a network, so older
   scripts that download something need --net now. --offline still works and changes nothing.
-- --allow-host HOST (allowHosts over MCP, repeatable) lets it reach only that host, through an
+- --allow-host HOST (allowHosts over MCP, repeatable) lets it reach that host through an
   HTTP proxy on the Mac that HTTP_PROXY and HTTPS_PROXY point to. *.example.com and
-  example.com:8443 work too. Private and local addresses are always refused.
+  example.com:8443 work too. Private and local addresses are always refused. HTTPS tunnels
+  must name the same host in TLS, but on some CDNs a request inside the tunnel can still
+  reach another site that shares its address.
 - bx claude and bx codex run a coding agent on a copy of the current repository in such a
-  sandbox and return a patch. The API key stays on the Mac. See bx claude --help.
+  sandbox and return a patch. The API key stays on the Mac. See bx claude --help. By default
+  the agent can reach GitHub and package registries, and code in the sandbox could send your
+  files there. Add --only-model for code you do not trust.
 - Without --image it is Ubuntu 24.04 with git, python3, node and build tools, and starts at
   once. An image is downloaded the first time and kept as a disk in
   ~/Library/Application Support/boxcrane/images. Delete that folder to download images again.

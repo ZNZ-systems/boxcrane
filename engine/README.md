@@ -72,12 +72,12 @@ With `proxy` the VM has no network card. A process in the guest (`guest/egress.b
 
 The proxy (`egress/`) is a process of its own, `boxcrane-vm --egress`, which starts the process of the VM with an almost empty environment and ends with it (`host/egress.blood`).
 
-- Rules are `host`, `*.host` and either with `:port`. Without a port, 443 and 80 are open. CONNECT tunnels pass through unchanged. Plain HTTP carries one request per connection.
+- Rules are `host`, `*.host` and either with `:port`. Without a port, 443 and 80 are open. A CONNECT tunnel must begin with a TLS ClientHello whose server name is the host of the tunnel and that has no encrypted ClientHello (`egress/hello.blood`). Port 80 takes no tunnels. What follows is relayed unchanged, so a different `Host` inside TLS remains possible where a CDN accepts it. Plain HTTP carries one request per connection.
 - Each connection resolves its name once. If any address of the answer is private, loopback, link-local, reserved, or in a network of this Mac, the connection is refused. Otherwise it goes to one of the checked addresses.
-- The model API is a fixed reverse proxy. It requires the placeholder, allows a short list of paths, drops all other credentials and unknown headers, and overwrites the key if an answer repeats it. TLS is that of macOS (Network.framework, `egress/tls.c`). Answers are passed on as they arrive.
-- Before the guest gets its first request, the process of one of our VMs enters a macOS sandbox (`host/confine.blood`). It can read no files of the user, start no programs and connect only to its proxy.
+- The model API is a fixed reverse proxy. It requires the placeholder, allows a short list of paths, drops all other credentials and unknown headers, and overwrites the key if an answer repeats it. Bodies are read whole, parsed strictly (`egress/json.blood`) and checked against tables of allowed fields, tool types and beta flags (`egress/shape.blood`). Response ids are remembered per sandbox. TLS is that of macOS (Network.framework, `egress/tls.c`). Answers are passed on as they arrive.
+- Before the guest gets its first request, the process of one of our VMs enters a macOS sandbox (`host/confine.blood`). It can read no files of the user, start no programs, inspect no other processes, open no ports and connect only to its proxy. `bx forward` opens its listening socket itself and hands it over.
 
-`bx claude` and `bx codex` (`host/agent.blood`) build on this. Repositories with 1500 files or more and no Git attributes travel as a pack of Git objects, all others as a tar archive. `TEST_NET=1 python3 engine/egress_test.py` tests the proxy and both commands against a mock API.
+`bx claude` and `bx codex` (`host/agent.blood`) build on this. The CLI passes the key in a pipe. The disk gets the extended attribute `dev.boxcrane.untrusted`, which every clone inherits, and `power_on()` boots such a disk only as a confined sandbox (`host/untrusted.blood`). The patch is built in a fresh Git directory (`host/patch.blood`). Repositories with 1500 files or more and no Git attributes travel as a pack of Git objects, all others as a tar archive. `TEST_NET=1 python3 engine/egress_test.py` tests the proxy and both commands against a mock API.
 
 ## Check the engine
 

@@ -13,8 +13,11 @@ const HEAD_MS: i32 = 15_000
 const KEEP_MS: i32 = 60_000
 const IDLE_MS: i32 = 600_000
 const MODEL_MS: i32 = 900_000
-/// The largest body that goes to a model API.
-const BODY_LIMIT: u64 = 64 << 20
+/// The largest body that goes to a model API, and all that are held at once while they are checked.
+const BODY_LIMIT: u64 = 32 << 20
+const BODIES_LIMIT: u64 = 128 << 20
+/// Ids of answers that are remembered.
+const MOST_IDS: u64 = 100_000
 /// Connections to the model API that wait for the next request.
 const SPARE: u64 = 4
 /// Milliseconds after which one of them is not used again. Servers close idle connections, and a
@@ -40,6 +43,7 @@ pub struct Config {
 priv struct Setup {
     policy: Policy
     gate: Option<Gate> = .None
+    shapes: Shapes = Shapes { fields: Map.new(), kinds: Map.new() }
     anchor: Vec<u8> = []
     dns: u16 = 0
     /// Only tests in this package connect elsewhere than to the checked address.
@@ -52,6 +56,7 @@ priv fn setup_of(c: Config) -> Setup fails { Refusal } {
     let .Some(api) = Api.named(c.api) else { fail bad("no model API named ${c.api}") }
     if !usable_key(c.key) { fail bad("the key for the ${c.api} API is empty or has characters that no key has") }
     if !usable_key(c.shown) || c.shown == c.key { fail bad("no placeholder for the key") }
+    s.shapes = shapes_of(api)
     s.gate = .Some(Gate { api, upstream: upstream_of(api, c.url)?, key: c.key.clone(), shown: c.shown.clone() })
     if !c.anchor.is_empty() {
         if c.url.is_empty() { fail bad("another authority needs another address for the API") }
@@ -67,6 +72,9 @@ priv struct Proxy {
     setup: Setup
     spare: Mutex<Vec<Link>>
     around: Mutex<Around>
+    /// Answers that this sandbox got.
+    ids: Mutex<Set<str>>
+    holding: Atomic<u64>
     work: std.sync.Channel<i32>
     busy: Atomic<u64>
     /// Refusals that were written down.
@@ -121,7 +129,7 @@ pub fn serve(c: Config, listener: i32, leash: i32, log: i32 = -1) needs { Os, st
 priv struct Job { proxy: Shared<Proxy>, warm: bool = false }
 
 priv fn run(move s: Setup, listener: i32, leash: i32, log: i32, warm: bool) needs { Os, std.sys.Dns, std.sys.Threads } {
-    let p = Shared.new(Proxy { setup: move s, spare: Mutex.new([]), around: Mutex.new(Around { changes: Os.changes() }), work: std.sync.Channel.unbounded(), busy: Atomic.new(0), told: Atomic.new(0), log })
+    let p = Shared.new(Proxy { setup: move s, spare: Mutex.new([]), around: Mutex.new(Around { changes: Os.changes() }), ids: Mutex.new(Set.new()), holding: Atomic.new(0), work: std.sync.Channel.unbounded(), busy: Atomic.new(0), told: Atomic.new(0), log })
     let threads = Vec.new_linear<std.sys.Thread<()>>()
     if warm { hire(mut threads, Job { proxy: p.share(), warm: true }) }
     let hired: u64 = 0
@@ -180,8 +188,9 @@ priv fn hire(mut threads: Vec<std.sys.Thread<()>>, move job: Job) -> bool needs 
 
 priv fn release(move p: Shared<Proxy>) needs { Os } {
     Shared.release_with(move p) { move x =>
-        let Proxy { setup, spare, around, work, busy, told, log } = move x
+        let Proxy { setup, spare, around, ids, holding, work, busy, told, log } = move x
         let a: Around = Mutex.into_inner(move around)
+        let _: Set<str> = Mutex.into_inner(move ids)
         if a.changes >= 0 { let _ = Os.close(a.changes) }
         let left: Vec<Link> = Mutex.into_inner(move spare)
         for l in left { link_close(l) }
@@ -213,9 +222,9 @@ priv fn Proxy.warm_up(p: Proxy) needs { Os, std.sys.Dns } {
     for i in 0..std.num.min(names.len(), 16) { let _ = try std.sys.Dns.resolve(names[i]) }
 }
 
-priv fn Proxy.refuse(p: Proxy, fd: i32, r: Refusal) needs { Os } {
+priv fn Proxy.refuse(p: Proxy, fd: i32, r: Refusal, door: u8) needs { Os } {
     p.note(r.why)
-    let _ = put(fd, refusal(r))
+    let _ = put(fd, if door == MODEL && p.setup.gate is .Some(g) { api_refusal(g.api, r) } else { refusal(r) })
     // Closing with unread input could cost the guest this answer.
     let _ = Os.shutdown(fd, 1)
     let b: [u8; 4096] = [0; 4096]
@@ -266,7 +275,7 @@ priv fn Proxy.handle(p: Proxy, fd: i32) needs { Os, std.sys.Dns } {
             let .Some(g) = p.setup.gate else { fail Refusal { why: "this sandbox has no model API" } }
             p.model(g, mut inbox)?
         }
-    } catch { Refusal { code, why } => p.refuse(fd, Refusal { code, why }) }
+    } catch { Refusal { code, why } => p.refuse(fd, Refusal { code, why }, door[0]) }
 }
 
 priv fn Proxy.forward(p: Proxy, mut inbox: Inbox) needs { Os, std.sys.Dns } fails { Refusal } {
@@ -274,9 +283,19 @@ priv fn Proxy.forward(p: Proxy, mut inbox: Inbox) needs { Os, std.sys.Dns } fail
     let fd = inbox.fd
     if h.first == "CONNECT" {
         let .Some(t) = Target.parse(h.second) else { fail bad("CONNECT needs HOST:PORT") }
+        p.setup.policy.admit(t)?
+        if t.port == 80 { fail Refusal { why: "port 80 takes plain HTTP requests and no tunnel" } }
         let up = p.reach(t)?
         defer { let _ = Os.close(up) }
-        if !put(fd, "HTTP/1.1 200 Connection established\r\n\r\n") || !put(up, inbox.bytes.view_of()) { return }
+        if !put(fd, "HTTP/1.1 200 Connection established\r\n\r\n") { return }
+        // From here on an HTTP answer would be out of place.
+        let hello = try inbox.hello(t.host)
+        match hello {
+            .Ok(true) => (),
+            .Ok(false) => return,
+            .Err(e) => { p.note(e.why); return },
+        }
+        if !put(up, inbox.bytes.view_of()) { return }
         splice(fd, up, IDLE_MS)
         return
     }
@@ -298,6 +317,69 @@ priv fn Proxy.forward(p: Proxy, mut inbox: Inbox) needs { Os, std.sys.Dns } fail
         }
         if n <= 0 || !put(fd, b.view_of()[0..n.to_u64()]) { return }
     }
+}
+
+/// Reads the ClientHello for `host`. False if none came.
+priv fn Inbox.hello(mut i: Inbox, host: str) -> bool needs { Os } fails { Refusal } {
+    let end = now_ms() + HEAD_MS.to_u64()
+    loop {
+        let (m, _) = hello_in(i.bytes.view_of())?
+        if !m.is_empty() { check_hello(m.view_of(), host)?; return true }
+        let now = now_ms()
+        if now >= end || i.more((end - now).to_i32()) <= 0 { return false }
+    }
+}
+
+/// The whole body of a request. `held` counts what was taken of BODIES_LIMIT.
+priv fn Proxy.body(p: Proxy, mut inbox: Inbox, h: Head, mut held: u64) -> std.bytes.Bytes needs { Os } fails { Refusal } {
+    let r = Reader.of(h.body)
+    let out = std.bytes.Bytes.new()
+    if r.done() { return out }
+    if inbox.bytes.is_empty() && h.says("expect", "100-continue") {
+        if !put(inbox.fd, "HTTP/1.1 100 Continue\r\n") { fail bad("the request broke off") }
+    }
+    let end = now_ms() + 120_000
+    loop {
+        let before = out.len()
+        let used = r.take(inbox.bytes.view_of(), mut out)?
+        inbox.bytes.consume(used)
+        let more = out.len() - before
+        held += more
+        if p.holding.fetch_add(more, .AcqRel) + more > BODIES_LIMIT { fail Refusal { code: 503, why: "too many large requests at once" } }
+        if out.len() > BODY_LIMIT { fail Refusal { code: 413, why: "the request is too large" } }
+        if r.done() { return out }
+        if now_ms() > end { fail Refusal { code: 408, why: "the request took too long" } }
+        if inbox.more(HEAD_MS * 4) <= 0 { fail bad("the request broke off") }
+    }
+}
+
+priv fn Proxy.own_id(p: Proxy, id: str) fails { Refusal } {
+    if !(p.ids.with { all => all.contains(id) }) { fail Refusal { why: "${plain_name(id)} is no answer that this sandbox got" } }
+}
+
+priv fn Proxy.learn_id(p: Proxy, id: str) {
+    if id.is_empty() { return }
+    p.ids.with { mut all => if all.len() < MOST_IDS { let _ = all.insert(id.clone()) } }
+}
+
+/// The request for the API, head and checked body.
+priv fn Proxy.request(p: Proxy, g: Gate, h: Head, mut inbox: Inbox) -> std.bytes.Bytes needs { Os } fails { Refusal } {
+    let _ = g.head(h)?
+    let path = path_of(h)
+    let id = if g.api == .OpenAi { named_id(path) } else { "" }
+    if !id.is_empty() { p.own_id(id)? }
+    if h.body is .Length(n) && n > BODY_LIMIT { fail Refusal { code: 413, why: "the request is too large" } }
+    if shape_for(path).is_empty() {
+        if h.body != .Length(0) { fail bad("$path takes no body") }
+        return g.head(h)?
+    }
+    let held: u64 = 0
+    defer { let _ = p.holding.fetch_sub(held, .AcqRel) }
+    let body = p.body(mut inbox, h, mut held)?
+    for other in check_body(p.setup.shapes, path, body.view_of())? { p.own_id(other)? }
+    let out = g.head(h, body.len())?
+    out.push_bytes(body.view_of())
+    out
 }
 
 /// False if the other end reads no more.
@@ -372,25 +454,24 @@ priv fn Proxy.model(p: Proxy, g: Gate, mut inbox: Inbox) needs { Os, std.sys.Dns
     let b = Buffers { buf: Vec.filled<u8>(BODY_PIECE, 0) }
     while inbox.head(wait)? is .Some(h) {
         wait = KEEP_MS
-        let out = g.head(h)?
-        if h.body is .Length(n) && n > BODY_LIMIT { fail Refusal { code: 413, why: "the request is too large" } }
+        let out = p.request(g, h, mut inbox)?
         let (l, old) = p.model_link(g)?
-        let again = if old && h.first == "GET" && h.body == .Length(0) { out.clone() } else { std.bytes.Bytes.new() }
+        let again = if old && h.first == "GET" { out.clone() } else { std.bytes.Bytes.new() }
         b.answer.clear()
-        let sent = send_body(mut inbox, h, l, move out, BODY_LIMIT) catch { Refusal { code, why } => { link_close(l); fail Refusal { code, why } } }
+        let sent = link_put(l, out.view_of())
         let got = if sent { answer_head(l, mut b, inbox.fd, h.first) } else { Answer.Lost }
         // A server may close a kept connection just now. Only what changes nothing is sent twice.
         if got is .Lost && !again.is_empty() {
             link_close(l)
             l = p.open_model(g)?
             b.answer.clear()
-            sent = send_body(mut inbox, h, l, move again, BODY_LIMIT) ?? false
+            sent = link_put(l, again.view_of())
             got = if sent { answer_head(l, mut b, inbox.fd, h.first) } else { Answer.Lost }
         }
         match got {
             .Head(a) => {
                 let keep = h.keeps(h.third)
-                let (fine, reusable) = pass_answer(g, h, a, l, mut b, inbox.fd, keep) catch {
+                let (fine, reusable) = p.pass_answer(g, h, a, l, mut b, inbox.fd, keep) catch {
                     Refusal { code, why } => { link_close(l); fail Refusal { code, why } },
                 }
                 if reusable { p.keep(l) } else { link_close(l) }
@@ -442,7 +523,7 @@ priv fn answer_head(l: Link, mut b: Buffers, fd: i32, method: str) -> Answer nee
 }
 
 /// Whether all of the answer reached the guest, and whether the connection to the API can go on.
-priv fn pass_answer(g: Gate, h: Head, a: Head, l: Link, mut b: Buffers, fd: i32, keep: bool) -> (bool, bool) needs { Os } fails { Refusal } {
+priv fn Proxy.pass_answer(p: Proxy, g: Gate, h: Head, a: Head, l: Link, mut b: Buffers, fd: i32, keep: bool) -> (bool, bool) needs { Os } fails { Refusal } {
     let bodiless = h.first == "HEAD" || a.status() == 204 || a.status() == 304
     let chunked = !bodiless && !(a.body is .Length(_))
     let raw = chunked && h.third == "HTTP/1.0"
@@ -451,6 +532,8 @@ priv fn pass_answer(g: Gate, h: Head, a: Head, l: Link, mut b: Buffers, fd: i32,
     b.out.push_bytes(g.answer(a, framed, keep && !raw)?.view_of())
     let r = Reader.of(a.body)
     let scrub = Scrubber.new(g.key)
+    let path = path_of(h)
+    let ids = IdWatch { on: (path == "/v1/responses" || path == "/v1/messages") && a.status() == 200, events: std.text.lower(a.get("content-type")).starts_with("text/event-stream") }
     let guest = fd
     let have = b.answer.len()
     for i in 0..have { b.buf[i] = b.answer.byte(i) }
@@ -460,6 +543,7 @@ priv fn pass_answer(g: Gate, h: Head, a: Head, l: Link, mut b: Buffers, fd: i32,
             b.plain.clear()
             let used = r.take(b.buf.view_of()[0..have], mut b.plain) catch { Refusal { .. } => return (false, false) }
             have -= used
+            if ids.on { p.learn_id(watch_id(mut ids, b.plain.view_of(), r.done())) }
             b.answer.clear()
             scrub.take(b.plain.view_of(), mut b.answer)
             if r.done() { scrub.finish(mut b.answer) }
@@ -469,6 +553,7 @@ priv fn pass_answer(g: Gate, h: Head, a: Head, l: Link, mut b: Buffers, fd: i32,
             // Straight into what goes out. The key is overwritten in place.
             let used = r.take(b.buf.view_of()[0..have], mut b.out) catch { Refusal { .. } => return (false, false) }
             have -= used
+            if ids.on { p.learn_id(watch_id(mut ids, b.out.view_range(from, b.out.len()), r.done())) }
             scrub.pass(mut b.out, from, r.done())
         }
         if !put(fd, b.out.view_of()) { return (false, false) }

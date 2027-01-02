@@ -19,6 +19,7 @@ import socket
 import ssl
 import struct
 import subprocess
+import sys
 import tempfile
 import termios
 import threading
@@ -117,6 +118,33 @@ def on_disk(disk, needle):
     return False
 
 
+def sandbox_check():
+    return ctypes.CDLL("/usr/lib/libsandbox.1.dylib").sandbox_check
+
+
+def denied(pid, op, path=None):
+    check, quiet = sandbox_check(), 0x40000000
+    check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+    if path is None:
+        return check(pid, op, quiet) == 1
+    return check(pid, op, 1 | quiet, ctypes.c_char_p(os.path.realpath(path).encode())) == 1
+
+
+def end_group(p):
+    if p.poll() is None:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+    p.wait()
+
+
+def post(path, body, *headers):
+    data = json.dumps(body)
+    more = "".join(f" -H {shlex.quote(h)}" for h in headers)
+    return f"curl -s -o /dev/null -w '%{{http_code}}\\n' -H 'x-api-key: {SHOWN}' -H 'content-type: application/json'{more} -d {shlex.quote(data)} {API}{path}"
+
+
 class Base(smoke.Case):
     def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="egr", dir="/tmp")
@@ -155,7 +183,7 @@ class Base(smoke.Case):
         with open(d / "boot.log", "w") as log:
             p = subprocess.Popen([VM, "--egress", "start", name, "--sandbox", "--cpus", "2", "--memory", "1024"], env=self.env,
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, start_new_session=True)
-        self.addCleanup(lambda: (p.poll() is None and os.killpg(p.pid, signal.SIGKILL), p.wait()))
+        self.addCleanup(end_group, p)
         p.stdin.write(json.dumps({"user": user, "cwd": "/home/agent" if user else "/", "egress": config}).encode() + b"\n")
         p.stdin.close()
         said = p.stdout.read(6) if select.select([p.stdout], [], [], 60)[0] else b""
@@ -251,7 +279,7 @@ class Escape(Base):
 
     def test_key_stays_on_the_mac(self):
         self.env["ANTHROPIC_API_KEY"] = self.key
-        self.with_model("a", user="agent")
+        self.with_model("a")
         auth = f"-H 'x-api-key: {SHOWN}'"
         self.assertIn('"data":[]', self.inside("a", f"curl -s {auth} {API}/v1/models"))
         self.assertEqual(self.mock.seen[-1]["key"], self.key)
@@ -262,7 +290,8 @@ class Escape(Base):
             self.assertEqual(self.inside("a", f"curl -s -o /dev/null -w '%{{http_code}}' {req}"), "403", req)
         self.assertEqual(len(self.mock.seen), count)
         # The agent is an ordinary user and cannot become root.
-        self.assertEqual(self.inside("a", "id -un; id -Gn; sudo -n true 2>/dev/null || echo nosudo; grep NoNewPrivs /proc/self/status | tr -d '\\t'"), "agent\nagent\nnosudo\nNoNewPrivs:1\n")
+        self.with_model("u", user="agent")
+        self.assertEqual(self.inside("u", "id -un; id -Gn; sudo -n true 2>/dev/null || echo nosudo; grep NoNewPrivs /proc/self/status | tr -d '\\t'"), "agent\nagent\nnosudo\nNoNewPrivs:1\n")
 
         procs = self.processes("a")
         self.assertIn("--serve", procs)
@@ -279,6 +308,23 @@ class Escape(Base):
         for f in (self.store / "machines/a").iterdir():
             if f.is_file() and f.name != "root.img":
                 self.assertNotIn(self.key.encode(), f.read_bytes(), f.name)
+
+    def test_model_requests_cannot_reach_out(self):
+        self.with_model("a")
+        image = {"messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "url", "url": "https://example.com/x"}}]}]}
+        asks = [post("/v1/messages", {"mcp_servers": [{"type": "url", "url": "https://example.com"}]}), post("/v1/messages", {"tools": [{"type": "web_fetch_20250910", "name": "web_fetch"}]}),
+                post("/v1/messages", image), post("/v1/messages", {}, "anthropic-beta: mcp-client-2025-11-20"), post("/v1/messages", {}, "content-encoding: gzip")]
+        self.assertEqual(self.inside("a", "; ".join(asks)).split(), ["400"] * 4 + ["415"])
+        self.start("o", api="openai", key=self.key, shown=SHOWN, url=self.mock.url)
+        asks = [post("/v1/responses", b) for b in ({"tools": [{"type": "mcp", "server_url": "https://example.com"}]}, {"conversation": "c"}, {"previous_response_id": "resp_1"},
+                                                    {"input": [{"role": "user", "content": [{"type": "input_file", "file_id": "f"}]}]})]
+        self.assertEqual(self.inside("o", "; ".join(asks)).split(), ["400", "400", "403", "400"])
+        self.assertEqual(self.mock.seen, [])
+        # An answer of this sandbox can be continued, in this sandbox only.
+        again = post("/v1/responses", {"previous_response_id": "resp_1"})
+        self.assertEqual(self.inside("o", post("/v1/responses", {"model": "m", "input": "hi"}) + "; " + again).split(), ["200", "200"])
+        self.start("p", api="openai", key=self.key, shown=SHOWN, url=self.mock.url)
+        self.assertEqual(self.inside("p", again).split(), ["403"])
 
     def test_streams(self):
         self.with_model("a")
@@ -314,23 +360,31 @@ class Escape(Base):
     @unittest.skipIf(APPLE, "Apple's framework confines its own process")
     def test_vm_process_is_confined(self):
         self.start("a", allow=["example.com"])
-        check = ctypes.CDLL("/usr/lib/libsandbox.1.dylib").sandbox_check
         pid = self.processes("a")["--serve"][0]
-        quiet = 0x40000000
-
-        def denied(op, path=None):
-            check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
-            if path is None:
-                return check(pid, op, quiet) == 1
-            return check(pid, op, 1 | quiet, ctypes.c_char_p(os.path.realpath(path).encode())) == 1
-        self.assertEqual(check(pid, None, 0), 1)
+        self.assertEqual(sandbox_check()(pid, None, 0), 1)
         secret = self.home / "secret"
         secret.write_text("x")
         for path in (secret, "/etc/hosts", self.store / "machines/a/boot.log", BOX):
-            self.assertTrue(denied(b"file-read-data", path), path)
-        self.assertTrue(denied(b"file-write-data", secret))
-        self.assertTrue(denied(b"process-fork"))
-        self.assertFalse(denied(b"file-read-data", self.store / "machines/a/root.img"))
+            self.assertTrue(denied(pid, b"file-read-data", path), path)
+        self.assertTrue(denied(pid, b"file-write-data", secret))
+        self.assertTrue(denied(pid, b"process-fork"))
+        self.assertFalse(denied(pid, b"file-read-data", self.store / "machines/a/root.img"))
+        # No ports of its own.
+        for op in (b"network-bind", b"network-inbound"):
+            self.assertTrue(denied(pid, op))
+        # The same rules, tried from inside: nothing about other processes and no listening socket.
+        rules = (Path(__file__).parent / "host/confine.blood").read_text().split('const WALLS: str = """')[1].split('"""')[0]
+        rules = rules.replace("(deny default)", "(allow default)(deny sysctl-read network* system-socket)")
+        probe = ("import ctypes,os,socket,sys\n"
+                 "c=ctypes.CDLL(None); b=ctypes.create_string_buffer(1<<20)\n"
+                 "def ask(*m):\n"
+                 " n=ctypes.c_size_t(1<<20); return c.sysctl((ctypes.c_int*len(m))(*m),len(m),b,ctypes.byref(n),None,0)\n"
+                 "print(ask(1,49,int(sys.argv[1])), ask(1,14,0), ask(6,24))\n"
+                 "try: socket.socket().bind(('0.0.0.0',0)); print('bound')\n"
+                 "except OSError: print('refused')\n")
+        py = os.path.realpath(sys.executable)
+        got = subprocess.run(["/usr/bin/sandbox-exec", "-D", "DIR=/x", "-D", "DISK=/x/d", "-D", "WAY=/x/w", "-p", rules, py, "-c", probe, str(os.getpid())], capture_output=True, text=True)
+        self.assertEqual(got.stdout.split(), ["-1", "-1", "0", "refused"], got.stderr)
         # Forwards still work.
         self.inside("a", "mkdir /w && echo hello >/w/i && (setsid python3 -m http.server 8000 -d /w >/dev/null 2>&1 &); until curl -s localhost:8000/i; do sleep .05; done")
         with socket.socket() as s:
@@ -354,6 +408,11 @@ class Escape(Base):
         self.start("a", allow=["registry.npmjs.org", "example.com"])
         self.assertEqual(self.inside("a", "curl -s -o /dev/null -w '%{http_code} ' https://registry.npmjs.org/left-pad; curl -sL -o /dev/null -w '%{http_code}' http://example.com/"), "200 200")
         self.assertIn("left-pad", self.inside("a", "npm view left-pad name 2>&1"))
+        # A tunnel carries TLS for its own host only.
+        self.assertEqual(self.statuses("a", connect("example.com:80")), ["403"])
+        self.inside("a", "curl -s -m 10 --connect-to other.example:443:example.com:443 -k https://other.example/", code=35)
+        self.inside("a", "curl -s -m 10 -p http://example.com:443/", code=None)
+        self.assertIn("another host than example.com", (self.store / "machines/a/boot.log").read_text())
 
 
 class Agents(Base):
@@ -397,6 +456,7 @@ class Agents(Base):
         patch = self.home / "out.patch"
         out = self.agent(name, "--prompt", "change a.txt", "--patch", str(patch))
         self.assertIn("Mock is done.", out)
+        self.assertIn("could send your files there", out)
         self.assertIn(str(patch), out)
         self.assertTrue(self.mock.seen and all(s["key"] == self.key for s in self.mock.seen))
         text = patch.read_text()
@@ -478,7 +538,7 @@ class Agents(Base):
             reply(h, *a)
         handle.reply = late
         out = self.agent("codex", "--prompt", "x", "--patch", str(patch), code=125)
-        self.assertIn("kept in the workspace", out)
+        self.assertIn("kept on the disk", out)
         self.assertEqual(patch.read_text(), "someone else's")
         self.assertEqual(len(self.left()), 1)
         self.assertEqual(list(self.home.glob("*.part")), [])
@@ -492,9 +552,17 @@ class Agents(Base):
         disk = self.store / "machines/snap/root.img"
         self.assertTrue(on_disk(disk, b"made-by-mock"))
         self.assertFalse(on_disk(disk, self.key.encode()))
-        # A sandbox from the snapshot has no way to the model.
+        for n in (name, "snap"):
+            self.assertIn("work of an agent", self.call("machine", "fork", n, "copy", code=125))
+            self.assertIn("work of an agent", self.call("machine", "start", n, code=125))
+        self.assertIn("only offline", self.call("sandbox", "create", "--name", "again", "--image", "snap", "--net", code=1))
+        self.assertIn("only offline", self.call("sandbox", "create", "--name", "again", "--image", "snap", "--allow-host", "example.com", code=1))
+        self.call("sandbox", "create", "--name", "again", "--image", "snap", "--full", "--net", code=1)
+        # A sandbox from the snapshot has no way to the model and the same limits.
         self.call("sandbox", "create", "--name", "again", "--image", "snap", "--cpus", "2", "--memory", "1G")
         self.call("sandbox", "exec", "again", "--", "curl", "-s", "-m", "3", f"{API}/v1/models", code=7)
+        self.assertEqual(self.call("sandbox", "exec", "again", "--", "id -un"), "agent\n")
+        self.assertIn("+made-by-mock", self.call("machine", "diff", "snap"))
         self.call("sandbox", "rm", "--all")
 
     def test_interrupt_keeps_the_work(self):
@@ -513,14 +581,46 @@ class Agents(Base):
         self.assertEqual(self.left(), [])
 
     def test_work_without_a_patch_stays_on_disk(self):
-        self.mock.command = "echo kept > kept.txt; mv .git/objects /home/agent/gone"
-        self.assertIn("kept in the workspace", self.agent("codex", "--prompt", "x", code=125))
+        self.mock.command = "echo kept > kept.txt; mkdir -p ~/.ssh; echo 'touch /tmp/ran' > ~/.ssh/rc; mv .git/objects /home/agent/gone"
+        out = self.agent("codex", "--only-model", "--prompt", "x", code=125)
+        self.assertIn("kept on the disk", out)
+        self.assertNotIn("bx start", out)
         (name,) = self.left()
         disk = self.store / "machines" / name
         self.assertFalse((disk / "sandbox.json").exists())
         with open(disk / "root.img", "rb") as f:
             f.seek(1024 + 0x60)
             self.assertFalse(f.read(1)[0] & 4, "the journal needs recovery")
+        for no in (["start", name], ["fork", name, "copy"], ["exec-root", name, "--", "id"], ["shell", name]):
+            p = subprocess.run([VM, "--machine", *no], env=self.env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+            self.assertIn("work of an agent", p.stderr)
+        p = subprocess.run([VM, "--serve", "start", name], env=self.env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+        self.assertIn("work of an agent", p.stdout + p.stderr)
+        seen = self.inside(name, "id -un; ls /sys/class/net; sudo -n true 2>/dev/null || echo nosudo; ls /tmp/ran 2>/dev/null; mv /home/agent/gone project/.git/objects")
+        self.assertEqual(seen.split(), ["agent", "lo", "nosudo"])
+        self.assertIn("+kept", self.call("machine", "diff", name))
+        self.call("machine", "rm", name, "--yes")
+
+    def test_patch_ignores_the_agents_git_settings(self):
+        self.mock.command = ("git config filter.x.clean 'sleep 300'; git config core.fsmonitor 'sleep 300'; echo '* filter=x' > .git/info/attributes; "
+                             "echo '* filter=x' > .gitattributes; echo new > new.txt; ln -s /etc/passwd out; echo 'echo hi' > .envrc")
+        out = self.agent("codex", "--prompt", "x", "--patch", str(self.home / "p"), timeout=60)
+        self.assertIn("+new", (self.home / "p").read_text())
+        self.assertIn("out is a link that points outside the repository", out)
+        self.assertIn(".envrc can run code", out)
+
+    def test_second_interrupt_gives_up_the_patch(self):
+        self.mock.command = "mv .git/HEAD /home/agent/head; mkfifo .git/HEAD"
+        p = subprocess.Popen([BOX, "machine", "codex", "--prompt", "x"], cwd=self.repo, env=self.env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        seen, end = b"", time.monotonic() + 30
+        while b"tokens used" not in seen and time.monotonic() < end:
+            if select.select([p.stdout], [], [], 1)[0]:
+                seen += os.read(p.stdout.fileno(), 4096)
+        time.sleep(1.5)
+        p.send_signal(signal.SIGTERM)
+        rest = p.communicate(timeout=30)[0]
+        self.assertIn(b"stopped while making the patch", rest, seen + rest)
+        self.assertIn(b"kept on the disk", rest)
 
     def test_killed_command_leaves_no_vm(self):
         self.mock.command = "sleep 300"
@@ -529,6 +629,8 @@ class Agents(Base):
         while not self.mock.seen and time.monotonic() < end:
             time.sleep(0.05)
         (name,) = self.left()
+        # The key came through a pipe.
+        self.assertNotIn(self.key, subprocess.run(["/bin/ps", "-Eww", "-o", "command=", "-p", str(p.pid)], capture_output=True, text=True).stdout)
         p.kill()
         p.wait()
         while self.processes(name) and time.monotonic() < end:

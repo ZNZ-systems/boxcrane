@@ -18,6 +18,8 @@ priv struct Inside {
     err: str = ""
     /// A signal ended it.
     stopped: bool = false
+    /// What deserves a warning in a patch.
+    found: Vec<str> = []
 }
 
 /// Where standard output goes: kept (-1), or to this descriptor.
@@ -118,7 +120,39 @@ priv fn inside(dir: str, letter: u8, line: str, feed: Feed, out: i32, bell: i32 
     }
 }
 
+/// The most output and the longest time, in milliseconds. 0 is no limit.
+@derive(Copy)
+priv struct Bounds { bytes: u64 = 0, ms: u64 = 0, patch: bool = false }
+
+/// Runs `line` without input and within `bounds`. Beyond them it ends with code 125.
+priv fn inside_within(dir: str, letter: u8, line: str, out: i32, bell: i32, bounds: Bounds) -> Inside needs { Mac, std.sys.Clock } fails { Failure } {
+    let call = reach_inside(dir)
+    if call < 0 { fail Failure { message: "the sandbox takes no commands. See $dir/boot.log" } }
+    defer { let _ = Mac.close(call) }
+    let first = std.bytes.Bytes.new()
+    frame_into(mut first, letter, line)
+    frame_into(mut first, 'I', [])
+    if !write_all(call, first.view_of()) { fail Failure { message: HUNG_UP } }
+    let s = Talk { buf: Vec.filled<u8>(wire.FRAME + 5, 0), call, out, bell, quiet: true, most: bounds.bytes, patch: bounds.patch }
+    let end = std.sys.Clock.now() + bounds.ms * 1_000_000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= end {
+            s.done.code = 125
+            s.done.err = "it took longer than ${bounds.ms / 1000} s\n"
+            break
+        }
+        if !s.hear(((end - now) / 1_000_000 + 1).to_i32()) { break }
+    }
+    s.done.found = s.seen.found.clone()
+    s.done
+}
+
 priv struct Talk {
+    most: u64 = 0
+    given: u64 = 0
+    patch: bool = false
+    seen: Watch = Watch {}
     call: i32
     out: i32
     bell: i32
@@ -171,12 +205,21 @@ priv fn Talk.hear(mut s: Talk, ms: i32) -> bool needs { Mac } {
         let data = s.heard.view_range(at + 5, at + 5 + len).to_vec()
         at += 5 + len
         match kind {
-            'O' => if s.out == KEEP {
+            'O' => if s.most > 0 && s.given + len > s.most {
+                s.done.code = 125
+                s.done.err = "it is larger than ${s.most >> 20} MiB\n"
+                s.over = true
+                return false
+            } else if s.out == KEEP {
                 if s.done.out.len() + len > KEPT_MOST { s.over = true; return false }
                 s.done.out.push_bytes(data)
-            } else if !s.lost && put(s.out, data) != 0 {
-                s.lost = true
-                let _ = try send(s.call, "X", "")
+            } else if !s.lost {
+                s.given += len
+                if s.patch { watch_patch(mut s.seen, data) }
+                if put(s.out, data) != 0 {
+                    s.lost = true
+                    let _ = try send(s.call, "X", "")
+                }
             },
             'E' => {
                 if s.done.err.len() < 16384 { s.done.err.push(std.text.from_utf8_lossy(data)) }

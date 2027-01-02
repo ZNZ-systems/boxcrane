@@ -34,12 +34,20 @@ priv fn coder(name: str) -> Option<Coder> {
     }
 }
 
-/// Where code and packages come from.
+/// Where code and packages come from. No wildcards, and no service that fetches any address it is
+/// given, such as proxy.golang.org or camo.githubusercontent.com.
 const DEV_HOSTS: [str; 13] = [
-    "github.com", "api.github.com", "codeload.github.com", "*.githubusercontent.com",
+    "github.com", "codeload.github.com", "raw.githubusercontent.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com",
     "registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org",
-    "crates.io", "index.crates.io", "static.crates.io", "proxy.golang.org", "sum.golang.org",
+    "crates.io", "index.crates.io", "static.crates.io", "sum.golang.org",
 ]
+
+priv fn reach_note(a: AgentAsk) -> str {
+    let more = std.text.join(a.allow, ", ")
+    if a.only_model && more.is_empty() { return "It reaches only its model API" }
+    let what = if a.only_model { more } else if more.is_empty() { "GitHub and package registries" } else { "GitHub, package registries and $more" }
+    "It can reach $what, and code inside could send your files there. --only-model alone prevents that"
+}
 
 const PROJECT: str = "/home/agent/project"
 
@@ -106,6 +114,8 @@ priv fn agent_words(c: Coder, a: AgentAsk) -> Vec<str> {
         else if !rest.is_empty() && ["exec", "e", "review", "resume", "fork"].any({ w => w == rest[0] }) { words.push(rest.remove(0) ?? "") }
     }
     if !a.ask { words.push(c.free.clone()) }
+    // The proxy refuses the search that the provider runs.
+    if c.api == .Anthropic { words.push("--disallowedTools=WebSearch") }
     if c.api == .Anthropic && !a.prompt.is_empty() { words.push("--print") }
     words.append_move(rest)
     if !a.prompt.is_empty() { words.append_move(["--", a.prompt.clone()]) }
@@ -151,13 +161,32 @@ priv fn agent_setup(c: Coder, shown: str, ask: bool) -> str {
             "printf '%s\\n' ${quoted(json)} > /home/agent/.claude.json"
         },
         .OpenAi => {
-            let toml = "model_provider = \"boxcrane\"\ncheck_for_update_on_startup = false\n[analytics]\nenabled = false\n[features]\nplugins = false\n[model_providers.boxcrane]\nname = \"OpenAI\"\nbase_url = \"http://127.0.0.1:${wire.MODEL_PORT}/v1\"\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\nsupports_websockets = false\n[projects.\"$PROJECT\"]\ntrust_level = \"trusted\"\n"
+            let toml = "model_provider = \"boxcrane\"\ncheck_for_update_on_startup = false\nweb_search = \"disabled\"\n[analytics]\nenabled = false\n[features]\nplugins = false\n[model_providers.boxcrane]\nname = \"OpenAI\"\nbase_url = \"http://127.0.0.1:${wire.MODEL_PORT}/v1\"\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\nsupports_websockets = false\n[projects.\"$PROJECT\"]\ntrust_level = \"trusted\"\n"
             "mkdir -p /home/agent/.codex && printf '%s' ${quoted(toml)} > /home/agent/.codex/config.toml"
         },
     }
 }
 
 priv fn tell(text: str) needs { Mac } { let _ = put(2, "boxcrane: $text\n") }
+
+/// The key that ../../src/agents.blood put into a pipe at descriptor 3. It is not among the
+/// variables of this process, which other processes of the user could read.
+priv fn handed_key(c: Coder) -> str needs { Mac, std.sys.Env } fails { Failure } {
+    for k in c.keys {
+        if !(std.sys.Env.var(k) ?? "").is_empty() { fail Failure { message: "start this through the boxcrane command, which hands over the key in a pipe" } }
+    }
+    if (std.sys.Env.var("BOXCRANE_KEY_FD") ?? "") != "3" { return "" }
+    let all = std.bytes.Bytes.new()
+    let part: [u8; 4096] = [0; 4096]
+    loop {
+        let n = Mac.read(3, mut part, 4096)
+        if n <= 0 { break }
+        all.push_bytes(part[0..n.to_u64()])
+        if all.len() > 8192 { break }
+    }
+    let _ = Mac.close(3)
+    (all.to_str() ?? "").trim().clone()
+}
 
 priv fn random_hex(n: u64) -> str needs { std.sys.Random } fails { Failure } {
     std.text.to_hex(std.sys.Random.bytes(n) catch { _ => fail Failure { message: "no random numbers" } })
@@ -191,8 +220,7 @@ pub fn run_agent(folder: str, root: str, args: Vec<str>) -> u8
     needs { Mac, Walls, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, std.sys.Random } fails { Failure } {
     let .Some(c) = coder(if args.is_empty() { "" } else { args[0].clone() }) else { fail Failure { message: "use claude or codex" } }
     let a = read_agent_ask(args.slice(1, args.len()))?
-    let key = ""
-    for k in c.keys { if key.is_empty() { key = (std.sys.Env.var(k) ?? "").trim().clone() } }
+    let key = handed_key(c)?
     if key.is_empty() { fail Failure { message: c.missing.clone() } }
     let oauth = c.api == .Anthropic && egress.is_oauth(key)
     let shown = egress.placeholder(c.api, oauth, random_hex(16)?)
@@ -220,6 +248,8 @@ pub fn run_agent(folder: str, root: str, args: Vec<str>) -> u8
     std.sys.Fs.make_dir_all(root) catch { _ => fail unwritable(root) }
     sweep_agents(root)
     let base = prepare_base(folder, root, c, id, env, bell)?
+    let pinned = hold_base(root, base)?
+    defer { if pinned >= 0 { let _ = Mac.close(pinned) } }
 
     let wishes = EgressWishes { env: agent_env(c, shown, oauth, std.sys.Env.var("TERM") ?? ""), cwd: "/home/agent", user: "agent", bound: !a.keep, egress: config }
     let words: Vec<str> = ["--cpus", "${a.cpus}", "--memory", "${a.memory}"]
@@ -235,8 +265,9 @@ pub fn run_agent(folder: str, root: str, args: Vec<str>) -> u8
     }
     if repo.dirty { tell("only committed files are copied. Uncommitted changes stay on this Mac") }
     let child = ready_boxed(move begun, dir, id, bell)?
+    if pinned >= 0 { let _ = Mac.lock(pinned, LET_GO) }
     let unsaved = false
-    let result = try agent_session(dir, id, c, a, repo, shown, patch, env, bell, mut unsaved)
+    let result = try agent_session(dir, id, c, a, repo, shown, patch, env, bell, signals, mut unsaved)
     if a.keep {
         match move child.detach() {
             .Ok(_) => (),
@@ -246,14 +277,15 @@ pub fn run_agent(folder: str, root: str, args: Vec<str>) -> u8
         return result?
     }
     if unsaved {
-        // The work must not go with the sandbox. Without labels the disk is an ordinary workspace.
+        // The work must not go with the sandbox. Without labels `boxcrane sandbox rm --all` leaves
+        // it. The mark on the disk keeps it confined, see untrusted.blood.
         // Held still until the VM is gone, so that all of it is on the disk.
         let held = hold_disk(dir) ?? -1
         std.sys.Fs.remove("$dir/sandbox.json") ?? ()
         end_boxed(move child, dir, id)
         if held >= 0 { let _ = Mac.close(held) }
-        for f in ["sandbox.mode", "exec.sock", "forward.sock", "settings.json"] { std.sys.Fs.remove("$dir/$f") ?? () }
-        tell("the files of the agent are kept in the workspace $id. Run `bx start $id` and `bx diff $id`")
+        for f in ["exec.sock", "forward.sock"] { std.sys.Fs.remove("$dir/$f") ?? () }
+        tell("the files of the agent are kept on the disk $id. `bx diff $id` and `bx exec $id -- COMMAND` open it offline and confined. `bx rm $id --yes` deletes it")
         return result?
     }
     drop_boxed(move child, dir, id)
@@ -328,35 +360,14 @@ fi
 echo "$$base"
 """
 
-/// As PATCH in project.blood, against the commit $1 and in a form that `git apply` takes whatever
-/// the agent has configured.
-const GIVE_OUT: str = """
-set -eu
-cd "$$HOME/project"
-stage=$$(mktemp -d)
-trap 'rm -rf -- "$$stage"' EXIT
-export GIT_INDEX_FILE="$$stage/index" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-g() { git -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.quotePath=true -c core.autocrlf=false "$$@"; }
-# What the agent's commits track stays tracked, also where .gitignore would leave it out.
-now=$$(g rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null) || now=$$1
-index=.git/index
-[ ! -f .git/boxcrane-index ] || index=.git/boxcrane-index
-if [ -f "$$index" ] && cp -p "$$index" "$$GIT_INDEX_FILE" && g read-tree --reset "$$now" 2>/dev/null; then :; else
-  rm -f "$$GIT_INDEX_FILE"
-  g read-tree "$$now"
-fi
-g add --all
-g diff --cached --binary --no-color --no-ext-diff --no-textconv --no-relative --src-prefix=a/ --dst-prefix=b/ "$$1" --
-"""
-
 priv fn is_object(s: str) -> bool {
     if s.len() != 40 && s.len() != 64 { return false }
     for i in 0..s.len() { if !std.text.is_ascii_hexdigit(s.byte(i)) { return false } }
     true
 }
 
-priv fn agent_session(dir: str, id: str, c: Coder, a: AgentAsk, repo: Repo, shown: str, patch: str, env: Vec<str>, bell: i32, mut unsaved: bool) -> u8
-    needs { Mac, Walls, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Clock } fails { Failure } {
+priv fn agent_session(dir: str, id: str, c: Coder, a: AgentAsk, repo: Repo, shown: str, patch: str, env: Vec<str>, bell: i32, signals: std.sys.SignalWatcher, mut unsaved: bool) -> u8
+    needs { Mac, Walls, std.sys.Signals, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Clock } fails { Failure } {
     let began = std.sys.Clock.now()
     let git: Vec<str> = ["/usr/bin/git", "-C", repo.top.clone()]
     let feed = if repo.packed {
@@ -369,27 +380,31 @@ priv fn agent_session(dir: str, id: str, c: Coder, a: AgentAsk, repo: Repo, show
     if took.stopped { return 130 }
     let base = std.text.from_utf8_lossy(took.out.view_of()).trim().clone()
     if took.code != 0 || !is_object(base) { fail Failure { message: "cannot copy the repository into the sandbox: ${took.err.trim()}" } }
+    distrust("$dir/root.img", Untrusted { user: "agent", base: base.clone() })?
     let copied = std.sys.Clock.now()
 
     let where = if repo.prefix.is_empty() { PROJECT.clone() } else { "$PROJECT/${repo.prefix}" }
     let line = "cd ${quoted(where)} 2>/dev/null || cd $PROJECT; ${agent_line(c, a)}"
     let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
-    tell("${c.title} runs in the sandbox $id. Its key stays on this Mac")
+    tell("${c.title} runs in the sandbox $id. Its key stays on this Mac. ${reach_note(a)}")
     let ran = if !a.prompt.is_empty() { inside(dir, 'R', "$line </dev/null", .Nothing, 1, bell)? }
         else if tty { in_terminal(dir, line, bell)? }
         else { inside(dir, 'R', line, .Ours, 1, bell)? }
     unsaved = true
     let ended = std.sys.Clock.now()
     // What the agent left running must not change files while they are read.
-    let _ = try inside(dir, 'A', "pkill -KILL -u agent; for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -u agent >/dev/null || exit 0; pkill -KILL -u agent; sleep 0.01; done; exit 0", .Nothing, KEEP, -1, true)
+    // The signal that ended the agent is spent. Another one gives up the patch.
+    while (std.sys.Signals.try_recv(signals) ?? .None).is_some() {}
+    let _ = try inside_within(dir, 'A', "pkill -KILL -u agent; for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -u agent >/dev/null || exit 0; pkil -KILL -u agent; sleep 0.01; done; exit 0", KEEP, -1, Bounds { ms: 10_000 })
 
     let fresh = "$patch.$id.part"
     let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(fresh), .ReadWriteCreateNew, 0o600) catch { _ => fail unwritable(fresh) }
     defer std.sys.Fs.remove(fresh) ?? ()
-    let got = try inside(dir, 'R', line_of(["/bin/bash", "-c", GIVE_OUT, "give", base]), .Nothing, file.borrow().raw_fd(), -1, true)
+    let got = try collect_patch(dir, base, file.borrow().raw_fd(), bell)
     let size = std.sys.Fs.size(file) ?? 0
     std.sys.Fs.close_quiet(move file)
     let out = got?
+    if out.stopped { fail Failure { message: "stopped while making the patch" } }
     if out.code != 0 { fail Failure { message: "cannot make a patch of the changes: ${harmless(out.err).trim()}" } }
     if env.contains("BOXCRANE_AGENT_TIMES=1") {
         tell("times copy_us=${(copied - began) / 1000} agent_us=${(ended - copied) / 1000} patch_us=${(std.sys.Clock.now() - ended) / 1000}")
@@ -403,6 +418,7 @@ priv fn agent_session(dir: str, id: str, c: Coder, a: AgentAsk, repo: Repo, show
     unsaved = false
     let stat = host_run(["/usr/bin/git", "-C", repo.top.clone(), "apply", "--stat", "--", patch.clone()], env)?
     let _ = put(2, harmless(if ok(stat) { stat.stdout.clone() } else { stat.stderr.clone() }))
+    for f in out.found { tell("warning: ${harmless(f)}") }
     tell("the patch is in $patch")
     tell("review it with `less ${quoted(patch)}` and apply it with `git apply ${quoted(patch)}`")
     ran.code

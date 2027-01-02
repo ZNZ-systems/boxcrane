@@ -11,8 +11,8 @@ priv fn status(r: Result<std.bytes.Bytes, Refusal>) -> u64 { match r { .Ok(_) =>
 
 test "the key replaces the placeholder, and nothing else of the guest's credentials passes" {
     let h = read_request("POST /v1/messages?beta=true HTTP/1.1\r\nHost: evil.com\r\nx-api-key: $SHOWN\r\nanthropic-version: 2023-06-01\r\nCookie: a=b\r\nX-HTTP-Method-Override: DELETE\r\nAccept-Encoding: gzip\r\nContent-Length: 2\r\n\r\n")?
-    let out = gate().head(h)?.to_str()?
-    assert out == "POST /v1/messages?beta=true HTTP/1.1\r\nhost: api.anthropic.com\r\nanthropic-version: 2023-06-01\r\nx-api-key: $KEY\r\naccept-encoding: identity\r\ncontent-length: 2\r\n\r\n"
+    let out = gate().head(h, 2)?.to_str()?
+    assert out == "POST /v1/messages?beta=true HTTP/1.1\r\nhost: api.anthropic.com\r\nanthropic-version: 2023-06-01\r\nx-api-key: $KEY\r\naccept-encoding: identity\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n"
     let o = gate(.Anthropic, "sk-ant-oat01-token-0123").head(h)?.to_str()?
     assert o.contains("authorization: Bearer sk-ant-oat01-token-0123\r\n") && o.contains("anthropic-beta: oauth-2025-04-20\r\n") && !o.contains("x-api-key")
     let c = read_request("POST /v1/responses HTTP/1.1\r\nAuthorization: Bearer $SHOWN\r\nOpenAI-Organization: other\r\noriginator: codex\r\n\r\n")?
@@ -65,6 +65,13 @@ test "a key in an answer is overwritten, however the answer is cut" {
     let out = std.bytes.Bytes.new()
     s.take("data: {}\n\n", mut out)
     assert out.len() == 10
+    // What is held back does not depend on the key.
+    for guess in ["s", "sk-ant", "sk-xyz", "q", "zzzzzz"] {
+        let o = Scrubber.new(KEY)
+        let seen = std.bytes.Bytes.new()
+        o.take("x $guess", mut seen)
+        assert seen.to_str()? == "x "
+    }
     let a = read_answer("HTTP/1.1 401 no $KEY\r\nX-Echo: $KEY\r\nSet-Cookie: s=1\r\nContent-Length: 0\r\n\r\n", "POST")?
     let head = gate().answer(a, false, true)?.to_str()?
     assert !head.contains(KEY) && !head.contains("cookie") && head.contains("content-length: 0")
@@ -198,10 +205,12 @@ test "proxy: tunnels and plain requests reach listed hosts only" {
             assert ask(path, "MGET /v1/models HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 403")
             assert ready(srv, IN, 0) == 0
 
-            let c = call(path, "PCONNECT good.example.com:443 HTTP/1.1\r\n\r\nearly")
+            assert ask(path, "PCONNECT good.example.com:80 HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 403")
+            let c = call(path, "PCONNECT good.example.com:443 HTTP/1.1\r\n\r\n")
             assert until(c, "\r\n\r\n").starts_with("HTTP/1.1 200")
             let up = accept(srv)
-            assert until(up, "early") == "early"
+            assert put(c, hello("good.example.com")) && put(c, "early")
+            assert until(up, "early").ends_with("early")
             assert put(up, "hello")
             assert until(c, "hello") == "hello"
             let _ = Os.shutdown(c, 1)
@@ -261,11 +270,44 @@ test "proxy: a model API streams, keeps its connection and never shows the key" 
         let d = call(path, "MGET /v1/models HTTP/1.1\r\nx-api-key: $SHOWN\r\nconnection: close\r\n\r\n")
         assert until(up, "\r\n\r\n").starts_with("GET /v1/models")
         // An answer that breaks off does not look whole.
-        assert put(up, "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n")
+        assert put(up, "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n4\r\nabc\n\r\n")
         let _ = Os.close(up)
         let cut = until(d)
         assert cut.contains("abc") && !cut.ends_with("0\r\n\r\n")
         let _ = Os.close(d)
+        stop(move t, leash)
+    }
+}
+
+priv fn post(path: str, body: str) -> str { "MPOST $path HTTP/1.1\r\nx-api-key: $SHOWN\r\nconnection: close\r\ncontent-length: ${body.len()}\r\n\r\n$body" }
+
+test "proxy: only checked bodies pass, and only answers of this sandbox can be named" {
+    provide { Os, std.sys.Host, std.sys.Threads.Live } {
+        let path = "/tmp/bx-egress-${std.sys.Process.pid()}-c"
+        defer std.sys.Fs.remove(path) ?? ()
+        let (srv, port) = server()
+        defer { let _ = Os.close(srv) }
+        let (t, leash, _) = start(setup_of(Config { api: "openai", key: KEY, shown: SHOWN, url: "http://127.0.0.1:$port" })?, path)
+        let no = ask(path, post("/v1/responses", "{\"tools\":[{\"type\":\"mcp\"}]}"))
+        assert no.starts_with("HTTP/1.1 400") && no.contains("invalid_request_error")
+        let again = post("/v1/responses", "{\"previous_response_id\":\"resp_1\"}")
+        let fetch = "MGET /v1/responses/resp_1 HTTP/1.1\r\nx-api-key: $SHOWN\r\nconnection: close\r\n\r\n"
+        assert ask(path, again).starts_with("HTTP/1.1 403") && ask(path, fetch).starts_with("HTTP/1.1 403")
+        assert ready(srv, IN, 0) == 0
+        let c = call(path, "MPOST /v1/responses HTTP/1.1\r\nx-api-key: $SHOWN\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n")
+        let up = accept(srv)
+        assert until(up, "{}").contains("content-length: 2\r\n")
+        assert put(up, "HTTP/1.1 200 OK\r\ncontent-length: 15\r\n\r\n{\"id\":\"resp_1\"}")
+        assert until(c).ends_with("}")
+        let _ = Os.close(c)
+        for req in [again.clone(), fetch.clone()] {
+            let d = call(path, req)
+            assert until(up, "\r\n\r\n").contains(KEY)
+            assert put(up, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}")
+            assert until(d).starts_with("HTTP/1.1 200")
+            let _ = Os.close(d)
+        }
+        let _ = Os.close(up)
         stop(move t, leash)
     }
 }

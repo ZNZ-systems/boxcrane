@@ -29,6 +29,8 @@ priv struct SandboxStart {
     way: str = ""
     /// The disk with an installed agent to start from, see agent.blood.
     base: str = ""
+    /// Boot the marked disk that is in this folder already, see untrusted.blood.
+    reopen: bool = false
 }
 
 /// What comes on standard input, where other programs of the Mac cannot read it.
@@ -50,6 +52,7 @@ priv fn read_sandbox_start(args: Vec<str>) -> SandboxStart fails { Failure } {
         i += 1
         if key == "--net" { s.egress = .Nat; continue }
         if key == "--boxed" { s.boxed = true; continue }
+        if key == "--reopen" { s.reopen = true; continue }
         if i == args.len() { fail Failure { message: "missing value for $key" } }
         let value = args[i].clone()
         i += 1
@@ -94,7 +97,7 @@ priv fn needs_card(egress: wire.Egress) -> bool {
 priv fn sandbox_machine(folder: str, disk: str, s: SandboxStart) -> Machine {
     Machine {
         kernel: "$folder/kernel", ramdisk: "$folder/ramdisk", disk: disk.clone(), sandbox: true,
-        network: needs_card(s.egress), way: s.way.clone(), cpus: s.cpus, memory: s.memory * 1048576,
+        network: needs_card(s.egress), way: s.way.clone(), walled: s.egress == .Proxy, cpus: s.cpus, memory: s.memory * 1048576,
     }
 }
 
@@ -114,7 +117,11 @@ priv fn run_sandbox(dir: str, folder: str, args: Vec<str>, own: Option<Own>, arr
     let born = std.sys.Clock.now()
     let born_at = std.sys.Clock.wall().ns
     let disk = "$dir/root.img"
-    if saved_disk(disk)? {
+    let mark = Option<Untrusted>.None
+    if s.reopen {
+        mark = untrusted(disk)?
+        if mark.is_none() || s.egress != .Offline || !s.from.is_empty() || !s.image.is_empty() || !s.base.is_empty() { fail Failure { message: "$name cannot be reopened" } }
+    } else if saved_disk(disk)? {
         // Somebody else's. Without our labels, whoever cleans up after this start leaves it alone.
         std.sys.Fs.remove("$dir/sandbox.json") ?? ()
         fail Failure { message: "$name already exists" }
@@ -139,15 +146,29 @@ priv fn run_sandbox(dir: str, folder: str, args: Vec<str>, own: Option<Own>, arr
         base = "$kept/root.img"
         if !saved_disk(base)? { fail Failure { message: "there is no snapshot ${s.from}" } }
         still = is_snapshot(kept)
+        mark = untrusted(base)?
+        if mark.is_some() && s.egress != .Offline { fail Failure { message: "${s.from} holds the work of an agent and starts only offline" } }
     }
     let m = sandbox_machine(folder, disk, s)
+    if mark.is_some() || !wishes.user.is_empty() { m.walled = true }
     m.own = own
     m.arrival = arrival
-    if !saved_disk(base)? { fail Failure { message: "run engine/agents.sh once to prepare Ubuntu" } }
-    if s.image.is_empty() && s.from.is_empty() && s.base.is_empty() { gather_pieces(base, store) }
-    // Images are only ever replaced as a whole. announce_writes() sees to snapshots.
-    m.source = if own is .Some(_) && still { hv.Source.open(base) } else { Option<hv.Source>.None }
-    clone_disk(base, disk, m.source)?
+    if !s.reopen {
+        if !saved_disk(base)? { fail Failure { message: "run engine/agents.sh once to prepare Ubuntu" } }
+        if s.image.is_empty() && s.from.is_empty() && s.base.is_empty() { gather_pieces(base, store) }
+        // Images are only ever replaced as a whole. announce_writes() sees to snapshots.
+        m.source = if own is .Some(_) && still { hv.Source.open(base) } else { Option<hv.Source>.None }
+        clone_disk(base, disk, m.source)?
+    }
+    if mark.is_none() && !wishes.user.is_empty() {
+        mark = .Some(Untrusted { user: wishes.user.clone() })
+        distrust(disk, Untrusted { user: wishes.user.clone() }) catch { Failure { message, .. } => { std.sys.Fs.remove(disk) ?? (); fail Failure { message } } }
+    }
+    if mark is .Some(u) {
+        s.boxed = false
+        wishes.user = u.user.clone()
+        if wishes.cwd == "/" { wishes.cwd = "/home/${u.user}" }
+    }
     if m.network {
         // Sandboxes come and go under ever new names, so they share a few addresses.
         m.mac = lend_mac(std.path.parent(dir) ?? "")
@@ -170,11 +191,9 @@ priv fn run_sandbox(dir: str, folder: str, args: Vec<str>, own: Option<Own>, arr
     let payload = std.json.encode(request)
     if payload.len() > 1_048_576 { fail Failure { message: "too many variables for a sandbox" } }
     let line = call(vm, m)?
-    if s.egress == .Proxy {
-        open_way(line.vm, s.way)?
-        // Apple's framework runs the VM in a process of its own, which macOS confines.
-        if line.vm is .Own(_) { confine(dir, s.way)? }
-    }
+    if s.egress == .Proxy { open_way(line.vm, s.way)? }
+    // Apple's framework runs the VM in a process of its own, which macOS confines.
+    if m.walled && line.vm is .Own(_) { confine(dir, s.way)? }
     send(line.fd, "R", payload)?
     let connected = await_sandbox(line, ends[0], m, s.ttl, born_at, !wishes.token.is_empty(), wishes.bound)?
     // leave() ends the VM. See run_machine() for a VM of Apple's that ends this early.
@@ -297,7 +316,12 @@ priv fn tend_sandbox(dir: str, name: str, args: Vec<str>) -> Option<u8> needs { 
         return .Some(done)
     }
     if action == "forward" && args.len() == 4 { forward_ports(dir, name, args[3])? }
-    if action == "diff" && args.len() == 3 { return .Some(inside(dir, 'R', line_of(["/bin/bash", "-c", GIVE_OUT, "give", "boxcrane-base"]), .Nothing, 1)?.code) }
+    if action == "diff" && args.len() == 3 {
+        let base = if untrusted("$dir/root.img")? is .Some(u) && !u.base.is_empty() { u.base.clone() } else { "boxcrane-base" }
+        let got = collect_patch(dir, base, 1, -1)?
+        if got.code != 0 { let _ = put(2, harmless(got.err)) }
+        return .Some(got.code)
+    }
     fail Failure { message: "$name is a sandbox and has no SSH. Use exec, run or forward, or make the sandbox with --full --net" }
 }
 

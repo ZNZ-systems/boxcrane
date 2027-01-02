@@ -1,0 +1,70 @@
+/// A tunnel carries TLS and nothing else, for the host that it was opened for. Many sites share
+/// one address, and the server name in the first message of TLS chooses among them.
+namespace egress
+
+/// The longest ClientHello. Post-quantum key shares make it about 2 KB.
+const HELLO_MOST: u64 = 32768
+
+priv fn be(b: [u8], at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in at..at + n { v = v << 8 | b[i].to_u64() }
+    v
+}
+
+priv fn no_tls() -> Refusal { Refusal { why: "a tunnel carries only TLS" } }
+
+/// The handshake message in the records at the beginning of `b`, and how many bytes those take.
+/// Empty if more has to come.
+priv fn hello_in(b: [u8]) -> (Vec<u8>, u64) fails { Refusal } {
+    let msg: Vec<u8> = []
+    let at: u64 = 0
+    loop {
+        if at < b.len() && b[at] != 22 || at + 1 < b.len() && b[at + 1] != 3 { fail no_tls() }
+        if b.len() < at + 5 { return ([], 0) }
+        let len = be(b, at + 3, 2)
+        if len == 0 || len > 16384 { fail no_tls() }
+        if b.len() < at + 5 + len { return ([], 0) }
+        for i in at + 5..at + 5 + len { msg.push(b[i]) }
+        at += 5 + len
+        if msg.len() < 4 { continue }
+        if msg[0] != 1 { fail no_tls() }
+        let want = 4 + be(msg.view_of(), 1, 3)
+        if want > HELLO_MOST { fail Refusal { why: "the TLS greeting is too long" } }
+        if msg.len() > want { fail no_tls() }
+        if msg.len() == want { return (msg, at) }
+    }
+}
+
+/// Fails unless the ClientHello `m` asks for `host` and hides no other name.
+priv fn check_hello(m: [u8], host: str) fails { Refusal } {
+    // Version and random.
+    let at: u64 = 38
+    for width in [1u64, 2, 1] {
+        if at + width > m.len() { fail no_tls() }
+        at += width + be(m, at, width)
+    }
+    let name = ""
+    if at < m.len() {
+        if at + 2 > m.len() || at + 2 + be(m, at, 2) != m.len() { fail no_tls() }
+        at += 2
+        let named = false
+        while at < m.len() {
+            if at + 4 > m.len() { fail no_tls() }
+            let kind = be(m, at, 2)
+            let from = at + 4
+            let to = from + be(m, at + 2, 2)
+            if to > m.len() { fail no_tls() }
+            at = to
+            // Encrypted ClientHello and its predecessors.
+            if kind == 0xFE0D || kind == 0xFFCE || kind == 0xFD00 || kind >= 0xFE08 && kind <= 0xFE0C { fail Refusal { why: "encrypted ClientHello is not taken here" } }
+            if kind != 0 { continue }
+            // One name of type 0.
+            if named || to - from < 6 || be(m, from, 2) != to - from - 2 || m[from + 2] != 0 || be(m, from + 3, 2) != to - from - 5 { fail no_tls() }
+            named = true
+            name = host_name(std.text.from_utf8_lossy(m[from + 5..to])) ?? "?"
+        }
+    }
+    // Clients send no name for an address.
+    if name.is_empty() && (try std.sys.Ipv4Addr.parse(host)).is_ok() { return }
+    if name != host { fail Refusal { why: "the TLS greeting names another host than $host" } }
+}
