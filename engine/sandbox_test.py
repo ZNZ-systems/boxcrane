@@ -102,14 +102,35 @@ class Sandbox(smoke.Case):
         self.call("machine", "start", "busy", code=125)
 
     def test_time_is_kept_outside(self):
-        self.create("--name", "brief", "--ttl", "3s")
-        self.inside("brief", "kill -9 -1 2>/dev/null; true", code=None)
+        began = time.monotonic()
+        self.create("--name", "brief", "--ttl", "4s")
+        # Setting the clock of the guest back does not help.
+        self.inside("brief", "date -s 2001-01-01 >/dev/null")
+        self.assertEqual(self.running(), ["brief"])
         for _ in range(100):
             if not self.running():
                 break
             time.sleep(.1)
         else:
             self.fail("the sandbox runs on after its time")
+        self.assertGreater(time.monotonic() - began, 3.5)
+        self.assertIn("time of this sandbox is up", (self.store / "machines/brief/boot.log").read_text())
+
+    def test_closed_output(self):
+        line = "head -c 3000000 /dev/zero; touch /done; exit 7"
+        self.create("--name", "pipe")
+        p = self.start("exec", "pipe", "--", line)
+        self.assertTrue(p.stdout.read(1))
+        p.stdout.close()
+        self.assertEqual(p.wait(20), 7)
+        self.inside("pipe", "test -e /done")
+        self.box("rm", "pipe")
+        p = self.start("run", "--", line)
+        self.assertTrue(p.stdout.read(1))
+        p.stdout.close()
+        self.assertEqual(p.wait(20), 7)
+        self.assertEqual(self.running(), [])
+        self.assertEqual(list((self.store / "machines").glob("*/root.img")), [])
 
     def test_commands(self):
         # The second name makes the path of the socket too long, so boxcrane-vm carries the commands.
