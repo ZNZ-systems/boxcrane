@@ -7,7 +7,7 @@ namespace boxcrane
 pub const LABEL_LIGHT: str = "dev.boxcrane.light"
 
 /// What engine/host/sandbox.blood leaves in the folder of a sandbox.
-const LIGHT_FILES: [str; 6] = ["boot.log", "settings.json", "forward.sock", "sandbox.mode", "settings.json.new", "sandbox.mode.new"]
+const LIGHT_FILES: [str; 7] = ["exec.sock", "boot.log", "settings.json", "forward.sock", "sandbox.mode", "settings.json.new", "sandbox.mode.new"]
 
 /// Why this sandbox has to be a full one, or "".
 priv fn needs_full(r: RunRequest, from: Map<str, str>, settings: str) -> str {
@@ -38,6 +38,7 @@ priv fn light_args(r: RunRequest, saved: bool, boxed: bool) -> Vec<str> {
     if r.ttl > 0 { args.append_move(["--ttl", "${r.ttl}"]) }
     if r.cpus > 0 { args.append_move(["--cpus", "${r.cpus}"]) }
     if r.memory > 0 { args.append_move(["--memory", "${r.memory}"]) }
+    if saved { args.append_move(["--from", r.image.clone()]) }
     if boxed { if saved { args.push("--boxed") } else { args.append_move(["--image", r.image.clone()]) } }
     args
 }
@@ -53,8 +54,7 @@ priv fn start_light(vm_bin: str, home: str, r: RunRequest, saved: bool, from: Ma
     let labels = r.labels.clone()
     labels.insert(LABEL_LIGHT.clone(), if r.network { "nat" } else { "offline" })
     if boxed { labels.insert(LABEL_IMAGE.clone(), r.image.clone()) }
-    let claimed = claim_disk(vm_bin, home, r, saved, labels, call, halted)?
-    if claimed.code != 0 { return claimed }
+    if claim_folder("${machines_root(home)}/${r.name}", r.name, labels, saved) is .Some(err) { return Ran { code: 1, err } }
     let wishes = LightWishes { env: r.env.clone(), cwd: if r.workdir.is_empty() { "/" } else { r.workdir.clone() }, token: r.labels.lookup(LABEL_CREATE) ?? "" }
     let started = launch_light(vm_bin, "${machines_root(home)}/${r.name}", light_args(r, saved, boxed), std.json.encode(wishes), call.timeout_ms, halted)?
     if started.code != 0 { return started }
@@ -206,4 +206,98 @@ priv fn jot(path: str, text: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.close_quiet(move fd)
     if !wrote { std.sys.Fs.remove(path) ?? () }
     wrote
+}
+
+/// Name, labels and state of one sandbox, which is all that sandbox() is asked for.
+priv fn one_sandbox(home: str, name: str) -> Option<RawContainer> needs { std.sys.Fs, std.os.Libc } {
+    if !valid_vm_name(name) { return .None }
+    let dir = "${machines_root(home)}/$name"
+    let labels = read_sandbox_labels(dir)
+    if !labels.contains(LABEL_SANDBOX) || !has_disk(dir) { return .None }
+    let state = if is_running(dir) { "running" } else { "stopped" }
+    .Some(RawContainer {
+        id: name.clone(),
+        configuration: RawConfiguration { id: name.clone(), labels: move labels },
+        status: RawStatus { state },
+    })
+}
+
+/// Puts the labels into the empty folder of a new sandbox. The process of its VM then clones the
+/// disk there, so there is never a disk without labels.
+priv fn claim_folder(dir: str, name: str, labels: Map<str, str>, saved: bool) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() { return .Some("Error: cannot create $dir") }
+    let .Some(lock) = lock_dir_exclusive(dir) else { return .Some("Error: $name already exists") }
+    defer std.sys.Fs.close_quiet(move lock)
+    let free = if saved { (try std.sys.Fs.list(dir)) is .Ok(files) && files.is_empty() } else { !has_disk(dir) && !(std.sys.Fs.exists("$dir/settings.json") ?? true) }
+    if !free { return .Some("Error: $name already exists") }
+    if !write_sandbox_labels(dir, labels) { return .Some("Error: cannot write sandbox labels for $name") }
+    .None
+}
+
+/// Copies the disk of a light sandbox while Linux holds it still. None if boxcrane-vm has to do it.
+priv fn snapshot_light(home: str, name: str, target: str, kept: Map<str, str>, call: Call, halted: () -> bool) -> Option<Ran> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } {
+    let root = machines_root(home)
+    let dir = "$root/$target"
+    if !valid_vm_name(target) || has_disk(dir) || !is_running("$root/$name") { return .None }
+    // The same place as in engine/host/disks.blood, which also clears away what was left there.
+    for d in std.sys.Fs.list(root) ?? [] { if d.name.starts_with(".copy-") { return .None } }
+    let fresh = "$root/.copy-$target"
+    if (try std.sys.Fs.create_dir_mode(fresh, 0o700)).is_err() { return .None }
+    let .Some(mine) = lock_dir_exclusive(fresh) else { std.sys.Fs.remove(fresh) ?? (); return .None }
+    defer {
+        std.sys.Fs.remove_tree(fresh) ?? ()
+        std.sys.Fs.close_quiet(move mine)
+    }
+    let .Some(door) = reach_sandbox(home, name) else { return .None }
+    let copy = "$fresh/root.img"
+    match copy_held(move door, "$root/$name/root.img", copy, call.timeout_ms, halted) {
+        .Copied => {},
+        .Elsewhere => return .None,
+        .Stopped(ran) => return .Some(ran),
+    }
+    let refused = Ran { code: 1, err: "Error: cannot make $dir. If it holds files but no disk, remove $target first" }
+    std.sys.Fs.create_dir_mode(dir, 0o700) ?? ()
+    let .Some(lock) = lock_dir_exclusive(dir) else { return .Some(refused) }
+    defer std.sys.Fs.close_quiet(move lock)
+    if !((try std.sys.Fs.list(dir)) is .Ok(files) && files.is_empty()) { return .Some(refused) }
+    // Labels first, as for a sandbox. The barrier orders them and the disk before its name.
+    if !jot("$dir/sandbox.json", std.json.encode(kept)) { return .Some(Ran { code: 1, err: "Error: cannot write $dir/sandbox.json" }) }
+    if !in_order(copy) || (try std.sys.Fs.rename(copy, "$dir/root.img")).is_err() {
+        std.sys.Fs.remove("$dir/sandbox.json") ?? ()
+        return .Some(Ran { code: 1, err: "Error: cannot save the snapshot $target" })
+    }
+    if !in_order("$dir/root.img") { return .Some(Ran { code: 1, err: "Error: $target is there, but may not survive a crash of the Mac" }) }
+    .Some(Ran { code: 0, out: "$target\n" })
+}
+
+/// What was written so far reaches the drive before what comes next.
+priv fn in_order(path: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    (try std.sys.Fs.sync(fd, .Ordered)).is_ok()
+}
+
+priv enum HeldCopy {
+    Copied
+    /// This way does not work here.
+    Elsewhere
+    Stopped(Ran)
+}
+
+/// Linux lets go of its disk when `door` closes.
+priv fn copy_held(move door: std.os.Fd, from: str, to: str, timeout_ms: u64, halted: () -> bool) -> HeldCopy needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.os.Libc } {
+    defer std.sys.Net.close_quiet(move door)
+    std.sys.Net.send(door, frame_of('F', "-").view_of()) ?? ()
+    let end = if timeout_ms == 0 { std.u64.MAX } else { deadline_from_ms(timeout_ms) }
+    let one = std.os.poll_batch(door.borrow().raw_fd(), std.os.POLLIN)
+    while (std.os.Libc.poll(mut one, std.ffi.CNfds.from_u64(1), (SLICE_NS / 1_000_000).to_i32()) ?? 1) == 0 {
+        if halted() { return .Stopped(Ran { code: 124, halted: true }) }
+        if std.sys.Clock.now() >= end { return .Stopped(Ran { code: 124, timed_out: true }) }
+    }
+    let heard = Heard {}
+    let .Some((kind, _)) = next_frame(door, mut heard, ANSWER_LIMIT) else { return .Elsewhere }
+    if kind != 'O' { return .Stopped(Ran { code: 1, err: "Error: Linux could not write everything to its disk, so a copy would lack what was written last" }) }
+    let fd = std.sys.Fs.open(from, .Read) catch { std.sys.IoError { .. } => return .Elsewhere }
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.os.clone_file_fd_to_path(fd, to) ?? false { .Copied } else { .Elsewhere }
 }

@@ -41,7 +41,7 @@ test "a light sandbox starts with its lifetime and without a network" {
     assert wrong.is_empty() && !r.network && !r.full
     assert std.text.join(light_args(r, false, true), " ") == "--serve start a --sandbox --ttl 60 --cpus 2 --memory 2048 --image python:3"
     let (online, _) = read_run(["run", "--name", "a", "--net", "saved"])
-    assert std.text.join(light_args(online, true, true), " ") == "--serve start a --sandbox --net --boxed"
+    assert std.text.join(light_args(online, true, true), " ") == "--serve start a --sandbox --net --from saved --boxed"
     assert std.text.join(light_args(online, false, false), " ") == "--serve start a --sandbox --net"
 }
 
@@ -92,7 +92,7 @@ test "a light sandbox downloads its image once and starts from snapshots" {
         light_stub(home)?
         let root = machines_root(home)
         provide { Halt.Never, Account.Fake, Cli.Live(home.clone()), std.tasks.PoolTasks } {
-let made = create_sandbox(SandboxRequest { name: "a", image: "python:3", env: ["KEY=secret"], ttl_ms: 60_000 }, "me")?
+            let made = create_sandbox(SandboxRequest { name: "a", image: "python:3", env: ["KEY=secret"], ttl_ms: 60_000 }, "me")?
             assert made.offline && find("a")?.configuration.image.reference == "python:3"
             create_sandbox(SandboxRequest { name: "b", image: "python:3" }, "me")?
             let orders = std.sys.Fs.read_text("$home/orders")?
@@ -106,7 +106,7 @@ let made = create_sandbox(SandboxRequest { name: "a", image: "python:3", env: ["
             assert save_snapshot("$home/.local/share/boxcrane/agents/boxcrane-vm", home, "a", "saved", Call { args: [] }, { => false })?.code == 0
             assert !std.sys.Fs.read_text("$home/orders")?.contains("docker")
             create_sandbox(SandboxRequest { name: "c", image: "saved", network: true }, "me")?
-            assert std.sys.Fs.read_text("$home/orders")?.contains("--serve start c --sandbox --net --ttl 3600 --boxed\n")
+            assert std.sys.Fs.read_text("$home/orders")?.contains("--serve start c --sandbox --net --ttl 3600 --from saved --boxed\n")
             assert (try create_sandbox(SandboxRequest { name: "d", image: "saved", network: true, full: true }, "me")).is_err()
 
             delete_sandbox("a")?
@@ -191,5 +191,91 @@ test "a direct command keeps output, exit code and limits" {
         assert stopped is .Some(r) && r.halted
         let (clipped, _) = ran_now(reply_of([("O", "0123456789"), ("Q", "0")]).view_of(), Call { args: [], keep: 4 })?
         assert clipped is .Some(r) && r.cut
+    }
+}
+
+test "a new sandbox takes only a free folder" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = "/tmp/bxc-${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000}"
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        let labels: Map<str, str> = Map.new()
+        labels.insert(LABEL_SANDBOX.clone(), "true")
+        labels.insert(LABEL_LIGHT.clone(), "offline")
+        assert claim_folder(dir, "a", labels, true).is_none() && read_sandbox_labels(dir).contains(LABEL_LIGHT)
+        std.sys.Fs.remove("$dir/sandbox.json")?
+        let .Some(lock) = lock_dir_exclusive(dir) else { assert false; return }
+        assert claim_folder(dir, "a", labels, false) is .Some(why) && why.ends_with("already exists")
+        std.sys.Fs.close_quiet(move lock)
+        std.sys.write_text("$dir/left", "")?
+        assert claim_folder(dir, "a", labels, true).is_some() && claim_folder(dir, "a", labels, false).is_none()
+        std.sys.write_text("$dir/root.img", "d")?
+        assert claim_folder(dir, "a", labels, false).is_some()
+    }
+}
+
+test "one sandbox is found without listing all" {
+    provide { std.sys.Host, std.os.Libc } {
+        let home = "/tmp/bxo-${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let dir = "${machines_root(home)}/a"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/root.img", "d")?
+        assert one_sandbox(home, "a").is_none() && one_sandbox(home, "../a").is_none()
+        std.sys.write_text("$dir/sandbox.json", "{\"$LABEL_SANDBOX\":\"true\",\"$LABEL_EXPIRES\":\"2099-01-01T00:00:00Z\"}")?
+        assert one_sandbox(home, "a") is .Some(c) && c.is_sandbox() && !c.running()
+        let .Some(lock) = lock_dir_exclusive(dir) else { assert false; return }
+        defer std.sys.Fs.close_quiet(move lock)
+        provide { Halt.Never, Cli.Live(home.clone()) } { running_sandbox("a")? }
+    }
+}
+
+/// Takes a snapshot of a sandbox whose server answers `reply`, and says what it was asked.
+priv fn snapped(home: str, target: str, reply: [u8], hold: bool = false) -> (Option<Ran>, str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno } {
+    let path = "${machines_root(home)}/dev/exec.sock"
+    let door = std.os.unix_listen(path, 4)?
+    defer { std.sys.Net.close_quiet(move door); std.sys.Fs.remove(path) ?? () }
+    let words = reply.to_vec()
+    let kept: Map<str, str> = Map.new()
+    kept.insert(LABEL_SNAPSHOT.clone(), "true")
+    let got: Option<Ran> = .None
+    let asked = ""
+    scope {
+        let server = fork {
+            let line = std.os.unix_accept(door) catch { std.os.Errno { code } => fail std.sys.io_of(code, "accept") }
+            defer std.sys.Net.close_quiet(move line)
+            let heard = std.bytes.Bytes.new()
+            while heard.len() < 6 { if std.sys.Net.recv(line, mut heard)? == 0 { break } }
+            if !words.is_empty() { std.sys.Net.send(line, words)? }
+            // Holds the disk until the copy is made.
+            if hold || !words.is_empty() && words[0] == 'O' { while (std.sys.Net.recv(line, mut heard) ?? 0) > 0 {} }
+            std.sys.decode_utf8_lossy(heard.view_of().to_vec())
+        }
+        got = snapshot_light(home, "dev", target, kept, Call { args: [], timeout_ms: 5000 }, { => hold })
+        asked = std.tasks.Task.join(move server)?
+    }
+    (got, asked)
+}
+
+@target(os: "macos")
+test "a snapshot is copied while Linux holds its disk" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let home = "/tmp/bxs-${std.sys.Process.pid()}-${std.sys.Clock.now() % 1_000_000}"
+        defer { std.sys.Fs.remove_tree(home) ?? () }
+        let root = machines_root(home)
+        std.sys.Fs.make_dir_all("$root/dev")?
+        std.sys.write_text("$root/dev/root.img", "disk")?
+        let .Some(lock) = lock_dir_exclusive("$root/dev") else { assert false; return }
+        defer std.sys.Fs.close_quiet(move lock)
+        let (done, asked) = snapped(home, "one", frame_of('O', "held").view_of())?
+        assert asked == "F\u{1}\0\0\0-" && done is .Some(r) && r.code == 0
+        assert std.sys.Fs.read_text("$root/one/root.img")? == "disk" && read_sandbox_labels("$root/one").contains(LABEL_SNAPSHOT)
+        let (bad, _) = snapped(home, "two", frame_of('Q', "1").view_of())?
+        assert bad is .Some(r) && r.code == 1 && r.err.contains("could not write")
+        let (old, _) = snapped(home, "two", [])?
+        assert old.is_none()
+        let (stopped, _) = snapped(home, "two", [], true)?
+        assert stopped is .Some(r) && r.halted
+        assert !std.sys.Fs.exists("$root/two")? && !std.sys.Fs.exists("$root/.copy-two")?
     }
 }

@@ -6,6 +6,7 @@
 Both run in a HOME of their own, one after the other. Only processes that this run started are touched.
 """
 import argparse
+import ctypes
 import json
 import os
 import shutil
@@ -13,6 +14,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -23,6 +25,7 @@ import harness as K
 
 IMAGES = ['alpine:3.21', 'ubuntu:24.04']
 NODE = 'node:22-slim'
+UBUNTU = 'ubuntu:24.04'
 SIZE = (2, 2048)
 
 
@@ -157,7 +160,7 @@ def idle(t, image, seconds):
 
 def fork(t, mib, size, n):
     src = t.name()
-    t.out(*t.create(src, 'ubuntu:24.04', size))
+    t.out(*t.create(src, UBUNTU, size))
     try:
         t.out(*t.exec(src, 'sh', '-c', f'mkdir /data && dd if=/dev/urandom of=/data/f bs=1M count={mib} 2>/dev/null'))
         want = t.out(*t.exec(src, 'sh', '-c', 'tail -c 1048576 /data/f | md5sum'))
@@ -194,8 +197,94 @@ def npm(t, n):
     return stats(runs)
 
 
+def use_registry(prefix):
+    """Takes the same images from another registry, such as mirror.gcr.io/library/."""
+    global IMAGES, NODE, UBUNTU
+    IMAGES, NODE, UBUNTU = [prefix + i for i in IMAGES], prefix + NODE, prefix + UBUNTU
+
+
+def at_once(calls):
+    """Starts all calls together. Answers the time of each, the time until the last ended, and the failures."""
+    gate, took, errors = threading.Barrier(len(calls) + 1), [], []
+
+    def one(c):
+        gate.wait()
+        try:
+            took.append(c())
+        except RuntimeError as e:
+            errors.append(str(e))
+    threads = [threading.Thread(target=one, args=(c,)) for c in calls]
+    for th in threads:
+        th.start()
+    began = time.perf_counter()
+    gate.wait()
+    for th in threads:
+        th.join()
+    return took, round((time.perf_counter() - began) * 1000, 1), errors
+
+
+def resident(pids):
+    """phys_footprint of all, in MB. ri_phys_footprint is the tenth word of rusage_info_v0."""
+    lib, total = ctypes.CDLL('/usr/lib/libproc.dylib'), 0
+    for pid in pids:
+        info = (ctypes.c_uint64 * 12)()
+        if lib.proc_pid_rusage(pid, 0, info) == 0:
+            total += info[9]
+    return round(total / 2**20, 1)
+
+
+def scale(t, counts):
+    image = IMAGES[0]
+    out = []
+    name = t.name()
+    t.out(*t.create(name, image))
+    t.out(*t.rm(name))
+    for n in counts:
+        row = {'sandboxes': n}
+        times = {'create': [], 'exec': [], 'rm': []}
+        walls = {'create': [], 'exec': [], 'rm': []}
+        errors = []
+        for _ in range(max(1, min(5, 32 // n))):
+            names = [t.name() for _ in range(n)]
+            for step, make in (('create', lambda x: t.create(x, image)), ('exec', lambda x: t.exec(x, 'true')), ('rm', lambda x: t.rm(x))):
+                if step == 'rm' and 'memory_mb' not in row:
+                    time.sleep(5)
+                    row['memory_mb'] = resident(t.pids())
+                took, wall, bad = at_once([lambda x=x: t.time(*make(x)) for x in names])
+                times[step] += took
+                walls[step].append(wall)
+                errors += bad
+        for step in times:
+            row[step] = {**(stats(times[step]) if times[step] else {}), 'wall': walls[step]}
+        row['failures'] = len(errors)
+        if errors:
+            row['error'] = errors[0]
+        out.append(row)
+        print(t.label, 'scale', n, {s: (row[s].get('p50'), statistics.median(walls[s])) for s in times}, row['memory_mb'], 'MB', len(errors), 'failed', flush=True)
+        if errors:
+            break
+    return out
+
+
+def control(n, paused):
+    """What starting any program costs on this Mac right now."""
+    out = {}
+    for pause, k in ((0, n), (1, paused)):
+        v = []
+        for i in range(2 + k):
+            time.sleep(pause)
+            took = K.timed(lambda: K.exact('/usr/bin/true'))
+            if i >= 2:
+                v.append(took)
+        out[f'pause_{pause}s'] = stats(v)
+    print('control /usr/bin/true', {k: v['p50'] for k, v in out.items()}, flush=True)
+    return out
+
+
 def suite(t, o):
-    res = {'busy_cpus_before': K.busy(), 'images': {}}
+    if o.only == 'scale':
+        return {'scale': scale(t, o.scale)}
+    res = {'busy_cpus_before': K.busy(), 'control_true': control(o.n, o.paused), 'images': {}}
     images = IMAGES + ([None] if isinstance(t, Boxcrane) else [])
     for image in images:
         key = image or 'default'
@@ -213,13 +302,15 @@ def suite(t, o):
     print(t.label, 'fork', [(f.get('fork_exec') or f).get('p50', f.get('error')) for f in res['fork']], flush=True)
     res['npm_ci'] = npm(t, o.npm)
     print(t.label, 'npm ci', res['npm_ci'].get('p50', res['npm_ci']), flush=True)
+    if o.scale:
+        res['scale'] = scale(t, o.scale)
     res['busy_cpus_after'] = K.busy()
     return res
 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument('--kiri', required=True)
+    p.add_argument('--kiri')
     p.add_argument('--boxcrane', default=str(HERE.parent.parent / 'engine/out/boxcrane'))
     p.add_argument('--out', default=str(HERE / 'results.json'))
     p.add_argument('--n', type=int, default=30)
@@ -227,10 +318,16 @@ def main():
     p.add_argument('--idle', type=int, default=30)
     p.add_argument('--forks', type=int, default=5)
     p.add_argument('--npm', type=int, default=5)
+    p.add_argument('--scale', type=lambda s: [int(x) for x in s.split(',') if x], default=[1, 4, 8, 16, 32, 64])
+    p.add_argument('--only', choices=['scale'])
+    p.add_argument('--registry', default='', help='prefix for image names, such as mirror.gcr.io/library/')
     o = p.parse_args()
+    use_registry(o.registry)
     data = {'time': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'host': K.sh('sysctl', '-n', 'machdep.cpu.brand_string').strip(),
-            'macos': K.sh('sw_vers', '-productVersion').strip(), 'kiri': K.sh(o.kiri, '--version').strip(), 'cpus': SIZE[0], 'memory_mib': SIZE[1]}
+            'macos': K.sh('sw_vers', '-productVersion').strip(), 'kiri': K.sh(o.kiri, '--version').strip() if o.kiri else None, 'cpus': SIZE[0], 'memory_mib': SIZE[1]}
     for kind, prog in ((Boxcrane, o.boxcrane), (Kbx, o.kiri)):
+        if not prog:
+            continue
         home = Path(tempfile.mkdtemp(prefix='sb', dir='/tmp'))
         t = kind(prog, home)
         try:

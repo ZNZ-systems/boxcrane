@@ -67,6 +67,8 @@ class Sandbox(smoke.Case):
         self.assertEqual(self.inside("online", CARDS), "eth0\nlo\n")
         self.assertIn("default via", self.inside("online", "ip route"))
         self.assertIn("nameserver", self.inside("online", "cat /etc/resolv.conf"))
+        # Questions wait only until the DNS server of macOS answers.
+        self.inside("online", "for i in $(seq 80); do ip rule | grep -q dport || exit 0; sleep .1; done; exit 1")
         # A snapshot does not carry the network along.
         self.box("snapshot", "online", "kept")
         self.assertEqual(self.box("run", "--image", "kept", "--", "ls", "/sys/class/net"), "lo\n")
@@ -170,6 +172,30 @@ class Sandbox(smoke.Case):
         forward.stderr.close()
         self.assertEqual(self.box("run", "--image", "site", "--", "cat", "/srv/www/index.html"), "hello\n")
 
+    def test_snapshots(self):
+        self.create("--name", "src")
+        self.inside("src", "echo one >/srv/f; (setsid sh -c 'while :; do date >>/srv/log; done' >/dev/null 2>&1 &)")
+        both = [subprocess.Popen([BOX, "sandbox", "snapshot", "src", n], env=self.env, stdout=subprocess.DEVNULL) for n in ("s1", "s2")]
+        self.assertEqual([p.wait(30) for p in both], [0, 0])
+        self.inside("src", "echo two >/srv/f")
+        self.box("snapshot", "src", "s3")
+        self.assertEqual(list((self.store / "machines").glob(".copy-*")), [])
+        with open(self.store / "machines/s3/root.img", "rb") as f:
+            f.seek(1024 + 0x60)
+            self.assertFalse(f.read(1)[0] & 4, "the journal of the snapshot needs recovery")
+        many = [subprocess.Popen([BOX, "sandbox", "run", "--image", "s3", "--", "cat /srv/f"], env=self.env, stdout=subprocess.PIPE) for _ in range(4)]
+        self.assertEqual([p.communicate(timeout=60)[0] for p in many], [b"two\n"] * 4)
+        self.assertEqual(self.box("run", "--image", "s1", "--", "cat /srv/f"), "one\n")
+        # A workspace that starts on the snapshot does not change what a sandbox made from it reads.
+        self.create("--name", "reader", "--image", "s3")
+        self.call("machine", "start", "s3")
+        self.addCleanup(lambda: self.call("machine", "stop", "s3", code=None))
+        self.call("machine", "exec", "s3", "--", "sudo", "sh", "-c", "echo three >/srv/f; sync")
+        self.assertEqual(self.inside("reader", "cat /srv/f"), "two\n")
+        self.assertIn("in use", self.box("create", "--name", "late", "--image", "s3", code=1))
+        self.assertFalse((self.store / "machines/late/root.img").exists())
+        self.call("machine", "stop", "s3")
+
     def test_given_up_start_leaves_nothing(self):
         for delay in (0.002, 0.006, 0.01, 0.014):
             p = subprocess.Popen([BOX, "sandbox", "create", "--name", "gone"], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -189,6 +215,8 @@ class Sandbox(smoke.Case):
         self.assertEqual(len(disks), 1)
         before = disks[0].stat()
         self.assertEqual(self.inside("one", f"id -u; {CARDS}; echo $NGINX_VERSION | cut -c1"), "101\nlo\n1\n")
+        # Linux has no inode tables to fill with zeros.
+        self.assertLess(int(self.inside("one", "sleep 1; cat /sys/block/vda/stat").split()[6]), 20000)
         self.inside("one", "echo kept >/tmp/x; echo kept >/var/cache/nginx/x")
         self.box("snapshot", "one", "two")
         # A snapshot keeps the user and the variables of the image.

@@ -288,11 +288,11 @@ const INPUT_BATCH: u64 = 65536
 /// Runs `line` as `run_program` would run `boxcrane-vm --machine exec`, with the same limits. None
 /// if nothing has run: then that program has to do it.
 pub fn run_inside_now(home: str, name: str, line: str, call: Call, halted: () -> bool) -> Option<Ran> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let bell = call.bell
     if line.len() > LINE_LIMIT { return .None }
     let typing = call.input is .Ours && !no_input()
-    let .Some(door) = knock(home, name) else { return .None }
+    let .Some(door) = reach_sandbox(home, name) else { return .None }
     defer std.sys.Net.close_quiet(move door)
-    if !(answer(door, ANSWER_LIMIT) is .Some(there) && there) { return .None }
     let given: [u8] = match call.input { .Text { text } => text, _ => b"" }
     let at: u64 = 0
     let credit = INPUT_WINDOW
@@ -348,11 +348,13 @@ pub fn run_inside_now(home: str, name: str, line: str, call: Call, halted: () ->
             credit -= n
             if at == given.len() { std.sys.Net.send(door, ['I', 0, 0, 0, 0]) ?? () }
         }
-        let wait = std.num.max(std.num.min((limit - now) / 1_000_000 + 1, SLICE_NS / 1_000_000), 1).to_i32()
+        let left = (limit - now) / 1_000_000 + 1
+        let wait = std.num.min(left, if bell >= 0 { 2_000_000_000 } else { SLICE_NS / 1_000_000 }).to_i32()
         let both = std.os.poll_batch(fd, std.os.POLLIN)
         let reads = typing && credit > 0
-        if reads { both.items[1] = std.os.PollFd { fd: 0, events: std.os.POLLIN, revents: 0 } }
-        let ready = std.os.Libc.poll(mut both, std.ffi.CNfds.from_u64(if reads { 2 } else { 1 }), wait) catch {
+        both.items[1] = std.os.PollFd { fd: if reads { 0 } else { -1 }, events: std.os.POLLIN, revents: 0 }
+        both.items[2] = std.os.PollFd { fd: bell, events: std.os.POLLIN, revents: 0 }
+        let ready = std.os.Libc.poll(mut both, std.ffi.CNfds.from_u64(3), wait) catch {
             std.os.Errno { code } => if code == std.os.EINTR { 0 } else { -1 },
         }
         if ready == 0 { continue }
@@ -381,6 +383,17 @@ pub fn run_inside_now(home: str, name: str, line: str, call: Call, halted: () ->
         if call.pass { complain(lost) } else { ran.err.push("boxcrane: $lost\n") }
     }
     .Some(ran)
+}
+
+/// Straight to the server in the guest where the VM offers that, see wire.DIRECT. Otherwise
+/// through the relay of its process.
+priv fn reach_sandbox(home: str, name: str) -> Option<std.os.Fd> needs { std.sys.Net, std.os.Libc } {
+    if !valid_vm_name(name) { return .None }
+    if (try std.os.unix_connect("${machines_root(home)}/$name/exec.sock")) is .Ok(door) { return .Some(move door) }
+    let .Some(door) = knock(home, name) else { return .None }
+    if answer(door, ANSWER_LIMIT) is .Some(there) && there { return .Some(move door) }
+    std.sys.Net.close_quiet(move door)
+    .None
 }
 
 priv fn lost_words(home: str, name: str) -> str needs { std.sys.Fs, std.os.Libc } {

@@ -160,7 +160,7 @@ Choose by what you need, not by speed. Both take longer than a new Mac, and the 
 - **Disk.** That of a Mac is built in. That of an EC2 server is on the network and has a limit. A faster one halved the time of our build.
 - **Distance.** Each command travels to AWS and back.
 
-What we measured: [Lambda](benchmarks/lambda-microvm/README.md), [EC2](benchmarks/remote-ec2/README.md).
+What we measured: [Lambda](benchmarks/lambda-microvm/README.md), [EC2](benchmarks/remote-ec2/README.md), [sandboxes](benchmarks/sandbox-kbx/README.md).
 
 ## Good to know
 

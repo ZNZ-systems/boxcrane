@@ -10,6 +10,8 @@ pub extern service Account {
     fn set_group(id: u32) -> i32 = "setgid";
     fn set_groups(n: u64, @ptr ids: [u32]) -> i32 = "setgroups";
     fn limit(what: i32, @ptr soft_hard: [u64]) -> i32 = "setrlimit";
+    fn ioctl(fd: i32, command: u64, arg: u64) -> i32 = "ioctl";
+    fn hold(fd: i32, how: i32) -> i32 = "flock";
 }
 
 const KEPT: str = "/run/boxcrane"
@@ -32,7 +34,7 @@ pub fn serve_sandbox(fd: i32, clients: i32, request: wire.Request, box: wire.San
     // Free pages that each CPU keeps for itself, see ../ubuntu/start.
     if was_told("boxcrane.own") { tell("/proc/sys/vm/percpu_pagelist_high_fraction", "128") }
     await_cpus(waker)
-    open_way_out(fd, egress, box.image)?
+    open_way_out(fd, clients, egress, box.image)?
 
     let who = Guest {}
     let home = "/root"
@@ -58,15 +60,17 @@ pub fn serve_sandbox(fd: i32, clients: i32, request: wire.Request, box: wire.San
 
     let listener = bind_unix(STREAM, COMMANDS)?
     must(Linux.listen(listener, 128), "listening")?
+    let direct = listen_on(wire.DIRECT)?
     let server = Linux.fork_child()
     must(server, "starting the server of commands")?
     if server == 0 {
         let _ = Pty.close(fd)
         let _ = Pty.close(clients)
-        serve_boxed(listener, me)
+        serve_boxed(listener, direct, me)
         Pty.exit(1)
     }
     let _ = Pty.close(listener)
+    let _ = Pty.close(direct)
     publish(clients, 0, fd, -1, "")?
     send(fd, "O", wire.READY)?
     let ended: i32 = 0
@@ -99,7 +103,7 @@ priv fn put_text(path: str, text: str) needs { std.sys.Fs } {
 }
 
 /// The one place in the guest that knows what each way out takes.
-priv fn open_way_out(fd: i32, egress: wire.Egress, image: bool) needs { Linux, std.sys.Fs, std.sys.Process } fails { Broken } {
+priv fn open_way_out(fd: i32, clients: i32, egress: wire.Egress, image: bool) needs { Linux, Pty, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Broken } {
     match egress {
         .Offline => {},
         .Nat => {
@@ -112,6 +116,7 @@ priv fn open_way_out(fd: i32, egress: wire.Egress, image: bool) needs { Linux, s
             lend("resolv.conf", "/etc/resolv.conf", "")
             setup("$tools/busybox", ["ip", "link", "set", "eth0", "up"])?
             setup("$tools/busybox", ["udhcpc", "-i", "eth0", "-s", "$KEPT/lease", "-n", "-q", "-t", "8", "-T", "2"])?
+            await_names([fd, clients])
             send(fd, "N", [])?
         },
     }
@@ -146,18 +151,21 @@ priv fn env_of(entries: Vec<str>) -> std.sys.EnvMap {
     env
 }
 
-priv fn serve_boxed(listener: i32, me: Login) needs { Account, Session, Linux, Pty, wire.Sockets, std.sys.Fs, std.sys.ProcSys, std.sys.Clock } {
+priv fn serve_boxed(listener: i32, direct: i32, me: Login) needs { Account, Session, Linux, Pty, wire.Sockets, std.sys.Fs, std.sys.ProcSys, std.sys.Clock } {
     take_name("boxcrane-exec")
     let _ = std.sys.ProcSys.signal(std.os.SIGCHLD, std.os.SIG_IGN)
     let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
-    while readable(listener, -1) {
-        let caller = Linux.accept(listener, .None, .None, CLOEXEC)
+    let fds: [u64; 2] = [watch(listener, 1), watch(direct, 1)]
+    while Pty.poll(mut fds, 2, -1) > 0 {
+        let straight = fds[1] >> 48 != 0
+        let caller = Linux.accept(if straight { direct } else { listener }, .None, .None, CLOEXEC)
         if caller < 0 { let none: [u64; 1] = [0]; let _ = Pty.poll(mut none, 0, 10); continue }
-        if from_root(caller) && Linux.fork_child() == 0 {
+        if (if straight { from_mac(caller) } else { from_root(caller) }) && Linux.fork_child() == 0 {
             let _ = Pty.close(listener)
+            let _ = Pty.close(direct)
             let _ = std.sys.ProcSys.signal(std.os.SIGCHLD, std.os.SIG_DFL)
             let _ = std.sys.ProcSys.signal(std.os.SIGTERM, std.os.SIG_IGN)
-            serve_command(caller, me)
+            serve_command(caller, me, !straight)
             Pty.exit(0)
         }
         let _ = Pty.close(caller)
@@ -271,6 +279,34 @@ priv fn write_out(line: i32) needs { Linux, Pty, wire.Sockets } {
     let good = root >= 0 && Linux.sync_disk(root) == 0 && journal_ended().is_none()
     let _ = Pty.close(root)
     send(line, "Q", if good { "0" } else { "1" }) ?? ()
+    let _ = wire.Sockets.shutdown(line, 1)
+    let rest: [u8; 64] = [0; 64]
+    while readable(line, 1000) && Linux.read(line, mut rest, 64) > 0 {}
+}
+
+/// Holds the disk still while the Mac copies it. A frozen ext4 has an empty journal, so the copy
+/// is consistent and its first mount has nothing to replay. It thaws when the Mac hangs up.
+priv fn hold_still(line: i32) needs { Account, Linux, Pty, wire.Sockets } {
+    // One at a time: ext4 refuses a second freeze. LOCK_EX, until this process ends.
+    let turn = Linux.open(c"/run/boxcrane", CLOEXEC)
+    defer { let _ = Pty.close(turn) }
+    let _ = Account.hold(turn, 2)
+    Linux.sync()
+    let root = Linux.open(c"/", CLOEXEC)
+    defer { let _ = Pty.close(root) }
+    let _ = Linux.own(root, -1, -1)
+    // FIFREEZE and FITHAW.
+    if root < 0 || Linux.sync_disk(root) != 0 || journal_ended().is_some() {
+        send(line, "Q", "1") ?? ()
+    } else {
+        // If it cannot be frozen, what was written is on the disk all the same.
+        let frozen = Account.ioctl(root, 0xC004_5877, 0) == 0
+        send(line, "O", "held") ?? ()
+        let rest: [u8; 64] = [0; 64]
+        while Linux.read(line, mut rest, 64) > 0 {}
+        if frozen { let _ = Account.ioctl(root, 0xC004_5878, 0) }
+        return
+    }
     let _ = wire.Sockets.shutdown(line, 1)
     let rest: [u8; 64] = [0; 64]
     while readable(line, 1000) && Linux.read(line, mut rest, 64) > 0 {}

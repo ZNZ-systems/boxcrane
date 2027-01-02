@@ -19,7 +19,7 @@ priv fn image_place(store: str, image: str) -> str {
 /// How large the disk of an image is. It takes only the room of what is on it.
 const IMAGE_BYTES: u64 = 16 << 30
 
-/// Runs as root in the VM that unpacks. $1 is the image, $2 the engine.
+/// Runs as root in the VM that unpacks. $1 is the image, $2 the engine, $3 MIRROR.
 const UNPACK: str = """
 set -euo pipefail
 image=$$1
@@ -30,10 +30,22 @@ else
   for _ in $$(seq 3000); do [ -e /run/boxcrane/engine.ready ] && break; sleep .005; done
   : >/run/boxcrane/online
 fi
-docker pull --quiet -- "$$image" >/dev/null
-note=$$(docker image inspect -- "$$image" | jq -c '.[0].Config // {} | {env: (.Env // []), user: (.User // "")}')
-docker create --name unpacked --network none --entrypoint /bin/sh -- "$$image" >/dev/null
+from=$$image
+if [ "$$2" != docker ]; then
+  mkdir -m 700 /var/tmp/mirror
+  coproc NEAR { exec python3 -I -S -c "$$3" "$$image" /var/tmp/mirror 2>/dev/null; }
+  near=
+  if [ -n "$${NEAR[0]:-}" ]; then read -r near <&"$${NEAR[0]}" || near=; fi
+  if [ -n "$$near" ] && docker pull --quiet -- "$$near" >/dev/null 2>&1; then from=$$near; fi
+  [ -z "$${NEAR_PID:-}" ] || kill "$$NEAR_PID" 2>/dev/null || true
+  rm -rf /var/tmp/mirror
+fi
+[ "$$from" != "$$image" ] || docker pull --quiet -- "$$image" >/dev/null
+note=$$(docker image inspect -- "$$from" | jq -c '.[0].Config // {} | {env: (.Env // []), user: (.User // "")}')
+docker create --name unpacked --network none --entrypoint /bin/sh -- "$$from" >/dev/null
 mkfs.ext4 -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1,nodiscard,orphan_file_size=128K /dev/vdb
+# The disk is a new file and holds only zeros. Unless ext4 knows that, every sandbox writes 256 MB of them again.
+dumpe2fs /dev/vdb 2>/dev/null | awk '/^Group [0-9]+:/ { g = $$2; sub(":", "", g); f = 4; if (/INODE_UNINIT/) f += 1; if (/BLOCK_UNINIT/) f += 2; print "set_bg", g, "flags", f; print "set_bg", g, "checksum calc" }' | debugfs -w -f - /dev/vdb >/dev/null 2>&1
 mkdir /mnt/unpacked
 mount /dev/vdb /mnt/unpacked
 cd /mnt/unpacked
@@ -85,7 +97,7 @@ priv fn unpack_image(folder: str, machines: str, image: str, env: Vec<str>, own:
         kernel: "$folder/kernel", ramdisk: "$folder/ramdisk", disk: work.clone(), extra: made.clone(), network: true, mac: lend_mac(store),
         containers: engine == "containers", memory: std.num.min(4_294_967_296, ram() / 2 / 1048576 * 1048576), own, arrival, log: engine_log(std.sys.Env.var("HOME") ?? ""),
     }
-    let end = execute_vm(m, wire.Request { args: ["/bin/bash", "-c", UNPACK.clone(), "unpack", image.clone(), engine.clone()], env: env.clone(), network: true, containers: engine == "containers" })?
+    let end = execute_vm(m, wire.Request { args: ["/bin/bash", "-c", UNPACK.clone(), "unpack", image.clone(), engine.clone(), MIRROR.clone()], env: env.clone(), network: true, patient: .Some(true), containers: engine == "containers" })?
     if end.code != 0 { return end.code }
     // The disk has its name only once it is whole.
     secure(made, IN_ORDER)?

@@ -56,13 +56,15 @@ macOS has 253 addresses for the VMs of all apps and lends each for an hour. So `
 
 ## Sandboxes
 
-`boxcrane sandbox` runs its VM in a mode of its own (`host/sandbox.blood`, `guest/sandbox.blood`). The CLI starts `boxcrane-vm --serve start NAME --sandbox` itself and passes variables and folder over a pipe. That VM has no SSH server and no keys, and its disk is an APFS clone whose flushes are not forced onto the drive. Unwritten blocks are read from the base disk (`hv/source.blood`). PID 1 serves commands over the VM socket. `boxcrane-vm` ends the VM at once on removal and when its lifetime is over.
+`boxcrane sandbox` runs its VM in a mode of its own (`host/sandbox.blood`, `guest/sandbox.blood`). The CLI starts `boxcrane-vm --serve start NAME --sandbox` itself and passes variables and folder over a pipe. That VM has no SSH server and no keys, and its disk is an APFS clone whose flushes are not forced onto the drive. Unwritten blocks are read from the base disk (`hv/source.blood`). A root process in the guest serves commands. On our own VMs `exec.sock` leads straight to it over a VM socket, and on Apple's the commands go through `forward.sock`. `boxcrane-vm` ends the VM at once on removal and when its lifetime is over.
 
-How a sandbox reaches the outside is one value, `wire.Egress`: `offline`, the default, or `nat` with `--net`. `needs_card()` on the Mac and `open_way_out()` in the guest are the two places that act on it. Another way out, such as a proxy behind a VM socket, belongs there.
+For a snapshot Linux freezes its file system while the Mac clones the disk, so the copy has an empty journal. `--from NAME` starts a sandbox from that copy. RAM that Linux reports as free and never used stays untouched, which spares tens of thousands of mappings (`hv/ram.blood`).
 
-`boxcrane-vm --unpack IMAGE` downloads an image once in a temporary VM and unpacks it onto an ext4 disk in `~/Library/Application Support/boxcrane/images` (`host/images.blood`). The first sandbox also rewrites a fragmented `ubuntu.img` once, with the same bytes in fewer pieces, because each clone of a fragmented file is slow to write and to remove.
+How a sandbox reaches the outside is one value, `wire.Egress`: `offline`, the default, or `nat` with `--net`. `needs_card()` on the Mac and `open_way_out()` in the guest are the two places that act on it. Another way out, such as a proxy behind a VM socket, belongs there. With `nat`, DNS questions wait in Linux until the DNS server of macOS answers (`guest/early.blood`).
 
-`--full --net` starts a sandbox as an ordinary workspace. `TEST_NET=1 python3 engine/sandbox_test.py` tests both.
+`boxcrane-vm --unpack IMAGE` downloads an image once in a temporary VM and unpacks it onto an ext4 disk in `~/Library/Application Support/boxcrane/images` (`host/images.blood`). A helper in that VM keeps connections to the registry open and fetches all layers at once (`host/mirror.blood`). The engine still checks and unpacks them, and asks the registry itself if the helper cannot. The first sandbox also rewrites a fragmented `ubuntu.img` once, with the same bytes in fewer pieces, because each clone of a fragmented file is slow to write and to remove.
+
+`--full --net` starts a sandbox as an ordinary workspace. `TEST_NET=1 python3 engine/sandbox_test.py` tests both. [Measurements](../benchmarks/sandbox-kbx/README.md).
 
 ## Check the engine
 

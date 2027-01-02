@@ -1,0 +1,231 @@
+/// Fetches an image for the VM that unpacks it, see images.blood. It stands in for the registry at
+/// 127.0.0.1 and keeps its connections open: each new one to Docker Hub takes 0.25 s. It asks for
+/// its token before that registry demands one, and begins with all layers as soon as it knows them.
+///
+/// The engine still checks every checksum and unpacks every layer. TLS is that of the same libcurl.
+/// If anything is unusual, this ends without a word, and the engine asks the registry itself.
+namespace engine
+
+/// For python3. $1 is the image, $2 an empty folder. It prints the name under which it has the image.
+const MIRROR: str = """
+import ctypes, hashlib, http.server, json, os, re, socketserver, sys, threading, urllib.parse
+KINDS = 'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+LARGEST = 4194304
+HUB = ('https://auth.docker.io/token', 'registry.docker.io')
+WORK = sys.argv[2]
+def parse(image):
+    rest, _, digest = image.partition('@')
+    tag = ''
+    head, colon, tail = rest.rpartition(':')
+    if colon and '/' not in tail:
+        rest, tag = head, tail
+    host = 'docker.io'
+    first, slash, more = rest.partition('/')
+    if slash and ('.' in first or ':' in first or first == 'localhost'):
+        host, rest = first, more
+    if host == 'docker.io' and '/' not in rest:
+        rest = 'library/' + rest
+    return host, rest, digest or tag or 'latest'
+host, path, wanted = parse(sys.argv[1])
+if not re.fullmatch('[a-zA-Z0-9.-]+(:[0-9]+)?', host) or host.split(':')[0] in ('localhost', '127.0.0.1'):
+    sys.exit(1)
+if not re.fullmatch('[a-z0-9._/-]+', path) or not re.fullmatch('(sha256:[0-9a-f]{64}|[a-zA-Z0-9_][a-zA-Z0-9._-]*)', wanted):
+    sys.exit(1)
+base = 'https://' + ('registry-1.docker.io' if host == 'docker.io' else host) + '/v2/' + path
+curl = ctypes.CDLL('libcurl.so.4')
+curl.curl_easy_init.restype = ctypes.c_void_p
+curl.curl_slist_append.restype = ctypes.c_void_p
+curl.curl_slist_append.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+curl.curl_slist_free_all.argtypes = [ctypes.c_void_p]
+curl.curl_global_init(3)
+PIECE = ctypes.CFUNCTYPE(ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p)
+def option(h, n, v):
+    if isinstance(v, str):
+        v = ctypes.c_char_p(v.encode())
+    elif isinstance(v, int):
+        v = ctypes.c_long(v)
+    elif v is None:
+        v = ctypes.c_void_p(0)
+    if curl.curl_easy_setopt(ctypes.c_void_p(h), n, v):
+        raise OSError('curl option %d' % n)
+def handle():
+    h = curl.curl_easy_init()
+    # FOLLOWLOCATION, MAXREDIRS, PROTOCOLS and REDIR_PROTOCOLS (https only), NOSIGNAL, CONNECTTIMEOUT,
+    # LOW_SPEED_LIMIT, LOW_SPEED_TIME, USERAGENT.
+    option(h, 52, 1)
+    option(h, 68, 20)
+    option(h, 181, 2)
+    option(h, 182, 2)
+    option(h, 99, 1)
+    option(h, 78, 20)
+    option(h, 19, 1)
+    option(h, 20, 30)
+    option(h, 10018, 'curl/8.5.0')
+    return h
+def get(h, url, headers, sink):
+    # Fetches url into sink(bytes). Answers the status and the headers of the last answer.
+    seen = {}
+    def head(p, size, n, _):
+        line = ctypes.string_at(p, size * n).decode('latin-1').strip()
+        if line.startswith('HTTP/'):
+            seen.clear()
+            seen[''] = line.split()[1]
+        k, _, v = line.partition(':')
+        if v:
+            seen[k.lower()] = v.strip()
+        return size * n
+    def body(p, size, n, _):
+        try:
+            if seen.get('') == '200':
+                sink(ctypes.string_at(p, size * n))
+            return size * n
+        except Exception:
+            return 0
+    on_head, on_body = PIECE(head), PIECE(body)
+    lines = None
+    for x in headers:
+        lines = curl.curl_slist_append(lines, x.encode())
+    option(h, 10002, url)
+    option(h, 10023, ctypes.c_void_p(lines))
+    option(h, 20011, on_body)
+    option(h, 20079, on_head)
+    failed = curl.curl_easy_perform(ctypes.c_void_p(h))
+    option(h, 10023, None)
+    curl.curl_slist_free_all(lines)
+    if failed:
+        raise OSError('curl %d' % failed)
+    return int(seen.get('', 0)), seen
+def small(h, url, headers):
+    out = bytearray()
+    def sink(b):
+        out.extend(b)
+        if len(out) > LARGEST:
+            raise OSError('too large')
+    code, seen = get(h, url, headers, sink)
+    return code, seen, bytes(out)
+token = []
+def login(h, realm, service):
+    if not realm.startswith('https://') or '@' in realm:
+        raise OSError('no login')
+    q = urllib.parse.urlencode({'service': service, 'scope': 'repository:%s:pull' % path})
+    code, _, body = small(h, realm + ('&' if '?' in realm else '?') + q, [])
+    got = json.loads(body) if code == 200 else {}
+    t = got.get('token') or got.get('access_token')
+    if not t or not t.isprintable():
+        raise OSError('no token')
+    token[:] = ['Authorization: Bearer ' + t]
+def manifest(h, what):
+    url = base + '/manifests/' + what
+    code, seen, body = small(h, url, token + ['Accept: ' + KINDS])
+    if code == 401 and not token:
+        ask = dict(re.findall('([a-z]+)="([^"]*)"', seen.get('www-authenticate', '')))
+        login(h, ask.get('realm', ''), ask.get('service', ''))
+        code, seen, body = small(h, url, token + ['Accept: ' + KINDS])
+    if code != 200:
+        raise OSError('manifest %d' % code)
+    digest = 'sha256:' + hashlib.sha256(body).hexdigest()
+    if what.startswith('sha256:') and what != digest:
+        raise OSError('wrong manifest')
+    manifests[what] = manifests[digest] = (seen.get('content-type', 'application/json'), body)
+    return json.loads(body)
+class Blob:
+    def __init__(self, digest, size):
+        self.digest, self.size = digest, size
+        self.file = os.path.join(WORK, digest[7:])
+        open(self.file, 'wb').close()
+        self.have, self.end, self.turn = 0, None, threading.Condition()
+    def take(self, b):
+        if self.have + len(b) > self.size:
+            raise OSError('too large')
+        self.out.write(b)
+        with self.turn:
+            self.have += len(b)
+            self.turn.notify_all()
+    def fetch(self, h):
+        ok = False
+        try:
+            with self.turn:
+                self.have, self.end = 0, None
+            with open(self.file, 'wb', buffering=0) as self.out:
+                ok = get(h, base + '/blobs/' + self.digest, token, self.take)[0] == 200 and self.have == self.size
+        except OSError:
+            pass
+        with self.turn:
+            self.end = ok
+            self.turn.notify_all()
+manifests, blobs = {}, {}
+def fetch_all(h, todo):
+    h = h or handle()
+    while True:
+        with lock:
+            if not todo:
+                return
+            b = todo.pop(0)
+        b.fetch(h)
+lock = threading.Lock()
+def begin():
+    try:
+        h = handle()
+        if host == 'docker.io':
+            login(h, *HUB)
+        m = manifest(h, wanted)
+        if 'manifests' in m:
+            m = manifest(h, next(x['digest'] for x in m['manifests'] if x.get('platform', {}).get('os') == 'linux' and x['platform'].get('architecture') == 'arm64'))
+        todo = []
+        if len(m['layers']) > 127 or sum(int(x['size']) for x in m['layers']) > 8 << 30:
+            raise OSError('too large')
+        for x in [m['config']] + m['layers']:
+            d = x['digest']
+            if re.fullmatch('sha256:[0-9a-f]{64}', d) and d not in blobs:
+                blobs[d] = Blob(d, max(0, int(x['size'])))
+                todo.append(blobs[d])
+        for i in range(min(len(todo), 8)):
+            threading.Thread(target=fetch_all, args=(h if i == 0 else None, todo), daemon=True).start()
+    except Exception:
+        # Then the engine asks the registry itself, and says what is wrong.
+        os._exit(1)
+    print('127.0.0.1:%d/%s%s%s' % (server.server_address[1], path, '@' if wanted.startswith('sha256:') else ':', wanted), flush=True)
+class Answer(http.server.BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+    def log_message(self, *a):
+        pass
+    def start(self, code, kind, size):
+        self.send_response(code)
+        self.send_header('Content-Type', kind)
+        self.send_header('Content-Length', str(size))
+        self.end_headers()
+    def do_GET(self):
+        kind, _, what = self.path.removeprefix('/v2/' + path + '/').partition('/')
+        if kind == 'manifests' and what in manifests:
+            t, body = manifests[what]
+            self.start(200, t, len(body))
+            self.wfile.write(body)
+        elif kind == 'blobs' and what in blobs:
+            b = blobs[what]
+            with lock:
+                if b.end is False:
+                    b.have, b.end = 0, None
+                    threading.Thread(target=b.fetch, args=(handle(),), daemon=True).start()
+            self.start(200, 'application/octet-stream', b.size)
+            at = 0
+            with open(b.file, 'rb', buffering=0) as f:
+                while at < b.size:
+                    with b.turn:
+                        b.turn.wait_for(lambda: b.have > at or b.end is not None)
+                        have = b.have
+                    if have == at:
+                        self.close_connection = True
+                        return
+                    piece = f.read(min(have, b.size) - at)
+                    self.wfile.write(piece)
+                    at += len(piece)
+        else:
+            self.start(404, 'text/plain', 0)
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+server = Server(('127.0.0.1', 0), Answer)
+begin()
+server.serve_forever()
+"""
