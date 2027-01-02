@@ -149,17 +149,26 @@ priv fn answer_docker(vm: Vm, ends: [i32; 6], qos: Obj) needs { std.Unsafe, Mac,
         let now = std.sys.Clock.now() / 1_000_000
         begun.retain { b => now - b.1 < BEGINS }
         let wait: i32 = -1
-        while !aside.is_empty() {
-            let g = aside[0]
-            if has_room(guests, begun, g.process) {
-                let _ = aside.remove(0) ?? g
+        let k: u64 = 0
+        let blocked = false
+        while k < aside.len() {
+            let g = aside[k]
+            // Newcomers keep their order. Those that are in may pass them.
+            let known = is_in(guests, begun, g.process)
+            if (known || !blocked) && has_room(guests, begun, g.process) {
+                let _ = aside.remove(k) ?? g
                 last = now
                 seat(vm, qos, mut guests, mut begun, g.fd, g.process, now, reached, back)
                 on_the_way += 1
                 continue
             }
-            if now - g.since < PLACE_WAIT { wait = std.num.min(PLACE_WAIT - (now - g.since), 20).to_i32(); break }
-            let _ = aside.remove(0) ?? g
+            if now - g.since < PLACE_WAIT {
+                if !known { blocked = true }
+                wait = std.num.min(PLACE_WAIT - (now - g.since), 20).to_i32()
+                k += 1
+                continue
+            }
+            let _ = aside.remove(k) ?? g
             send_away(g.fd)
         }
         let fds: Vec<u64> = [watch(heard), watch(done)]
@@ -193,7 +202,8 @@ priv fn answer_docker(vm: Vm, ends: [i32; 6], qos: Obj) needs { std.Unsafe, Mac,
         while readable(done, 0) { forget_guest(done, mut guests) }
         let process = process_at(client)
         now = std.sys.Clock.now() / 1_000_000
-        if !is_in(guests, begun, process) && (!aside.is_empty() || !has_room(guests, begun, process)) {
+        let known = is_in(guests, begun, process)
+        if (!known && (!aside.is_empty() || !has_room(guests, begun, process))) || (known && free_seat(guests) is .Some(_) && !has_room(guests, begun, process)) {
             if aside.len() < ASIDE { aside.push(Guest { fd: client, process, since: now }) } else { send_away(client) }
             continue
         }
@@ -220,20 +230,26 @@ priv fn is_in(guests: [Guest; 24], begun: Vec<(i32, u64)>, process: i32) -> bool
 }
 
 /// Whether there is a place for this client. While others begin, a newcomer also needs those that it is likely to bring.
+/// A program that is in gets as many as a `docker run` needs, and more only of those that nobody else is owed.
 priv fn has_room(guests: [Guest; 24], begun: Vec<(i32, u64)>, process: i32) -> bool {
     if free_seat(guests) is .None { return false }
-    if is_in(guests, begun, process) { return true }
     if begun.is_empty() { return true }
     let taken: Vec<Guest> = [g for g in guests if g.taken]
+    let known = is_in(guests, begun, process)
+    if known && taken.count({ g => g.process == process }) < TO_BEGIN { return true }
     let owed = taken.len()
     for b in begun { let has = taken.count({ g => g.process == b.0 }); if has < TO_BEGIN { owed += TO_BEGIN - has } }
-    owed + TO_BEGIN <= DOCKER_CLIENTS
+    owed + (if known { 1 } else { TO_BEGIN }) <= DOCKER_CLIENTS
 }
 
 priv fn seat(vm: Vm, qos: Obj, mut guests: [Guest; 24], mut begun: Vec<(i32, u64)>, client: i32, process: i32, now: u64, reached: i32, back: i32) needs { std.Unsafe, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
     let .Some(i) = free_seat(guests) else { send_away(client); return }
     if is_in(guests, begun, process) {
-        for k in 0..begun.len() { if begun[k].0 == process { begun[k] = (process, now) } }
+        // One that opens ever more has begun long ago.
+        let has: Vec<Guest> = [g for g in guests if g.taken && g.process == process]
+        if has.len() < TO_BEGIN {
+            for k in 0..begun.len() { if begun[k].0 == process { begun[k] = (process, now) } }
+        }
     } else { begun.push((process, now)) }
     guests[i] = Guest { taken: true, fd: Mac.dup(client), process, since: now }
     let queue = Mac.queue(c"boxcrane.docker", .Some(qos))

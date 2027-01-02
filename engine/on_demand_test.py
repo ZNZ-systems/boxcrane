@@ -266,33 +266,62 @@ class OnDemand(unittest.TestCase):
         script = self.runtime / "ubuntu-start"
         usual = script.read_text()
         self.addCleanup(script.write_text, usual)
-        for late in ("", "sleep .3\n"):
-            script.write_text(late + usual)
-            said = self.docker("run", "--rm", "--network", "host", ALPINE, "sh", "-c", "hostname; ip route")
-            self.assertTrue(said.startswith("docker\n") and "default via" in said, said)
-            # What was set up ahead is put back once DHCP has answered.
-            self.inside("for i in $(seq 100); do ! ip rule | grep -q 'dport 53' && grep -qx 0 /proc/sys/net/ipv4/neigh/eth0/app_solicit && exit; sleep .1; done; exit 1")
-            self.assertEqual(self.inside("ip -4 -o addr show eth0 | wc -l; grep -c nameserver /etc/resolv.conf").split(), ["1", "1"])
-            self.bx("stop", "docker")
-            self.asleep()
+        hook = "\nunset BX_HOST_KEY BX_ADDRESSES\n"
+        self.assertEqual(usual.count(hook), 1)
+        # As if no other VM on the Mac had a network.
+        first = usual.replace(hook, hook + "first=yes addresses=$(cut -d' ' -f2 /var/lib/boxcrane/address 2>/dev/null || true)\necho \"$ahead\" >/run/ahead\n")
+        script.write_text(first)
+        self.docker("ps")
+        self.inside("for i in $(seq 150); do test -e /run/boxcrane/confirmed && exit; sleep .1; done; exit 1")
+        ip = self.inside("cut -d' ' -f2 /var/lib/boxcrane/address; echo '127.0.1.1 stale' >/etc/hosts").strip()
+        self.bx("stop", "docker")
+        self.asleep()
+        # The script waits until the client has its answer, so only init can have set up the network and the name.
+        script.write_text(f"#BX_ADDRESSES={ip}\nfor i in $(seq 300); do [ -e /run/go ] && break; sleep .02; done\n{first}")
+        said = self.docker("run", "--rm", "--network", "host", "-v", "/run:/seen", ALPINE, "sh", "-c", "hostname; ip route; touch /seen/go")
+        self.assertTrue(said.startswith("docker\n") and "default via" in said, said)
+        self.assertEqual(len(self.inside("cat /run/ahead").split()), 3, "init did not set up the network")
+        # What was set up ahead is put back once DHCP has answered.
+        self.inside("for i in $(seq 100); do ! ip rule | grep -q 'dport 53' && grep -qx 0 /proc/sys/net/ipv4/neigh/eth0/app_solicit && exit; sleep .1; done; exit 1")
+        self.assertEqual(self.inside("ip -4 -o addr show eth0 | wc -l; grep -c nameserver /etc/resolv.conf").split(), ["1", "1"])
+        self.bx("stop", "docker")
+        self.asleep()
+        # A command right after Docker's first answer waits for the rest of the workspace.
+        script.write_text(f"#BX_ADDRESSES={ip}\nsleep 1.5\n{first}")
+        self.docker("ps")
+        self.assertEqual(self.inside("test -e /run/boxcrane/init.pid && echo up"), "up\n")
+        self.bx("stop", "docker")
+        self.asleep()
 
     def test_88_an_engine_that_does_not_start(self):
         index = "/var/lib/boxcrane/docker/index.json"
         self.docker("ps")
-        # The engine waits at this pipe, and the start script ends it each time.
+        # The engine waits at this pipe, and the start script ends it each time. Once the keeper has given up, the same
+        # start puts the file back, so that no later one finds the pipe.
         self.inside(f"mv {index} {index}.kept && mkfifo {index}")
         self.bx("stop", "docker")
         self.asleep()
         script = self.runtime / "ubuntu-start"
         usual = script.read_text()
+        repair = f"if [ -e {index}.kept ]; then mv -f {index}.kept {index}; fi\n"
+        repaired = False
         try:
-            script.write_text(f"for i in 1 2 3 4 5 6 7 8 9; do sleep .2; echo 1 >/sys/fs/cgroup/boxcrane-engine/cgroup.kill 2>/dev/null; done &\n{usual}")
+            script.write_text(f"for i in $(seq 100); do [ -e /run/boxcrane/stop ] && break; echo 1 2>/dev/null >/sys/fs/cgroup/boxcrane-engine/cgroup.kill; sleep .1; done\n{repair}{usual}")
             self.assertIn(b"does not start", self.run_docker("ps", timeout=30).stderr)
+            repaired = True
+            # The workspace is free by the time the client hears of the failure.
+            fd = os.open(self.machine_dir, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
         finally:
             try:
-                script.write_text(f"mv -f {index}.kept {index} || true\n{usual}")
-                self.bx("start", "docker", "--no-docker")
-                self.bx("stop", "docker")
+                if not repaired:
+                    script.write_text(repair + usual)
+                    self.asleep()
+                    self.bx("start", "docker", "--no-docker")
+                    self.bx("stop", "docker")
             finally:
                 script.write_text(usual)
         self.asleep()
