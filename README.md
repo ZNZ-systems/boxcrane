@@ -28,7 +28,7 @@ You need a Mac with Apple silicon and macOS 15 or later.
 
 ```sh
 brew install pzep1/tap/boxcrane
-bx init                      # downloads Linux and installs the agent skill, once
+bx init                      # downloads Linux, installs the agent skill and sets up Docker, once
 bx start dev                 # add --docker for containers, --gpu for your Mac's GPU
 ```
 
@@ -38,6 +38,12 @@ Then, in any Git checkout:
 bx import dev .              # copies your last commit into Linux
 bx run dev -- npm test       # runs there, not on your Mac
 bx diff dev                  # shows what changed, as a patch
+```
+
+If you have the `docker` command on your Mac, it works right after `bx init`. If another Docker is already set up, that one keeps its place until you run `bx docker setup --use`, and `docker --context boxcrane` reaches Boxcrane meanwhile. The VM starts with the first command and stops after five idle minutes ([more](docs/workspaces.md#docker-on-your-mac)):
+
+```sh
+docker run --rm alpine echo hello
 ```
 
 Or start a GPU workspace and run unmodified Linux GPU containers straight on your Apple silicon GPU (macOS 27+):
@@ -80,6 +86,7 @@ Your editor, your logins and your Git history stay on the Mac. Installs, builds,
 | Try a second idea in a copy of the VM | `bx fork dev idea-2` and `bx start idea-2` |
 | Give several agents one VM | `bx ws import dev agent-a .` and `bx ws fork dev agent-a agent-b` |
 | Use your Mac's GPU in Linux or Docker (macOS 27+) | `bx start gpu --docker --gpu` and `bx exec gpu -- docker run --rm --gpus all …` |
+| Use macOS `docker` with a VM that starts on demand | `bx docker setup --use` (`bx docker remove` undoes it) |
 | Point macOS `docker` CLI directly at a workspace | `export DOCKER_HOST="unix://$HOME/Library/Application Support/boxcrane/machines/dev/docker.sock"` |
 | Open a server from Linux on my Mac | `bx forward dev 8080:3000` |
 | Run the `compose.yaml` in this folder, with its ports on my Mac | `boxcrane up` ([more](docs/compose.md)) |

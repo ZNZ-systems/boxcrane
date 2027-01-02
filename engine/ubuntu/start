@@ -60,6 +60,9 @@ umask 022
 # Only set if no other VM on the Mac has a network: the addresses that macOS keeps for this
 # workspace and gives to nobody else. See engine/host/address.blood.
 first=${BX_ADDRESSES+yes} addresses=${BX_ADDRESSES:-}
+# Set if init has done the first steps into the network already, see engine/container/uplink.blood.
+ahead=${BX_AHEAD:-}
+unset BX_AHEAD
 unset BX_HOST_KEY BX_ADDRESSES
 # Each `bx exec` is a session on one shared connection. Past MaxSessions it logs in
 # by itself, which costs ten times the memory. More than 250 do not fit into the
@@ -85,11 +88,17 @@ UsePAM yes
 PrintMotd no
 Subsystem sftp internal-sftp
 CONFIG
-/usr/sbin/sshd -D -e -f /run/boxcrane/sshd_config </dev/null >/dev/null 2>/var/log/boxcrane-ssh.log &
+# In a workspace that sleeps when idle, all that users start is in one cgroup, see engine/container/demand.blood.
+users=/sys/fs/cgroup/boxcrane-users
+if [[ -d $users ]]; then
+  (echo "$BASHPID" >$users/cgroup.procs || true; exec /usr/sbin/sshd -D -e -f /run/boxcrane/sshd_config) </dev/null >/dev/null 2>/var/log/boxcrane-ssh.log &
+else
+  /usr/sbin/sshd -D -e -f /run/boxcrane/sshd_config </dev/null >/dev/null 2>/var/log/boxcrane-ssh.log &
+fi
 sshd=$!
 # Runs the commands of `bx exec`, see engine/guest/commands.blood. It logs agent in, so it
 # starts here, with the same limits as sshd.
-(exec -a boxcrane-commands /proc/1/exe commands) </dev/null >/dev/null 2>/run/boxcrane/commands.log &
+([[ ! -d $users ]] || echo "$BASHPID" >$users/cgroup.procs || true; exec -a boxcrane-commands /proc/1/exe commands) </dev/null >/dev/null 2>/run/boxcrane/commands.log &
 commands=$!
 disown "$commands" # or Bash reports its end in the log
 # The first network on the Mac takes macOS a while. If this workspace had its address under
@@ -109,7 +118,7 @@ mapfile -t usual </opt/boxcrane/network || true
 # run before DHCP has answered, so it must not undo what they have changed since. It notes what it
 # has set itself, in files that begin with $ours, and changes only what is still like that.
 ours=/run/boxcrane/ours
-cat /etc/resolv.conf >$ours.dns 2>/dev/null || true
+[[ -n $ahead ]] || cat /etc/resolv.conf >$ours.dns 2>/dev/null || true
 cat >/run/boxcrane/lease <<'LEASE'
 #!/bin/sh
 case "$1" in bound|renew) ;; *) exit 0 ;; esac
@@ -278,9 +287,14 @@ join_network() {
     chmod 755 $script
     export BX_KNOWN=$known BX_MAC=$mac BX_EARLY= BX_CONSOLE=/proc/$$/fd/1
     if [[ -n $ip ]]; then
-      hold_packets || true
-      BX_EARLY=1 interface=eth0 ip=$ip subnet=$mask router=$router dns=$dns $script bound || true
-      hold_questions || true
+      if [[ -n $ahead ]]; then
+        read -r "before[retrans_time_ms]" "before[mcast_solicit]" "before[app_solicit]" <<<"$ahead"
+        for key in "${!before[@]}"; do lent[$key]=$(<$neighbours/$key); done
+      else
+        hold_packets || true
+        BX_EARLY=1 interface=eth0 ip=$ip subnet=$mask router=$router dns=$dns $script bound || true
+        hold_questions || true
+      fi
       echo >&"$early_word"
     else "$b" ip link set eth0 up || true; fi
     if timeout 5 "$b" udhcpc -i eth0 -s $script -n -t 5 -T 2 </dev/null >/run/dhcp.log 2>&1; then
@@ -411,7 +425,7 @@ containers_run() { [[ $3 != containers || ! -e /run/boxcrane/engine.starting ]];
 [[ -n $ip ]] && read -r -t 2 -u "$early_word" || wait "$network" || true
 exec {early_word}>&-
 # Those containers wait for this: what they are told about the network is right from here on.
-: >/run/boxcrane/online
+[[ -n $ahead ]] || : >/run/boxcrane/online
 # Both make these once they are there. Bash has no sleep of its own, but it can wait for
 # a pipe on which nobody ever writes.
 exec {never}<> <(:)

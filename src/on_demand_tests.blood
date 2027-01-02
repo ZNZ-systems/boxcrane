@@ -1,0 +1,187 @@
+namespace boxcrane
+
+/// A home folder with a launchctl that only notes whether the job is loaded.
+priv fn fake_surroundings(root: str) -> Surroundings needs { std.sys.Fs, std.sys.Process } fails { Failure, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/h")?
+    let script = "#!/bin/sh\necho \"$$*\" >> $root/calls\ncase \"$$1\" in\nprint) case \"$$2\" in */*/*) test -e $root/loaded;; *) exit 0;; esac;;\nbootstrap) test ! -e $root/hook || . $root/hook; test ! -e $root/broken && touch $root/loaded && { test -e $root/mute || touch $root/h/.boxcrane/docker.sock; };;\nbootout) rm -f $root/loaded;;\nesac\n"
+    std.sys.write_text("$root/launchctl", script)?
+    let _ = run_cmd("/bin/chmod", ["755", "$root/launchctl"])?
+    Surroundings { home: "$root/h", config: "$root/h/.docker", engine: "/opt/a&b/boxcrane-vm", launchctl: "$root/launchctl", system_socket: "$root/system.sock" }
+}
+
+priv fn current_context(s: Surroundings) -> str needs { std.sys.Fs } fails { Failure } {
+    let (_, config, _) = read_docker_config(s.config)?
+    json_text(config, "currentContext")
+}
+
+test "the folder of the context has the name that Docker gives it" {
+    provide { std.sys.Host } {
+        let out = run_cmd("/bin/sh", ["-c", "printf $CONTEXT | (sha256sum 2>/dev/null || shasum -a 256)"])?
+        assert out.starts_with("$CONTEXT_ID ")
+    }
+}
+
+test "Docker on demand becomes the default where there is no other, and removal leaves nothing" {
+    provide { std.sys.Host } {
+        let root = "/tmp/bxod-${std.sys.Process.pid()}-a"
+        defer std.sys.Fs.remove_tree(root) ?? ()
+        let s = fake_surroundings(root)?
+        assert set_up_on_demand(s, false, .Some(90))?.contains("`docker` now uses Boxcrane")
+        assert current_context(s)? == "boxcrane"
+        assert context_host(s.config) == "unix://$root/h/.boxcrane/docker.sock"
+        let plist = std.sys.Fs.read_text(agent_file(s.home, LAUNCHD_LABEL))?
+        assert plist.contains("<string>/opt/a&amp;b/boxcrane-vm</string><string>--wake</string><string>docker</string><string>90</string>")
+        assert plist.contains("<key>SockPathName</key><string>$root/h/.boxcrane/docker.sock</string>")
+
+        // Again: the job and its setting stay.
+        let _ = set_up_on_demand(s, false, .None)?
+        assert std.sys.Fs.read_text(agent_file(s.home, LAUNCHD_LABEL))? == plist
+        assert std.sys.Fs.read_text("$root/calls")?.split("bootstrap").len() == 2
+
+        assert remove_on_demand(s)?.starts_with("Removed")
+        assert !(std.sys.Fs.exists("$root/loaded")?) && !(std.sys.Fs.exists("$root/h/.docker")?) && !(std.sys.Fs.exists("$root/h/.boxcrane")?)
+        assert !(std.sys.Fs.exists(agent_file(s.home, LAUNCHD_LABEL))?)
+        assert remove_on_demand(s)? == "Docker on demand is not set up.\n"
+    }
+}
+
+test "another Docker keeps its place unless --use asks, and gets it back" {
+    provide { std.sys.Host } {
+        let root = "/tmp/bxod-${std.sys.Process.pid()}-b"
+        defer std.sys.Fs.remove_tree(root) ?? ()
+        let s = fake_surroundings(root)?
+        std.sys.Fs.make_dir_all("${s.config}/contexts/meta/abc")?
+        std.sys.write_text("${s.config}/contexts/meta/abc/meta.json", "{\"Name\":\"orbstack\"}")?
+        let mine = "{\"auths\":{\"r.io\":{}},\"currentContext\":\"orbstack\",\"n\":1.50}"
+        std.sys.write_text("${s.config}/config.json", mine)?
+        assert set_up_on_demand(s, false, .None)?.contains("your current context is orbstack")
+        assert std.sys.Fs.read_text("${s.config}/config.json")? == mine
+        assert !context_host(s.config).is_empty()
+
+        let _ = set_up_on_demand(s, true, .None)?
+        assert current_context(s)? == "boxcrane"
+        let _ = remove_on_demand(s)?
+        let (_, back, _) = read_docker_config(s.config)?
+        assert back == std.json.Value.parse(mine)?
+        assert std.sys.Fs.exists("${s.config}/contexts/meta/abc")?
+
+        // A context that was deleted meanwhile does not come back.
+        let _ = set_up_on_demand(s, true, .None)?
+        std.sys.Fs.remove_tree("${s.config}/contexts/meta/abc")?
+        let _ = remove_on_demand(s)?
+        assert current_context(s)?.is_empty()
+    }
+}
+
+test "what keeps the default context as it is" {
+    let s = Surroundings { home: "/h", config: "/h/.docker", engine: "/e" }
+    assert keeps_context("", s, false, false, false).is_empty()
+    assert !keeps_context("colima", s, false, false, false).is_empty()
+    assert !keeps_context("", s, true, false, false).is_empty()
+    assert !keeps_context("", s, false, true, false).is_empty()
+    assert !keeps_context("", s, false, false, true).is_empty()
+    assert keeps_context("", Surroundings { chosen_by: "DOCKER_HOST", ..s.clone() }, false, false, false) == "DOCKER_HOST is set"
+}
+
+test "setup touches nothing that it cannot read or does not own" {
+    provide { std.sys.Host } {
+        let root = "/tmp/bxod-${std.sys.Process.pid()}-c"
+        defer std.sys.Fs.remove_tree(root) ?? ()
+        let s = fake_surroundings(root)?
+        std.sys.Fs.make_dir_all(s.config)?
+        std.sys.write_text("${s.config}/config.json", "{broken")?
+        assert (try set_up_on_demand(s, true, .None)) is .Err(_)
+        assert std.sys.Fs.read_text("${s.config}/config.json")? == "{broken"
+        std.sys.Fs.remove("${s.config}/config.json")?
+
+        std.sys.Fs.make_dir_all(context_dir(s.config))?
+        let theirs = "{\"Name\":\"boxcrane\",\"Endpoints\":{\"docker\":{\"Host\":\"tcp://elsewhere:2375\"}}}"
+        std.sys.write_text("${context_dir(s.config)}/meta.json", theirs)?
+        assert (try set_up_on_demand(s, false, .None)) is .Err(f) && f.message.contains("tcp://elsewhere:2375")
+        let _ = remove_on_demand(s)?
+        assert std.sys.Fs.read_text("${context_dir(s.config)}/meta.json")? == theirs
+        std.sys.Fs.remove_tree(s.config)?
+
+        // launchd refuses.
+        std.sys.write_text("$root/broken", "")?
+        assert (try set_up_on_demand(s, false, .None)) is .Err(_)
+        assert !(std.sys.Fs.exists("$root/h/.boxcrane")?) && !(std.sys.Fs.exists(agent_file(s.home, LAUNCHD_LABEL))?) && !(std.sys.Fs.exists(s.config)?)
+    }
+}
+
+test "bx docker checks its arguments" {
+    assert validate_machine_args(["docker"], true)? == .None
+    assert setup_options(["setup", "--use", "--idle", "2m"])? == (true, .Some(120))
+    assert setup_options(["setup"])? == (false, .None)
+    for bad in ["setup --idle", "setup --idle soon", "setup --idle 25h", "setup --what"] { assert (try setup_options(bad.split(" "))) is .Err(_) }
+    assert valid_label("dev.boxcrane.test-1") && !valid_label("../x") && !valid_label("")
+}
+
+test "a later setup keeps a context that the user has pointed elsewhere" {
+    provide { std.sys.Host } {
+        let root = "/tmp/bxod-${std.sys.Process.pid()}-d"
+        defer std.sys.Fs.remove_tree(root) ?? ()
+        let s = fake_surroundings(root)?
+        let _ = set_up_on_demand(s, false, .None)?
+        let theirs = "{\"Name\":\"boxcrane\",\"Endpoints\":{\"docker\":{\"Host\":\"tcp://elsewhere:2375\"}}}"
+        std.sys.write_text("${context_dir(s.config)}/meta.json", theirs)?
+        for take in [false, true] { assert (try set_up_on_demand(s, take, .None)) is .Err(f) && f.message.contains("tcp://elsewhere:2375") }
+        let _ = remove_on_demand(s)?
+        assert std.sys.Fs.read_text("${context_dir(s.config)}/meta.json")? == theirs && current_context(s)? == "boxcrane"
+    }
+}
+
+test "setup makes a lost socket again, and reports none that is missing" {
+    provide { std.sys.Host } {
+        let root = "/tmp/bxod-${std.sys.Process.pid()}-e"
+        defer std.sys.Fs.remove_tree(root) ?? ()
+        let s = fake_surroundings(root)?
+        let socket = on_demand_socket(s.home)
+        std.sys.write_text("$root/mute", "")?
+        assert (try set_up_on_demand(s, true, .None)) is .Err(f) && f.message.contains("no socket")
+        assert !(std.sys.Fs.exists(s.config)?) && !(std.sys.Fs.exists("$root/loaded")?)
+        std.sys.Fs.remove("$root/mute")?
+        let _ = set_up_on_demand(s, false, .None)?
+        std.sys.Fs.remove(socket)?
+        assert on_demand_status(s).contains("not held by launchd")
+        let _ = set_up_on_demand(s, false, .None)?
+        assert std.sys.Fs.exists(socket)? && on_demand_status(s).contains("(held by launchd)")
+    }
+}
+
+test "a failed setup puts back what was there" {
+    provide { std.sys.Host } {
+        let root = "/tmp/bxod-${std.sys.Process.pid()}-f"
+        defer std.sys.Fs.remove_tree(root) ?? ()
+        let s = fake_surroundings(root)?
+        // The context cannot be written after launchd has taken the job.
+        std.sys.Fs.make_dir_all(s.config)?
+        std.sys.write_text("${s.config}/contexts", "")?
+        assert (try set_up_on_demand(s, false, .None)) is .Err(_)
+        assert !(std.sys.Fs.exists("$root/loaded")?) && !(std.sys.Fs.exists("$root/h/.boxcrane")?) && !(std.sys.Fs.exists(agent_file(s.home, LAUNCHD_LABEL))?)
+        std.sys.Fs.remove("${s.config}/contexts")?
+
+        let _ = set_up_on_demand(s, false, .Some(60))?
+        let plist = std.sys.Fs.read_text(agent_file(s.home, LAUNCHD_LABEL))?
+        std.sys.write_text("$root/hook", "! grep -q '<string>90</string>' \"$$3\" || exit 1")?
+        assert (try set_up_on_demand(s, false, .Some(90))) is .Err(_)
+        assert std.sys.Fs.read_text(agent_file(s.home, LAUNCHD_LABEL))? == plist
+        let status = on_demand_status(s)
+        assert status.contains("(held by launchd)") && status.contains("60s") && current_context(s)? == "boxcrane"
+    }
+}
+
+test "setup keeps what others write to Docker's configuration meanwhile" {
+    provide { std.sys.Host } {
+        let root = "/tmp/bxod-${std.sys.Process.pid()}-g"
+        defer std.sys.Fs.remove_tree(root) ?? ()
+        let s = fake_surroundings(root)?
+        std.sys.Fs.make_dir_all(s.config)?
+        std.sys.write_text("$root/hook", "echo '{\"auths\":{\"r.io\":{}},\"currentContext\":\"colima\"}' > ${s.config}/config.json")?
+        assert set_up_on_demand(s, false, .None)?.contains("your current context is colima")
+        assert current_context(s)? == "colima"
+        std.sys.write_text("$root/hook", "echo '{\"auths\":{\"late.io\":{}}}' > ${s.config}/config.json")?
+        let _ = set_up_on_demand(s, true, .Some(90))?
+        assert current_context(s)? == "boxcrane" && std.sys.Fs.read_text("${s.config}/config.json")?.contains("late.io")
+    }
+}

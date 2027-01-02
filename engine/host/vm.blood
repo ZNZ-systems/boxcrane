@@ -173,6 +173,10 @@ pub shareable extern service Mac {
     fn look_at_signal(number: i32, new: u64, @ptr mut now: [u64]) -> i32 = "sigaction";
     fn fact(name: std.ffi.CStr, @ptr mut into: [u64], @ptr mut size: [u64], new: u64, new_size: u64) -> i32 = "sysctlbyname";
     fn fact_text(name: std.ffi.CStr, @ptr mut into: [u8], @ptr mut size: [u64], new: u64, new_size: u64) -> i32 = "sysctlbyname";
+    fn launchd_sockets(name: std.ffi.CStr, @ptr mut fds: [u64], @ptr mut count: [u64]) -> i32 = "launch_activate_socket";
+    fn forget(at: u64) = "free";
+    fn open_new(path: std.ffi.CStr, flags: i32, ...mode: i32) -> i32 = "open";
+    fn dup2(fd: i32, to: i32) -> i32 = "dup2";
     fn set_limits(kind: i32, @ptr soft_hard: [u64]) -> i32 = "setrlimit";
 }
 
@@ -444,8 +448,11 @@ priv fn dial(vm: Vm, console: i32, memory: Memory, door: i32, m: Machine, moby: 
         publish(vm, listen_early(m.publish)?, wire.WIDE, slots)?
     }
     let containers = m.containers && !moby
-    if m.ssh { serve_forwards(vm, std.path.parent(m.disk) ?? "", slots, containers) }
-    if containers { serve_docker(vm, std.path.parent(m.disk) ?? "") }
+    if m.arrival.wake.is_on() && !containers { fail Failure { message: "this workspace has data of Docker's own engine (Moby), which has no socket on the Mac. Use it with `bx start` and `bx exec`" } }
+    let front = if containers { open_front(vm) } else { Front {} }
+    let serving = m.ssh && serve_forwards(vm, std.path.parent(m.disk) ?? "", slots, containers, front, m.arrival.wake)
+    if m.arrival.wake.is_on() && (!serving || !front.is_there()) { fail Failure { message: "cannot open the way to the engine for containers" } }
+    if containers { serve_docker(std.path.parent(m.disk) ?? "", front) }
     if vm is .Own(own) && own.network {
         let waiter = Mac.once() { own.explain_refusal() }
         Mac.submit(Mac.queue(c"boxcrane.refusal", .None), waiter)
@@ -510,14 +517,15 @@ pub fn linger() needs { Mac } {
 /// client that hears of the end may start the workspace again at once.
 ///
 /// The two in `keep` stay locked: our network interface may just be coming or going, see
-/// hv.net.Gate.
-pub fn let_go(workspace: bool, keep: [i32; 2]) needs { Mac, std.sys.Process } {
+/// hv.net.Gate. `spare` stays open: it is launchd's socket, at which clients still wait for an answer.
+pub fn let_go(workspace: bool, keep: [i32; 2], spare: i32 = -1) needs { Mac, std.sys.Process } {
     // PROC_PIDLISTFDS: the number of each open descriptor, and what it is.
     let open = Vec.filled<u64>(10240, 0)
     let size = Mac.process_info(std.sys.Process.pid().to_i32(), 1, 0, mut open.items.slice_mut(0, 10240), 81920)
     let fds = [(open[i] & 0xFFFF_FFFF).to_i32() for i in 0..std.num.max(size, 0).to_u64() / 8 if (open[i] & 0xFFFF_FFFF) > 2]
     if workspace { for fd in fds { if fd != keep[0] && fd != keep[1] { let _ = Mac.lock(fd, LET_GO) } } }
     for fd in fds {
+        if fd == spare { continue }
         // A listener cannot be shut down, only closed. That also ends its queue,
         // where the first login of a start waits.
         if Mac.shutdown(fd, 2) != 0 && Mac.option(fd, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4) == 0 { let _ = Mac.close(fd) }

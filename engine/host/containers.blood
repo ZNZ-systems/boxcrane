@@ -78,23 +78,24 @@ priv struct Door {
 priv struct EngineLine { fd: i32 = -1, from: std.bytes.Bytes = std.bytes.Bytes.new(), open: bool = false, again: u64 = 0, pause: u64 = 0 }
 
 /// What all of this needs.
-priv struct House { vm: Vm, shared: Shared, book: i32, qos: Obj, office: Office, doors: Vec<Door> = [], line: EngineLine = EngineLine {}, ids: u64 = 0, starved: bool = false, next: u64 = 0, looked: u64 = 0, private: bool = false, owed: Vec<u64> = [] }
+priv struct House { vm: Vm, shared: Shared, book: i32, qos: Obj, office: Office, doors: Vec<Door> = [], line: EngineLine = EngineLine {}, ids: u64 = 0, starved: bool = false, next: u64 = 0, looked: u64 = 0, private: bool = false, owed: Vec<u64> = [], waking: Waking = Waking {} }
 
-pub fn serve_containers(vm: Vm, shared: Shared, book: i32, private: bool) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
+pub fn serve_containers(vm: Vm, shared: Shared, book: i32, private: bool, waking: Waking) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Fs, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
     let qos = Mac.queue_attr_qos(.None, 0x21, 0)
     let office = open_office(vm, qos)
-    let work = Mac.once() { keep_doors(House { vm, shared, book, qos, office, private }) }
+    let work = Mac.once() { keep_doors(House { vm, shared, book, qos, office, private, waking: waking.clone() }) }
     Mac.submit(Mac.queue(c"boxcrane.containers", .Some(qos)), work)
     objc.once_block_release(move work)
 }
 
-priv fn keep_doors(move house: House) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
+priv fn keep_doors(move house: House) needs { std.Unsafe, Mac, objc.BlockRuntime, hv.vsock.Unix, std.sys.Fs, std.sys.Stdio, std.sys.Clock, wire.Sockets, std.sys.Threads } {
     let h = move house
     // As long as this process.
     while std.sys.Clock.now() > 0 {
         let now = std.sys.Clock.now()
-        if h.line.fd < 0 && now >= h.line.again { call_engine(mut h) }
-        let next = if h.line.fd < 0 { h.line.again } else { std.u64.MAX }
+        let calls = h.line.fd < 0 && !h.waking.waits
+        if calls && now >= h.line.again { call_engine(mut h) }
+        let next = if h.line.fd < 0 && !h.waking.waits { h.line.again } else { std.u64.MAX }
         let waiting = h.doors.fold(0u64, { n, d => n + d.waiting.len() })
         if waiting > 0 && now - h.looked >= LOOK_AGAIN {
             h.looked = now
@@ -110,6 +111,8 @@ priv fn keep_doors(move house: House) needs { std.Unsafe, Mac, objc.BlockRuntime
             if d.until > 0 { next = std.num.min(next, d.until) }
         }
         let wait: i32 = if next == std.u64.MAX { -1 } else { (std.num.min((next - std.num.min(next, now)) / 1_000_000, 60_000)).to_i32() + 1 }
+        fds.push(if h.waking.lender < 0 { 0xFFFF_FFFF } else { watch(h.waking.lender) })
+        fds.push(if h.waking.heard < 0 { 0xFFFF_FFFF } else { watch(h.waking.heard) })
         fds.push(if h.office.quiet < 0 { 0xFFFF_FFFF } else { watch(h.office.quiet) })
         let count = fds.len()
         if Mac.poll(mut fds.items.slice_mut(0, count), count.to_u32(), wait) < 0 { continue }
@@ -129,6 +132,9 @@ priv fn keep_doors(move house: House) needs { std.Unsafe, Mac, objc.BlockRuntime
         give_places(mut h)
         // After those who have called until now: a port may be shut or lead elsewhere after this.
         if fds[0] >> 48 != 0 { hear_engine(mut h) }
+        if fds[count - 3] >> 48 != 0 { return_listener(mut h.waking) }
+        if fds[count - 2] >> 48 != 0 { obey_waking(mut h.waking, mut h.line) }
+        if h.line.fd < 0 { let_in_again(mut h.waking) }
         clear_doors(mut h.doors, std.sys.Clock.now())
     }
 }
@@ -530,21 +536,25 @@ priv fn call_engine(mut h: House) needs { Mac, objc.BlockRuntime, hv.vsock.Unix,
 }
 
 /// Later again: soon after an engine that has worked, and then less often.
-priv fn hang_up(mut h: House) needs { Mac, std.sys.Clock } {
-    close_end(mut h.line.fd)
-    h.line.pause = if h.line.open { 2 } else { std.num.min(2 * std.num.max(h.line.pause, 2), 100) }
-    h.line.open = false
-    h.line.again = std.sys.Clock.now() + h.line.pause * 1_000_000
+priv fn hang_up(mut h: House) needs { Mac, std.sys.Clock } { hang_up_line(mut h.line) }
+
+priv fn hang_up_line(mut l: EngineLine) needs { Mac, std.sys.Clock } {
+    close_end(mut l.fd)
+    l.pause = if l.open { 2 } else { std.num.min(2 * std.num.max(l.pause, 2), 100) }
+    l.open = false
+    l.again = std.sys.Clock.now() + l.pause * 1_000_000
 }
 
 /// Never waits. An engine that does not read, although there is room for hundreds of answers, is none.
-priv fn say_to(mut h: House, words: str) needs { Mac, std.sys.Clock } {
-    if h.line.fd < 0 { return }
-    let n = Mac.write_try(h.line.fd, words, words.len()) catch { std.os.Errno { .. } => -1 }
-    if n != words.len().to_i64() { hang_up(mut h) }
+priv fn say_to(mut h: House, words: str) needs { Mac, std.sys.Clock } { say_on(mut h.line, words) }
+
+priv fn say_on(mut l: EngineLine, words: str) needs { Mac, std.sys.Clock } {
+    if l.fd < 0 { return }
+    let n = Mac.write_try(l.fd, words, words.len()) catch { std.os.Errno { .. } => -1 }
+    if n != words.len().to_i64() { hang_up_line(mut l) }
 }
 
-priv fn hear_engine(mut h: House) needs { std.Unsafe, Mac, std.sys.Clock } {
+priv fn hear_engine(mut h: House) needs { std.Unsafe, Mac, hv.vsock.Unix, std.sys.Fs, std.sys.Clock } {
     let piece: [u8; 65536] = [0; 65536]
     let n = Mac.read(h.line.fd, mut piece, 65536)
     if n <= 0 { hang_up(mut h); return }
@@ -564,14 +574,16 @@ priv fn ip_number(s: str) -> u32 { if address_of(s) is .Some((six, a)) && !six {
 
 priv fn is_key(s: str) -> bool { !s.is_empty() && s.len() <= 32 && std.bytes.of_str(s).all({ b => b >= '0' && b <= '9' || b >= 'a' && b <= 'z' }) }
 
-priv fn obey_engine(mut h: House, words: Vec<str>) needs { std.Unsafe, Mac, std.sys.Clock } {
+priv fn obey_engine(mut h: House, words: Vec<str>) needs { std.Unsafe, Mac, hv.vsock.Unix, std.sys.Fs, std.sys.Clock } {
     let now = std.sys.Clock.now()
     if words[0] == "only" {
         h.line.open = true
         h.line.pause = 0
         for i in 0..h.doors.len() { let key = h.doors[i].key.clone(); if !words.contains(key) { shut_door(mut h, i, now) } }
+        introduce(mut h.waking, mut h.line)
         return
     }
+    if words.len() == 1 { hear_waking(mut h.waking, mut h.line, words[0]); return }
     if words.len() < 2 || !is_key(words[1]) { return }
     let key = words[1].clone()
     let known = h.doors.find_index({ d => d.key == key && d.until == 0 })

@@ -168,7 +168,7 @@ The old data stays, and as long as it does, a start without `BOXCRANE_DOCKER` go
 
 About our own engine:
 
-- **No daemon on the Mac.** `docker.sock` is there as long as the workspace runs, but not with Docker's own engine. The VM socket device answers it, so nothing lies between the `docker` command and the engine. In a VM of Apple's framework a relay does that. At most 24 clients fit in there at once, and one `docker run` is up to three of them. Whoever finds no place within two seconds is told so.
+- **No daemon on the Mac.** With [On demand](#on-demand), launchd holds the socket while nothing runs. `docker.sock` is there as long as the workspace runs, but not with Docker's own engine. The VM socket device answers it, so nothing lies between the `docker` command and the engine. In a VM of Apple's framework a relay does that. At most 24 clients fit in there at once, and one `docker run` is up to three of them. Programs that begin at the same moment wait in line, so that each of those let in gets all three. Whoever finds no place within two seconds is told so.
 - **Containers do not depend on the engine.** If it crashes, `keeper.blood` starts the next one, which goes on with all containers that have run for more than 2 ms: their output, input, exit codes and logs. Commands of `docker exec` go on too, but nobody hears what they print from then on. What the engine writes about itself is in `/var/log/boxcrane-docker.log` in the workspace.
 - **Rights are those of Docker:** 14 capabilities, no devices of the workspace, and a filter for system calls. Programs with the setuid bit, such as `sudo`, work. `--security-opt no-new-privileges` prevents that.
 - **`docker build` works**, see below.
@@ -186,6 +186,12 @@ About our own engine:
 - **A container that cannot hear its stop signal is ended at once,** where Docker waits ten seconds. That is so if its first program does not handle the signal, or, with nothing else running, hands it on to itself, as Node does.
 - **`docker cp` and archives from others:** whoever unpacks one has made the target its root before, and has only the rights to change files there. Devices in an archive are never made.
 
+### On demand
+
+`bx init` and `bx docker setup` (`../src/on_demand.blood`) write the Docker context `boxcrane` and a launchd agent, `~/Library/LaunchAgents/dev.boxcrane.docker.plist`, whose socket is `~/.boxcrane/docker.sock`. When a client connects, launchd starts `boxcrane-vm --wake docker SECONDS` (`host/demand.blood`). That process takes the lock of the workspace's folder before it touches anything there, runs the workspace itself, as after `bx start docker --docker`, and gives launchd's socket to the VM socket device. So nothing more lies between the client and the engine than at any other `docker.sock`. If the workspace was started by hand, its process gets the socket for as long as it runs, and confirms that once the engine knows what it is for.
+
+The first process in the VM gives eth0 the address of last time if that is safe (`container/uplink.blood`), opens the engine's sockets and says so. The engine knows from its start what the workspace is for, also after a restart, and lets clients of the Mac in once the workspace has its network (`container/demand.blood`). Until an engine answers, clients wait at launchd's socket. If none can start, the workspace ends and they hear why. The engine refuses a bind mount of a Mac path that the workspace lacks. When nothing has happened for SECONDS, no container runs, no build is under way and nobody works in the workspace (everything that descends from a login is in the cgroup `boxcrane-users`), it tells the Mac. The Mac lets no more clients, commands or forwards in, and the engine looks once more. If all is still quiet, the engine stops the workspace in that same step. Clients that come after that wait at launchd's socket for the next start. `on_demand_test.py` tests all of it.
+
 ### Health checks and Compose
 
 A health check is a command in the container, like one of `docker exec`: it has the container's user, rights, limits and variables, and nothing of the engine (`health.blood`). The engine's clock starts it, and nothing waits for it.
@@ -198,7 +204,7 @@ A health check is a command in the container, like one of `docker exec`: it has 
 `docker compose` with version 2.40 in the workspace and 5.8 on the Mac: `depends_on` with all three conditions, several networks with aliases and addresses, `network_mode` of all kinds, replicas and `--scale`, profiles, `build`, secrets and configs, named volumes and those that are a folder (`driver_opts` with `o: bind`), `links`, `ulimits`, `sysctls`, `up --wait`, `--exit-code-from`, `run`, `exec`, `cp`, `logs -f`, `top`, and changed or orphaned services.
 
 - **`docker compose up` listens first.** It asks for events and for its first start at the same time, and waits for ever if a container has ended before it listens. Here that takes a millisecond, so the start waits until Compose listens, for 0.2 s at most.
-- **`docker compose` on the Mac** sends paths of the Mac, and the workspace has none of them. A folder that a project mounts is empty there. `boxcrane up` copies what the project needs, and `docker compose` in the workspace works on files that are in there.
+- **`docker compose` on the Mac** sends paths of the Mac, and the workspace has none of them. A folder that a project mounts is empty there. Through the socket of [On demand](#on-demand) such a mount is refused. `boxcrane up` copies what the project needs, and `docker compose` in the workspace works on files that are in there.
 - **The ports of a project that `boxcrane up` has started are only for this Mac,** also without `127.0.0.1:` in the file. With `docker compose up` they are open for your network, as with Docker.
 - **On the usual network,** a `--link` is a line in `/etc/hosts` with the address that the other container has at that moment.
 

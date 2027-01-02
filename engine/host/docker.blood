@@ -30,8 +30,69 @@ priv fn moby_stays(name: str) -> str {
     "boxcrane: $name stays on Docker's own engine (Moby), because its images, containers or volumes are there. To switch, start a fresh workspace, or `docker save` your images, start $name with BOXCRANE_DOCKER=native and `docker load` them."
 }
 
+/// Who lets clients of Docker in: the device of our own VM, or answer_docker(). `orders` and `answers` are for the latter.
+@derive(Copy)
+pub struct Front { door: Option<hv.vsock.Door> = .None, orders: i32 = -1, answers: i32 = -1 }
+
+const LET_IN: u64 = 1
+const HOLD: u64 = 2
+const GO_ON: u64 = 3
+const DROP: u64 = 4
+
+/// `n` pipes, both ends of each, or none at all.
+priv fn pipes(n: u64) -> Vec<i32> needs { Mac } {
+    let all: Vec<i32> = []
+    for _ in 0..n {
+        let ends: [i32; 2] = [-1, -1]
+        if Mac.pipe(mut ends) != 0 { for fd in all { let _ = Mac.close(fd) }; return [] }
+        for fd in ends { let _ = try Mac.fcntl(fd, std.os.F_SETFD, 1); all.push(fd) }
+    }
+    all
+}
+
+pub fn open_front(vm: Vm) -> Front needs { std.Unsafe, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+    if vm is .Own(own) { return Front { door: .Some(own.door) } }
+    let p = pipes(4)
+    if p.is_empty() { return Front {} }
+    let ends: [i32; 6] = [p[0], p[3], p[4], p[5], p[6], p[7]]
+    let qos = Mac.queue_attr_qos(.None, 0x21, 0)
+    let work = Mac.once() { answer_docker(vm, ends, qos) }
+    Mac.submit(Mac.queue(c"boxcrane.docker", .Some(qos)), work)
+    objc.once_block_release(move work)
+    Front { orders: p[1], answers: p[2] }
+}
+
+pub fn Front.is_there(f: Front) -> bool { f.door.is_some() || f.orders >= 0 }
+
+priv fn Front.tell(f: Front, what: u64, fd: i32) -> bool needs { Mac } { f.orders >= 0 && Mac.write_words(f.orders, [what << 32 | fd.to_u64()], 8) == 8 }
+
+/// Clients that call at `listener` reach the engine. The listener belongs to the front from here on, unless this fails.
+pub fn Front.serve(f: Front, listener: i32) -> bool needs { Mac, hv.vsock.Unix } {
+    if f.door is .Some(d) { d.serve(listener, wire.ENGINE) } else { set_nonblock(listener) && f.tell(LET_IN, listener) }
+}
+
+pub fn Front.drop(f: Front, listener: i32) needs { Mac, hv.vsock.Unix } {
+    if f.door is .Some(d) { d.drop(listener) } else { let _ = f.tell(DROP, listener) }
+}
+
+/// Lets nobody in until go_on(). True if all who were let in have reached the guest.
+pub fn Front.hold(f: Front) -> bool needs { Mac, hv.vsock.Unix } {
+    let word: [u8; 1] = [0]
+    if f.door is .Some(d) {
+        let fd = d.hold()
+        if fd < 0 { return false }
+        let _ = Mac.read(fd, mut word, 1)
+        let _ = Mac.close(fd)
+    } else if f.tell(HOLD, 0) { let _ = Mac.read(f.answers, mut word, 1) }
+    word[0] == 1
+}
+
+pub fn Front.go_on(f: Front) needs { Mac, hv.vsock.Unix } {
+    if f.door is .Some(d) { d.go_on() } else { let _ = f.tell(GO_ON, 0) }
+}
+
 /// Best effort: without it, `docker` still works inside the workspace.
-pub fn serve_docker(vm: Vm, dir: str) needs { std.Unsafe, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+pub fn serve_docker(dir: str, front: Front) needs { Mac, hv.vsock.Unix } {
     // The path can be too long for an address of a socket, so go there, as door() does.
     provide { std.mem.Arena } { if Mac.chdir(std.ffi.CStr.from_str(dir) ?? c"") != 0 { return } }
     let address = std.bytes.Bytes.new()
@@ -44,11 +105,7 @@ pub fn serve_docker(vm: Vm, dir: str) needs { std.Unsafe, Mac, hv.Own, objc.Bloc
     if listener < 0 { return }
     // Only the user gets into the folder, and only their programs are answered.
     if Mac.bind(listener, address.view_of(), 106) != 0 || Mac.listen(listener, 128) != 0 { let _ = Mac.close(listener); return }
-    if vm is .Own(own) { if !own.door.serve(listener, wire.ENGINE) { let _ = Mac.close(listener) }; return }
-    let qos = Mac.queue_attr_qos(.None, 0x21, 0)
-    let work = Mac.once() { answer_docker(vm, listener, qos) }
-    Mac.submit(Mac.queue(c"boxcrane.docker", .Some(qos)), work)
-    objc.once_block_release(move work)
+    if !front.serve(listener) { let _ = Mac.close(listener) }
 }
 
 /// Clients at once in a VM of Apple's, see WORKERS in ../wire/relay.blood.
@@ -63,23 +120,97 @@ const JUST_BEGUN: u64 = 15_000
 @derive(Copy)
 priv struct Guest { taken: bool = false, fd: i32 = -1, process: i32 = 0, since: u64 = 0 }
 
+/// So many places does one `docker run` need to begin. If twenty begin at the same moment, as after a start on demand,
+/// each gets one or two and none the third. So a program that has no place yet waits aside while those that have just
+/// begun may still need theirs. It waits in a line of its own, or it would keep out the very connections it waits for.
+const TO_BEGIN: u64 = 3
+/// For so many milliseconds after its last connection a program counts as beginning. Then it has what it needs.
+const BEGINS: u64 = 100
+const ASIDE: u64 = 256
+
 /// A VM of Apple's framework only answers calls one by one, and gives a descriptor for each. So each client
 /// takes a thread here, which passes its data on. This one only gives them their places.
-priv fn answer_docker(vm: Vm, listener: i32, qos: Obj) needs { std.Unsafe, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
-    let ends: [i32; 2] = [0, 0]
-    if Mac.pipe(mut ends) != 0 { return }
-    // Each thread writes the number of its place there when it is done.
-    let (done, back) = (ends[0], ends[1])
+priv fn answer_docker(vm: Vm, ends: [i32; 6], qos: Obj) needs { std.Unsafe, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+    let (heard, answer) = (ends[0], ends[1])
+    // Whoever waits for an answer hears of the end.
+    defer { let _ = Mac.close(heard); let _ = Mac.close(answer) }
+    // Each thread writes the number of its place there when it is done, and a byte here once the guest has answered.
+    let (done, back, met, reached) = (ends[2], ends[3], ends[4], ends[5])
     let guests: [Guest; 24] = [Guest {}; 24]
     let last: u64 = 0
+    let listeners: Vec<i32> = []
+    let held = false
+    let on_the_way: u64 = 0
+    // Programs that have begun lately, with the time, and clients that wait aside.
+    let begun: Vec<(i32, u64)> = []
+    let aside: Vec<Guest> = []
     loop {
-        let client = Mac.accept(listener, .None, .None) catch { std.os.Errno { code } => { if code == std.os.EINTR || passing(code) { continue }; return } }
         while readable(done, 0) { forget_guest(done, mut guests) }
-        let waited = std.sys.Clock.now() / 1_000_000 - last
-        if free_seat(guests) is .None && waited < PLACE_WAIT && readable(done, (PLACE_WAIT - waited).to_i32()) { forget_guest(done, mut guests) }
-        let process = process_at(client)
         let now = std.sys.Clock.now() / 1_000_000
-        let .Some(i) = free_seat(guests) else {
+        begun.retain { b => now - b.1 < BEGINS }
+        let wait: i32 = -1
+        let k: u64 = 0
+        let blocked = false
+        while k < aside.len() {
+            let g = aside[k]
+            // Newcomers keep their order. Those that are in may pass them.
+            let known = is_in(guests, begun, g.process)
+            if (known || !blocked) && has_room(guests, begun, g.process) {
+                let _ = aside.remove(k) ?? g
+                last = now
+                seat(vm, qos, mut guests, mut begun, g.fd, g.process, now, reached, back)
+                on_the_way += 1
+                continue
+            }
+            if now - g.since < PLACE_WAIT {
+                if !known { blocked = true }
+                wait = std.num.min(PLACE_WAIT - (now - g.since), 20).to_i32()
+                k += 1
+                continue
+            }
+            let _ = aside.remove(k) ?? g
+            send_away(g.fd)
+        }
+        let fds: Vec<u64> = [watch(heard), watch(done)]
+        if !held { for l in listeners { fds.push(watch(l)) } }
+        let count = fds.len()
+        if Mac.poll(mut fds.items.slice_mut(0, count), count.to_u32(), wait) <= 0 { continue }
+        let many: [u8; 64] = [0; 64]
+        while on_the_way > 0 && readable(met, 0) { let n = Mac.read(met, mut many, 64); if n <= 0 { break }; on_the_way -= n.to_u64() }
+        if fds[0] >> 48 != 0 {
+            let order: [u64; 1] = [0]
+            if Mac.read_words(heard, mut order, 8) != 8 { return }
+            let fd = (order[0] & 0xFFFF_FFFF).to_i32()
+            match order[0] >> 32 {
+                LET_IN => listeners.push(fd),
+                DROP => if listeners.contains(fd) { listeners.retain { l => l != fd }; let _ = Mac.close(fd) },
+                GO_ON => held = false,
+                _ => {
+                    held = true
+                    let _ = Mac.write(answer, [if on_the_way == 0 && aside.is_empty() { 1 } else { 0 }], 1)
+                },
+            }
+            continue
+        }
+        let listener = -1
+        for k in 2..count { if fds[k] >> 48 != 0 { listener = listeners[k - 2]; break } }
+        if listener < 0 { continue }
+        let client = Mac.accept(listener, .None, .None) catch {
+            std.os.Errno { code } => { if code != std.os.EINTR && !passing(code) { listeners.retain { l => l != listener }; let _ = Mac.close(listener) }; continue },
+        }
+        let _ = try Mac.fcntl(client, std.os.F_SETFL, 0)
+        while readable(done, 0) { forget_guest(done, mut guests) }
+        let process = process_at(client)
+        now = std.sys.Clock.now() / 1_000_000
+        let known = is_in(guests, begun, process)
+        if (!known && (!aside.is_empty() || !has_room(guests, begun, process))) || (known && free_seat(guests) is .Some(_) && !has_room(guests, begun, process)) {
+            if aside.len() < ASIDE { aside.push(Guest { fd: client, process, since: now }) } else { send_away(client) }
+            continue
+        }
+        let waited = now - last
+        if free_seat(guests) is .None && waited < PLACE_WAIT && readable(done, (PLACE_WAIT - waited).to_i32()) { forget_guest(done, mut guests) }
+        now = std.sys.Clock.now() / 1_000_000
+        if free_seat(guests) is .None {
             // A `docker run` that cannot start its container would go on to wait for the end of that, with the two
             // places that it has got, at least one of them just now. Not so one whose container runs: that only wants to
             // say how large its window is, for example. And a program with more connections knows what to do with one that fails.
@@ -89,13 +220,43 @@ priv fn answer_docker(vm: Vm, listener: i32, qos: Obj) needs { std.Unsafe, Mac, 
             continue
         }
         last = now
-        guests[i] = Guest { taken: true, fd: Mac.dup(client), process, since: now }
-        let queue = Mac.queue(c"boxcrane.docker", .Some(qos))
-        let work = Mac.once() { carry_docker(vm, client); let _ = Mac.write(back, [i.to_u8()], 1) }
-        Mac.submit(queue, work)
-        objc.once_block_release(move work)
-        Mac.release(queue)
+        seat(vm, qos, mut guests, mut begun, client, process, now, reached, back)
+        on_the_way += 1
     }
+}
+
+priv fn is_in(guests: [Guest; 24], begun: Vec<(i32, u64)>, process: i32) -> bool {
+    guests.any({ g => g.taken && g.process == process }) || begun.any({ b => b.0 == process })
+}
+
+/// Whether there is a place for this client. While others begin, a newcomer also needs those that it is likely to bring.
+/// A program that is in gets as many as a `docker run` needs, and more only of those that nobody else is owed.
+priv fn has_room(guests: [Guest; 24], begun: Vec<(i32, u64)>, process: i32) -> bool {
+    if free_seat(guests) is .None { return false }
+    if begun.is_empty() { return true }
+    let taken: Vec<Guest> = [g for g in guests if g.taken]
+    let known = is_in(guests, begun, process)
+    if known && taken.count({ g => g.process == process }) < TO_BEGIN { return true }
+    let owed = taken.len()
+    for b in begun { let has = taken.count({ g => g.process == b.0 }); if has < TO_BEGIN { owed += TO_BEGIN - has } }
+    owed + (if known { 1 } else { TO_BEGIN }) <= DOCKER_CLIENTS
+}
+
+priv fn seat(vm: Vm, qos: Obj, mut guests: [Guest; 24], mut begun: Vec<(i32, u64)>, client: i32, process: i32, now: u64, reached: i32, back: i32) needs { std.Unsafe, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+    let .Some(i) = free_seat(guests) else { send_away(client); return }
+    if is_in(guests, begun, process) {
+        // One that opens ever more has begun long ago.
+        let has: Vec<Guest> = [g for g in guests if g.taken && g.process == process]
+        if has.len() < TO_BEGIN {
+            for k in 0..begun.len() { if begun[k].0 == process { begun[k] = (process, now) } }
+        }
+    } else { begun.push((process, now)) }
+    guests[i] = Guest { taken: true, fd: Mac.dup(client), process, since: now }
+    let queue = Mac.queue(c"boxcrane.docker", .Some(qos))
+    let work = Mac.once() { carry_docker(vm, client, reached); let _ = Mac.write(back, [i.to_u8()], 1) }
+    Mac.submit(queue, work)
+    objc.once_block_release(move work)
+    Mac.release(queue)
 }
 
 priv fn free_seat(guests: [Guest; 24]) -> Option<u64> { for i in 0..guests.len() { if !guests[i].taken { return .Some(i) } }; .None }
@@ -132,14 +293,16 @@ priv fn send_away(client: i32) needs { Mac } {
 
 /// Never just copies: while one connection of such a VM is full, Apple's process serves none of the others. The
 /// relay lets no more come than somebody takes.
-priv fn carry_docker(vm: Vm, client: i32) needs { std.Unsafe, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
+priv fn carry_docker(vm: Vm, client: i32, reached: i32) needs { std.Unsafe, Mac, hv.Own, objc.BlockRuntime, std.sys.Stdio, std.sys.Clock, wire.Sockets } {
     let user: [u32; 1] = [0]
     let group: [u32; 1] = [0]
-    if Mac.peer_user(client, mut user, mut group) != 0 || user[0] != Mac.my_user() { let _ = Mac.shutdown(client, 2); let _ = Mac.close(client); return }
+    if Mac.peer_user(client, mut user, mut group) != 0 || user[0] != Mac.my_user() { let _ = Mac.write(reached, [0], 1); let _ = Mac.shutdown(client, 2); let _ = Mac.close(client); return }
     let _ = Mac.option(client, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
     let _ = Mac.option(client, std.os.SOL_SOCKET, std.os.SO_SNDBUF, [524288], 4)
     let peer = open_peer(vm)
-    if greet(peer, wire.DOCKER) != wire.DOCKER {
+    let said = greet(peer, wire.DOCKER)
+    let _ = Mac.write(reached, [0], 1)
+    if said != wire.DOCKER {
         let _ = Mac.shutdown(client, 2)
         let _ = Mac.close(client)
         if peer >= 0 { let _ = Mac.close(peer) }

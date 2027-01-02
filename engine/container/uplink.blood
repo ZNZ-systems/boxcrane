@@ -1,0 +1,115 @@
+/// The first steps into the network for a workspace that starts on demand. Its clients wait for them, and the shell of
+/// ../ubuntu/start needs 10 ms for them. This does the same with a few messages to Linux, before the engine starts, and
+/// leaves the same notes. The script goes on from there with DHCP. What each step is for is explained there.
+namespace container
+
+const USUAL_WAY: str = "#!/bin/sh\nset -eu\nb=/opt/boxcrane/busybox\n\"$$b\" ip link set lo up\n\"$$b\" ip link set eth0 up\nexec \"$$b\" udhcpc -i eth0 -s /opt/boxcrane/lease -n -t 5 -T 2 </dev/null >/run/dhcp.log 2>&1\n"
+const NEIGHBOURS: str = "/proc/sys/net/ipv4/neigh/eth0"
+const OURS: str = "/run/boxcrane/ours"
+/// What hold_packets() in the script sets.
+const PATIENT: [(str, str); 3] = [("retrans_time_ms", "10"), ("mcast_solicit", "100000"), ("app_solicit", "100000")]
+
+pub struct Uplink { pub ip: u32, pub bits: u32, pub router: u32 }
+
+/// The address of last time, if it may be used now. Only the usual case: one name server, which is the router.
+pub fn known_uplink(known: str, mac: str, allowed: str) -> Option<Uplink> {
+    let f = known.trim().split(" ")
+    if f.len() != 5 || f[0] != mac || !allowed.split(" ").contains(f[1]) || f[3] != f[4] { return .None }
+    let .Some(ip) = parse_ip(f[1]) else { return .None }
+    let .Some(mask) = parse_ip(f[2]) else { return .None }
+    let .Some(router) = parse_ip(f[3]) else { return .None }
+    let bits: u32 = 0
+    while bits < 32 && mask & (0x8000_0000u32 >> bits) != 0 { bits += 1 }
+    if bits == 0 || bits > 30 || mask_of(bits) != mask || !overlap(ip, bits, router, bits) || ip == router { return .None }
+    .Some(Uplink { ip, bits, router })
+}
+
+priv fn way_out_message(index: u32, to: u32, bits: u32, gateway: u32, table: u8, flags: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let m = begin(mut b, 24, ACK | CREATE | REPLACE) // RTM_NEWROUTE
+    b.push_bytes([2, bits.to_u8(), 0, 0, table, 3, 0, 1])
+    b.push_u32_le(flags)
+    if bits > 0 { attr_net(mut b, 1, to) }
+    attr_net(mut b, 5, gateway)
+    attr_u32(mut b, 4, index)
+    done(mut b, m)
+    b
+}
+
+/// `ip rule add pref 52 uidrange 65053-65053 lookup main`, `ip route replace DNS via 192.0.2.53 dev eth0 onlink table 53`
+/// and `ip rule add pref 53 to DNS ipproto udp dport 53 lookup 53`.
+priv fn questions_messages(index: u32, dns: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let m = begin(mut b, 32, ACK | CREATE | EXCLUSIVE) // RTM_NEWRULE
+    b.push_bytes([2, 0, 0, 0, 254, 0, 0, 1])
+    b.push_u32_le(0)
+    attr_u32(mut b, 6, 52)
+    attr(mut b, 20, [0x1D, 0xFE, 0, 0, 0x1D, 0xFE, 0, 0]) // FRA_UID_RANGE
+    done(mut b, m)
+    b.push_bytes(way_out_message(index, dns, 32, 0xC000_0235, 53, 4).view_of()) // RTNH_F_ONLINK
+    m = begin(mut b, 32, ACK | CREATE | EXCLUSIVE)
+    b.push_bytes([2, 32, 0, 0, 53, 0, 0, 1])
+    b.push_u32_le(0)
+    attr_net(mut b, 1, dns)
+    attr_u32(mut b, 6, 53)
+    attr(mut b, 22, [17]) // FRA_IP_PROTO
+    attr(mut b, 24, [53, 0, 53, 0]) // FRA_DPORT_RANGE
+    done(mut b, m)
+    b
+}
+
+/// Sets up eth0 with the address of last time. Answers what the settings of PATIENT were before, for the script to put
+/// back, or "" if the script has to do all of it.
+pub fn join_early(allowed: str, name: str) -> str needs { Kernel, std.Unsafe } {
+    let a = new_area()
+    defer drop_area(a)
+    let .Some(u) = known_uplink(get_file(mut a, "/var/lib/boxcrane/address"), get_file(mut a, "/sys/class/net/eth0/address").trim(), allowed) else { return "" }
+    let (ip, router, mask) = (ip_text(u.ip), ip_text(u.router), ip_text(mask_of(u.bits)))
+    let names = "nameserver $router\n"
+    let index = index_of(mut a, "eth0")
+    // The script knows how to write that file.
+    if index == 0 || get_file(mut a, "/opt/boxcrane/network") != USUAL_WAY || get_file(mut a, "/etc/resolv.conf") != names { return "" }
+    let before = [get_file(mut a, "$NEIGHBOURS/${h.0}").trim().clone() for h in PATIENT]
+    if before.any({ v => !is_number(v) }) { return "" }
+    let route = open_netlink(0)
+    if route < 0 { return "" }
+    defer { let _ = Kernel.close(route) }
+    let _ = make_dir(mut a, "/run/boxcrane")
+    for h in PATIENT { let _ = tell(mut a, "$NEIGHBOURS/${h.0}", h.1) }
+    let all = link_up(1)
+    all.push_bytes(link_up(index).view_of())
+    all.push_bytes(address_message(index, u.ip, u.bits).view_of())
+    all.push_bytes(way_out_message(index, 0, 0, u.router, 254, 0).view_of())
+    if talk(route, all, 4) < 0 {
+        // The script begins anew.
+        let _ = talk(route, removal_of_address(index, u.ip, u.bits))
+        for i in 0..3u64 { let _ = tell(mut a, "$NEIGHBOURS/${PATIENT[i].0}", before[i]) }
+        return ""
+    }
+    let _ = talk(route, questions_messages(index, u.router), 3)
+    // Clients may ask for the name of the workspace before the script gives it.
+    let _ = tell(mut a, "/proc/sys/kernel/hostname", "$name\n")
+    let _ = put_file(mut a, "/etc/hosts", "127.0.0.1 localhost\n127.0.1.1 $name\n")
+    let _ = put_file(mut a, "$OURS.dns", names)
+    // As busybox prints it, with a blank at the end.
+    let _ = put_file(mut a, "$OURS.route", "default via $router dev eth0 \n")
+    let _ = put_file(mut a, "$OURS.address", "$ip $mask $router\n")
+    std.text.join(before, " ")
+}
+
+/// What the start script says once the network is set up and all CPUs run.
+pub fn say_online() needs { Kernel, std.Unsafe } {
+    let a = new_small_area()
+    let _ = put_file(mut a, ONLINE, "")
+    drop_area(a)
+}
+
+priv fn removal_of_address(index: u32, ip: u32, bits: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let m = begin(mut b, 21, ACK) // RTM_DELADDR
+    b.push_bytes([2, bits.to_u8(), 0, 0])
+    b.push_u32_le(index)
+    attr_net(mut b, 2, ip)
+    done(mut b, m)
+    b
+}
