@@ -9,10 +9,120 @@ test "a start on demand needs a name, a time and a socket of launchd" {
     }
 }
 
-test "a workspace that does not run is the caller's to start" {
+test "whoever claims a workspace owns it at once, so that no other start comes between" {
     provide { Mac, hv.Own, objc.BlockSys, objc.DarwinBlockRuntime, std.sys.Host } {
-        assert claims_workspace(Wake { listener: 99 }, "/tmp/boxcrane-no-such-workspace")?
+        let root = "/tmp/boxcrane-claim-${std.sys.Process.pid()}"
+        defer std.sys.Fs.remove_tree(root) ?? ()
+        assert claims_workspace(Wake { listener: 99 }, "$root/docker")?
+        assert active("$root/docker") && (try reserve("$root/docker", true)) is .Err(_)
         assert !Wake {}.is_on() && !Wake {}.ends_gently()
+    }
+}
+
+test "ready is found in output that comes in any pieces" {
+    let text = "PIPE 8192\nnot ready\nready now\nready\n"
+    for n in 1..text.len() {
+        let seen = ""
+        let found = false
+        let at: u64 = 0
+        while at < text.len() {
+            let end = std.num.min(at + n, text.len())
+            if says_ready(mut seen, "${text[at..end]}") { assert end == text.len(); found = true }
+            at = end
+        }
+        assert found
+    }
+}
+
+priv fn pair() -> [i32; 2] needs { Mac } {
+    let ends: [i32; 2] = [-1, -1]
+    let _ = Mac.socketpair(1, 1, 0, mut ends)
+    ends
+}
+
+priv fn heard_at(fd: i32) -> str needs { Mac } {
+    if !readable(fd, 0) { return "" }
+    let b: [u8; 1024] = [0; 1024]
+    let n = Mac.read(fd, mut b, 1024)
+    if n <= 0 { "<end>" } else { std.text.from_utf8_lossy(b[0..n.to_u64()]) }
+}
+
+priv fn byte_at(fd: i32) -> i32 needs { Mac } {
+    if !readable(fd, 0) { return -1 }
+    let b: [u8; 1] = [0]
+    if Mac.read(fd, mut b, 1) == 1 { b[0].to_i32() } else { -2 }
+}
+
+priv fn order_at(fd: i32) -> u64 needs { Mac } {
+    let o: [u64; 1] = [0]
+    if readable(fd, 0) { let _ = Mac.read_words(fd, mut o, 8) }
+    o[0] >> 32
+}
+
+priv fn lend_to(orders: i32) -> i32 needs { Mac } {
+    let (lender, listener) = (pair(), pair())
+    let _ = Mac.write_words(orders, [lender[1].to_u64() << 32 | listener[1].to_u64()], 8)
+    lender[0]
+}
+
+test "a lent listener is confirmed only once the engine knows of it and clients are served" {
+    provide { Mac, hv.vsock.Unix, std.sys.Host } {
+        let p = pipes(3)
+        let w = Waking { front: Front { orders: p[3], answers: p[4] }, heard: p[0] }
+        let e = pair()
+        let line = EngineLine { fd: e[1], open: true }
+        let first = lend_to(p[1])
+        obey_waking(mut w, mut line)
+        assert heard_at(e[0]).starts_with("demand ") && byte_at(first) == -1 && order_at(p[2]) == 0
+        hear_waking(mut w, mut line, "known")
+        assert order_at(p[2]) == LET_IN && byte_at(first) == OPEN.to_i32()
+
+        // The next lender comes before the end of the first was noticed.
+        let second = lend_to(p[1])
+        obey_waking(mut w, mut line)
+        assert order_at(p[2]) == DROP && byte_at(first) == -2
+        hear_waking(mut w, mut line, "known")
+        assert order_at(p[2]) == LET_IN && byte_at(second) == OPEN.to_i32()
+        return_listener(mut w)
+        assert order_at(p[2]) == DROP && w.lender < 0
+
+        w.front = Front {}
+        let third = lend_to(p[1])
+        obey_waking(mut w, mut line)
+        hear_waking(mut w, mut line, "known")
+        assert byte_at(third) == USE_SSH.to_i32() && w.lender < 0 && !w.served
+    }
+}
+
+test "no command begins while the workspace decides to sleep" {
+    provide { Mac, hv.vsock.Unix, std.sys.Host } {
+        let p = pipes(4)
+        let w = Waking { front: Front { orders: p[1], answers: p[2] }, listener: pair()[0], idle: 5, passes: open_passes(), ask: p[5], mark: p[7] }
+        let e = pair()
+        let line = EngineLine { fd: e[1], open: true }
+        assert !readable(p[6], 0)
+        introduce(mut w, mut line)
+        assert order_at(p[0]) == LET_IN && readable(p[6], 0) && heard_at(e[0]).is_empty()
+
+        // A command is on its way.
+        assert enter(w.passes, p[4])
+        hear_waking(mut w, mut line, "idle")
+        assert heard_at(e[0]) == "stay\n" && order_at(p[0]) == 0
+        leave_pass(w.passes)
+
+        let _ = Mac.write(p[3], [1, 1], 2)
+        hear_waking(mut w, mut line, "idle")
+        assert heard_at(e[0]) == "hold\n" && !readable(w.passes.take, 0)
+        hear_waking(mut w, mut line, "awake")
+        assert readable(w.passes.take, 0) && order_at(p[0]) == HOLD && order_at(p[0]) == GO_ON
+
+        hear_waking(mut w, mut line, "idle")
+        assert heard_at(e[0]) == "hold\n"
+        hear_waking(mut w, mut line, "sleep")
+        assert !enter(w.passes, p[4])
+        // The line ends with the engine.
+        let_in_again(mut w)
+        assert order_at(p[0]) == HOLD && order_at(p[0]) == 0
     }
 }
 

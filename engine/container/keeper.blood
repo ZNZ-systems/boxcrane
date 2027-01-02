@@ -102,17 +102,20 @@ priv fn crash_alone(mut a: Area) needs { Kernel, std.Unsafe } { for signal in [4
 const KEEPER_GONE: str = "the keeper of the engine has ended"
 
 /// Starts the keeper as a child of the first process, and does not wait for it. `group` may use the socket.
-/// `early`: the workspace starts for a client on the Mac, who calls as soon as this returns. So the doors for the Mac are
-/// open by then.
-pub fn begin_engine(group: u64, early: bool = false) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let ahead: [i32; 2] = [-1, -1]
-    if early {
+/// `demand`: the workspace starts for a client on the Mac, who calls as soon as this returns. So the doors are open by
+/// then. False if there is no keeper.
+pub fn begin_engine(group: u64, demand: str = "") -> bool needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let ahead: [i32; 4] = [-1; 4]
+    if !demand.is_empty() {
         let b = new_area()
-        ahead = [listen_for_mac(mut b, PORT), listen_for_mac(mut b, LINE)]
-        drop_area(b)
+        defer drop_area(b)
+        if !note_demand(mut b, demand) { return false }
+        let d = open_doors(mut b, group)
+        ahead = [d[0], d[1], d[2], listen_for_mac(mut b, LINE)]
     }
-    if ask(220, 17) != 0 { for fd in ahead { if fd >= 0 { let _ = Kernel.close(fd) } }; return }
-    only_keep([ahead[0], ahead[1], -1, -1, -1, -1, -1])
+    let child = if !demand.is_empty() && (ahead[0] < 0 || ahead[2] < 0 || ahead[3] < 0) { -1 } else { ask(220, 17) }
+    if child != 0 { for fd in ahead { if fd >= 0 { let _ = Kernel.close(fd) } }; return child > 0 }
+    only_keep([ahead[0], ahead[1], ahead[2], ahead[3], -1, -1, -1])
     let a = new_area()
     let _ = ask(SETSID)
     let nothing = open_file(mut a, "/dev/null", 0)
@@ -126,9 +129,11 @@ pub fn begin_engine(group: u64, early: bool = false) needs { Kernel, std.Unsafe,
     let _ = make_dir(mut a, "/run/boxcrane")
     let _ = put_file(mut a, PID_FILE, "${std.sys.Process.pid()}")
     keep(group, mut a, ahead)
+    if ahead[3] >= 0 && !(std.sys.Fs.exists(READY_FILE) ?? true) { give_up_woken(mut a) }
     let _ = ask(UNLINKAT, HERE, text(mut a, READY_FILE), 0)
     let _ = ask(UNLINKAT, HERE, text(mut a, PID_FILE), 0)
     Kernel.exit(0)
+    true
 }
 
 priv fn log_line(why: str) needs { Kernel, std.sys.Clock } { let line = "${stamp()} $why\n"; let _ = Kernel.write(2, line, line.len()) ?? 0 }
@@ -143,9 +148,8 @@ priv fn listen_at(mut a: Area, address: u64, size: u64, family: u64) -> i32 need
 /// Where clients call: the Mac by a socket of the VM, and programs in the workspace by a file for the group docker.
 priv fn listen_for_mac(mut a: Area, port: u32) -> i32 needs { Kernel, std.Unsafe } { listen_at(mut a, words(mut a, [40 | (port.to_u64() << 32), 0xFFFF_FFFF]), 16, 40) }
 
-priv fn open_doors(mut a: Area, group: u64, ahead: i32) -> [i32; 3] needs { Kernel, std.Unsafe } {
-    let mac = if ahead >= 0 { ahead } else { listen_for_mac(mut a, PORT) }
-    [mac, listen_here(mut a, SOCKET_FILE, group), listen_here(mut a, RELAYED_FILE, 0)]
+priv fn open_doors(mut a: Area, group: u64) -> [i32; 3] needs { Kernel, std.Unsafe } {
+    [listen_for_mac(mut a, PORT), listen_here(mut a, SOCKET_FILE, group), listen_here(mut a, RELAYED_FILE, 0)]
 }
 
 priv fn listen_here(mut a: Area, file: str, group: u64) -> i32 needs { Kernel, std.Unsafe } {
@@ -184,7 +188,7 @@ priv fn empty_group(mut a: Area, group: str) needs { Kernel, std.Unsafe } {
 
 const CONTAINERS: str = "/sys/fs/cgroup/docker"
 
-priv fn keep(group: u64, mut a: Area, ahead: [i32; 2]) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+priv fn keep(group: u64, mut a: Area, ahead: [i32; 4]) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     // No container may look into this process or trace it (PR_SET_DUMPABLE), nor into those that come from it.
     let _ = ask(PRCTL, 4, 0)
     // Whoever loses its parent comes here (PR_SET_CHILD_SUBREAPER). Nobody waits for children: Linux clears them
@@ -204,8 +208,8 @@ priv fn keep(group: u64, mut a: Area, ahead: [i32; 2]) needs { Kernel, std.Unsaf
     empty_group(mut a, CONTAINERS)
     empty_group(mut a, BUILD_GROUP)
     let _ = make_dir(mut a, OWN_GROUP)
-    let doors = open_doors(mut a, group, ahead[0])
-    let ahead_line = ahead[1]
+    let doors = if ahead[0] >= 0 { [ahead[0], ahead[1], ahead[2]] } else { open_doors(mut a, group) }
+    let ahead_line = ahead[3]
     // How many engines there were, for names that no two of them give.
     let turn: u32 = 0
     let all: Vec<Held> = []
@@ -231,7 +235,7 @@ priv fn keep(group: u64, mut a: Area, ahead: [i32; 2]) needs { Kernel, std.Unsaf
                 for fd in doors { if fd >= 0 { let _ = Kernel.close(fd) } }
                 // The next keeper must not be in the cgroup that it clears.
                 let _ = tell(mut a, "/sys/fs/cgroup/cgroup.procs", "0")
-                begin_engine(group)
+                let _ = begin_engine(group)
             }
             Kernel.exit(if why.is_empty() { 0 } else { 1 })
         }
@@ -301,6 +305,7 @@ priv fn keep(group: u64, mut a: Area, ahead: [i32; 2]) needs { Kernel, std.Unsaf
         }
         turn += 1
         quick = if std.perf.now_ns() - began < SOON { quick + 1 } else { 0 }
+        if ahead[3] >= 0 && turn >= 2 && !(std.sys.Fs.exists(READY_FILE) ?? true) { return }
         if stand_in(mut a, doors, told, pause_after(quick)) { return }
     }
 }

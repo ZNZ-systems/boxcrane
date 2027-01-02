@@ -16,7 +16,7 @@ To build the kernel, Ubuntu disk, and signed Blood binaries from source instead,
 
 ## Docker on your Mac
 
-`bx init` also registers a Docker context named `boxcrane`. With the `docker` command installed on your Mac, this is all it takes:
+`bx init` also registers a Docker context named `boxcrane`. With the `docker` command installed on your Mac and no other Docker set up, this is all it takes:
 
 ```sh
 docker run --rm alpine echo hello
@@ -33,7 +33,7 @@ bx docker remove               # remove the context and the socket
 
 - **Your other Docker keeps its place.** `boxcrane` becomes the current context only if you have chosen no context, have no other contexts, have neither `DOCKER_HOST` nor `DOCKER_CONTEXT` set, and there is no `/var/run/docker.sock`. Otherwise use `docker --context boxcrane ...` or switch with `bx docker setup --use`. A later `bx init` never changes the context you chose.
 - `bx init --no-docker` skips this setup. A later `bx init` without that option sets it up again, also after `bx docker remove`.
-- `bx docker remove` stops the workspace and gives back the context that was current before. The disk stays until `bx rm docker --yes`. Changing `--idle` stops the workspace too.
+- `bx docker remove` stops the workspace if a `docker` command started it, and gives back the context that was current before. The disk stays until `bx rm docker --yes`. Changing `--idle` stops such a workspace too. One that you started with `bx start` keeps running until `bx stop docker`.
 - To change CPUs or memory, run `bx stop docker` and `bx start docker --cpus 8 --memory 16384 --docker` once. A workspace that you started with `bx start` is used, but not stopped when idle. `BOXCRANE_VM` counts as it is set during setup.
 - An existing workspace named `docker` is taken over, unless it is a sandbox or belongs to a Compose project.
 - Containers with `--restart always` start again with the next `docker` command, not when you log in.

@@ -1,8 +1,10 @@
-/// A workspace that was started for a client of Docker on the Mac, see ../host/demand.blood. The Mac says so on its line:
+/// A workspace that was started for a client of Docker on the Mac, see ../host/demand.blood. What it is for comes with
+/// the start, or on the line of the Mac if the workspace ran already:
 ///
 ///     Mac      demand JSON       Demand: after how long without work to sleep, and where the home folder of the Mac is
+///     engine   known             that holds from now on
 ///     engine   idle              nothing has happened for so long, and nothing runs
-///     Mac      hold              no more clients are let in, and all that were are here. Or `stay`: the Mac has work
+///     Mac      hold              no more clients or commands are let in, and all that were are here. Or `stay`: the Mac has work
 ///     engine   sleep             it is still so, no request is answered from now on, and the workspace stops. Or `awake`
 ///
 /// Whoever calls while the Mac holds waits at launchd's socket for the next start.
@@ -14,15 +16,19 @@ const CALL_RELAYED: u64 = 30
 
 /// Where clients of the Mac arrive in a VM of Apple's, see ../guest/ports.blood.
 pub const RELAYED_FILE: str = "/run/boxcrane/docker-mac.sock"
+/// The Demand of this start of the workspace, so that each engine knows it before its first client.
+const DEMAND_FILE: str = "/run/boxcrane/demand"
+/// All that users have started in a workspace that sleeps, see ../ubuntu/start. What they leave behind stays in it.
+const USERS_GROUP: str = "/sys/fs/cgroup/boxcrane-users"
 
 @derive(std.Json)
 pub struct Demand { pub idle: u64 = 0, pub name: str = "", pub homes: Vec<str> = [] }
 
 pub struct Lull {
-    early: bool = false
     /// inotify on /run/boxcrane until the workspace is online, and until when that is waited for.
     sign: i32 = -1
     until: u64 = 0
+    online: bool = false
     /// Whether clients of the Mac are let in.
     open: bool = true
     doors: [i32; 3] = [-1; 3]
@@ -75,22 +81,45 @@ priv fn lacks_mount(e: Engine, i: u64, path: str) -> str needs { std.sys.Fs } {
 
 // ---- The beginning
 
-priv fn begin_rest(mut e: Engine, doors: [i32; 3], early: bool) needs { Kernel, std.Unsafe, std.sys.Fs } {
+/// Before the keeper starts. False if this cannot be kept.
+priv fn note_demand(mut a: Area, demand: str) -> bool needs { Kernel, std.Unsafe } {
+    let _ = make_dir(mut a, "/run/boxcrane")
+    put_file(mut a, DEMAND_FILE, demand, 0o600) == 0 && make_dir(mut a, USERS_GROUP) == 0
+}
+
+priv fn learn_demand(mut e: Engine, text: str) {
+    let d = std.json.decode<Demand>(text) ?? Demand {}
+    e.rest.name = d.name
+    e.rest.homes = [tidy_path(h) for h in d.homes]
+    e.rest.idle = std.num.min(d.idle, 86_400) * 1_000_000_000
+    e.rest.asked = false
+    stir(mut e)
+}
+
+/// A descriptor that can be read when something new is in `dir`, or -1.
+priv fn watch_folder(mut a: Area, dir: str) -> i32 needs { Kernel, std.Unsafe } {
+    let fd = ask(26, CLOEXEC | NONBLOCK).to_i32() // inotify_init1
+    // inotify_add_watch for IN_CREATE and IN_MOVED_TO
+    if fd >= 0 && ask(27, arg(fd), text(mut a, dir), 0x180) < 0 { close(mut fd) }
+    fd
+}
+
+priv fn begin_rest(mut e: Engine, doors: [i32; 3]) needs { Kernel, std.Unsafe, std.sys.Fs } {
     e.rest.doors = doors
-    if !early { return }
+    learn_demand(mut e, get_file(mut e.area, DEMAND_FILE))
+    if e.rest.idle == 0 { return }
     e.rest.open = false
     e.rest.until = std.perf.now_ns() + NET_LIMIT
-    // inotify_init1, and inotify_add_watch for IN_CREATE and IN_MOVED_TO. Before the look, so that nothing is missed.
-    e.rest.sign = ask(26, CLOEXEC | NONBLOCK).to_i32()
-    if e.rest.sign >= 0 { let _ = ask(27, arg(e.rest.sign), text(mut e.area, "/run/boxcrane"), 0x180) }
-    if e.rest.sign < 0 || (std.sys.Fs.exists(ONLINE) ?? true) { close(mut e.rest.sign); return }
-    watch(mut e.area, e.epoll, e.rest.sign, READABLE, tag(ONLINE_NOW, 0, 0))
+    // Before the look, so that nothing is missed.
+    e.rest.sign = watch_folder(mut e.area, "/run/boxcrane")
+    if std.sys.Fs.exists(ONLINE) ?? true { close(mut e.rest.sign); e.rest.online = true }
+    if e.rest.sign >= 0 { watch(mut e.area, e.epoll, e.rest.sign, READABLE, tag(ONLINE_NOW, 0, 0)) }
 }
 
 priv fn hear_sign(mut e: Engine) needs { Kernel, std.sys.Fs } {
     let waste: [u8; 4096] = [0; 4096]
     let _ = Kernel.read(e.rest.sign, mut waste, 4096) ?? 0
-    if std.sys.Fs.exists(ONLINE) ?? true { close(mut e.rest.sign) }
+    if std.sys.Fs.exists(ONLINE) ?? true { close(mut e.rest.sign); e.rest.online = true }
 }
 
 priv fn open_to_mac(mut e: Engine) needs { Kernel, std.Unsafe } {
@@ -108,12 +137,9 @@ priv fn shut_to_all(mut e: Engine) needs { Kernel, std.Unsafe } {
 priv fn hear_demand(mut e: Engine, w: Vec<str>) needs { Kernel, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     match w[0].clone() {
         "demand" => {
-            let d = std.json.decode<Demand>(std.text.join(w.slice(1, w.len()), " ")) ?? Demand {}
-            e.rest.name = d.name
-            e.rest.homes = [tidy_path(h) for h in d.homes]
-            e.rest.idle = std.num.min(d.idle, 86_400) * 1_000_000_000
-            e.rest.asked = false
-            stir(mut e)
+            let text = std.text.join(w.slice(1, w.len()), " ")
+            learn_demand(mut e, text)
+            if put_file(mut e.area, DEMAND_FILE, text, 0o600) == 0 { say_to_mac(mut e, "known") }
         },
         "stay" => { e.rest.asked = false; stir(mut e) },
         "hold" => if e.rest.asked {
@@ -147,10 +173,18 @@ priv fn stop_workspace(mut a: Area) -> bool needs { Kernel, std.Unsafe } {
     false
 }
 
+/// The engine does not start. A workspace that is only there for it ends, and the Mac tells the clients why. Before
+/// init.pid is there, the script finds the file by itself.
+priv fn give_up_woken(mut a: Area) needs { Kernel, std.Unsafe } {
+    let _ = put_file(mut a, "/run/boxcrane/stop", "")
+    let script = std.num.parse_u64(get_file(mut a, "/run/boxcrane/init.pid").trim()) ?? 0
+    if script > 1 { let _ = ask(129, script, 10) }
+}
+
 /// Whether a client waits for something, or something runs.
 priv fn is_at_work(mut e: Engine) -> bool needs { Kernel, std.Unsafe } {
     if e.leaving || e.booting || !e.returning.is_empty() || !e.later.is_empty() || !e.next.is_empty() || !e.next_words.is_empty() { return true }
-    if e.door.process >= 0 && !e.door.rests || e.errands.any({ x => x.fd >= 0 }) { return true }
+    if e.door.process >= 0 && (!e.door.rests || e.door.asked || !e.door.due.is_empty()) || e.errands.any({ x => x.fd >= 0 }) { return true }
     for c in 0..e.boxes.len() {
         let b: view Container = e.boxes[c]
         if b.used && (b.state == State.Running || b.burying || is_starting(e, c)) { return true }
@@ -169,8 +203,13 @@ priv fn worker_gone(mut e: Engine) needs { Kernel } { close(mut e.rest.worker); 
 /// When to look again, or NONE.
 priv fn look_at_rest(mut e: Engine, now: u64) -> u64 needs { Kernel, std.Unsafe, std.sys.Fs } {
     if !e.rest.open {
-        if now >= e.rest.until { close(mut e.rest.sign) }
-        if e.rest.name.is_empty() || e.rest.sign >= 0 || e.booting && now < e.rest.until { return if now < e.rest.until { e.rest.until } else { NONE } }
+        // Without inotify, look as bring_back() does.
+        if !e.rest.online && e.rest.sign < 0 && (std.sys.Fs.exists(ONLINE) ?? true) { e.rest.online = true }
+        if now < e.rest.until {
+            if !e.rest.online { return if e.rest.sign >= 0 { e.rest.until } else { now + 2_000_000 } }
+            if e.booting { return e.rest.until }
+        }
+        close(mut e.rest.sign)
         open_to_mac(mut e)
         stir(mut e)
     }
@@ -192,21 +231,18 @@ priv fn look_at_rest(mut e: Engine, now: u64) -> u64 needs { Kernel, std.Unsafe,
 
 // ---- Who works in the workspace
 
-pub struct Inhabitant { pub pid: u64, pub parent: u64, pub user: u64, pub words: str }
+pub struct Inhabitant { pub pid: u64, pub parent: u64, pub user: u64, pub words: str, pub ours: bool = false }
 
-/// A process that shows that somebody works in the workspace, or 0. Each call of `bx exec` has a process of its own below
-/// the command server, whatever user its command runs as. Of ssh the children of a session count, because ssh keeps an
-/// idle session for later commands. So does every other program that the user has started.
+/// A process that shows that somebody works in the workspace, or 0. `ours`: it descends from a login, whatever user it
+/// runs as and whoever its parent is now. Only the servers of logins themselves do not count, because ssh keeps an idle
+/// session for later commands. So does every other program that the user has started.
 pub fn worker_among(all: Vec<Inhabitant>, user: u64) -> u64 {
     let servers = Set.new<u64>()
-    let sessions = Set.new<u64>()
+    for s in all { if s.words.starts_with("-boxcrane-exec -c serve") { let _ = servers.insert(s.pid) } }
     for s in all {
-        if s.words.starts_with("-boxcrane-exec -c serve") { let _ = servers.insert(s.pid) }
-        if s.words.starts_with("sshd") && s.words.contains("@") { let _ = sessions.insert(s.pid) }
-    }
-    for s in all {
-        if sessions.contains(s.pid) { continue }
-        if servers.contains(s.parent) || sessions.contains(s.parent) || s.user == user && !servers.contains(s.pid) { return s.pid }
+        if servers.contains(s.pid) { if servers.contains(s.parent) { return s.pid }; continue }
+        if s.words.starts_with("sshd") || s.words.starts_with("boxcrane-commands ") || s.words.starts_with("su -l -s /run/boxcrane/boxcrane-exec") { continue }
+        if s.ours || s.user == user { return s.pid }
     }
     0
 }
@@ -229,13 +265,17 @@ priv fn find_worker(mut a: Area) -> u64 needs { Kernel, std.Unsafe, std.sys.Fs }
     for line in get_file(mut a, "/etc/passwd").split("\n") { let f = line.split(":"); if f.len() > 2 && f[0] == "agent" { user = std.num.parse_u64(f[2]) ?? NONE } }
     if user == NONE { return 0 }
     let before = a.used
+    let ours = Set.new<u64>()
+    for p in get_file(mut a, "$USERS_GROUP/cgroup.procs").split("\n") { let _ = ours.insert(std.num.parse_u64(p) ?? 0) }
     let all: Vec<Inhabitant> = []
     for item in std.sys.Fs.list("/proc") ?? [] {
         let pid = std.num.parse_u64(item.name) ?? 0
         if pid == 0 { continue }
         let words = get_file(mut a, "/proc/$pid/cmdline").replace("\0", " ")
         // Threads of the kernel have none.
-        if !words.is_empty() { if seen_in(pid, get_file(mut a, "/proc/$pid/status"), words) is .Some(s) { all.push(s) } }
+        if !words.is_empty() {
+            if seen_in(pid, get_file(mut a, "/proc/$pid/status"), words) is .Some(s) { all.push(Inhabitant { ours: ours.contains(pid), ..s }) }
+        }
         a.used = before
     }
     worker_among(all, user)

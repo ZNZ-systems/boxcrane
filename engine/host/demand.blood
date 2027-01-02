@@ -6,30 +6,22 @@
 /// If the workspace runs already, because somebody started it by hand, its process gets the socket for as long as it runs.
 namespace engine
 
-/// What a process that launchd has started knows. `orders` gets words for keep_doors().
+/// What a process that launchd has started knows. `orders` gets words for keep_doors(). `served` holds a byte once clients
+/// reach the engine. `spare` is the listener once more, because the front owns that one.
 @derive(Copy)
-pub struct Wake { listener: i32 = -1, idle: u64 = 0, orders: i32 = -1, heard: i32 = -1 }
-
-const ORDER_OPEN: u64 = 1
-const ORDER_LEND: u64 = 2
-const ORDER_RETURN: u64 = 3
+pub struct Wake { listener: i32 = -1, idle: u64 = 0, orders: i32 = -1, heard: i32 = -1, served: i32 = -1, mark: i32 = -1, spare: i32 = -1 }
 
 /// The request at forward.sock after which a listener comes.
 const LEND: [u8; 4] = [0, 0, 2, 0]
+/// How long the engine of a running workspace may take to confirm, in milliseconds.
+const LEND_LIMIT: i32 = 10_000
 
 pub fn Wake.is_on(w: Wake) -> bool { w.listener >= 0 }
 
-priv fn order(orders: i32, what: u64, fd: i32) -> bool needs { Mac } { orders >= 0 && Mac.write_words(orders, [what << 32 | fd.to_u64()], 8) == 8 }
-
-priv fn order_pipe() -> [i32; 2] needs { Mac } {
-    let ends: [i32; 2] = [-1, -1]
-    if Mac.pipe(mut ends) != 0 { return [-1, -1] }
-    for fd in ends { let _ = try Mac.fcntl(fd, std.os.F_SETFD, 1) }
-    ends
-}
+pub fn Wake.is_served(w: Wake) -> bool needs { Mac } { readable(w.served, 0) }
 
 /// The guest has opened the doors of the engine.
-pub fn Wake.opened(w: Wake) needs { Mac } { let _ = order(w.orders, ORDER_OPEN, 0) }
+pub fn Wake.opened(w: Wake) needs { Mac } { let _ = Mac.write_words(w.orders, [0], 8) }
 
 /// Takes launchd's socket. None without a client: launchd also starts this process once to make the socket.
 pub fn woken(args: Vec<str>) -> Option<Wake> needs { std.Unsafe, Mac } fails { Failure } {
@@ -44,25 +36,33 @@ pub fn woken(args: Vec<str>) -> Option<Wake> needs { std.Unsafe, Mac } fails { F
     let _ = try Mac.fcntl(listener, std.os.F_SETFD, 1)
     if !set_nonblock(listener) { fail Failure { message: "cannot use the socket of launchd" } }
     if !readable(listener, 0) { return .None }
-    let ends = order_pipe()
-    .Some(Wake { listener, idle, orders: ends[1], heard: ends[0] })
+    let p = pipes(2)
+    if p.len() != 4 { fail Failure { message: "cannot use the socket of launchd" } }
+    .Some(Wake { listener, idle, heard: p[0], orders: p[1], served: p[2], mark: p[3], spare: Mac.dup(listener) })
 }
 
 priv fn open_folder(dir: str) -> i32 needs { Mac } { provide { std.mem.Arena } { Mac.open(std.ffi.CStr.from_str(dir) ?? c"", CLOSE_ON_EXEC) } }
 
-/// Whether this process is to run the workspace. If another one does, that serves the clients, and this waits for its end.
+/// Whether this process is to run the workspace. Then it owns the folder from here on, as after reserve(), so that
+/// nobody else starts it meanwhile. If another one runs it, that serves the clients, and this waits for its end.
 pub fn claims_workspace(w: Wake, dir: str) -> bool needs { Mac, hv.Own, objc.BlockRuntime, std.sys.Fs } fails { Failure } {
-    if !active(dir) { return true }
+    let root = std.path.parent(dir) ?? ""
+    std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => fail Failure { message: "cannot create $root" } }
+    std.sys.Fs.create_dir_mode(dir, 448) ?? ()
+    let folder = open_folder(dir)
+    if folder < 0 { fail Failure { message: "cannot open $dir${if_full(root)}" } }
+    if Mac.lock(folder, OWN) == 0 { return true }
+    defer { let _ = Mac.close(folder) }
     if lend(w.listener, dir)? { return false }
     // The other one is starting or stopping. Either its door appears, or its lock is free.
-    let folder = open_folder(dir)
     let changes = hv.vsock.watch_entries(folder)
-    let bell = order_pipe()
+    let bell = pipes(1)
+    if bell.is_empty() { fail Failure { message: "cannot wait for $dir" } }
     let (lock, ring) = (open_folder(dir), bell[1])
-    let work = Mac.once() { let _ = Mac.lock(lock, 1); let _ = Mac.close(lock); let _ = Mac.write(ring, [0], 1); let _ = Mac.close(ring) }
+    let work = Mac.once() { let _ = Mac.lock(lock, 2); let _ = Mac.write(ring, [0], 1); let _ = Mac.close(ring) }
     Mac.submit(Mac.queue(c"boxcrane.free", .None), work)
     objc.once_block_release(move work)
-    defer { for fd in [changes, folder, bell[0]] { let _ = Mac.close(fd) } }
+    defer { for fd in [changes, bell[0]] { let _ = Mac.close(fd) } }
     loop {
         if lend(w.listener, dir)? { return false }
         let fds: [u64; 2] = [watch(bell[0]), watch(changes)]
@@ -97,6 +97,8 @@ priv fn lend(listener: i32, dir: str) -> bool needs { Mac, hv.Own, std.sys.Fs } 
     let sent = (try hv.gpu.Line { fd: call, desk }.send_with([0], [listener])) is .Ok(_)
     hv.gpu.clear_desk(desk)
     let word: [u8; 1] = [USE_SSH]
+    // An engine of an older GPU pack never confirms, and one that keeps failing may not either.
+    if sent && !readable(call, LEND_LIMIT) { fail Failure { message: "the container engine in the workspace $name does not answer. Stop it with `bx stop $name` and try again" } }
     // One that is stopping hangs up. One of an older version does so too.
     if !sent || Mac.read(call, mut word, 1) != 1 {
         if !active(dir) || (std.sys.Fs.read_text("$dir/stopped") ?? "") != RUNS { return false }
@@ -109,30 +111,24 @@ priv fn lend(listener: i32, dir: str) -> bool needs { Mac, hv.Own, std.sys.Fs } 
     true
 }
 
-/// The other side of lend(), in the process that runs the workspace.
-priv fn borrow(caller: i32, orders: i32) needs { Mac, hv.Memory, hv.Mac, hv.gpu.Posix } {
+/// The other side of lend(), in the process that runs the workspace. keep_doors() answers once clients are served.
+priv fn borrow(caller: i32, orders: i32) -> bool needs { Mac, hv.Memory, hv.Mac, hv.gpu.Posix } {
     let desk = hv.gpu.make_desk()
     let word: [u8; 1] = [0]
     let fds: Vec<i32> = []
     let _ = try hv.gpu.Line { fd: caller, desk }.take(mut word, mut fds)
     hv.gpu.clear_desk(desk)
-    if fds.len() != 1 || !order(orders, ORDER_LEND, fds[0]) {
-        for fd in fds { let _ = Mac.close(fd) }
-        let _ = Mac.write(caller, [USE_SSH], 1)
-        return
-    }
-    let _ = Mac.write(caller, [OPEN], 1)
     let _ = Mac.option(caller, std.os.SOL_SOCKET, 0x1006, [0, 0, 0, 0], 16)
-    while Mac.read(caller, mut word, 1) > 0 {}
-    let _ = order(orders, ORDER_RETURN, fds[0])
+    if fds.len() == 1 && orders >= 0 && Mac.write_words(orders, [caller.to_u64() << 32 | fds[0].to_u64()], 8) == 8 { return true }
+    for fd in fds { let _ = Mac.close(fd) }
+    let _ = Mac.write(caller, [USE_SSH], 1)
+    false
 }
 
-/// Does what launch_machine() does before the start, and runs the workspace in this process.
+/// Does what launch_machine() does before the start, and runs the workspace in this process, which owns its folder.
 pub fn host_woken(root: str, name: str, folder: str, env: Vec<str>, own: Option<Own>, arrival: Arrival) -> u8
     needs { std.Unsafe, Mac, hv.Own, std.sys.Fs, std.sys.Process, std.sys.ProcSys, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Signals, wire.Sockets, objc.BlockRuntime } fails { Failure } {
     let dir = "$root/$name"
-    std.sys.Fs.make_dir_all(root) catch { std.sys.IoError { .. } => fail Failure { message: "cannot create $root" } }
-    std.sys.Fs.create_dir_mode(dir, 448) ?? ()
     let disk = saved_disk("$dir/root.img")?
     if !disk && saved_disk("$dir/settings.json")? { fail Failure { message: "the disk of $name is missing: $dir/root.img. Put it back, or run `bx rm $name --yes` to begin with a new one" } }
     refuse_borrowed(dir, name)?
@@ -151,7 +147,18 @@ pub fn host_woken(root: str, name: str, folder: str, env: Vec<str>, own: Option<
     let code = machine(["--serve", "start", name.clone(), "--docker"], folder, root, env, own, arrival)?
     // Or launchd would start the next process for the same clients, again and again.
     if code != 0 { fail Failure { message: "the workspace $name ended with $code. See $dir/boot.log" } }
+    if !arrival.wake.is_served() { fail Failure { message: "the engine for containers does not start. See /var/log/boxcrane-docker.log in the workspace $name" } }
     code
+}
+
+/// Whether the output of the start script, which comes in pieces of any size, has said `ready` by now.
+priv fn says_ready(mut seen: str, piece: str) -> bool {
+    let lines = "$seen$piece".split("\n")
+    for i in 0..lines.len() - 1 { if lines[i] == "ready" { return true } }
+    let last = lines[lines.len() - 1].clone()
+    // A longer rest cannot become that line.
+    seen = if last.len() > 5 { "-" } else { last }
+    false
 }
 
 /// What launch_machine() does once the workspace is ready. Here its output itself says so.
@@ -175,7 +182,7 @@ pub fn turn_away(w: Wake, why: str) needs { Mac } {
     let body = std.json.encode(Complaint { message: "Boxcrane could not start Docker: $why" })
     let answer = "HTTP/1.1 503 Service Unavailable\r\nApi-Version: 1.47\r\nOstype: linux\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
     for _ in 0..256 {
-        let client = Mac.accept(w.listener, .None, .None) catch { std.os.Errno { .. } => return }
+        let client = Mac.accept(w.spare, .None, .None) catch { std.os.Errno { .. } => return }
         let _ = try Mac.fcntl(client, std.os.F_SETFL, 0)
         let _ = Mac.option(client, std.os.SOL_SOCKET, std.os.SO_NOSIGPIPE, [1], 4)
         let waste: [u8; 4096] = [0; 4096]
@@ -194,10 +201,65 @@ pub fn turn_away(w: Wake, why: str) needs { Mac } {
     }
 }
 
+// ---- Commands and forwards while the workspace decides to sleep
+
+/// Each command and forward holds one of these bytes while it lasts. Whoever holds all of them knows that none runs and
+/// that none begins. The others wait at the pipe until then.
+@derive(Copy)
+priv struct Passes { take: i32 = -1, give: i32 = -1 }
+
+const PASSES: u64 = 256
+
+priv fn open_passes() -> Passes needs { Mac } {
+    let p = pipes(1)
+    if p.is_empty() { return Passes {} }
+    let all: [u8; 256] = [0; 256]
+    let _ = Mac.write(p[1], all, PASSES)
+    Passes { take: p[0], give: p[1] }
+}
+
+/// False if the workspace stops. Otherwise the caller has a pass until leave().
+priv fn enter(p: Passes, asked: i32) -> bool needs { Mac } {
+    if p.take < 0 { return true }
+    let one: [u8; 1] = [0]
+    while Mac.read(p.take, mut one, 1) != 1 {}
+    if !readable(asked, 0) { return true }
+    leave_pass(p)
+    false
+}
+
+priv fn leave_pass(p: Passes) needs { Mac } { if p.give >= 0 { let _ = Mac.write(p.give, [0], 1) } }
+
+/// True if nobody has a pass, and nobody gets one before open().
+priv fn shut_passes(p: Passes) -> bool needs { Mac } {
+    if p.take < 0 { return true }
+    let all: [u8; 256] = [0; 256]
+    let n = if readable(p.take, 0) { Mac.read(p.take, mut all, PASSES) } else { 0 }
+    if n == PASSES.to_i64() { return true }
+    if n > 0 { let _ = Mac.write(p.give, all, n.to_u64()) }
+    false
+}
+
+priv fn free_passes(p: Passes) needs { Mac } {
+    let all: [u8; 256] = [0; 256]
+    if p.give >= 0 { let _ = Mac.write(p.give, all, PASSES) }
+}
+
 // ---- The side of keep_doors()
 
 @derive(std.Json)
 priv struct Demand { idle: u64, name: str, homes: Vec<str> }
+
+/// `dir` is HOME/Library/Application Support/boxcrane/machines/NAME.
+priv fn demand_for(dir: str, idle: u64) -> str needs { std.sys.Fs } {
+    let homes: Vec<str> = []
+    for d in [dir.clone(), std.sys.Fs.resolve(dir) ?? dir.clone()] {
+        let home = d.clone()
+        for _ in 0..5 { home = std.path.parent(home) ?? "" }
+        if !homes.contains(home) { homes.push(home) }
+    }
+    std.json.encode(Demand { idle, name: std.path.file_name(dir) ?? "docker", homes })
+}
 
 priv struct Waking {
     front: Front = Front {}
@@ -205,69 +267,87 @@ priv struct Waking {
     listener: i32 = -1
     /// 0: the workspace was started by hand and stays.
     idle: u64 = 0
-    name: str = ""
-    homes: Vec<str> = []
+    /// Who has lent the listener.
+    lender: i32 = -1
     /// The guest has yet to say that the engine's doors are open.
     waits: bool = false
-    /// The front has the listener, and lets nobody in for now.
+    /// The front has the listener. `held`: it lets nobody in for now, and no command either.
     served: bool = false
     held: bool = false
+    passes: Passes = Passes {}
+    ask: i32 = -1
+    mark: i32 = -1
 }
 
-priv fn waking_for(w: Wake, front: Front, heard: i32) -> Waking { Waking { front, heard, listener: w.listener, idle: w.idle, waits: w.is_on() } }
+priv fn waking_for(w: Wake, front: Front, heard: i32, shared: Shared) -> Waking {
+    Waking { front, heard, listener: w.listener, idle: w.idle, waits: w.is_on(), passes: shared.passes, ask: shared.ask, mark: w.mark }
+}
 
-priv fn obey_waking(mut h: House) needs { Mac, hv.vsock.Unix, std.sys.Fs, std.sys.Clock } {
+priv fn obey_waking(mut w: Waking, mut line: EngineLine) needs { Mac, hv.vsock.Unix, std.sys.Fs, std.sys.Clock } {
     let o: [u64; 1] = [0]
-    if Mac.read_words(h.waking.heard, mut o, 8) != 8 { h.waking.heard = -1; return }
+    if Mac.read_words(w.heard, mut o, 8) != 8 { w.heard = -1; return }
     let fd = (o[0] & 0xFFFF_FFFF).to_i32()
-    match o[0] >> 32 {
-        ORDER_OPEN => { h.waking.waits = false; h.line.again = 0 },
-        ORDER_LEND => {
-            if h.waking.listener >= 0 { let _ = Mac.close(fd); return }
-            h.waking.listener = fd
-            introduce(mut h)
-        },
-        _ => if fd == h.waking.listener {
-            if h.waking.served { h.waking.front.drop(h.vm, fd) } else { let _ = Mac.close(fd) }
-            h.waking.listener = -1
-            h.waking.served = false
-        },
+    let lender = (o[0] >> 32).to_i32()
+    if w.idle > 0 { w.waits = false; line.again = 0; return }
+    // launchd runs one lender at a time, so an earlier one is gone or going.
+    return_listener(mut w)
+    w.listener = fd
+    w.lender = lender
+    introduce(mut w, mut line)
+}
+
+priv fn return_listener(mut w: Waking) needs { Mac, hv.vsock.Unix } {
+    if w.lender < 0 { return }
+    if w.served { w.front.drop(w.listener) } else { let _ = Mac.close(w.listener) }
+    close_end(mut w.lender)
+    w.listener = -1
+    w.served = false
+}
+
+priv fn let_in_again(mut w: Waking) needs { Mac, hv.vsock.Unix } {
+    if !w.held { return }
+    w.front.go_on()
+    free_passes(w.passes)
+    w.held = false
+}
+
+/// A new line to an engine. One of a woken workspace knows its purpose already. Any other learns it before clients come.
+/// Until then clients wait at launchd's socket, where turn_away() finds them if no engine comes.
+priv fn introduce(mut w: Waking, mut line: EngineLine) needs { Mac, hv.vsock.Unix, std.sys.Fs, std.sys.Clock } {
+    if w.idle > 0 {
+        if !w.served && w.front.serve(w.listener) { w.served = true; let _ = Mac.write(w.mark, [0], 1) }
+        return
     }
+    if w.lender < 0 || !line.open { return }
+    say_on(mut line, "demand ${demand_for(std.sys.Fs.resolve(".") ?? "", 0)}\n")
 }
 
-priv fn let_in_again(mut h: House) needs { Mac, hv.vsock.Unix } {
-    if h.waking.held { h.waking.front.go_on(h.vm) }
-    h.waking.held = false
-}
-
-/// Tells the engine what this workspace is for, and only then lets clients in.
-priv fn introduce(mut h: House) needs { Mac, hv.vsock.Unix, std.sys.Fs, std.sys.Clock } {
-    if h.waking.listener < 0 || !h.line.open { return }
-    if h.waking.name.is_empty() {
-        // This process is in HOME/Library/Application Support/boxcrane/machines/NAME.
-        let dir = std.sys.Fs.resolve(".") ?? ""
-        let home = dir.clone()
-        for _ in 0..5 { home = std.path.parent(home) ?? "" }
-        h.waking.name = std.path.file_name(dir) ?? "docker"
-        h.waking.homes = [home]
+priv fn hear_waking(mut w: Waking, mut line: EngineLine, word: str) needs { Mac, hv.vsock.Unix, std.sys.Fs, std.sys.Clock } {
+    if word == "known" {
+        if w.lender < 0 || w.served { return }
+        w.served = w.front.serve(w.listener)
+        if !w.served { let _ = Mac.write(w.lender, [USE_SSH], 1); return_listener(mut w); return }
+        let _ = Mac.write(w.lender, [OPEN], 1)
+        return
     }
-    let_in_again(mut h)
-    say_to(mut h, "demand ${std.json.encode(Demand { idle: h.waking.idle, name: h.waking.name.clone(), homes: h.waking.homes.clone() })}\n")
-    if !h.waking.served && h.line.fd >= 0 { h.waking.served = h.waking.front.serve(h.vm, h.waking.listener) }
-}
-
-priv fn hear_waking(mut h: House, word: str) needs { Mac, hv.vsock.Unix, std.sys.Fs, std.sys.Clock } {
-    if h.waking.idle == 0 { return }
+    if w.idle == 0 { return }
     match word {
         "idle" => {
-            let free = !noted(".").any({ port => running(".", port).is_some() })
-            h.waking.held = free
-            if free && h.waking.front.hold(h.vm) { say_to(mut h, "hold\n") } else { let_in_again(mut h); say_to(mut h, "stay\n") }
-            if h.line.fd < 0 { let_in_again(mut h) }
+            if w.held { return }
+            if w.served && shut_passes(w.passes) {
+                w.held = true
+                if !noted(".").any({ port => running(".", port).is_some() }) && w.front.hold() {
+                    say_on(mut line, "hold\n")
+                    if line.fd < 0 { let_in_again(mut w) }
+                    return
+                }
+                let_in_again(mut w)
+            }
+            say_on(mut line, "stay\n")
         },
-        "awake" => let_in_again(mut h),
-        // The engine has told the workspace to stop.
-        "sleep" => if h.waking.held { let _ = Mac.write(h.shared.ask, [0], 1) },
+        "awake" => let_in_again(mut w),
+        // The engine has told the workspace to stop. Nobody is let in any more.
+        "sleep" => if w.held { w.held = false; let _ = Mac.write(w.ask, [0], 1); free_passes(w.passes) },
         _ => {},
     }
 }

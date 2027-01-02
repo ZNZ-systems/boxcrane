@@ -6,6 +6,7 @@ starts the workspace, and nothing is left once it is idle.
 Needs Docker Hub. HOME, DOCKER_CONFIG and the launchd label are the test's own. BUILDX names a folder with
 docker-buildx and docker-compose; without it builds and Compose are skipped."""
 import concurrent.futures
+import fcntl
 import http.client
 import json
 import os
@@ -121,6 +122,13 @@ class OnDemand(unittest.TestCase):
         self.assertEqual(out, [f"{i}\n" for i in range(AT_ONCE)])
         self.assertEqual(len(self.processes()), 1)
 
+    def test_35_more_first_calls_than_places(self):
+        self.asleep()
+        with concurrent.futures.ThreadPoolExecutor(20) as pool:
+            out = list(pool.map(lambda i: self.run_docker("run", "--rm", ALPINE, "sleep", "0.2"), range(20)))
+        for p in out:
+            self.assertEqual(p.returncode, 0, p.stderr)
+
     def test_4_containers_and_commands_keep_it_awake(self):
         c = self.docker("run", "-d", ALPINE, "sleep", "600").strip()
         self.stays_awake()
@@ -131,7 +139,14 @@ class OnDemand(unittest.TestCase):
             self.docker("ps")
             inside = subprocess.Popen([self.runtime / "boxcrane", "machine", "exec", "docker", "--", *who, "sleep", str(2 * IDLE)], env=self.env, stdin=subprocess.DEVNULL)
             self.assertEqual(inside.wait(60), 0)
+        # Also what a command has left behind as root.
+        self.docker("ps")
+        self.inside(f"nohup sleep {3 * IDLE} </dev/null >/dev/null 2>&1 &")
+        self.stays_awake()
         self.asleep()
+
+    def inside(self, script):
+        return self.bx("exec", "docker", "--", "sudo", "-n", "sh", "-c", script)
 
     def test_5_open_connections(self):
         # A request without an answer keeps it awake, a connection that only stays open does not.
@@ -238,6 +253,71 @@ class OnDemand(unittest.TestCase):
         self.asleep()
         self.docker("ps")
 
+    def refuses_mounts(self):
+        body = json.dumps({"Image": ALPINE, "HostConfig": {"Binds": ["/Users/nobody/app:/app"]}}).encode()
+        c = self.connect()
+        c.request("POST", "/containers/create", body, {"Content-Type": "application/json"})
+        r = c.getresponse()
+        self.assertIn(b"boxcrane up", r.read())
+        c.close()
+
+    def test_86_the_network_is_there_at_once(self):
+        self.asleep()
+        for _ in range(2):
+            self.assertIn("default via", self.docker("run", "--rm", "--network", "host", ALPINE, "ip", "route"))
+            # What was set up ahead is put back once DHCP has answered.
+            self.inside("for i in $(seq 100); do ! ip rule | grep -q 'dport 53' && grep -qx 0 /proc/sys/net/ipv4/neigh/eth0/app_solicit && exit; sleep .1; done; exit 1")
+            self.assertEqual(self.inside("ip -4 -o addr show eth0 | wc -l; grep -c nameserver /etc/resolv.conf").split(), ["1", "1"])
+            self.bx("stop", "docker")
+            self.asleep()
+
+    def test_88_an_engine_that_does_not_start(self):
+        index = "/var/lib/boxcrane/docker/index.json"
+        self.docker("ps")
+        # The engine waits at this pipe, and the start script ends it each time.
+        self.inside(f"mv {index} {index}.kept && mkfifo {index}")
+        self.bx("stop", "docker")
+        self.asleep()
+        script = self.runtime / "ubuntu-start"
+        usual = script.read_text()
+        try:
+            script.write_text(f"for i in 1 2 3 4 5 6 7 8 9; do sleep .2; echo 1 >/sys/fs/cgroup/boxcrane-engine/cgroup.kill 2>/dev/null; done &\n{usual}")
+            self.assertIn(b"does not start", self.run_docker("ps", timeout=30).stderr)
+        finally:
+            script.write_text(usual.replace("name=$1\n", f"mv {index}.kept {index}\nname=$1\n", 1))
+        try:
+            self.asleep()
+            self.bx("start", "docker", "--no-docker")
+            self.bx("stop", "docker")
+        finally:
+            script.write_text(usual)
+        self.asleep()
+        self.docker("run", "--rm", ALPINE, "true")
+
+    def test_89_races_with_other_starts(self):
+        self.asleep()
+        # Somebody holds the workspace for a moment, as `bx rm` or another start does.
+        fd = os.open(self.machine_dir, os.O_RDONLY)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        p = subprocess.Popen([DOCKER, "ps"], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        time.sleep(0.5)
+        self.assertIsNone(p.poll())
+        self.assertEqual((self.machine_dir / "stopped").read_text(), "clean")
+        os.close(fd)
+        self.assertEqual(p.wait(30), 0, p.stderr.read())
+        p.stderr.close()
+        self.bx("stop", "docker")
+        self.asleep()
+        for delay in (0, 0.02, 0.04):
+            p = subprocess.Popen([DOCKER, "ps"], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            time.sleep(delay)
+            self.bx("start", "docker", check=False)
+            self.assertEqual(p.wait(30), 0, p.stderr.read())
+            p.stderr.close()
+            self.assertTrue((self.machine_dir / "docker.sock").exists())
+            self.bx("stop", "docker")
+            self.asleep()
+
     def test_90_stopped_by_hand_and_killed(self):
         self.docker("ps")
         self.bx("stop", "docker")
@@ -249,8 +329,14 @@ class OnDemand(unittest.TestCase):
         self.asleep()
         # What was started by hand stays.
         self.bx("start", "docker")
-        self.docker("ps")
-        self.assertIn(b"boxcrane up", self.run_docker("run", "--rm", "-v", "/Users/nobody/app:/app", ALPINE, "true").stderr)
+        self.refuses_mounts()
+        # The first request to the next engine, and after launchd has a new job.
+        self.inside("pkill -KILL -x boxcrane-docker")
+        self.refuses_mounts()
+        self.bx("docker", "setup", "--idle", f"{IDLE + 1}s")
+        self.refuses_mounts()
+        self.bx("docker", "setup", "--idle", f"{IDLE}s")
+        self.refuses_mounts()
         time.sleep(2 * IDLE)
         self.assertIn("running", self.bx("list"))
         self.bx("stop", "docker")
@@ -274,6 +360,12 @@ class OnDemand(unittest.TestCase):
         self.assertFalse((self.machine_dir / "sandbox.json").exists())
 
     def test_99_remove(self):
+        self.asleep()
+        self.bx("start", "docker")
+        self.docker("ps")
+        self.assertIn("bx stop docker", self.bx("docker", "remove"))
+        self.bx("stop", "docker")
+        self.bx("docker", "setup", "--use", "--idle", f"{IDLE}s")
         self.docker("run", "-d", ALPINE, "sleep", "600")
         self.assertIn("bx rm docker --yes", self.bx("docker", "remove"))
         self.asleep(5)

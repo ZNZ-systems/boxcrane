@@ -10,7 +10,7 @@ const LAUNCHD_LABEL: str = "dev.boxcrane.docker"
 const IDLE_SECONDS: u64 = 300
 
 pub fn on_demand_help() -> str {
-    "Usage: bx docker setup [--use] [--idle DURATION]\n       bx docker status\n       bx docker remove\n\nLet the `docker` command of this Mac use Boxcrane. `bx init` does the setup too.\n\nThe Docker context `boxcrane` leads to ~/.boxcrane/docker.sock, which launchd holds.\nThe first command starts the workspace `docker`. After 5 minutes without commands and\nwithout running containers it stops, and no Boxcrane process is left.\n\n  setup     register the context and the socket\n  --use     make `boxcrane` the current context, also if another Docker is set up\n  --idle    how long the workspace stays without work, such as 90s or 10m\n  status    show whether it is set up\n  remove    remove the context and the socket, and stop the workspace. Its disk stays\n\nWithout --use, `boxcrane` becomes the current context only if no other Docker is set up.\n"
+    "Usage: bx docker setup [--use] [--idle DURATION]\n       bx docker status\n       bx docker remove\n\nLet the `docker` command of this Mac use Boxcrane. `bx init` does the setup too.\n\nThe Docker context `boxcrane` leads to ~/.boxcrane/docker.sock, which launchd holds.\nThe first command starts the workspace `docker`. After 5 minutes without commands and\nwithout running containers it stops, and no Boxcrane process is left.\n\n  setup     register the context and the socket\n  --use     make `boxcrane` the current context, also if another Docker is set up\n  --idle    how long the workspace stays without work, such as 90s or 10m\n  status    show whether it is set up\n  remove    remove the context and the socket, and stop the workspace\n            if it was started on demand. Its disk stays\n\nWithout --use, `boxcrane` becomes the current context only if no other Docker is set up.\n"
 }
 
 /// What setup has done, in ~/.boxcrane/setup.json.
@@ -94,6 +94,11 @@ priv fn context_host(config: str) -> str needs { std.sys.Fs } {
     json_text(d, "Host")
 }
 
+priv fn has_context(config: str, name: str) -> bool needs { std.sys.Fs } {
+    let meta = "$config/contexts/meta"
+    (std.sys.Fs.list(meta) ?? []).any({ e => json_text(std.json.Value.parse(std.sys.Fs.read_text("$meta/${e.name}/meta.json") ?? "") ?? std.json.Value.Null, "Name") == name })
+}
+
 priv fn has_other_contexts(config: str) -> bool needs { std.sys.Fs } {
     (std.sys.Fs.list("$config/contexts/meta") ?? []).any({ e => e.name != CONTEXT_ID && !e.name.starts_with(".") })
 }
@@ -175,37 +180,53 @@ priv fn set_up_on_demand(s: Surroundings, take: bool, idle: Option<u64>) -> str 
     if there && context_host(s.config) != host {
         fail Failure { code: "failed", message: "a Docker context named $CONTEXT exists already and leads to ${context_host(s.config)}", hint: "Remove it with: docker context rm $CONTEXT" }
     }
-    let (file, config, existed) = read_docker_config(s.config)?
-    let current = json_text(config, "currentContext")
-    let why = if take || current == CONTEXT { "" } else { keeps_context(current, s, has_other_contexts(s.config), std.sys.Fs.exists(s.system_socket) ?? false, before.is_some()) }
+    let _ = read_docker_config(s.config)?
     if idle is .Some(n) { state.idle = n }
     if !s.vm.is_empty() { state.vm = s.vm.clone() }
-    if why.is_empty() && current != CONTEXT {
-        state.previous = current.clone()
-        if !existed { state.made_config = true }
-    }
 
     let dir = on_demand_dir(s.home)
+    let agent = agent_file(s.home, s.label)
+    let old = std.sys.Fs.read_text(agent) ?? ""
     std.sys.Fs.create_dir_mode(dir, 448) ?? ()
-    // Before anything else, so that `remove` finds what a failed setup leaves.
+    try { install_on_demand(s, mut state, host, take, before.is_some())? } catch {
+        Failure { message, .. } => {
+            if before is .Some(was) {
+                write_private_file("$dir/setup.json", std.json.encode(was)) ?? ()
+                if !old.is_empty() && ((std.sys.Fs.read_text(agent) ?? "") != old || !is_held(s, s.label)) { let _ = try hold_socket(s, agent, old) }
+            } else { let _ = try remove_on_demand(s) }
+            fail failed(message)
+        },
+    }
+}
+
+priv fn hold_socket(s: Surroundings, agent: str, plist: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+    unload(s, s.label)?
+    std.sys.Fs.remove(on_demand_socket(s.home)) ?? ()
+    write_private_file(agent, plist)?
+    load(s, agent)?
+}
+
+/// All that setup changes.
+priv fn install_on_demand(s: Surroundings, mut state: OnDemand, host: str, take: bool, again: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failure } {
+    let dir = on_demand_dir(s.home)
+    // Before anything else, so that `remove` finds what an interrupted setup leaves.
     write_private_file("$dir/setup.json", std.json.encode(state))?
     let agent = agent_file(s.home, s.label)
     let plist = agent_plist(s, state.idle, state.vm)
-    if (std.sys.Fs.read_text(agent) ?? "") != plist || !is_held(s, s.label) {
-        unload(s, s.label)?
-        std.sys.Fs.remove(socket) ?? ()
-        write_private_file(agent, plist)?
-        load(s, agent) catch {
-            Failure { message, .. } => {
-                if before is .None { let _ = try remove_on_demand(s) }
-                fail failed(message)
-            },
-        }
-    }
+    if (std.sys.Fs.read_text(agent) ?? "") != plist || !is_held(s, s.label) { hold_socket(s, agent, plist)? }
     write_private_file("${context_dir(s.config)}/meta.json", "{\"Name\":\"$CONTEXT\",\"Metadata\":{\"Description\":\"Boxcrane, started on demand\"},\"Endpoints\":{\"docker\":{\"Host\":${std.json.encode(host)},\"SkipTLSVerify\":false}}}")?
+    // Read only now: launchd can take seconds, and `docker login` may write meanwhile.
+    let (file, config, existed) = read_docker_config(s.config)?
+    let current = json_text(config, "currentContext")
+    let why = if take || current == CONTEXT { "" } else { keeps_context(current, s, has_other_contexts(s.config), std.sys.Fs.exists(s.system_socket) ?? false, again) }
     let ready = "Docker ready: context $CONTEXT, workspace $DOCKER_MACHINE starts on demand and stops after ${state.idle}s idle.\n"
     if !why.is_empty() { return "${ready}Your default Docker stays as it is ($why). Use `docker --context $CONTEXT ...`, or switch with: bx docker setup --use\n" }
-    if current != CONTEXT { write_private_file(file, with_current(config, CONTEXT))? }
+    if current != CONTEXT {
+        state.previous = current.clone()
+        if !existed { state.made_config = true }
+        write_private_file("$dir/setup.json", std.json.encode(state))?
+        write_private_file(file, with_current(config, CONTEXT))?
+    }
     let note = if s.chosen_by.is_empty() { "" } else { "${s.chosen_by} is set and comes before any context. Unset it to use $CONTEXT.\n" }
     "${ready}`docker` now uses Boxcrane. Remove this with: bx docker remove\n$note"
 }
@@ -226,7 +247,7 @@ priv fn remove_on_demand(s: Surroundings) -> str needs { std.sys.Fs, std.sys.Pro
     if ours || known && context_host(state.config).is_empty() {
         let (file, config, existed) = read_docker_config(state.config)?
         if existed && json_text(config, "currentContext") == CONTEXT {
-            let rest = with_current(config, state.previous)
+            let rest = with_current(config, if has_context(state.config, state.previous) { state.previous.clone() } else { "" })
             if state.made_config && rest.replace("\n", "") == "{}" { std.sys.Fs.remove(file) ?? () } else { write_private_file(file, rest)? }
         }
         std.sys.Fs.remove_tree(context_dir(state.config)) ?? ()
@@ -235,14 +256,17 @@ priv fn remove_on_demand(s: Surroundings) -> str needs { std.sys.Fs, std.sys.Pro
     for f in ["docker.sock", "docker.log", "setup.json"] { std.sys.Fs.remove("$dir/$f") ?? () }
     drop_if_empty(dir)
     let kept = if has_disk("${machines_root(s.home)}/$DOCKER_MACHINE") { "Images and volumes stay in the workspace $DOCKER_MACHINE. Delete them with: bx rm $DOCKER_MACHINE --yes\n" } else { "" }
-    "Removed the Docker context $CONTEXT and its socket.\n$kept"
+    let runs = if !kept.is_empty() && docker_machine_runs(s) { "The workspace $DOCKER_MACHINE was started by hand and still runs. Stop it with: bx stop $DOCKER_MACHINE\n" } else { "" }
+    "Removed the Docker context $CONTEXT and its socket.\n$runs$kept"
 }
+
+priv fn docker_machine_runs(s: Surroundings) -> bool needs { std.sys.Process } { (run_cmd(s.engine, ["--machine", "list"]) ?? "").lines().any({ l => l.starts_with("$DOCKER_MACHINE  running") }) }
 
 priv fn on_demand_status(s: Surroundings) -> str needs { std.sys.Fs, std.sys.Process } {
     let .Some(state) = read_on_demand(s.home) else { return "Docker on demand is not set up. Run: bx docker setup\n" }
     let config = std.json.Value.parse(std.sys.Fs.read_text("${state.config}/config.json") ?? "") ?? std.json.Value.Null
     let socket = if !is_held(s, state.label) { "not held by launchd, run: bx docker setup" } else { "held by launchd" }
-    let machine = if (run_cmd(s.engine, ["--machine", "list"]) ?? "").lines().any({ l => l.starts_with("$DOCKER_MACHINE  running") }) { "running" } else { "stopped" }
+    let machine = if docker_machine_runs(s) { "running" } else { "stopped" }
     "context    $CONTEXT (${if json_text(config, "currentContext") == CONTEXT { "current" } else { "not current" }})\nsocket     ${on_demand_socket(s.home)} ($socket)\nworkspace  $DOCKER_MACHINE ($machine)\nidle       ${state.idle}s\n"
 }
 

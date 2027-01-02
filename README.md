@@ -40,7 +40,7 @@ bx run dev -- npm test       # runs there, not on your Mac
 bx diff dev                  # shows what changed, as a patch
 ```
 
-If you have the `docker` command on your Mac, it works right after `bx init`. The VM starts with the first command and stops after five idle minutes ([more](docs/workspaces.md#docker-on-your-mac)):
+If you have the `docker` command on your Mac, it works right after `bx init`. If another Docker is already set up, that one keeps its place until you run `bx docker setup --use`, and `docker --context boxcrane` reaches Boxcrane meanwhile. The VM starts with the first command and stops after five idle minutes ([more](docs/workspaces.md#docker-on-your-mac)):
 
 ```sh
 docker run --rm alpine echo hello
