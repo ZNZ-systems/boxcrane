@@ -263,8 +263,13 @@ class OnDemand(unittest.TestCase):
 
     def test_86_the_network_is_there_at_once(self):
         self.asleep()
-        for _ in range(2):
-            self.assertIn("default via", self.docker("run", "--rm", "--network", "host", ALPINE, "ip", "route"))
+        script = self.runtime / "ubuntu-start"
+        usual = script.read_text()
+        self.addCleanup(script.write_text, usual)
+        for late in ("", "sleep .3\n"):
+            script.write_text(late + usual)
+            said = self.docker("run", "--rm", "--network", "host", ALPINE, "sh", "-c", "hostname; ip route")
+            self.assertTrue(said.startswith("docker\n") and "default via" in said, said)
             # What was set up ahead is put back once DHCP has answered.
             self.inside("for i in $(seq 100); do ! ip rule | grep -q 'dport 53' && grep -qx 0 /proc/sys/net/ipv4/neigh/eth0/app_solicit && exit; sleep .1; done; exit 1")
             self.assertEqual(self.inside("ip -4 -o addr show eth0 | wc -l; grep -c nameserver /etc/resolv.conf").split(), ["1", "1"])
@@ -284,13 +289,12 @@ class OnDemand(unittest.TestCase):
             script.write_text(f"for i in 1 2 3 4 5 6 7 8 9; do sleep .2; echo 1 >/sys/fs/cgroup/boxcrane-engine/cgroup.kill 2>/dev/null; done &\n{usual}")
             self.assertIn(b"does not start", self.run_docker("ps", timeout=30).stderr)
         finally:
-            script.write_text(usual.replace("name=$1\n", f"mv {index}.kept {index}\nname=$1\n", 1))
-        try:
-            self.asleep()
-            self.bx("start", "docker", "--no-docker")
-            self.bx("stop", "docker")
-        finally:
-            script.write_text(usual)
+            try:
+                script.write_text(f"mv -f {index}.kept {index} || true\n{usual}")
+                self.bx("start", "docker", "--no-docker")
+                self.bx("stop", "docker")
+            finally:
+                script.write_text(usual)
         self.asleep()
         self.docker("run", "--rm", ALPINE, "true")
 
@@ -298,12 +302,14 @@ class OnDemand(unittest.TestCase):
         self.asleep()
         # Somebody holds the workspace for a moment, as `bx rm` or another start does.
         fd = os.open(self.machine_dir, os.O_RDONLY)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        p = subprocess.Popen([DOCKER, "ps"], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        time.sleep(0.5)
-        self.assertIsNone(p.poll())
-        self.assertEqual((self.machine_dir / "stopped").read_text(), "clean")
-        os.close(fd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            p = subprocess.Popen([DOCKER, "ps"], env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            time.sleep(0.5)
+            self.assertIsNone(p.poll())
+            self.assertEqual((self.machine_dir / "stopped").read_text(), "clean")
+        finally:
+            os.close(fd)
         self.assertEqual(p.wait(30), 0, p.stderr.read())
         p.stderr.close()
         self.bx("stop", "docker")
